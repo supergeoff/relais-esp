@@ -95,6 +95,8 @@ pub struct Badge {
     level: f32,
     cancelled_until_ms: u64,
     pub(super) muted: bool,
+    /// PWR beeps, unless the phone's settings say otherwise.
+    beep: bool,
     title: String,
     pub(super) current: Option<String>,
     heard: String,
@@ -135,6 +137,7 @@ impl Badge {
             level: 0.0,
             cancelled_until_ms: 0,
             muted: false,
+            beep: true,
             title: String::from(NEW_CONVERSATION),
             current: None,
             heard: String::new(),
@@ -199,6 +202,7 @@ impl Badge {
             FromPhone::Conversations(list) => self.conversations = list,
             FromPhone::Messages(list) => self.messages = list,
             FromPhone::Current { id, title } => self.follow_conversation(id, title),
+            FromPhone::Settings { beep } => self.beep = beep,
             _ => {}
         }
     }
@@ -349,7 +353,9 @@ impl Badge {
         self.level = 0.0;
         self.clear_exchange();
         self.screen = Screen::Listening;
-        self.effects.push_back(Effect::Beep);
+        if self.beep {
+            self.effects.push_back(Effect::Beep);
+        }
         self.send(ToPhone::Start(self.last_turn));
     }
 
@@ -579,6 +585,29 @@ pub(super) mod tests {
         badge.button(900, Button::Pwr);
         assert_eq!(badge.screen(), Screen::Working);
         assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Send(1))]);
+    }
+
+    #[test]
+    fn settings_turn_the_beep_off() {
+        let mut badge = linked();
+        badge.phone(0, FromPhone::Settings { beep: false });
+        badge.button(0, Button::Pwr);
+        assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Start(1))]);
+        // A new link keeps the setting.
+        badge.button(10, Button::Boot);
+        badge.phone(20, FromPhone::Link(false));
+        badge.phone(30, FromPhone::Link(true));
+        drain(&mut badge);
+        badge.button(40, Button::Pwr);
+        assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Start(2))]);
+        badge.button(50, Button::Boot);
+        badge.phone(60, FromPhone::Settings { beep: true });
+        drain(&mut badge);
+        badge.button(70, Button::Pwr);
+        assert_eq!(
+            drain(&mut badge),
+            [Effect::Beep, Effect::Phone(ToPhone::Start(3))]
+        );
     }
 
     #[test]

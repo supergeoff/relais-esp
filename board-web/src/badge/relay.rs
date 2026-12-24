@@ -3,14 +3,18 @@
 
 use std::collections::VecDeque;
 
-use board_model::badge::messages::{Conversation, Failure, FromPhone, Message, ToPhone, Turn};
-use serde_json::{Value, json};
+use board_model::badge::messages::{FromPhone, ToPhone, Turn};
+use board_model::badge::wire;
+use serde_json::json;
 
 use super::phone::Phone;
 
-/// The lists that the badge shows are bounded.
-const LISTED: usize = 10;
-const SHOWN_MESSAGES: usize = 6;
+/// What waits for the page to take it.
+enum Outgoing {
+    Badge(ToPhone),
+    /// Earphones and loudspeaker.
+    Output((bool, bool)),
+}
 
 #[derive(Default)]
 pub struct RelayPhone {
@@ -22,8 +26,8 @@ pub struct RelayPhone {
     pairing: bool,
     /// Messages for the badge.
     inbox: VecDeque<FromPhone>,
-    /// Texts for the relay, which the page takes while the socket is open.
-    outbox: VecDeque<String>,
+    /// Messages for the relay, which the page takes while the socket is open.
+    outbox: VecDeque<Outgoing>,
     /// Messages of the badge that wait for the link.
     held: VecDeque<ToPhone>,
     /// Earphones and loudspeaker, said again each time the link comes up.
@@ -38,7 +42,7 @@ impl Phone for RelayPhone {
             self.turn = turn;
         }
         if self.linked {
-            self.outbox.push_back(encode(&message));
+            self.outbox.push_back(Outgoing::Badge(message));
         } else {
             self.hold(message);
         }
@@ -57,7 +61,7 @@ impl RelayPhone {
         }
         self.open = open;
         if open {
-            self.outbox.extend(self.output.map(encode_output));
+            self.outbox.extend(self.output.map(Outgoing::Output));
         } else {
             self.unlink();
             self.outbox.clear();
@@ -68,8 +72,9 @@ impl RelayPhone {
     /// What the page had not taken waits again, under the same rules.
     fn unlink(&mut self) {
         self.linked = false;
-        for text in std::mem::take(&mut self.outbox) {
-            if let Some(message) = decode_own(&text) {
+        // The output is not held: it is said again at each link.
+        for outgoing in std::mem::take(&mut self.outbox) {
+            if let Outgoing::Badge(message) = outgoing {
                 self.hold(message);
             }
         }
@@ -77,8 +82,7 @@ impl RelayPhone {
 
     /// A text of the relay. Tells whether it was a message for the badge.
     pub fn receive(&mut self, text: &str) -> bool {
-        let message = serde_json::from_str(text).ok().and_then(|v| decode(&v));
-        let Some(message) = message else {
+        let Some(message) = wire::decode(text) else {
             return false;
         };
         match message {
@@ -103,18 +107,21 @@ impl RelayPhone {
         if std::mem::take(&mut self.pairing) {
             self.inbox.push_back(FromPhone::PairingCode(None));
         }
-        self.outbox.extend(self.held.drain(..).map(|m| encode(&m)));
+        self.outbox.extend(self.held.drain(..).map(Outgoing::Badge));
     }
 
     /// The next text for the relay.
     pub fn take(&mut self) -> Option<String> {
-        self.outbox.pop_front()
+        self.outbox.pop_front().map(|outgoing| match outgoing {
+            Outgoing::Badge(message) => wire::encode(&message),
+            Outgoing::Output(output) => encode_output(output),
+        })
     }
 
     pub fn output(&mut self, ear: bool, speaker: bool) {
         self.output = Some((ear, speaker));
         if self.open {
-            self.outbox.push_back(encode_output((ear, speaker)));
+            self.outbox.push_back(Outgoing::Output((ear, speaker)));
         }
     }
 
@@ -143,117 +150,6 @@ impl RelayPhone {
 
 fn encode_output((ear, speaker): (bool, bool)) -> String {
     json!({"type": "output", "ear": ear, "speaker": speaker}).to_string()
-}
-
-fn encode(message: &ToPhone) -> String {
-    let value = match message {
-        ToPhone::Start(turn) => json!({"type": "start", "turn": turn}),
-        ToPhone::Send(turn) => json!({"type": "send", "turn": turn}),
-        ToPhone::Discard(turn) => json!({"type": "discard", "turn": turn}),
-        ToPhone::Mute(turn) => json!({"type": "mute", "turn": turn}),
-        ToPhone::Replay => json!({"type": "replay"}),
-        ToPhone::Select(id) => json!({"type": "select", "id": id}),
-        ToPhone::NewConversation => json!({"type": "new_conversation"}),
-        ToPhone::AskMessages => json!({"type": "ask_messages"}),
-        ToPhone::ForgetPhone => json!({"type": "forget_phone"}),
-    };
-    value.to_string()
-}
-
-/// Reads back a text of `encode`. The output is not one: it is said again at each link.
-fn decode_own(text: &str) -> Option<ToPhone> {
-    let value: Value = serde_json::from_str(text).ok()?;
-    let turn = || number(&value["turn"]);
-    Some(match value["type"].as_str()? {
-        "start" => ToPhone::Start(turn()?),
-        "send" => ToPhone::Send(turn()?),
-        "discard" => ToPhone::Discard(turn()?),
-        "mute" => ToPhone::Mute(turn()?),
-        "replay" => ToPhone::Replay,
-        "select" => ToPhone::Select(string(&value["id"])?),
-        "new_conversation" => ToPhone::NewConversation,
-        "ask_messages" => ToPhone::AskMessages,
-        "forget_phone" => ToPhone::ForgetPhone,
-        _ => return None,
-    })
-}
-
-fn number(value: &Value) -> Option<u32> {
-    value.as_u64()?.try_into().ok()
-}
-
-fn string(value: &Value) -> Option<String> {
-    value.as_str().map(String::from)
-}
-
-/// `null`, or what `read` accepts.
-fn optional<T>(value: &Value, read: fn(&Value) -> Option<T>) -> Option<Option<T>> {
-    if value.is_null() {
-        Some(None)
-    } else {
-        read(value).map(Some)
-    }
-}
-
-fn items<T>(value: &Value, max: usize, read: fn(&Value) -> Option<T>) -> Option<Vec<T>> {
-    value.as_array()?.iter().take(max).map(read).collect()
-}
-
-fn conversation(value: &Value) -> Option<Conversation> {
-    Some(Conversation {
-        id: string(&value["id"])?,
-        title: string(&value["title"])?,
-        when: string(&value["when"])?,
-    })
-}
-
-fn said(value: &Value) -> Option<Message> {
-    Some(Message {
-        mine: value["mine"].as_bool()?,
-        text: string(&value["text"])?,
-    })
-}
-
-fn failure(value: &Value) -> Option<Failure> {
-    Some(match value.as_str()? {
-        "phone_missing" => Failure::PhoneMissing,
-        "no_network" => Failure::NoNetwork,
-        "link_lost" => Failure::LinkLost,
-        "voice_unavailable" => Failure::VoiceUnavailable,
-        "not_understood" => Failure::NotUnderstood,
-        "model_failed" => Failure::ModelFailed,
-        "session_expired" => Failure::SessionExpired,
-        _ => return None,
-    })
-}
-
-fn decode(value: &Value) -> Option<FromPhone> {
-    let turn = || number(&value["turn"]);
-    Some(match value["type"].as_str()? {
-        "link" => FromPhone::Link(value["on"].as_bool()?),
-        "phone" => FromPhone::Phone {
-            name: string(&value["name"])?,
-            can_replay: value["can_replay"].as_bool()?,
-        },
-        "current" => FromPhone::Current {
-            id: optional(&value["id"], string)?,
-            title: string(&value["title"])?,
-        },
-        "conversations" => FromPhone::Conversations(items(&value["items"], LISTED, conversation)?),
-        "messages" => FromPhone::Messages(items(&value["items"], SHOWN_MESSAGES, said)?),
-        "understood" => FromPhone::Understood(turn()?, string(&value["text"])?),
-        "answer" => FromPhone::Answer {
-            turn: turn()?,
-            text: string(&value["text"])?,
-            cut: value["cut"].as_bool()?,
-        },
-        "speaking" => FromPhone::Speaking(turn()?, value["on"].as_bool()?),
-        "approval" => FromPhone::Approval(turn()?),
-        "failed" => FromPhone::Failed(turn()?, failure(&value["failure"])?),
-        "call_closed" => FromPhone::CallClosed(turn()?),
-        "pairing_code" => FromPhone::PairingCode(optional(&value["code"], number)?),
-        _ => return None,
-    })
 }
 
 #[cfg(test)]

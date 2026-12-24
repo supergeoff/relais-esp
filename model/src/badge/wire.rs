@@ -1,0 +1,328 @@
+//! Version 1 of the badge's Bluetooth format. Mirrors `relay/link/Wire.kt` of the phone.
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use serde_json::{Value, json};
+
+use super::messages::{Conversation, Failure, FromPhone, Message, ToPhone};
+use crate::adpcm::{Adpcm, BLOCK_BYTES};
+
+/// A longer message is dropped.
+pub const MAX_MESSAGE: usize = 32 * 1024;
+
+const FIRST: u8 = 0x80;
+const LAST: u8 = 0x40;
+const NUMBER: u8 = 0x3f;
+/// The header byte and the 3 bytes of the ATT notification or write.
+const OVERHEAD: usize = 4;
+const HEADER_BYTES: usize = 9;
+const FRAME_BYTES: usize = HEADER_BYTES + BLOCK_BYTES;
+
+/// The lists that the badge shows are bounded.
+const LISTED: usize = 10;
+const SHOWN_MESSAGES: usize = 6;
+
+/// Cuts `message` for a link of this `mtu`. The cut is on bytes, possibly inside a character.
+pub fn fragments(message: &str, mtu: usize) -> impl Iterator<Item = Vec<u8>> {
+    let chunks = message
+        .as_bytes()
+        .chunks(mtu.saturating_sub(OVERHEAD).max(1));
+    let count = chunks.len();
+    chunks.enumerate().map(move |(n, chunk)| {
+        let mut header = n as u8 & NUMBER;
+        if n == 0 {
+            header |= FIRST;
+        }
+        if n + 1 == count {
+            header |= LAST;
+        }
+        let mut fragment = Vec::with_capacity(1 + chunk.len());
+        fragment.push(header);
+        fragment.extend_from_slice(chunk);
+        fragment
+    })
+}
+
+/// Puts fragments back together. A broken sequence drops the message under way, nothing else.
+#[derive(Default)]
+pub struct Reassembly {
+    message: Vec<u8>,
+    /// The number of the next fragment, `None` when no message is under way.
+    next: Option<u8>,
+}
+
+impl Reassembly {
+    /// The message that this fragment completes.
+    pub fn add(&mut self, fragment: &[u8]) -> Option<String> {
+        let Some((&header, payload @ [_, ..])) = fragment.split_first() else {
+            self.next = None;
+            return None;
+        };
+        let number = header & NUMBER;
+        if header & FIRST != 0 {
+            self.message.clear();
+            self.next = Some(number);
+        }
+        if self.next != Some(number) || self.message.len() + payload.len() > MAX_MESSAGE {
+            self.next = None;
+            return None;
+        }
+        self.message.extend_from_slice(payload);
+        if header & LAST == 0 {
+            self.next = Some((number + 1) & NUMBER);
+            return None;
+        }
+        self.next = None;
+        String::from_utf8(core::mem::take(&mut self.message)).ok()
+    }
+}
+
+/// 20 ms of the microphone, with the codec state from before the block.
+pub fn voice_frame(
+    turn: u32,
+    seq: u16,
+    state: Adpcm,
+    data: &[u8; BLOCK_BYTES],
+) -> [u8; FRAME_BYTES] {
+    let mut frame = [0; FRAME_BYTES];
+    frame[..4].copy_from_slice(&turn.to_le_bytes());
+    frame[4..6].copy_from_slice(&seq.to_le_bytes());
+    frame[6..8].copy_from_slice(&state.predictor.to_le_bytes());
+    frame[8] = state.index;
+    frame[HEADER_BYTES..].copy_from_slice(data);
+    frame
+}
+
+// The lint measures the temporaries of `json!` and `Value`: trees on the heap, no large buffer.
+#[allow(clippy::large_stack_frames)]
+pub fn encode(message: &ToPhone) -> String {
+    let value = match message {
+        ToPhone::Start(turn) => json!({"type": "start", "turn": turn}),
+        ToPhone::Send(turn) => json!({"type": "send", "turn": turn}),
+        ToPhone::Discard(turn) => json!({"type": "discard", "turn": turn}),
+        ToPhone::Mute(turn) => json!({"type": "mute", "turn": turn}),
+        ToPhone::Replay => json!({"type": "replay"}),
+        ToPhone::Select(id) => json!({"type": "select", "id": id}),
+        ToPhone::NewConversation => json!({"type": "new_conversation"}),
+        ToPhone::AskMessages => json!({"type": "ask_messages"}),
+        ToPhone::ForgetPhone => json!({"type": "forget_phone"}),
+        ToPhone::Battery(percent) => json!({"type": "battery", "percent": percent}),
+    };
+    value.to_string()
+}
+
+fn number(value: &Value) -> Option<u32> {
+    value.as_u64()?.try_into().ok()
+}
+
+fn string(value: &Value) -> Option<String> {
+    value.as_str().map(String::from)
+}
+
+/// `null`, or what `read` accepts.
+fn optional<T>(value: &Value, read: fn(&Value) -> Option<T>) -> Option<Option<T>> {
+    if value.is_null() {
+        Some(None)
+    } else {
+        read(value).map(Some)
+    }
+}
+
+fn items<T>(value: &Value, max: usize, read: fn(&Value) -> Option<T>) -> Option<Vec<T>> {
+    value.as_array()?.iter().take(max).map(read).collect()
+}
+
+fn conversation(value: &Value) -> Option<Conversation> {
+    Some(Conversation {
+        id: string(&value["id"])?,
+        title: string(&value["title"])?,
+        when: string(&value["when"])?,
+    })
+}
+
+fn said(value: &Value) -> Option<Message> {
+    Some(Message {
+        mine: value["mine"].as_bool()?,
+        text: string(&value["text"])?,
+    })
+}
+
+fn failure(value: &Value) -> Option<Failure> {
+    Some(match value.as_str()? {
+        "phone_missing" => Failure::PhoneMissing,
+        "no_network" => Failure::NoNetwork,
+        "link_lost" => Failure::LinkLost,
+        "voice_unavailable" => Failure::VoiceUnavailable,
+        "not_understood" => Failure::NotUnderstood,
+        "model_failed" => Failure::ModelFailed,
+        "session_expired" => Failure::SessionExpired,
+        _ => return None,
+    })
+}
+
+/// `None` for anything that is not a well-formed message for the badge.
+// The lint measures the temporaries of `json!` and `Value`: trees on the heap, no large buffer.
+#[allow(clippy::large_stack_frames)]
+pub fn decode(text: &str) -> Option<FromPhone> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let turn = || number(&value["turn"]);
+    Some(match value["type"].as_str()? {
+        "link" => FromPhone::Link(value["on"].as_bool()?),
+        "phone" => FromPhone::Phone {
+            name: string(&value["name"])?,
+            can_replay: value["can_replay"].as_bool()?,
+        },
+        "current" => FromPhone::Current {
+            id: optional(&value["id"], string)?,
+            title: string(&value["title"])?,
+        },
+        "conversations" => FromPhone::Conversations(items(&value["items"], LISTED, conversation)?),
+        "messages" => FromPhone::Messages(items(&value["items"], SHOWN_MESSAGES, said)?),
+        "understood" => FromPhone::Understood(turn()?, string(&value["text"])?),
+        "answer" => FromPhone::Answer {
+            turn: turn()?,
+            text: string(&value["text"])?,
+            cut: value["cut"].as_bool()?,
+        },
+        "speaking" => FromPhone::Speaking(turn()?, value["on"].as_bool()?),
+        "approval" => FromPhone::Approval(turn()?),
+        "failed" => FromPhone::Failed(turn()?, failure(&value["failure"])?),
+        "call_closed" => FromPhone::CallClosed(turn()?),
+        "pairing_code" => FromPhone::PairingCode(optional(&value["code"], number)?),
+        "settings" => FromPhone::Settings {
+            beep: value["beep"].as_bool()?,
+        },
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    // The tests build and compare whole messages.
+    #![allow(clippy::large_stack_frames)]
+
+    use super::*;
+    use std::collections::HashMap;
+    use std::format;
+    use std::string::{String, ToString};
+    use std::vec::Vec;
+
+    fn vectors() -> HashMap<&'static str, Vec<u8>> {
+        include_str!("../../tests/data/link-vectors.txt")
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| {
+                let (key, hex) = l.split_once('=').unwrap();
+                let bytes = (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                    .collect();
+                (key, bytes)
+            })
+            .collect()
+    }
+
+    fn add_all(
+        reassembly: &mut Reassembly,
+        parts: impl IntoIterator<Item = Vec<u8>>,
+    ) -> Vec<String> {
+        parts
+            .into_iter()
+            .filter_map(|p| reassembly.add(&p))
+            .collect()
+    }
+
+    #[test]
+    fn matches_the_shared_vectors() {
+        let vectors = vectors();
+        let mut reassembly = Reassembly::default();
+        for (name, count) in [("short", 1), ("long", 3)] {
+            let message =
+                String::from_utf8(vectors[format!("{name}.message").as_str()].clone()).unwrap();
+            let expected: Vec<Vec<u8>> = (1..=count)
+                .map(|n| vectors[format!("{name}.fragment{n}").as_str()].clone())
+                .collect();
+            assert_eq!(fragments(&message, 247).collect::<Vec<_>>(), expected);
+            assert_eq!(add_all(&mut reassembly, expected), [message]);
+        }
+        assert_eq!(vectors["long.message"].len(), 600);
+
+        let data = core::array::from_fn(|i| i as u8);
+        let state = Adpcm {
+            predictor: -1234,
+            index: 42,
+        };
+        assert_eq!(
+            voice_frame(7, 258, state, &data)[..],
+            vectors["voice.frame"]
+        );
+    }
+
+    #[test]
+    fn accents_survive_the_cut() {
+        let message = String::from("a") + &"é€".repeat(30);
+        let cut: Vec<Vec<u8>> = fragments(&message, 8).collect();
+        // At least one fragment starts in the middle of a character.
+        assert!(cut.iter().any(|f| f[1] & 0xc0 == 0x80));
+        assert!(cut.iter().all(|f| f.len() <= 8 - 3));
+        assert_eq!(add_all(&mut Reassembly::default(), cut), [message]);
+    }
+
+    #[test]
+    fn a_lost_fragment_drops_only_its_message() {
+        let first: Vec<Vec<u8>> = fragments("abcdefghijkl", 8).collect();
+        for lost in 0..first.len() {
+            let mut received = first.clone();
+            received.remove(lost);
+            received.extend(fragments("mnopqrstuvwx", 8));
+            let read = add_all(&mut Reassembly::default(), received);
+            assert_eq!(read, ["mnopqrstuvwx"], "lost {lost}");
+        }
+    }
+
+    #[test]
+    fn a_broken_fragment_drops_only_the_message_under_way() {
+        let good: Vec<Vec<u8>> = fragments("abcdefgh", 8).collect();
+        let mut reassembly = Reassembly::default();
+        for broken in [&[][..], &[0x01]] {
+            assert_eq!(reassembly.add(&good[0]), None);
+            assert_eq!(reassembly.add(broken), None);
+            assert_eq!(reassembly.add(&good[1]), None);
+        }
+        // Invalid UTF-8.
+        assert_eq!(reassembly.add(&[0xc0, 0xff]), None);
+        assert_eq!(add_all(&mut reassembly, good), ["abcdefgh"]);
+    }
+
+    #[test]
+    fn a_message_over_32_kib_is_dropped() {
+        let mut reassembly = Reassembly::default();
+        let largest = "a".repeat(MAX_MESSAGE);
+        // More than 64 fragments: their number wraps.
+        let read = add_all(&mut reassembly, fragments(&largest, 247));
+        assert_eq!(read, core::slice::from_ref(&largest));
+        let over = largest + "a";
+        assert!(add_all(&mut reassembly, fragments(&over, 247)).is_empty());
+        assert_eq!(add_all(&mut reassembly, fragments("b", 247)), ["b"]);
+    }
+
+    #[test]
+    fn the_battery_is_written_and_the_settings_are_read() {
+        assert_eq!(
+            encode(&ToPhone::Battery(82)),
+            r#"{"percent":82,"type":"battery"}"#.to_string()
+        );
+        for beep in [false, true] {
+            let text = format!(r#"{{"type":"settings","beep":{beep}}}"#);
+            assert_eq!(decode(&text), Some(FromPhone::Settings { beep }));
+        }
+        for bad in [
+            r#"{"type":"settings"}"#,
+            r#"{"type":"settings","beep":1}"#,
+            "{",
+        ] {
+            assert_eq!(decode(bad), None, "{bad}");
+        }
+    }
+}

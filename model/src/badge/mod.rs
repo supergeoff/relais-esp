@@ -6,3 +6,4 @@ pub mod gesture;
 pub mod messages;
 pub mod state;
 pub mod text;
+pub mod wire;

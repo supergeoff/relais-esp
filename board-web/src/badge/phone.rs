@@ -343,6 +343,8 @@ impl FakePhone {
             }
             ToPhone::AskMessages => self.outbox.push_back(self.messages()),
             ToPhone::ForgetPhone => self.forget(now_ms),
+            // The simulator has no battery to report.
+            ToPhone::Battery(_) => {}
         }
     }
 

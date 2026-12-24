@@ -21,6 +21,8 @@ pub enum ToPhone {
     NewConversation,
     AskMessages,
     ForgetPhone,
+    /// Charge in percent.
+    Battery(u8),
 }
 
 // The derived code is what the lint measures: a few strings and a vector, no large buffer.
@@ -53,6 +55,9 @@ pub enum FromPhone {
     /// so that the end of an old call does not close a newer one.
     CallClosed(Turn),
     PairingCode(Option<u32>),
+    Settings {
+        beep: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

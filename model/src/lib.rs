@@ -9,6 +9,7 @@ extern crate alloc;
 #[macro_use]
 extern crate std;
 
+pub mod adpcm;
 pub mod app;
 #[cfg(feature = "badge")]
 pub mod badge;
