@@ -1,17 +1,49 @@
 # board-esp
 
-Ce dépôt contient un firmware Rust pour la carte Waveshare ESP32-S3-Touch-AMOLED-1.75C. Son interface est écrite avec Slint et s'affiche sur la dalle ronde de 466 pixels. Le même code d'application tourne aussi dans un navigateur grâce à un simulateur web.
+Ce dépôt contient le firmware Rust d'un badge vocal sur la carte Waveshare ESP32-S3-Touch-AMOLED-1.75C. On parle au badge, l'application Android RELAIS (dépôt `application relais`) mène l'appel avec Open WebUI, et le badge affiche la phrase comprise et la réponse sur sa dalle ronde de 466 pixels. L'interface est écrite avec Slint, et les mêmes écrans tournent dans un simulateur web.
 
 ## Structure
 
 | Dossier | Contenu |
 | --- | --- |
-| `src/` (racine) | Firmware : esp-hal, drivers, radio, branchement de Slint |
+| `src/` (racine) | Firmware : esp-hal, codecs audio, Bluetooth, Wi-Fi, mise à jour, veille |
 | `ui/` | Fichiers `.slint` de l'interface |
 | `model/` | Logique du badge et de ses écrans, sans matériel |
-| `board-web/` | Simulateur : la même logique compilée en WebAssembly |
+| `board-web/` | Simulateur : les mêmes écrans compilés en WebAssembly |
+| `bootloader/` | Chargeur de démarrage ESP-IDF et sa compilation |
+| `host-tests/records/` | Tests sur ordinateur des écritures en flash |
+| `scripts/` | Simulateur web, émulateur, publication, bips |
 | `tools/esp32sim/` | Révision et correctif de l'émulateur esp32sim |
-| `docs/` | `plan.md` (le plan) et `phases/` (une spécification par phase) |
+| `docs/` | `plan.md`, les spécifications de phases et celle du badge |
+
+## Utiliser le badge
+
+| Geste | Effet |
+| --- | --- |
+| PWR | Ouvre le micro, puis le ferme et envoie la phrase |
+| BOOT | Jette la phrase en cours, coupe la voix, ou prépare une nouvelle conversation |
+| Glissement horizontal | Ouvre la liste des conversations, ou referme l'écran consulté |
+| Glissement vers le haut | Ouvre les derniers messages |
+| Glissement vers le bas | Ouvre les réglages |
+| Appui long sur la réponse | La fait dire, quand elle n'a été qu'écrite |
+
+**Association.** Un badge sans téléphone affiche « Ouvre RELAIS et touche Associer », puis un code à six chiffres à saisir sur le téléphone. Un badge associé n'accepte que ce téléphone. Pour en changer, il faut toucher « Oublier le téléphone » dans les réglages.
+
+**Bips et voix.** Trois bips marquent l'ouverture du micro, l'envoi et l'annulation. L'application choisit où les entendre (aucun, badge, téléphone) et où la réponse est lue (silence, badge, téléphone). Le micro et le haut-parleur du badge ne fonctionnent jamais en même temps.
+
+**Wi-Fi et mise à jour.** La voix passe par le Bluetooth. Le Wi-Fi ne sert qu'à la mise à jour : il s'allume sur les pages « Wi-Fi » et « Mise à jour » des réglages, et se coupe quand on les quitte. Il s'allume aussi au premier démarrage d'une version installée à distance, pour l'autotest. Le réseau et son mot de passe se saisissent sur le badge.
+
+**Veille.** Le badge s'endort après 15 secondes sans activité, ou 2 minutes sur les pages Wi-Fi et mise à jour et tant qu'aucun téléphone n'est associé. Il ne dort pas quand il est branché en USB. PWR le réveille et ouvre le micro, BOOT et le toucher le réveillent seulement.
+
+## Compiler et flasher
+
+Prérequis : la chaîne Rust Xtensa d'espup avec son environnement chargé (`~/export-esp.sh`), et `espflash` 4.7.0 dans le `PATH`. Depuis la racine du dépôt, carte branchée en USB :
+
+```
+CARGO_TARGET_DIR=$HOME/.cache/board-esp-mac-build cargo +esp run --release
+```
+
+La commande compile, puis flashe le firmware avec `bootloader/bootloader.bin` et la table `partitions.csv`, et affiche le journal série. Le [bootloader](bootloader/README.md) ne revérifie pas l'image au réveil du sommeil profond. Il se flashe seulement par USB : une mise à jour à distance ne le remplace pas.
 
 ## Lancer le simulateur web
 
@@ -23,7 +55,7 @@ scripts/web.sh
 
 Le script compile la page puis la sert sur `http://127.0.0.1:8765/`. Les écrans, la navigation et la logique sont ceux du firmware. Le téléphone, le Wi-Fi et les mises à jour sont simulés par la page, et le micro vient de celui du navigateur.
 
-La page est le simulateur du badge vocal, avec son téléphone fictif. Les réseaux sont fictifs : `demo` (ouvert), `Voisin` (protégé, mot de passe `demo1234`) et `Bureau` (non pris en charge).
+La page est le simulateur du badge, avec un téléphone fictif ou le relais du Mac (dépôt `application relais`). Les réseaux sont fictifs : `demo` (ouvert), `Voisin` (protégé, mot de passe `demo1234`) et `Bureau` (non pris en charge).
 
 ## Lancer le firmware dans esp32sim
 
@@ -43,7 +75,7 @@ Pour changer de version, remplacez la ligne `rev` de `tools/esp32sim/upstream` p
 
 ## Lancer les tests sur le Mac
 
-La configuration de la racine vise Xtensa. Les tests se lancent donc depuis un dossier extérieur au dépôt, en donnant le chemin des manifestes :
+La configuration de la racine vise Xtensa. Les tests se lancent donc depuis un dossier extérieur au dépôt, en donnant le chemin des manifestes. Les tests de `model/` demandent la feature `std`, ceux de `board-web/` et de `host-tests/records/` n'en demandent aucune :
 
 ```
 CARGO_TARGET_DIR=$HOME/.cache/board-esp-host cargo +1.100.1 test --manifest-path <dépôt>/model/Cargo.toml --features std
@@ -51,6 +83,8 @@ CARGO_TARGET_DIR=$HOME/.cache/board-esp-host cargo +1.100.1 test --manifest-path
 CARGO_TARGET_DIR=$HOME/.cache/board-esp-host-records cargo +1.100.1 test --release --manifest-path <dépôt>/host-tests/records/Cargo.toml
 ```
 
+Les deux scripts de la page ont leurs tests : `node --test board-web/www/*.test.mjs`.
+
 ## Pour aller plus loin
 
-Le plan et les objectifs sont dans `docs/plan.md`, et chaque phase a sa spécification dans `docs/phases/`. La publication d'une version passe par `scripts/release.sh`. La démonstration des composants de la carte reste disponible à l'étiquette Git `poc-0.6.1`, et son tour de deux minutes est décrit dans [docs/demo.md](docs/demo.md).
+Le plan et les objectifs sont dans `docs/plan.md`, et chaque phase a sa spécification dans `docs/phases/`. Le badge est décrit dans [sa spécification](docs/superpowers/specs/2026-12-22-badge-vocal-design.md). La publication d'une version passe par `scripts/release.sh`. La démonstration des composants de la carte reste disponible à l'étiquette Git `poc-0.6.1`, et son tour de deux minutes est décrit dans [docs/archive/demo.md](docs/archive/demo.md).
