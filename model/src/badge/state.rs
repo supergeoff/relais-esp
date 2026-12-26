@@ -385,8 +385,6 @@ impl Badge {
             self.saying = true;
         } else if !on && self.voice == Some(turn) {
             self.drop_voice();
-            // Nothing is left to mute.
-            self.sent = None;
             self.active_ms = now_ms;
         }
     }
@@ -933,6 +931,22 @@ pub(super) mod tests {
         assert_eq!(badge.screen(), Screen::Pairing);
         badge.phone(200, FromPhone::PairingCode(None));
         assert_eq!(badge.screen(), Screen::Home);
+    }
+
+    #[test]
+    fn a_turn_that_speaks_twice_is_shown_and_cut_again() {
+        let mut badge = answered();
+        for on in [true, false, true] {
+            badge.phone(400, FromPhone::Speaking(1, on));
+        }
+        assert!(badge.view(400).speaking);
+        drain(&mut badge);
+        badge.button(500, Button::Pwr);
+        let start = Effect::Phone(ToPhone::Start(2));
+        assert_eq!(
+            drain(&mut badge),
+            [Effect::Hush, mute(), Effect::Chime(Chime::Open), start]
+        );
     }
 
     #[test]
