@@ -313,6 +313,12 @@ impl BadgeApp {
         self.sync(now_ms);
     }
 
+    /// See `Badge::playing`.
+    pub fn playing(&mut self, now_ms: u64, on: bool) {
+        // `step` draws what it changes.
+        self.badge.playing(now_ms, on);
+    }
+
     pub fn power(&mut self, now_ms: u64, percent: Option<u8>, usb: bool) {
         self.battery = percent;
         self.usb = usb;

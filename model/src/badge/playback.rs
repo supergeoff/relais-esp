@@ -106,6 +106,8 @@ impl Playback {
 
     /// Takes a frame as the phone wrote it. The room for the whole reserve is taken once, with
     /// the first sound.
+    // A frame and its block pass by value: a few hundred bytes.
+    #[allow(clippy::large_stack_frames)]
     pub fn push(&mut self, frame: &[u8], now_ms: u64) {
         let Some(frame) = wire::speaker_frame(frame) else {
             return;

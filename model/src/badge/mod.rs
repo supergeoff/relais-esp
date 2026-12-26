@@ -8,6 +8,7 @@ pub mod memory;
 pub mod messages;
 pub mod playback;
 pub mod session;
+pub mod speaker;
 pub mod state;
 pub mod text;
 pub mod wire;

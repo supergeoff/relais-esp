@@ -15,6 +15,8 @@ pub const PHONE_TIMEOUT_MS: u64 = 10_000;
 pub const CANCELLED_NOTE_MS: u64 = 3_000;
 /// Level from which the microphone hears speech.
 pub const SPEECH_LEVEL: f32 = 0.05;
+/// A speaker that still plays after this long no longer keeps the badge awake.
+pub const PLAYING_LIMIT_MS: u64 = 10 * 60_000;
 
 /// The number of the take that the wake by PWR opens: the first one of a start.
 pub const WAKE_TURN: Turn = 1;
@@ -38,6 +40,8 @@ pub enum Button {
 pub enum Effect {
     Phone(ToPhone),
     Beep,
+    /// Silences the badge's own speaker at once, without waiting for the phone.
+    Hush,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +103,9 @@ pub struct Badge {
     /// The voice is heard now, as far as the badge knows: it keeps awake, unlike `voice`,
     /// which stays after a lost link so that a button can still cut it.
     pub(super) saying: bool,
+    /// The badge's own speaker plays, since this time. It may go on after `voice` has ended: the
+    /// badge still has a reserve to play.
+    pub(super) playing: Option<u64>,
     pub(super) linked: bool,
     opened_ms: u64,
     speech_ms: u64,
@@ -162,6 +169,7 @@ impl Badge {
             sent: None,
             voice: None,
             saying: false,
+            playing: None,
             linked: false,
             opened_ms: now_ms,
             speech_ms: now_ms,
@@ -214,6 +222,20 @@ impl Badge {
             self.active_ms = now_ms;
             self.screen = Screen::Home;
         }
+    }
+
+    /// The badge's own speaker starts or stops, as the firmware sees it at each turn.
+    pub fn playing(&mut self, now_ms: u64, on: bool) {
+        if on {
+            self.playing.get_or_insert(now_ms);
+        } else if self.playing.take().is_some() {
+            self.active_ms = now_ms;
+        }
+    }
+
+    /// A voice is heard, or about to be: a button may cut it.
+    pub(super) fn speaks(&self) -> bool {
+        self.voice.is_some() || self.playing.is_some()
     }
 
     /// No take nor call: the flash may be written, which stops the processor for a moment.
@@ -351,7 +373,7 @@ impl Badge {
     fn follow_conversation(&mut self, id: Option<String>, title: String) {
         // Naming a new conversation is not leaving it.
         let left = self.current.is_some() && self.current != id;
-        let idle = self.voice.is_none() && self.browsing.is_none();
+        let idle = !self.speaks() && self.browsing.is_none();
         if left && idle && self.screen == Screen::Answer {
             self.start_over(String::new());
         }
@@ -416,7 +438,7 @@ impl Badge {
             },
             cancelled: now_ms < self.cancelled_until_ms,
             muted: self.muted,
-            speaking: self.voice.is_some(),
+            speaking: self.speaks(),
             pairing_code: self.pairing_code,
             phone_name: &self.phone_name,
             conversations: &self.conversations,
@@ -495,7 +517,7 @@ impl Badge {
                 self.cancelled_until_ms = now_ms.saturating_add(CANCELLED_NOTE_MS);
                 self.screen = Screen::Home;
             }
-            _ if self.voice.is_some() => self.mute(),
+            _ if self.speaks() => self.mute(),
             Screen::Working if self.muted => {}
             Screen::Working => self.mute(),
             _ => self.new_conversation(),
@@ -508,6 +530,9 @@ impl Badge {
     }
 
     pub(super) fn cut_voice(&mut self) {
+        if self.speaks() {
+            self.effects.push_back(Effect::Hush);
+        }
         if let Some(turn) = self.drop_voice() {
             self.send(ToPhone::Mute(turn));
         }
@@ -515,6 +540,8 @@ impl Badge {
 
     /// Cuts the voice being said, or else mutes the awaited one ahead of time.
     fn mute(&mut self) {
+        // Even with nothing heard yet: the voice may be on its way.
+        self.effects.push_back(Effect::Hush);
         if let Some(turn) = self.drop_voice().or(self.turn) {
             self.send(ToPhone::Mute(turn));
         }
@@ -798,7 +825,7 @@ pub(super) mod tests {
     fn boot_mutes_the_coming_answer() {
         let mut badge = working();
         badge.button(300, Button::Boot);
-        assert_eq!(drain(&mut badge), [mute()]);
+        assert_eq!(drain(&mut badge), [Effect::Hush, mute()]);
         assert_eq!(badge.screen(), Screen::Working);
         assert!(badge.view(300).muted);
         badge.button(400, Button::Boot);
@@ -815,7 +842,7 @@ pub(super) mod tests {
         let mut badge = answered();
         badge.phone(400, FromPhone::Speaking(1, true));
         badge.button(500, Button::Boot);
-        assert_eq!(drain(&mut badge), [mute()]);
+        assert_eq!(drain(&mut badge), [Effect::Hush, mute()]);
         assert_eq!(badge.screen(), Screen::Answer);
         badge.button(600, Button::Boot);
         assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::NewConversation)]);
@@ -858,7 +885,10 @@ pub(super) mod tests {
         badge.phone(400, FromPhone::Speaking(1, true));
         badge.button(500, Button::Pwr);
         let start = Effect::Phone(ToPhone::Start(2));
-        assert_eq!(drain(&mut badge), [mute(), Effect::Beep, start]);
+        assert_eq!(
+            drain(&mut badge),
+            [Effect::Hush, mute(), Effect::Beep, start]
+        );
         assert_eq!(badge.screen(), Screen::Listening);
     }
 
@@ -1087,7 +1117,10 @@ pub(super) mod tests {
             let mut badge = speaking_after_failure(speaking_first);
             badge.button(500, Button::Pwr);
             let start = Effect::Phone(ToPhone::Start(2));
-            assert_eq!(drain(&mut badge), [mute(), Effect::Beep, start]);
+            assert_eq!(
+                drain(&mut badge),
+                [Effect::Hush, mute(), Effect::Beep, start]
+            );
         }
     }
 
@@ -1097,7 +1130,7 @@ pub(super) mod tests {
             let mut badge = speaking_after_failure(speaking_first);
             let screen = badge.screen();
             badge.button(500, Button::Boot);
-            assert_eq!(drain(&mut badge), [mute()]);
+            assert_eq!(drain(&mut badge), [Effect::Hush, mute()]);
             assert_eq!(badge.screen(), screen);
             badge.button(600, Button::Boot);
             let new = Effect::Phone(ToPhone::NewConversation);
@@ -1112,7 +1145,7 @@ pub(super) mod tests {
         badge.phone(400, FromPhone::Link(false));
         badge.phone(500, FromPhone::Link(true));
         badge.button(600, Button::Boot);
-        assert_eq!(drain(&mut badge), [mute()]);
+        assert_eq!(drain(&mut badge), [Effect::Hush, mute()]);
     }
 
     #[test]
@@ -1134,7 +1167,7 @@ pub(super) mod tests {
             speak(&mut badge);
             badge.phone(400, FromPhone::PairingCode(Some(482_915)));
             badge.button(500, button);
-            assert_eq!(drain(&mut badge), [mute()]);
+            assert_eq!(drain(&mut badge), [Effect::Hush, mute()]);
             badge.button(600, button);
             assert_eq!(drain(&mut badge), []);
             assert_eq!(badge.screen(), Screen::Pairing);
@@ -1335,7 +1368,7 @@ pub(super) mod tests {
         badge.phone(400, FromPhone::Link(true));
         badge.phone(500, FromPhone::Speaking(1, true));
         badge.button(600, Button::Boot);
-        assert_eq!(drain(&mut badge), [mute()]);
+        assert_eq!(drain(&mut badge), [Effect::Hush, mute()]);
     }
 
     #[test]
@@ -1533,5 +1566,98 @@ pub(super) mod tests {
         assert_eq!(silent.screen(), Screen::Listening);
         silent.tick(200 + SILENCE_MS);
         assert_eq!(silent.screen(), Screen::Home);
+    }
+
+    /// Take 1 answered and said by the badge's own speaker.
+    fn aloud() -> Badge {
+        let mut badge = answered();
+        speak(&mut badge);
+        badge.playing(400, true);
+        drain(&mut badge);
+        badge
+    }
+
+    fn said() -> Badge {
+        let mut badge = aloud();
+        // The phone has sent it all, the badge still plays its reserve.
+        badge.phone(500, FromPhone::Speaking(1, false));
+        badge
+    }
+
+    #[test]
+    fn boot_silences_the_badge_at_once() {
+        for mut badge in [aloud(), said()] {
+            badge.button(600, Button::Boot);
+            assert_eq!(drain(&mut badge), [Effect::Hush, mute()]);
+            assert_eq!(badge.screen(), Screen::Answer);
+        }
+    }
+
+    #[test]
+    fn pwr_silences_the_badge_before_the_take_opens() {
+        let start = Effect::Phone(ToPhone::Start(2));
+        let mut badge = aloud();
+        badge.button(600, Button::Pwr);
+        assert_eq!(
+            drain(&mut badge),
+            [Effect::Hush, mute(), Effect::Beep, start.clone()]
+        );
+        let mut badge = said();
+        badge.button(600, Button::Pwr);
+        assert_eq!(drain(&mut badge), [Effect::Hush, Effect::Beep, start]);
+    }
+
+    #[test]
+    fn the_badge_shows_that_it_speaks_until_its_speaker_is_done() {
+        let mut badge = said();
+        assert!(badge.view(600).speaking);
+        badge.playing(700, false);
+        assert!(!badge.view(700).speaking);
+    }
+
+    #[test]
+    fn a_change_of_conversation_leaves_the_answer_being_said() {
+        let mut badge = said();
+        badge.phone(550, current(Some("a")));
+        badge.phone(600, current(None));
+        assert_eq!(badge.screen(), Screen::Answer);
+    }
+
+    #[test]
+    fn the_badge_does_not_sleep_while_its_speaker_plays() {
+        let mut badge = said();
+        badge.phone(600, FromPhone::CallClosed(1));
+        badge.tick(SLEEP_MS * 3);
+        badge.playing(SLEEP_MS * 3, true);
+        assert_ne!(badge.screen(), Screen::Asleep);
+        badge.playing(SLEEP_MS * 3, false);
+        badge.tick(SLEEP_MS * 4 - 1);
+        assert_ne!(badge.screen(), Screen::Asleep);
+        badge.tick(SLEEP_MS * 4);
+        assert_eq!(badge.screen(), Screen::Asleep);
+    }
+
+    #[test]
+    fn a_stuck_speaker_does_not_keep_the_badge_awake() {
+        let mut badge = said();
+        badge.phone(600, FromPhone::CallClosed(1));
+        badge.tick(400 + PLAYING_LIMIT_MS - 1);
+        badge.playing(400 + PLAYING_LIMIT_MS - 1, true);
+        assert_ne!(badge.screen(), Screen::Asleep);
+        badge.tick(400 + PLAYING_LIMIT_MS);
+        assert_eq!(badge.screen(), Screen::Asleep);
+    }
+
+    /// The voice may be on the air before the speaker knows of it.
+    #[test]
+    fn a_cut_before_the_first_frame_silences_the_speaker_too() {
+        let mut badge = answered();
+        speak(&mut badge);
+        badge.button(400, Button::Boot);
+        assert_eq!(drain(&mut badge), [Effect::Hush, mute()]);
+        // Muted ahead, before the phone has said anything.
+        let mut badge = working();
+        badge.button(400, Button::Boot);
+        assert_eq!(drain(&mut badge), [Effect::Hush, mute()]);
     }
 }

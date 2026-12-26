@@ -319,6 +319,7 @@ async fn go_to_sleep(display: &mut Co5300<'_>, lpwr: LPWR<'static>) -> ! {
     let (heap, stack) = times::memory();
     info!("Sleep: heap_min={heap} stack_left={stack}");
     net::prepare_sleep().await;
+    audio::silence().await;
     // The phone learns at once that the badge is gone, and waits for its next wake.
     ble::close().await;
     if let Err(err) = display.display_off() {
@@ -637,6 +638,8 @@ async fn run_badge(
         while let Ok(event) = TOUCH_EVENTS.try_receive() {
             app.touch(now_ms, event);
         }
+        // Before the buttons, which silence the speaker only while it talks.
+        app.playing(now_ms, audio::speaking());
         // Before the buttons: what was said just before PWR counts for its take.
         if let Some(level) = audio::take_level() {
             app.level(now_ms, level);
@@ -685,6 +688,7 @@ async fn run_badge(
                     }
                 }
                 Effect::Beep => beep = true,
+                Effect::Hush => audio::hush(),
             }
         }
         if let Some(notes) = app.take_notes() {

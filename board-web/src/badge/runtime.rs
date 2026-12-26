@@ -110,6 +110,8 @@ impl Runtime {
                 match effect {
                     Effect::Phone(message) => self.phone.send(now, message),
                     Effect::Beep => self.beep = true,
+                    // The simulated phone says the voice itself.
+                    Effect::Hush => {}
                 }
             }
             let Some(message) = self.phone.poll(now) else {

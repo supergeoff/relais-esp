@@ -4,7 +4,7 @@ use alloc::string::String;
 
 use super::gesture::Gesture;
 use super::messages::ToPhone;
-use super::state::{Badge, NEW_CONVERSATION, Screen};
+use super::state::{Badge, NEW_CONVERSATION, PLAYING_LIMIT_MS, Screen};
 
 /// The badge sleeps this long after the last gesture, button or call.
 pub const SLEEP_MS: u64 = 15_000;
@@ -194,6 +194,9 @@ impl Badge {
             || self.call_open
             // A replay is said outside any call.
             || self.saying
+            || self
+                .playing
+                .is_some_and(|since| now_ms.saturating_sub(since) < PLAYING_LIMIT_MS)
             || self.pairing_code.is_some() && pairing
             || matches!(self.screen, Screen::Listening | Screen::Working);
         if !busy && now_ms.saturating_sub(self.active_ms) >= delay {
@@ -370,7 +373,10 @@ mod tests {
         speak(&mut badge);
         badge.choose(400, 1);
         let select = phone(ToPhone::Select(String::from("a")));
-        assert_eq!(drain(&mut badge), [phone(ToPhone::Mute(1)), select]);
+        assert_eq!(
+            drain(&mut badge),
+            [Effect::Hush, phone(ToPhone::Mute(1)), select]
+        );
         assert_eq!(badge.view(400).text, "");
     }
 
@@ -384,13 +390,13 @@ mod tests {
         for mut badge in [listing(answered()), listing(working())] {
             speak(&mut badge);
             badge.button(400, Button::Boot);
-            assert_eq!(drain(&mut badge), [phone(ToPhone::Mute(1))]);
+            assert_eq!(drain(&mut badge), [Effect::Hush, phone(ToPhone::Mute(1))]);
             assert_eq!(badge.screen(), Screen::Conversations);
         }
 
         let mut badge = listing(working());
         badge.button(400, Button::Boot);
-        assert_eq!(drain(&mut badge), [phone(ToPhone::Mute(1))]);
+        assert_eq!(drain(&mut badge), [Effect::Hush, phone(ToPhone::Mute(1))]);
         assert_eq!(badge.screen(), Screen::Conversations);
     }
 
@@ -432,7 +438,7 @@ mod tests {
         swipe(&mut badge, hold);
         assert_eq!(drain(&mut badge), []);
         badge.button(1_200, Button::Boot);
-        assert_eq!(drain(&mut badge), [phone(ToPhone::Mute(1))]);
+        assert_eq!(drain(&mut badge), [Effect::Hush, phone(ToPhone::Mute(1))]);
     }
 
     fn confirming() -> Badge {
@@ -687,7 +693,7 @@ mod tests {
         // BOOT can still cut a voice that may go on.
         badge.button(20_000, Button::Boot);
         badge.button(20_100, Button::Boot);
-        assert_eq!(drain(&mut badge), [phone(ToPhone::Mute(1))]);
+        assert_eq!(drain(&mut badge), [Effect::Hush, phone(ToPhone::Mute(1))]);
     }
 
     #[test]
