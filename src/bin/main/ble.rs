@@ -5,7 +5,7 @@
 use alloc::{boxed::Box, string::String};
 use core::{
     cell::{Cell, RefCell},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use embassy_executor::Spawner;
@@ -34,6 +34,11 @@ use board_model::{
     ble_logic::{link_overdue, may_pair, static_address},
 };
 
+use crate::{
+    stack::Painted,
+    times::{self, Mark},
+};
+
 /// The name the phone looks for.
 const NAME: &str = "RELAIS";
 /// Service `6f1d0001-5b0e-4c55-9d0a-3f2b7c1e8a40`, in the byte order of advertising data.
@@ -54,13 +59,6 @@ const DISCONNECT: Duration = Duration::from_millis(100);
 const REFUSED_STAY: Duration = Duration::from_secs(3);
 /// Wait before a notification that found no memory is tried again.
 const NOTIFY_RETRY: Duration = Duration::from_millis(5);
-/// Fills the part of the Bluetooth stack that no frame has reached yet.
-const PAINT: u32 = 0x5AFE_57AC;
-/// Bytes left alone at the bottom of that stack, where `esp-rtos` keeps its guard.
-const GUARD_SKIP: usize = 128;
-/// Bytes left alone below the frame that paints.
-const PAINT_MARGIN: usize = 256;
-
 pub type Bond = [u8; BOND_LEN];
 
 /// What the screen thread learns from the link, in order.
@@ -175,8 +173,7 @@ type Host<'a> = trouble_host::Stack<'a, Ble, DefaultPacketPool>;
 type Connected<'a, 'b> = GattConnection<'a, 'b, DefaultPacketPool>;
 
 static BLE_STACK: ConstStaticCell<Stack<16384>> = ConstStaticCell::new(Stack::new());
-/// The lowest painted address of that stack.
-static PAINT_BOTTOM: AtomicUsize = AtomicUsize::new(0);
+static BLE_PAINT: Painted = Painted::new();
 static BLE_EXECUTOR: StaticCell<Executor> = StaticCell::new();
 const BLE_PRIORITY: usize = 2;
 
@@ -185,16 +182,14 @@ const BLE_PRIORITY: usize = 2;
 pub fn start(bt: BT<'static>, bond: Option<Bond>) {
     BOND.lock(|cell| cell.set(bond));
     let stack = BLE_STACK.take();
-    PAINT_BOTTOM.store(
-        core::ptr::from_mut(stack).expose_provenance() + GUARD_SKIP,
-        Ordering::Relaxed,
-    );
+    let bottom = core::ptr::from_mut(stack).expose_provenance();
     drop(
         ThreadSpawner::from_static(stack)
             .with_pinned_to(Cpu::current())
             .with_priority(BLE_PRIORITY)
             .spawn(move || {
-                paint_stack();
+                // SAFETY: `bottom` is the start of the stack of this thread.
+                unsafe { BLE_PAINT.paint(bottom) };
                 BLE_EXECUTOR
                     .init_with(Executor::new)
                     .run(|spawner: Spawner| match ble_task(bt) {
@@ -203,28 +198,6 @@ pub fn start(bt: BT<'static>, bond: Option<Bond>) {
                     });
             }),
     );
-}
-
-/// Paints what the thread has not used yet. It must run on that thread, before anything deep.
-// Its frame is the limit of what it paints: inlined, that would be the frame of its caller.
-#[inline(never)]
-fn paint_stack() {
-    let frame = 0u32;
-    let top = core::ptr::from_ref(core::hint::black_box(&frame)).addr() - PAINT_MARGIN;
-    for address in (PAINT_BOTTOM.load(Ordering::Relaxed)..top).step_by(4) {
-        // SAFETY: the address is in the stack of this thread, below every frame in use.
-        unsafe { core::ptr::with_exposed_provenance_mut::<u32>(address).write_volatile(PAINT) };
-    }
-}
-
-/// The smallest free space that the stack of the Bluetooth thread has ever had, at least.
-fn stack_left() -> usize {
-    let bottom = PAINT_BOTTOM.load(Ordering::Relaxed);
-    let painted = |address: &usize| {
-        // SAFETY: the word is in the stack that `paint_stack` has painted.
-        unsafe { core::ptr::with_exposed_provenance::<u32>(*address).read_volatile() == PAINT }
-    };
-    4 * (bottom..).step_by(4).take_while(painted).count()
 }
 
 fn encode_bond(bond: &BondInformation) -> Bond {
@@ -286,7 +259,7 @@ fn reconcile(stack: &Host<'_>) {
 }
 
 // The lint counts the future of the task, which lives in the executor's static storage. The
-// frames that do use the thread's stack are measured by `stack_left`.
+// frames that do use the thread's stack are measured by `BLE_PAINT`.
 #[allow(clippy::large_stack_frames)]
 #[embassy_executor::task]
 async fn ble_task(bt: BT<'static>) {
@@ -366,6 +339,7 @@ async fn advertise<'values, 'server, C: Controller>(
             },
         )
         .await?;
+    times::mark(Mark::Advertising);
     Ok(advertiser.accept().await?.with_attribute_server(server)?)
 }
 
@@ -436,6 +410,8 @@ async fn serve(stack: &Host<'_>, server: &Server<'_>, connection: &Connected<'_,
         ready: Cell::new(false),
         sending: Cell::new(false),
     };
+    times::mark(Mark::Connection);
+    times::sample_heap();
     info!("BLE: connected, known phone: {known}");
     if connection.raw().set_bondable(true).is_err() {
         warn!("BLE: the pairing mode was not set");
@@ -469,7 +445,7 @@ async fn serve(stack: &Host<'_>, server: &Server<'_>, connection: &Connected<'_,
     // Numbers to size the stack and the internal heap from.
     info!(
         "BLE: disconnected, {} bytes of stack and {} bytes of internal heap free",
-        stack_left(),
+        BLE_PAINT.left(),
         esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into())
     );
 }
@@ -556,7 +532,11 @@ async fn sender(server: &Server<'_>, connection: &Connected<'_, '_>, link: &Link
             }
         };
         match sent {
-            Ok(()) => {}
+            Ok(()) => {
+                if matches!(out, Out::Voice(_)) {
+                    times::mark(Mark::Block);
+                }
+            }
             Err(Error::OutOfMemory) => {
                 locked(|session| session.unsent(out));
                 Timer::after(NOTIFY_RETRY).await;

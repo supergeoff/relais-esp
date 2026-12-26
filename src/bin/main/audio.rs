@@ -44,7 +44,10 @@ use esp_rtos::{
 use log::{error, info, warn};
 use static_cell::{ConstStaticCell, StaticCell};
 
-use crate::{axp2101, ble};
+use crate::{
+    axp2101, ble,
+    times::{self, Mark},
+};
 
 const SAMPLE_RATE: u32 = tone::SAMPLE_RATE;
 const MCLK_RATIO: u32 = 256;
@@ -89,6 +92,8 @@ static COMMANDS: Channel<CriticalSectionRawMutex, Command, 8> = Channel::new();
 static OPEN: AtomicU32 = AtomicU32::new(0);
 /// The take whose last blocks are in the session.
 static CLOSED: Signal<CriticalSectionRawMutex, Turn> = Signal::new();
+/// Raised once a take has opened the microphone, or has ended without it.
+static OPENED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// The take that a dead microphone ended.
 static FAULT: Signal<CriticalSectionRawMutex, Turn> = Signal::new();
 /// The loudest level not read yet.
@@ -106,6 +111,11 @@ pub fn open(turn: Turn, beep: bool) {
     }
     LEVEL.lock(|cell| cell.set(None));
     ask(Command::Open { turn, beep });
+}
+
+/// Returns once the microphone of a take has opened, or that take has ended.
+pub async fn opened() {
+    OPENED.wait().await;
 }
 
 /// Closes the microphone, and returns once the last block of the take is in the session.
@@ -317,6 +327,7 @@ async fn beep(
         }
     };
     amp.set_high();
+    times::mark(Mark::Beep);
     let limit = Instant::now() + BEEP_LIMIT;
     // The first look comes after a sleep, once the transfer is under way.
     let end = loop {
@@ -457,6 +468,10 @@ async fn take(
             capture.reopened();
         }
         let mut mic = tx.zip(rx).and_then(|(tx, rx)| Mic::open(tx, rx, buffers));
+        if mic.is_some() {
+            times::mark(Mark::Microphone);
+        }
+        OPENED.signal(());
         let watch = watch.get_or_insert_with(|| Watch::new(Instant::now().as_millis()));
         let end = stream(mic.as_mut(), &mut capture, watch).await;
         if let Some(mic) = mic {
@@ -500,6 +515,7 @@ async fn audio_task(mut wires: Wires, mut amp: Output<'static>, mut buffers: Opt
             // Without them, no take can hear anything.
             None => End::Dead,
         };
+        OPENED.signal(());
         match end {
             // Also for a beep cut by the close, whose take is empty.
             End::Close => CLOSED.signal(turn),

@@ -1,8 +1,12 @@
-//! The battery and the deep sleep: what the gauge reports, what forbids a sleep, the shutdown of
-//! the I2C peripherals, the wait for the wake pins to rest, and the sleep itself. The pure
-//! decisions live in `power_logic` and `rules`, and the badge decides when it sleeps.
+//! The battery and the deep sleep: what the gauge reports, what woke the board, what forbids a
+//! sleep, the shutdown of the I2C peripherals, the wait for the wake pins to rest, and the sleep
+//! itself. The pure decisions live in `power_logic` and `rules`, and the badge decides when it
+//! sleeps.
 
-use core::cell::Cell;
+use core::{
+    cell::Cell,
+    sync::atomic::{AtomicU8, Ordering},
+};
 
 use embassy_embedded_hal::shared_bus::I2cDeviceError;
 use embassy_sync::{
@@ -13,12 +17,20 @@ use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_hal::{
     gpio::{Event, Input, InputConfig, Pull, WakeupConfig},
     peripherals::{GPIO, GPIO0, GPIO3, GPIO11, LPWR},
-    rtc_cntl::sleep::{LowPower, RtcSleepConfig},
-    system::software_reset,
+    rtc_cntl::{
+        SocResetReason, reset_reason,
+        sleep::{LowPower, RtcSleepConfig},
+    },
+    system::{Cpu, software_reset},
 };
 use log::{error, info};
 
-use board_model::rules::{SleepInputs, activity};
+use board_model::{
+    board::Key,
+    power_logic::{Reset, Rest, timer_wake_ms, wake_key},
+    rules::{SleepInputs, activity},
+    touch,
+};
 
 use crate::{
     BUTTON_EVENTS, Device, TOUCH_EVENTS, axp2101, net, ota,
@@ -33,14 +45,19 @@ type I2cError = esp_hal::i2c::master::Error;
 const BUS_WAIT: Duration = Duration::from_secs(1);
 /// Longest wait for the bus freeze.
 const FREEZE_WAIT: Duration = Duration::from_millis(100);
-/// Longest wait for the wake pins to rest.
+/// Longest wait for the wake pins to rest, after which an active one is not armed.
 const REST_LIMIT_MS: u64 = 5_000;
 /// Step of the wait for the wake pins.
 const REST_STEP_MS: u64 = 10;
-/// Number of steps in a row for which the pins must rest.
-const REST_STEPS: u32 = 6;
-/// Delay after which the wake line is logged again, from the start of the program.
-const REPORT_AFTER_MS: u64 = 10_000;
+/// Value of `PRESSED` for a restart made for a press of PWR.
+const PWR_PRESSED: u32 = 0x5057_5221;
+
+/// Survives a software reset, so that the press of PWR that stopped a sleep counts after it.
+/// After a power-on it holds anything.
+#[esp_hal::ram(unstable(rtc_fast, persistent))]
+static mut PRESSED: u32 = 0;
+/// What woke the board, as the log numbers it.
+static CAUSE: AtomicU8 = AtomicU8::new(0);
 
 /// Asks `bus_task` to power the peripherals down.
 static STOP_BUS: Signal<CriticalSectionRawMutex, ()> = Signal::new();
@@ -50,13 +67,6 @@ static BUS_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static FREEZE_BUS: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// Raised by `bus_task` once it holds the bus.
 static BUS_FROZEN: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-/// Name of the pin that ended the last sleep.
-static WAKE_PIN: Mutex<CriticalSectionRawMutex, Cell<Option<&'static str>>> =
-    Mutex::new(Cell::new(None));
-/// Time of the first frame, in milliseconds since the start.
-static FIRST_FRAME_MS: Mutex<CriticalSectionRawMutex, Cell<Option<u64>>> =
-    Mutex::new(Cell::new(None));
-
 /// The last charge read, in percent, and whether USB is present.
 type Reading = (Option<u8>, bool);
 
@@ -97,39 +107,53 @@ pub fn blocked() -> bool {
     .is_some()
 }
 
-/// Keeps the name of the pin that woke the board, or `None` after a power-on or a reset.
-pub fn record_wake(pin: Option<&'static str>) {
-    WAKE_PIN.lock(|cell| cell.set(pin));
-}
-
-/// The pin that ended the last sleep, if any.
-pub fn pin_that_woke(touch: &Input<'_>, boot: &Input<'_>, pwr: &Input<'_>) -> Option<&'static str> {
-    [(touch, "touch"), (boot, "BOOT"), (pwr, "PWR")]
-        .into_iter()
-        .find_map(|(pin, name)| pin.caused_wakeup().then_some(name))
-}
-
-fn log_wake() {
-    let pin = WAKE_PIN.lock(|cell| cell.get()).unwrap_or("none");
-    match FIRST_FRAME_MS.lock(|cell| cell.get()) {
-        Some(ms) => info!("Wake: pin={pin}, first frame at {ms} ms"),
-        None => info!("Wake: pin={pin}, first frame not yet drawn"),
+/// The touch, BOOT and PWR pins, as the sleep uses them.
+///
+/// # Safety
+///
+/// Nothing else may configure these pins while the three live: at the start, before the tasks own
+/// them, or on the way to sleep, when their tasks only read them.
+unsafe fn wake_pins() -> (Input<'static>, Input<'static>, Input<'static>) {
+    // SAFETY: as the caller promises.
+    unsafe {
+        (
+            Input::new(GPIO11::steal(), InputConfig::default().with_pull(Pull::Up)),
+            Input::new(GPIO0::steal(), InputConfig::default()),
+            Input::new(GPIO3::steal(), InputConfig::default()),
+        )
     }
 }
 
-/// Called once the first frame is on the screen. Only the first call counts, and it writes the
-/// wake line.
-pub fn first_frame(now_ms: u64) {
-    if FIRST_FRAME_MS.lock(|cell| cell.replace(Some(now_ms)).is_none()) {
-        log_wake();
-    }
+/// The button that woke the board. To call once, at the start and before any other thread.
+pub fn woken_by() -> Option<Key> {
+    // SAFETY: only the main thread runs, and no task owns a pin yet.
+    let (touch, boot, pwr) = unsafe { wake_pins() };
+    // SAFETY: only this thread runs, here as in `restart`. It is cleared at once, so that a later
+    // reset does not count the press again.
+    let pressed = unsafe {
+        let pressed = (&raw const PRESSED).read_volatile() == PWR_PRESSED;
+        (&raw mut PRESSED).write_volatile(0);
+        pressed
+    };
+    let reset = match reset_reason(Cpu::ProCpu) {
+        Some(SocResetReason::CoreDeepSleep) => Reset::DeepSleep,
+        Some(SocResetReason::CoreSw | SocResetReason::CpuSw) => Reset::Software,
+        _ => Reset::Other,
+    };
+    let key = wake_key(reset, pressed, boot.caused_wakeup(), pwr.caused_wakeup());
+    let cause = match key {
+        Some(Key::Pwr) => 1,
+        None if reset == Reset::DeepSleep && touch.caused_wakeup() => 2,
+        Some(Key::Boot) => 3,
+        None => 0,
+    };
+    CAUSE.store(cause, Ordering::Relaxed);
+    key
 }
 
-/// Writes the wake line again 10 s after the start, when the serial monitor is surely attached.
-#[embassy_executor::task]
-pub async fn report_wake() {
-    Timer::at(Instant::from_millis(REPORT_AFTER_MS)).await;
-    log_wake();
+/// 1 for PWR, 2 for touch, 3 for BOOT, 0 for anything else, as `woken_by` found it.
+pub fn wake_cause() -> u8 {
+    CAUSE.load(Ordering::Relaxed)
 }
 
 /// One I2C transaction on the shared bus. An empty `read` is a plain write.
@@ -177,8 +201,48 @@ async fn imu_stop(device: &mut Device) -> Result<bool, I2cError> {
     Ok(false)
 }
 
-/// Powers the IMU and ALDO1 down when `enter` asks, then tells that it is done. It runs in the
-/// input thread, where the I2C bus tasks live.
+/// ES7210 address, and the writes that put it at rest: microphones, bias and analog part off,
+/// then its clocks. The next start configures it again.
+const ES7210: (u8, [[u8; 2]; 5]) = (
+    0x40,
+    [
+        [0x4b, 0xff],
+        [0x4c, 0xff],
+        [0x40, 0xc0],
+        [0x06, 0x07],
+        [0x01, 0x7f],
+    ],
+);
+/// ES8311 address, and the writes that switch it off: volumes, analog part and DAC, as in the
+/// suspend sequence of Espressif's driver. Its configuration at the next start sets them again.
+const ES8311: (u8, [[u8; 2]; 7]) = (
+    0x18,
+    [
+        [0x32, 0x00],
+        [0x17, 0x00],
+        [0x0e, 0xff],
+        [0x12, 0x02],
+        [0x14, 0x00],
+        [0x0d, 0xfa],
+        [0x15, 0x00],
+    ],
+);
+
+/// Writes a codec to rest. A failure is logged and ends the writes of that codec.
+async fn rest_codec(device: &mut Device, name: &str, (address, writes): (u8, &[[u8; 2]])) {
+    for pair in writes {
+        if let Err(err) = transact(device, address, pair, &mut []).await {
+            error!("Sleep: {name} not at rest: {err:?}");
+            return;
+        }
+    }
+}
+
+/// Puts the IMU and the two codecs at rest when `enter` asks, then tells that it is done. It runs
+/// in the input thread, where the I2C bus tasks live.
+///
+/// ALDO1, which powers the codecs, stays on: the board trial found both I2C lines held low after
+/// the first sleep with ALDO1 off, and nothing but a power cycle is known to free them.
 #[embassy_executor::task]
 pub async fn bus_task(mut device: Device, bus: &'static BusMutex) {
     STOP_BUS.wait().await;
@@ -187,13 +251,8 @@ pub async fn bus_task(mut device: Device, bus: &'static BusMutex) {
         Ok(false) => error!("Sleep: no IMU found at 0x6B or 0x6A"),
         Err(err) => error!("Sleep: IMU power-down failed: {err:?}"),
     }
-    let mut transport = async |addr: u8, write: &[u8], read: &mut [u8]| {
-        transact(&mut device, addr, write, read).await
-    };
-    match axp2101::set_aldo1(&mut transport, false).await {
-        Ok(_) => info!("Sleep: ALDO1 off"),
-        Err(err) => error!("Sleep: ALDO1 off failed: {err:?}"),
-    }
+    rest_codec(&mut device, "ES7210", (ES7210.0, &ES7210.1)).await;
+    rest_codec(&mut device, "ES8311", (ES8311.0, &ES8311.1)).await;
     BUS_DONE.signal(());
     FREEZE_BUS.wait().await;
     // The guard is never released: no other task touches the bus until the chip sleeps.
@@ -202,46 +261,49 @@ pub async fn bus_task(mut device: Device, bus: &'static BusMutex) {
     core::future::pending::<()>().await;
 }
 
-/// Empties the touch and button queues, so that a full queue never blocks the tasks that feed them.
-fn drain_queues() {
-    while TOUCH_EVENTS.try_receive().is_ok() {}
-    while BUTTON_EVENTS.try_receive().is_ok() {}
-}
+/// A press that came while the badge was going to sleep: whether PWR was among them.
+type Press = Option<bool>;
 
-/// Names the pins that are not at rest: the touch signal rests high, BOOT high and PWR low.
-fn pins_not_at_rest(
-    touch: &Input<'_>,
-    boot: &Input<'_>,
-    pwr: &Input<'_>,
-) -> [Option<&'static str>; 3] {
-    [
-        touch.is_low().then_some("touch"),
-        boot.is_low().then_some("BOOT"),
-        pwr.is_high().then_some("PWR"),
-    ]
-}
-
-/// Waits until the three wake pins rest for 50 ms in a row. Gives up after 5 s and reboots, since a
-/// pin that is already at its wake level would end the sleep at once.
-async fn wait_for_rest(touch: &Input<'_>, boot: &Input<'_>, pwr: &Input<'_>) {
-    let mut rested = 0;
-    let mut waited = 0;
-    while rested < REST_STEPS {
-        if waited >= REST_LIMIT_MS {
-            let faulty = pins_not_at_rest(touch, boot, pwr);
-            error!("Sleep: pins not at rest after 5 s: {faulty:?}, restarting");
-            software_reset();
+/// Empties the touch and button queues, so that a full queue never blocks the tasks that feed
+/// them, and keeps what was pressed. The screen loop emptied them before it asked for the sleep.
+fn drain_queues(press: &mut Press) {
+    while let Ok(event) = TOUCH_EVENTS.try_receive() {
+        if matches!(event, touch::Event::Press(..)) {
+            press.get_or_insert(false);
         }
+    }
+    while let Ok(key) = BUTTON_EVENTS.try_receive() {
+        *press.get_or_insert(false) |= key == Key::Pwr;
+    }
+}
+
+/// Restarts the board, as a wake would. `pwr` makes the restart count as a wake by PWR.
+fn restart(pwr: bool) -> ! {
+    if pwr {
+        // SAFETY: the program stops here.
+        unsafe { (&raw mut PRESSED).write_volatile(PWR_PRESSED) };
+    }
+    ota::disarm_watchdog();
+    software_reset()
+}
+
+/// Waits for the three wake pins to rest, 5 s at most, and gives those to arm. A press meanwhile
+/// restarts the board at once, so that it is not lost.
+async fn wait_for_rest(touch: &Input<'_>, boot: &Input<'_>, pwr: &Input<'_>) -> [bool; 3] {
+    let mut rest = Rest::default();
+    let mut press = None;
+    let mut waited = 0;
+    loop {
         Timer::after_millis(REST_STEP_MS).await;
         waited += REST_STEP_MS;
-        drain_queues();
-        if pins_not_at_rest(touch, boot, pwr)
-            .iter()
-            .all(Option::is_none)
-        {
-            rested += 1;
-        } else {
-            rested = 0;
+        drain_queues(&mut press);
+        if let Some(pwr) = press {
+            info!("Sleep: a press stopped it, restarting");
+            restart(pwr);
+        }
+        // Touch and BOOT rest high, PWR low.
+        if rest.step([touch.is_high(), boot.is_high(), pwr.is_low()]) || waited >= REST_LIMIT_MS {
+            return rest.armed();
         }
     }
 }
@@ -264,29 +326,34 @@ fn hold_outputs() {
         .modify(|_, w| w.touch_pad1().set_bit().touch_pad2().set_bit());
 }
 
-/// Arms the wake pins and sleeps. It comes back only when the sleep was refused.
-fn arm_and_sleep<'a>(
-    touch: &mut Input<'a>,
-    boot: &mut Input<'a>,
-    pwr: &mut Input<'a>,
-    lpwr: LPWR<'static>,
-) {
+/// Arms the wake pins that rested and sleeps. It comes back only when the sleep was refused.
+fn arm_and_sleep(mut pins: [Input<'_>; 3], armed: [bool; 3], lpwr: LPWR<'static>) {
     // One critical section for the arming and the sleep: without it, the interrupt handler of the
     // asynchronous pin tasks would remove the listening before the chip sleeps.
     critical_section::with(|_| {
         hold_outputs();
+        ota::disarm_watchdog();
         let config = WakeupConfig::default().with_low_power_path(true);
-        for (pin, event) in [
-            (&mut *touch, Event::LowLevel),
-            (&mut *boot, Event::LowLevel),
-            (&mut *pwr, Event::HighLevel),
-        ] {
-            if let Err(err) = pin.apply_wakeup_config(&config) {
-                error!("Sleep: wake pin configuration failed: {err}");
+        let events = [Event::LowLevel, Event::LowLevel, Event::HighLevel];
+        for ((pin, event), on) in pins.iter_mut().zip(events).zip(armed) {
+            if on {
+                if let Err(err) = pin.apply_wakeup_config(&config) {
+                    error!("Sleep: wake pin configuration failed: {err}");
+                }
+                pin.listen(event);
+            } else {
+                pin.unlisten();
+                let _ = pin.apply_wakeup_config(&WakeupConfig::default());
             }
-            pin.listen(event);
         }
-        LowPower::new(lpwr).sleep_deep_with_rejection(RtcSleepConfig::deep());
+        let mut low_power = LowPower::new(lpwr);
+        match timer_wake_ms(armed) {
+            Some(ms) => low_power.set_wakeup_deadline(
+                esp_hal::time::Instant::now() + esp_hal::time::Duration::from_millis(ms),
+            ),
+            None => low_power.clear_wakeup_deadline(),
+        }
+        low_power.sleep_deep_with_rejection(RtcSleepConfig::deep());
     });
 }
 
@@ -303,14 +370,8 @@ pub async fn enter(lpwr: LPWR<'static>) -> ! {
     }
     // SAFETY: the tasks that own these pins only read them and write nothing to their registers,
     // and the program stops here, so nothing else uses them from now on.
-    let (mut touch, mut boot, mut pwr) = unsafe {
-        (
-            Input::new(GPIO11::steal(), InputConfig::default().with_pull(Pull::Up)),
-            Input::new(GPIO0::steal(), InputConfig::default()),
-            Input::new(GPIO3::steal(), InputConfig::default()),
-        )
-    };
-    wait_for_rest(&touch, &boot, &pwr).await;
+    let (touch, boot, pwr) = unsafe { wake_pins() };
+    let armed = wait_for_rest(&touch, &boot, &pwr).await;
     // The freeze comes after the rest wait: until then `read_touch` must keep reading the touch
     // chip, or its interrupt line stays low. A touch in the next milliseconds makes the hardware
     // refuse the sleep, and the restart below handles it.
@@ -318,7 +379,19 @@ pub async fn enter(lpwr: LPWR<'static>) -> ! {
     if with_timeout(FREEZE_WAIT, BUS_FROZEN.wait()).await.is_err() {
         error!("Sleep: the I2C bus was not frozen in 100 ms");
     }
-    arm_and_sleep(&mut touch, &mut boot, &mut pwr, lpwr);
+    if armed != [true; 3] {
+        error!("Sleep: wake pins armed (touch, BOOT, PWR): {armed:?}");
+    }
+    // The last look before the point of no return.
+    let mut press = None;
+    drain_queues(&mut press);
+    if let Some(pwr) = press {
+        restart(pwr);
+    }
+    arm_and_sleep([touch, boot, pwr], armed, lpwr);
     error!("Sleep: refused, restarting");
-    software_reset()
+    // SAFETY: the pins were given to `arm_and_sleep`, which has returned.
+    let (_, _, pwr) = unsafe { wake_pins() };
+    // PWR pressed right then refuses the sleep. A PWR that was not armed is stuck, not pressed.
+    restart(armed[2] && pwr.is_high())
 }

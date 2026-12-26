@@ -171,6 +171,12 @@ impl BadgeApp {
         Ok(app)
     }
 
+    /// See `Badge::woken_by_pwr`.
+    pub fn woken_by_pwr(&mut self, opened_ms: u64) {
+        self.badge.woken_by_pwr(opened_ms);
+        self.sync(opened_ms);
+    }
+
     pub fn window(&self) -> &Window {
         self.ui.window()
     }

@@ -184,8 +184,21 @@ fn arm_watchdog() {
     }
 }
 
-/// Disarms the RWDT once the verdict is valid.
-fn disarm_watchdog() {
+/// Arms the RWDT for the way to the deep sleep, so that a step that never ends resets the board
+/// instead of leaving it awake with a black screen. No image that waits for its self-test sleeps,
+/// so this RWDT is free.
+pub fn guard_sleep(limit: Duration) {
+    with_watchdog(|rwdt| {
+        let timeout = esp_hal::time::Duration::from_secs(limit.as_secs());
+        rwdt.set_timeout(RwdtStage::Stage0, timeout);
+        rwdt.set_stage_action(RwdtStage::Stage0, RwdtStageAction::ResetSystem);
+        rwdt.enable();
+        rwdt.feed();
+    });
+}
+
+/// Disarms the RWDT: once the verdict is valid, and before the deep sleep or a restart.
+pub fn disarm_watchdog() {
     with_watchdog(Rwdt::disable);
 }
 

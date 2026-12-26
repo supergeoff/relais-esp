@@ -16,6 +16,16 @@ pub const CANCELLED_NOTE_MS: u64 = 3_000;
 /// Level from which the microphone hears speech.
 pub const SPEECH_LEVEL: f32 = 0.05;
 
+/// The number of the take that the wake by PWR opens: the first one of a start.
+pub const WAKE_TURN: Turn = 1;
+
+/// Whether PWR, which has just woken the badge, opens a take before the badge is built: `None`
+/// without a phone, else whether it beeps first. The caller opens `WAKE_TURN`, then gives it to
+/// the badge with `woken_by_pwr`.
+pub fn wake_take(memory: &Memory) -> Option<bool> {
+    memory.bond.is_some().then_some(memory.notes.beep)
+}
+
 pub(super) const NEW_CONVERSATION: &str = "Nouvelle conversation";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +192,17 @@ impl Badge {
             saved: memory.notes.clone(),
             unsaved: false,
         }
+    }
+
+    /// The press of PWR that woke the badge, whose take the caller opened at `opened_ms`, as
+    /// `wake_take` said: its beep and its `Start` have gone, and every time of the take counts
+    /// from then. To call once, on a new badge.
+    pub fn woken_by_pwr(&mut self, opened_ms: u64) {
+        if !self.paired {
+            return;
+        }
+        self.open_mic(opened_ms);
+        self.effects.clear();
     }
 
     /// A phone is associated: said by the firmware once a pairing succeeded. Nothing else says
@@ -619,6 +640,8 @@ pub(super) mod tests {
     use super::*;
     use crate::badge::browse::{SLEEP_MS, ScrollEdge, UNPAIRED_SLEEP_MS};
     use crate::badge::gesture::Gesture;
+    use crate::badge::session::{self, Out, Session, VoiceBlock};
+    use crate::badge::wire;
     use alloc::vec::Vec;
 
     pub(crate) fn drain(badge: &mut Badge) -> Vec<Effect> {
@@ -1398,5 +1421,117 @@ pub(super) mod tests {
             }
             assert_eq!(open, None, "{case}");
         }
+    }
+
+    /// What the phone receives of `session`, once linked: texts, and `voice <turn> <number>`.
+    fn received(session: &mut Session) -> Vec<String> {
+        session.subscribed(247);
+        session.accept(session::Incoming::Hello(wire::VERSION));
+        let mut reassembly = wire::Reassembly::default();
+        let mut sent = Vec::new();
+        while let Some(out) = session.next() {
+            match out {
+                Out::Message(fragment) => sent.extend(reassembly.add(&fragment)),
+                Out::Voice(frame) => sent.push(std::format!("voice {} {}", frame[0], frame[4])),
+            }
+        }
+        sent
+    }
+
+    /// What the firmware does before the screen: the session takes the voice of the take.
+    fn opened_at_the_wake() -> Session {
+        let mut session = Session::new(String::from("abc"));
+        session.push(ToPhone::Start(WAKE_TURN));
+        let block = VoiceBlock {
+            predictor: 0,
+            index: 0,
+            data: [0; crate::adpcm::BLOCK_BYTES],
+        };
+        assert!(session.voice(WAKE_TURN, block));
+        session
+    }
+
+    #[test]
+    fn only_a_phone_makes_the_wake_open_a_take() {
+        assert_eq!(wake_take(&Memory::default()), None);
+        let mut memory = bonded();
+        assert_eq!(wake_take(&memory), Some(true));
+        memory.notes.beep = false;
+        assert_eq!(wake_take(&memory), Some(false));
+
+        let mut unpaired = Badge::new(0, &Memory::default());
+        unpaired.woken_by_pwr(0);
+        assert_eq!(unpaired.screen(), Screen::Pairing);
+        assert_eq!(drain(&mut unpaired), []);
+    }
+
+    #[test]
+    fn a_press_during_the_boot_closes_the_take_opened_by_the_wake() {
+        let mut session = opened_at_the_wake();
+        // The screen is built later, then gets what was heard and the press that waited.
+        let mut badge = Badge::new(700, &bonded());
+        badge.woken_by_pwr(200);
+        badge.level(700, 0.5);
+        badge.button(700, Button::Pwr);
+        assert_eq!(badge.screen(), Screen::Working);
+        for effect in drain(&mut badge) {
+            let Effect::Phone(message) = effect else {
+                panic!("a second beep");
+            };
+            session.push(message);
+        }
+        assert_eq!(
+            received(&mut session),
+            [
+                wire::encode_hello("abc"),
+                wire::encode(&ToPhone::Start(1)),
+                String::from("voice 1 0"),
+                wire::encode(&ToPhone::Send(1)),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_wake_press_counts_once() {
+        // PWR, still held when its task starts: only its release is seen, and no press.
+        let mut pwr = crate::button::Button::starting(false, true);
+        assert_eq!(pwr.confirm(true), None);
+        assert_eq!(pwr.confirm(false), Some(crate::button::Transition::Release));
+        // The badge is in the take, and asks neither for it again nor for a beep.
+        let mut badge = Badge::new(700, &bonded());
+        badge.woken_by_pwr(200);
+        badge.tick(3_200);
+        assert_eq!(badge.screen(), Screen::Listening);
+        assert!(!badge.quiet());
+        assert_eq!(drain(&mut badge), []);
+        // The next take is another one.
+        badge.button(3_300, Button::Boot);
+        badge.button(3_400, Button::Pwr);
+        assert_eq!(
+            drain(&mut badge),
+            [
+                Effect::Phone(ToPhone::Discard(1)),
+                Effect::Beep,
+                Effect::Phone(ToPhone::Start(2))
+            ]
+        );
+    }
+
+    #[test]
+    fn the_times_of_the_wake_take_count_from_the_wake() {
+        let mut missing = Badge::new(700, &bonded());
+        missing.woken_by_pwr(200);
+        missing.tick(200 + PHONE_TIMEOUT_MS - 1);
+        assert_eq!(missing.screen(), Screen::Listening);
+        missing.tick(200 + PHONE_TIMEOUT_MS);
+        assert_eq!(missing.screen(), Screen::Failure(Failure::PhoneMissing));
+
+        let mut silent = Badge::new(700, &bonded());
+        silent.woken_by_pwr(200);
+        silent.phone(800, FromPhone::Link(true));
+        silent.tick(200 + SILENCE_MS - 1);
+        assert_eq!(silent.screen(), Screen::Listening);
+        silent.tick(200 + SILENCE_MS);
+        assert_eq!(silent.screen(), Screen::Home);
     }
 }

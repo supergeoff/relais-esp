@@ -96,7 +96,7 @@ pub enum ReplayNotice {
 }
 
 /// A button of the board.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Boot,
     Pwr,
