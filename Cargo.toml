@@ -15,9 +15,6 @@ path = "./src/bin/main.rs"
 sim = []
 # Test build for the rollback: it panics before its self-test. Never enabled in `main`.
 ota-broken = []
-# Diagnostic build: plays variants of the beep, records them and logs the result. See
-# src/bin/main/probe.rs. It starts neither radio nor screen.
-beep-probe = []
 
 [dependencies]
 board-model = { path = "model" }

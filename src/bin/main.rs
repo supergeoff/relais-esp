@@ -149,11 +149,6 @@ fn custom_halt() -> ! {
 }
 
 #[esp_rtos::main]
-// The probe never returns, before the radios and the screen.
-#[cfg_attr(
-    feature = "beep-probe",
-    allow(unreachable_code, unused_variables, unused_mut)
-)]
 async fn main(spawner: Spawner) -> ! {
     // Nothing long is logged nor set up before the microphone of a wake by PWR is open.
     esp_println::logger::init_logger_from_env();
@@ -195,24 +190,6 @@ async fn main(spawner: Spawner) -> ! {
         // internal RAM stays free for the radio.
         esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);
         esp_alloc::heap_allocator!(size: 36 * 1024);
-        // Before the store, so that nothing is written to the flash.
-        #[cfg(feature = "beep-probe")]
-        {
-            let mut i2c = open_i2c(peripherals.I2C1, peripherals.GPIO15, peripherals.GPIO14);
-            if let Some(i2c) = &mut i2c {
-                audio::init(i2c).await;
-            }
-            let wires = audio::Wires {
-                i2s: peripherals.I2S0,
-                dma: peripherals.DMA_CH1,
-                mclk: peripherals.GPIO16,
-                bclk: peripherals.GPIO9,
-                ws: peripherals.GPIO45,
-                din: peripherals.GPIO10,
-                dout: peripherals.GPIO8,
-            };
-            audio::probe::run(i2c, wires, amp).await;
-        }
         // The RWDT stays disarmed here. `ota::read_boot` arms it only while a self-test waits.
         ota::keep_watchdog(Rtc::new(peripherals.RTC_TIMER).rwdt);
         // The store opens before the radios: the Bluetooth needs the pairing that it keeps.

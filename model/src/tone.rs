@@ -61,15 +61,6 @@ pub fn beep(frame: usize) -> i16 {
     }
 }
 
-/// The beep over `frames` samples, for the measures of the `beep-probe` build.
-pub fn burst(frame: usize, frames: usize) -> i16 {
-    if frame < frames {
-        wave(frame, frames, 1_000, 4_096)
-    } else {
-        0
-    }
-}
-
 /// A triangle of `hz` and of `frames` samples, with ramps at both ends. It peaks at twice `peak`.
 fn wave(frame: usize, frames: usize, hz: u32, peak: i32) -> i16 {
     let half = SAMPLE_RATE as i32 / 2;
