@@ -1,10 +1,6 @@
 pub const INITIAL: u8 = 1;
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const FRAMES: usize = (SAMPLE_RATE * 204 / 1000) as usize;
-/// The beep that says the microphone opens.
-pub const BEEP_MS: u32 = 60;
-pub const BEEP_FRAMES: usize = (SAMPLE_RATE * BEEP_MS / 1000) as usize;
-
 pub struct PlaybackRequest {
     pub level: u8,
     deadline_micros: u64,
@@ -48,17 +44,6 @@ pub fn sample(frame: usize, level: u8) -> i16 {
         return 0;
     }
     wave(frame, FRAMES, 441, 512 << (level.min(4) - 1))
-}
-
-/// The beep, silence past its end: 1 kHz, which a very small speaker gives better than the test
-/// tone, at the third of its four levels: twice as loud saturated the board's own microphone. It
-/// peaks at an eighth of full scale, which the +6 dB of the codec brings to a quarter.
-pub fn beep(frame: usize) -> i16 {
-    if frame < BEEP_FRAMES {
-        wave(frame, BEEP_FRAMES, 1_000, 2_048)
-    } else {
-        0
-    }
 }
 
 /// A triangle of `hz` and of `frames` samples, with ramps at both ends. It peaks at twice `peak`.
@@ -121,28 +106,7 @@ mod tests {
         assert!(!click.allows_amp(1_020_000, false));
     }
 
-    #[test]
-    fn the_beep_is_at_1000_hz_and_ramps_at_its_edges() {
-        assert_eq!(BEEP_MS, 60);
-        assert_eq!(BEEP_FRAMES, 960);
-        assert_eq!(beep(BEEP_FRAMES), 0);
-        assert_eq!(beep(usize::MAX), 0);
-        let cycles = (1..BEEP_FRAMES)
-            .filter(|&i| beep(i - 1) <= 0 && beep(i) > 0)
-            .count();
-        // The first climb from zero counts as one more.
-        assert!((60..=61).contains(&cycles));
-        let max = (0..BEEP_FRAMES).map(|i| beep(i).abs()).max().unwrap();
-        assert_eq!(max, 4_096);
-        // No click: the first and last samples climb from zero.
-        for i in 0..36 {
-            let ramp = 4_096 * i as i32 / 36;
-            assert!(i32::from(beep(i)).abs() <= ramp);
-            assert!(i32::from(beep(BEEP_FRAMES - 1 - i)).abs() <= ramp);
-        }
-    }
-
-    /// The web simulator plays it: the beep's own wave must not change it.
+    /// The web simulator plays it: its samples are fixed.
     #[test]
     fn the_test_tone_keeps_its_exact_samples() {
         let mut hash = 0u32;

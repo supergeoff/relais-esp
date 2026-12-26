@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 
 use super::memory::{self, Memory, Notes};
 use super::messages::{Conversation, Failure, FromPhone, Message, ToPhone, Turn};
+use super::speaker::Chime;
 
 /// The microphone closes after this long without speech.
 pub const SILENCE_MS: u64 = 20_000;
@@ -39,7 +40,8 @@ pub enum Button {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
     Phone(ToPhone),
-    Beep,
+    /// Unless the phone's settings turned the beep off.
+    Chime(Chime),
     /// Silences the badge's own speaker at once, without waiting for the phone.
     Hush,
 }
@@ -479,10 +481,14 @@ impl Badge {
         self.level = 0.0;
         self.clear_exchange();
         self.screen = Screen::Listening;
-        if self.beep {
-            self.effects.push_back(Effect::Beep);
-        }
+        self.chime(Chime::Open);
         self.send(ToPhone::Start(self.last_turn));
+    }
+
+    fn chime(&mut self, chime: Chime) {
+        if self.beep {
+            self.effects.push_back(Effect::Chime(chime));
+        }
     }
 
     fn close_mic(&mut self) {
@@ -491,9 +497,11 @@ impl Badge {
                 self.send(ToPhone::Send(turn));
                 self.sent = Some(turn);
                 self.screen = Screen::Working;
+                self.chime(Chime::Sent);
             }
             _ => {
                 self.discard();
+                self.chime(Chime::Cancelled);
                 self.screen = Screen::Home;
             }
         }
@@ -514,6 +522,7 @@ impl Badge {
             Screen::Pairing => self.cut_voice(),
             Screen::Listening => {
                 self.discard();
+                self.chime(Chime::Cancelled);
                 self.cancelled_until_ms = now_ms.saturating_add(CANCELLED_NOTE_MS);
                 self.screen = Screen::Home;
             }
@@ -762,14 +771,14 @@ pub(super) mod tests {
         assert_eq!(badge.screen(), Screen::Listening);
         assert_eq!(
             drain(&mut badge),
-            [Effect::Beep, Effect::Phone(ToPhone::Start(1))]
+            [Effect::Chime(Chime::Open), Effect::Phone(ToPhone::Start(1))]
         );
         badge.level(500, SPEECH_LEVEL);
         assert_eq!(badge.view(700).level, SPEECH_LEVEL);
         assert_eq!(badge.view(700).listening_ms, 700);
         badge.button(900, Button::Pwr);
         assert_eq!(badge.screen(), Screen::Working);
-        assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Send(1))]);
+        assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Send(1)), SENT]);
     }
 
     #[test]
@@ -791,7 +800,7 @@ pub(super) mod tests {
         badge.button(70, Button::Pwr);
         assert_eq!(
             drain(&mut badge),
-            [Effect::Beep, Effect::Phone(ToPhone::Start(3))]
+            [Effect::Chime(Chime::Open), Effect::Phone(ToPhone::Start(3))]
         );
     }
 
@@ -803,7 +812,10 @@ pub(super) mod tests {
         badge.level(10, SPEECH_LEVEL - 0.01);
         badge.button(20, Button::Pwr);
         assert_eq!(badge.screen(), Screen::Home);
-        assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Discard(1))]);
+        assert_eq!(
+            drain(&mut badge),
+            [Effect::Phone(ToPhone::Discard(1)), CANCELLED]
+        );
     }
 
     #[test]
@@ -814,7 +826,10 @@ pub(super) mod tests {
         drain(&mut badge);
         badge.button(1_000, Button::Boot);
         assert_eq!(badge.screen(), Screen::Home);
-        assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Discard(1))]);
+        assert_eq!(
+            drain(&mut badge),
+            [Effect::Phone(ToPhone::Discard(1)), CANCELLED]
+        );
         assert!(badge.view(1_000 + CANCELLED_NOTE_MS - 1).cancelled);
         assert!(!badge.view(1_000 + CANCELLED_NOTE_MS).cancelled);
         badge.phone(1_100, answer(1));
@@ -887,7 +902,7 @@ pub(super) mod tests {
         let start = Effect::Phone(ToPhone::Start(2));
         assert_eq!(
             drain(&mut badge),
-            [Effect::Hush, mute(), Effect::Beep, start]
+            [Effect::Hush, mute(), Effect::Chime(Chime::Open), start]
         );
         assert_eq!(badge.screen(), Screen::Listening);
     }
@@ -900,7 +915,10 @@ pub(super) mod tests {
         silent.tick(SILENCE_MS - 1);
         assert_eq!(silent.screen(), Screen::Listening);
         silent.tick(SILENCE_MS);
-        assert_eq!(drain(&mut silent), [Effect::Phone(ToPhone::Discard(1))]);
+        assert_eq!(
+            drain(&mut silent),
+            [Effect::Phone(ToPhone::Discard(1)), CANCELLED]
+        );
         assert_eq!(silent.screen(), Screen::Home);
 
         let mut spoken = linked();
@@ -910,7 +928,7 @@ pub(super) mod tests {
         spoken.tick(5_000 + SILENCE_MS - 1);
         assert_eq!(spoken.screen(), Screen::Listening);
         spoken.tick(5_000 + SILENCE_MS);
-        assert_eq!(drain(&mut spoken), [Effect::Phone(ToPhone::Send(1))]);
+        assert_eq!(drain(&mut spoken), [Effect::Phone(ToPhone::Send(1)), SENT]);
         assert_eq!(spoken.screen(), Screen::Working);
     }
 
@@ -921,7 +939,10 @@ pub(super) mod tests {
         badge.level(5_000, 0.5);
         drain(&mut badge);
         badge.button(5_000 + SILENCE_MS, Button::Boot);
-        assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Discard(1))]);
+        assert_eq!(
+            drain(&mut badge),
+            [Effect::Phone(ToPhone::Discard(1)), CANCELLED]
+        );
         assert_eq!(badge.screen(), Screen::Home);
         assert!(badge.view(5_000 + SILENCE_MS).cancelled);
     }
@@ -1119,7 +1140,7 @@ pub(super) mod tests {
             let start = Effect::Phone(ToPhone::Start(2));
             assert_eq!(
                 drain(&mut badge),
-                [Effect::Hush, mute(), Effect::Beep, start]
+                [Effect::Hush, mute(), Effect::Chime(Chime::Open), start]
             );
         }
     }
@@ -1395,7 +1416,7 @@ pub(super) mod tests {
         badge.level(5_000, 0.5);
         drain(&mut badge);
         badge.button(5_000 + SILENCE_MS, Button::Pwr);
-        assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Send(1))]);
+        assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Send(1)), SENT]);
         assert_eq!(badge.screen(), Screen::Working);
     }
 
@@ -1508,10 +1529,11 @@ pub(super) mod tests {
         badge.button(700, Button::Pwr);
         assert_eq!(badge.screen(), Screen::Working);
         for effect in drain(&mut badge) {
-            let Effect::Phone(message) = effect else {
-                panic!("a second beep");
-            };
-            session.push(message);
+            match effect {
+                Effect::Phone(message) => session.push(message),
+                Effect::Chime(Chime::Sent) => {}
+                other => panic!("a second chime: {other:?}"),
+            }
         }
         assert_eq!(
             received(&mut session),
@@ -1544,7 +1566,8 @@ pub(super) mod tests {
             drain(&mut badge),
             [
                 Effect::Phone(ToPhone::Discard(1)),
-                Effect::Beep,
+                CANCELLED,
+                Effect::Chime(Chime::Open),
                 Effect::Phone(ToPhone::Start(2))
             ]
         );
@@ -1600,11 +1623,19 @@ pub(super) mod tests {
         badge.button(600, Button::Pwr);
         assert_eq!(
             drain(&mut badge),
-            [Effect::Hush, mute(), Effect::Beep, start.clone()]
+            [
+                Effect::Hush,
+                mute(),
+                Effect::Chime(Chime::Open),
+                start.clone()
+            ]
         );
         let mut badge = said();
         badge.button(600, Button::Pwr);
-        assert_eq!(drain(&mut badge), [Effect::Hush, Effect::Beep, start]);
+        assert_eq!(
+            drain(&mut badge),
+            [Effect::Hush, Effect::Chime(Chime::Open), start]
+        );
     }
 
     #[test]
@@ -1659,5 +1690,67 @@ pub(super) mod tests {
         let mut badge = working();
         badge.button(400, Button::Boot);
         assert_eq!(drain(&mut badge), [Effect::Hush, mute()]);
+    }
+
+    const SENT: Effect = Effect::Chime(Chime::Sent);
+    const CANCELLED: Effect = Effect::Chime(Chime::Cancelled);
+
+    fn listening() -> Badge {
+        let mut badge = linked();
+        badge.button(0, Button::Pwr);
+        drain(&mut badge);
+        badge
+    }
+
+    #[test]
+    fn a_take_that_is_sent_chimes_after_the_send() {
+        let send = Effect::Phone(ToPhone::Send(1));
+        let mut badge = listening();
+        badge.level(100, 0.5);
+        badge.button(200, Button::Pwr);
+        assert_eq!(drain(&mut badge), [send.clone(), SENT]);
+        let mut badge = listening();
+        badge.level(100, 0.5);
+        badge.tick(100 + SILENCE_MS);
+        assert_eq!(drain(&mut badge), [send, SENT]);
+    }
+
+    #[test]
+    fn a_take_that_is_dropped_chimes_so() {
+        let discard = Effect::Phone(ToPhone::Discard(1));
+        for button in [Button::Pwr, Button::Boot] {
+            let mut badge = listening();
+            badge.button(200, button);
+            assert_eq!(drain(&mut badge), [discard.clone(), CANCELLED]);
+        }
+        let mut badge = listening();
+        badge.tick(SILENCE_MS);
+        assert_eq!(drain(&mut badge), [discard, CANCELLED]);
+    }
+
+    #[test]
+    fn a_failure_and_a_mute_do_not_chime() {
+        let mut badge = listening();
+        badge.phone(100, FromPhone::Link(false));
+        assert!(!drain(&mut badge).contains(&CANCELLED));
+        let mut badge = working();
+        badge.button(400, Button::Boot);
+        assert_eq!(drain(&mut badge), [Effect::Hush, mute()]);
+    }
+
+    #[test]
+    fn no_chime_when_the_beep_is_off() {
+        for button in [Button::Pwr, Button::Boot] {
+            let mut badge = linked();
+            badge.phone(0, FromPhone::Settings { beep: false });
+            badge.button(0, Button::Pwr);
+            badge.level(100, 0.5);
+            badge.button(200, button);
+            assert!(
+                !drain(&mut badge)
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Chime(_)))
+            );
+        }
     }
 }

@@ -4,6 +4,7 @@
 
 use super::messages::Turn;
 use super::session::VoiceBlock;
+use super::state::SPEECH_LEVEL;
 use crate::adpcm::{Adpcm, BLOCK_SAMPLES};
 
 /// The gain from a block's RMS, as a part of full scale, to the level of the badge, whose speech
@@ -19,6 +20,10 @@ const POP_SAMPLES: usize = 160;
 /// Samples after the beep that count for no level, 150 ms: the room still rings with it, and that
 /// must not pass for speech, or a silent take would be sent. They are kept in the voice.
 const ECHO_SAMPLES: usize = 2_400;
+/// Blocks as loud as speech that a take needs before any counts as such: 100 ms in all. The click
+/// of a button or a knock lasts one to three blocks, a short « oui » ten and more. The logs of the
+/// board give peaks only: 174 to 319 thousandths for speech, 59 for a take without words.
+pub const SPEECH_BLOCKS: u32 = 5;
 /// A microphone that gives nothing but zeros for this long is dead.
 pub const STALL_MS: u64 = 500;
 /// A microphone that worked this long after its reopening may be reopened again.
@@ -83,6 +88,8 @@ pub struct Capture {
     pop: usize,
     /// Samples still to keep out of the level.
     echo: usize,
+    /// Blocks of the take as loud as speech.
+    loud: u32,
     /// The loudest block since the last reading, and of the whole take.
     peak: f32,
     loudest: f32,
@@ -110,6 +117,7 @@ impl Capture {
             framed: 0,
             pop: POP_SAMPLES,
             echo: 0,
+            loud: 0,
             peak: 0.0,
             loudest: 0.0,
             echoed: 0.0,
@@ -197,7 +205,14 @@ impl Capture {
         let sound = core::mem::take(&mut self.sound);
         let level = sound.level();
         self.echoed = self.echoed.max(core::mem::take(&mut self.ring).level());
-        self.peak = self.peak.max(level);
+        self.loud = self.loud.saturating_add(u32::from(level >= SPEECH_LEVEL));
+        // A short noise must not pass for speech: until enough, the badge hears just under it.
+        let heard = if self.loud < SPEECH_BLOCKS {
+            level.min(SPEECH_LEVEL * 0.99)
+        } else {
+            level
+        };
+        self.peak = self.peak.max(heard);
         self.loudest = self.loudest.max(level);
         if sound.count == BLOCK_SAMPLES as i64 {
             self.floor = Some(self.floor.map_or(level, |floor| floor.min(level)));
@@ -266,7 +281,6 @@ mod tests {
     #![allow(clippy::large_stack_frames)]
 
     use super::*;
-    use crate::badge::state::SPEECH_LEVEL;
     use alloc::vec::Vec;
 
     /// Stereo bytes of a square wave of `amplitude` on the left, and noise on the right.
@@ -360,10 +374,40 @@ mod tests {
     }
 
     #[test]
+    fn a_click_is_no_speech() {
+        let mut capture = Capture::new(1);
+        blocks(&mut capture, &stereo(0, BLOCK_SAMPLES));
+        blocks(
+            &mut capture,
+            &stereo(30_000, BLOCK_SAMPLES * (SPEECH_BLOCKS as usize - 1)),
+        );
+        assert!(capture.peak() < SPEECH_LEVEL);
+        // The log still tells how loud it was.
+        assert_eq!(capture.summary().0, 1.0);
+    }
+
+    #[test]
+    fn a_short_word_is_speech_even_in_two_parts() {
+        let mut capture = Capture::new(1);
+        blocks(&mut capture, &stereo(0, BLOCK_SAMPLES));
+        blocks(&mut capture, &stereo(400, BLOCK_SAMPLES * 2));
+        blocks(&mut capture, &stereo(0, BLOCK_SAMPLES * 10));
+        assert!(capture.peak() < SPEECH_LEVEL);
+        blocks(
+            &mut capture,
+            &stereo(400, BLOCK_SAMPLES * (SPEECH_BLOCKS as usize - 2)),
+        );
+        assert!(capture.peak() > SPEECH_LEVEL);
+        // From then on, every block counts.
+        blocks(&mut capture, &stereo(400, BLOCK_SAMPLES));
+        assert!(capture.peak() > SPEECH_LEVEL);
+    }
+
+    #[test]
     fn a_peak_is_kept_until_it_is_read() {
         let mut capture = Capture::new(1);
         blocks(&mut capture, &stereo(0, BLOCK_SAMPLES));
-        blocks(&mut capture, &stereo(400, BLOCK_SAMPLES));
+        blocks(&mut capture, &stereo(400, BLOCK_SAMPLES * 5));
         // Two seconds of silence, without a reading.
         blocks(&mut capture, &stereo(0, BLOCK_SAMPLES * 100));
         assert!(capture.peak() > SPEECH_LEVEL);
@@ -377,7 +421,7 @@ mod tests {
     #[test]
     fn speech_is_above_the_level_of_the_badge_and_silence_below() {
         let level_of = |amplitude, offset: i16| {
-            let mut bytes = stereo(amplitude, BLOCK_SAMPLES * 4);
+            let mut bytes = stereo(amplitude, BLOCK_SAMPLES * 5);
             for frame in bytes.as_chunks_mut::<4>().0 {
                 let left = i16::from_le_bytes([frame[0], frame[1]]) + offset;
                 frame[..2].copy_from_slice(&left.to_le_bytes());
@@ -416,7 +460,7 @@ mod tests {
         assert_eq!(echo, 1.0);
         // What comes after is heard, and is no echo.
         blocks(&mut capture, &stereo(0, BLOCK_SAMPLES * 2));
-        blocks(&mut capture, &stereo(400, BLOCK_SAMPLES));
+        blocks(&mut capture, &stereo(400, BLOCK_SAMPLES * 5));
         assert!(capture.peak() > SPEECH_LEVEL);
         let (peak, _, after) = capture.summary();
         assert!(peak > SPEECH_LEVEL && peak < echo);

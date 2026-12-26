@@ -1,5 +1,5 @@
-//! What the badge's own speaker plays of an answer, block by block: silence while the speaker
-//! wakes, the voice at its level, then a tail. No hardware.
+//! What the badge's own speaker plays, block by block: silence while the speaker wakes, a chime
+//! or the voice of an answer at its level, then a tail. No hardware.
 
 use crate::adpcm::BLOCK_SAMPLES;
 
@@ -12,11 +12,44 @@ const LEAD_BLOCKS: usize = 11;
 /// left it when the amplifier goes off.
 const TAIL_BLOCKS: usize = 5;
 
+/// The three chimes, a drop of water in a glass, made by `scripts/chimes.mjs`: 16 bit mono at
+/// 16 kHz, whole blocks, already at the level of the voice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chime {
+    /// You can talk.
+    Open,
+    /// The phrase has left.
+    Sent,
+    /// The take is dropped.
+    Cancelled,
+}
+
+impl Chime {
+    /// Fills `pcm` with its block `index`. `false` past its end.
+    pub fn block(self, index: usize, pcm: &mut [i16; BLOCK_SAMPLES]) -> bool {
+        let bytes: &[u8] = match self {
+            Chime::Open => include_bytes!("../../sounds/open.pcm"),
+            Chime::Sent => include_bytes!("../../sounds/sent.pcm"),
+            Chime::Cancelled => include_bytes!("../../sounds/cancelled.pcm"),
+        };
+        let (blocks, _) = bytes.as_chunks::<{ 2 * BLOCK_SAMPLES }>();
+        let Some(block) = blocks.get(index) else {
+            return false;
+        };
+        for (sample, &two) in pcm.iter_mut().zip(block.as_chunks().0) {
+            *sample = i16::from_le_bytes(two);
+        }
+        true
+    }
+}
+
 /// What the reserve gave for the next block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next {
     /// The buffer holds it.
     Sound,
+    /// The buffer holds it, at its level already, as a chime is.
+    Ready,
     /// Nothing yet: 20 ms of silence in its place.
     Wait,
     /// Nothing more to play, unless more frames arrive.
@@ -90,10 +123,10 @@ impl Speech {
         } else {
             self.tail = 0;
         }
-        if next == Next::Sound {
-            level(pcm);
-        } else {
-            pcm.fill(0);
+        match next {
+            Next::Sound => level(pcm),
+            Next::Ready => {}
+            Next::Wait | Next::Over => pcm.fill(0),
         }
         true
     }
@@ -182,5 +215,30 @@ mod tests {
         pcm[1] = 0x1234;
         let bytes = stereo(&pcm);
         assert_eq!(bytes[..8], [0, 0, 0, 0, 0x34, 0x12, 0x34, 0x12]);
+    }
+
+    #[test]
+    fn the_chimes_are_whole_blocks_at_the_level_of_the_voice() {
+        for (chime, blocks) in [(Chime::Open, 10), (Chime::Sent, 30), (Chime::Cancelled, 28)] {
+            let mut pcm = [0; BLOCK_SAMPLES];
+            let (mut index, mut peak) = (0, 0);
+            while chime.block(index, &mut pcm) {
+                index += 1;
+                peak = pcm.iter().fold(peak, |most, s| s.unsigned_abs().max(most));
+            }
+            assert_eq!((index, peak), (blocks, 4_096), "{chime:?}");
+        }
+    }
+
+    #[test]
+    fn a_block_at_its_level_is_left_as_it_is() {
+        let mut speech = awake(Speech::new(None));
+        assert_eq!(
+            next(&mut speech, |pcm| {
+                *pcm = LOUD;
+                Next::Ready
+            }),
+            Some(i16::MAX)
+        );
     }
 }

@@ -100,6 +100,11 @@ impl Playback {
         }
     }
 
+    /// Whether sound waits to be played.
+    pub fn pending(&self) -> bool {
+        !self.blocks.is_empty()
+    }
+
     pub fn counters(&self) -> Counters {
         self.counters
     }
@@ -429,6 +434,16 @@ mod tests {
             push(&mut playback, 2, 0..10, 3 * STOP_HOLD_MS);
             assert_eq!(sound(&mut playback, 3 * STOP_HOLD_MS), 1000);
         }
+    }
+
+    #[test]
+    fn it_tells_whether_something_waits() {
+        let mut playback = Playback::new();
+        assert!(!playback.pending());
+        push(&mut playback, 1, [0], 0);
+        assert!(playback.pending());
+        playback.stop(0);
+        assert!(!playback.pending());
     }
 
     #[test]

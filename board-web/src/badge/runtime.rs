@@ -8,6 +8,7 @@ use board_model::{
         app::{BadgeApp, Fault, Page},
         memory::Memory,
         messages::{FromPhone, ToPhone, Turn},
+        speaker::Chime,
         state::{Button, Effect},
     },
     touch,
@@ -109,7 +110,9 @@ impl Runtime {
             while let Some(effect) = self.app.step(now) {
                 match effect {
                     Effect::Phone(message) => self.phone.send(now, message),
-                    Effect::Beep => self.beep = true,
+                    Effect::Chime(Chime::Open) => self.beep = true,
+                    // The page plays the opening beep only.
+                    Effect::Chime(_) => {}
                     // The simulated phone says the voice itself.
                     Effect::Hush => {}
                 }

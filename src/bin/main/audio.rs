@@ -1,4 +1,4 @@
-//! The sound of the badge: the set-up of the two codecs, then one thread that beeps, streams the
+//! The sound of the badge: the set-up of the two codecs, then one thread that chimes, streams the
 //! microphone to the session, and says the answers: one at a time, never the microphone with the
 //! speaker. It holds no DMA nor clock in between: the I2S is built for each take and each answer.
 //! What to keep of the stream, and when a microphone is dead, is `capture`'s business; what the
@@ -16,7 +16,7 @@ use board_model::{
         messages::Turn,
         playback::Counters,
         session::VoiceBlock,
-        speaker::{self, Next, STEREO_BYTES, Speech},
+        speaker::{self, Chime, Next, STEREO_BYTES, Speech},
     },
     mic, tone,
 };
@@ -59,23 +59,13 @@ const MCLK_RATIO: u32 = 256;
 const DMA_CHUNK: usize = 1024;
 /// 256 ms of stereo at 16 kHz.
 const STREAM_BYTES: usize = DMA_CHUNK * 16;
-/// Silence before the beep, 220 ms. Measured on the board with its own microphone: the speaker
-/// sounds only 180 to 185 ms after the amplifier is enabled, whatever the lead and the state of the
-/// clocks. The rest is a margin. Whether the amplifier or the codec takes that time is not known.
-const BEEP_LEAD: usize = tone::SAMPLE_RATE as usize * 220 / 1_000;
-/// Silence after it, 16 ms, so that it ends in silence.
-const BEEP_TAIL: usize = tone::SAMPLE_RATE as usize * 16 / 1_000;
-const BEEP_BYTES: usize = (BEEP_LEAD + tone::BEEP_FRAMES + BEEP_TAIL) * mic::FRAME_BYTES;
-/// One buffer serves the beep, which fills it, and the voice, which streams through it.
-const OUT_CHUNK: usize = BEEP_BYTES / 32;
-/// What the voice keeps ahead in that buffer: 100 ms, of which 60 ms at least are linked for the
-/// DMA, since only whole descriptors are.
+/// What the speaker keeps ahead: 100 ms, of which 60 ms at least are linked for the DMA, since
+/// only whole descriptors are.
 const AHEAD_BLOCKS: usize = 5;
 const AHEAD_BYTES: usize = AHEAD_BLOCKS * STEREO_BYTES;
-/// A DMA that takes nothing for this long ends the voice.
+const AHEAD_CHUNK: usize = AHEAD_BYTES / 10;
+/// A DMA that takes nothing for this long ends the sound.
 const STUCK: Duration = Duration::from_millis(500);
-/// Longest wait for the end of the beep and its silences, 296 ms long.
-const BEEP_LIMIT: Duration = Duration::from_millis(450);
 /// Time for the speaker and the room to fall silent once the amplifier is off.
 const HUSH: Duration = Duration::from_millis(20);
 /// How often the thread looks at the DMA and at what it was asked.
@@ -101,12 +91,13 @@ pub struct Wires {
 enum Command {
     Open {
         turn: Turn,
-        beep: bool,
+        chime: bool,
     },
     Close(Turn),
     Discard(Turn),
     /// Ends the voice being said.
     Hush,
+    Chime(Chime),
 }
 
 static COMMANDS: Channel<CriticalSectionRawMutex, Command, 8> = Channel::new();
@@ -118,6 +109,8 @@ static CLOSED: Signal<CriticalSectionRawMutex, Turn> = Signal::new();
 static OPENED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// The take that a dead microphone ended.
 static FAULT: Signal<CriticalSectionRawMutex, Turn> = Signal::new();
+/// The amplifier is on, or about to be.
+static PLAYING: AtomicBool = AtomicBool::new(false);
 /// The speaker says an answer.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
 /// The loudest level not read yet.
@@ -128,13 +121,13 @@ static AUDIO_EXECUTOR: StaticCell<Executor> = StaticCell::new();
 /// Below the Bluetooth, above the screen, whose frames must not let the DMA run full.
 const AUDIO_PRIORITY: usize = 1;
 
-/// Opens the microphone for the take `turn`, after the beep if `beep`. Nothing if it is open.
-pub fn open(turn: Turn, beep: bool) {
+/// Opens the microphone for the take `turn`, after its chime if `chime`. Nothing if it is open.
+pub fn open(turn: Turn, chime: bool) {
     if OPEN.swap(turn, Ordering::Relaxed) == turn {
         return;
     }
     LEVEL.lock(|cell| cell.set(None));
-    ask(Command::Open { turn, beep });
+    ask(Command::Open { turn, chime });
 }
 
 /// Returns once the microphone of a take has opened, or that take has ended.
@@ -162,22 +155,27 @@ pub fn discard(turn: Turn) {
     }
 }
 
+/// Plays the chime of a take that has been closed.
+pub fn chime(chime: Chime) {
+    ask(Command::Chime(chime));
+}
+
 /// Silences the answer: what is in reserve, what is still on its way, and the speaker.
 pub fn hush() {
     ble::stop_voice();
     ask(Command::Hush);
 }
 
-/// `hush`, then returns once the speaker is off, for the sleep.
+/// `hush`, then returns once the speaker is off, chime included, for the sleep.
 pub async fn silence() {
     hush();
     let off = async {
-        while speaking() {
+        while PLAYING.load(Ordering::Relaxed) {
             Timer::after(POLL).await;
         }
     };
     if with_timeout(CLOSE_LIMIT, off).await.is_err() {
-        warn!("Audio: the voice did not stop in time");
+        warn!("Audio: the speaker did not stop in time");
     }
 }
 
@@ -229,7 +227,7 @@ pub fn start(wires: Wires, amp: Output<'static>) {
 
 /// The DMA buffers, away while a transfer holds them.
 struct Buffers {
-    /// What goes to the speaker: the beep or the voice.
+    /// What goes to the speaker.
     out: Option<DmaTxStreamBuf>,
     /// The zeros that clock the microphones.
     silence: Option<DmaLoopBuf>,
@@ -241,7 +239,7 @@ impl Buffers {
     #[allow(clippy::large_stack_frames)]
     fn new() -> Option<Buffers> {
         Some(Buffers {
-            out: Some(dma_tx_stream_buffer!(BEEP_BYTES, OUT_CHUNK)),
+            out: Some(dma_tx_stream_buffer!(AHEAD_BYTES, AHEAD_CHUNK)),
             silence: Some(dma_loop_buffer!(DMA_CHUNK)),
             data: Some(dma_rx_stream_buffer!(STREAM_BYTES, DMA_CHUNK)),
         })
@@ -328,7 +326,8 @@ fn asked(turn: Turn) -> Option<End> {
             Command::Close(closing) => CLOSED.signal(closing),
             Command::Discard(dropped) if dropped == turn => return Some(End::Drop),
             Command::Open { turn: next, .. } if next != turn => return Some(End::Next(command)),
-            Command::Discard(_) | Command::Open { .. } | Command::Hush => {}
+            // A chime comes after the end of its take, which is read first.
+            Command::Discard(_) | Command::Open { .. } | Command::Hush | Command::Chime(_) => {}
         }
     }
     None
@@ -345,54 +344,111 @@ async fn wait(turn: Turn, until: Instant) -> Option<End> {
     asked(turn)
 }
 
-/// Beeps, then waits for the speaker to fall silent. The microphone is not open yet.
-// As for `Mic::open`.
+/// Plays what `speech` takes from `pull`, until its end or until `interrupted` gives something,
+/// which is returned. The amplifier is off and the buffer is back when it returns. Also gives the
+/// times the DMA had to start again.
+// The DMA transfer and the blocks pass through the stack of the audio thread.
 #[allow(clippy::large_stack_frames)]
-async fn beep(
+async fn play<T>(
+    tx: &mut Option<Tx<'_>>,
+    amp: &mut Output<'static>,
+    out: &mut Option<DmaTxStreamBuf>,
+    mut speech: Speech,
+    mut pull: impl FnMut(&mut [i16; BLOCK_SAMPLES]) -> Next,
+    mut interrupted: impl FnMut() -> Option<T>,
+) -> (Option<T>, u32) {
+    let mut pcm = [0; BLOCK_SAMPLES];
+    let mut restarts = 0;
+    // The transmitter first: without it, the buffer stays in its place.
+    let Some(idle) = tx.take() else {
+        return (None, restarts);
+    };
+    let Some(mut buffer) = out.take() else {
+        *tx = Some(idle);
+        return (None, restarts);
+    };
+    // The start of the silence that wakes the speaker, during which a reserve fills.
+    for _ in 0..AHEAD_BLOCKS {
+        speech.next(&mut pcm, |_| Next::Wait);
+    }
+    prefill(&mut buffer);
+    let mut transfer = match idle.write(buffer) {
+        Ok(transfer) => transfer,
+        Err((err, idle, buffer)) => {
+            error!("Audio: the speaker did not start: {err:?}");
+            *tx = Some(idle);
+            *out = Some(buffer);
+            return (None, restarts);
+        }
+    };
+    PLAYING.store(true, Ordering::Relaxed);
+    amp.set_high();
+    times::mark(Mark::Beep);
+    let mut fed = Instant::now();
+    let asked = 'play: loop {
+        Timer::after(POLL).await;
+        if let Some(asked) = interrupted() {
+            break 'play Some(asked);
+        }
+        // The DMA ran out before it was fed: it starts again, the amplifier still on.
+        if transfer.is_done() {
+            restarts += 1;
+            let (idle, mut buffer) = transfer.stop();
+            prefill(&mut buffer);
+            transfer = match idle.write(buffer) {
+                Ok(transfer) => transfer,
+                Err((err, idle, buffer)) => {
+                    error!("Audio: the speaker did not start again: {err:?}");
+                    amp.set_low();
+                    PLAYING.store(false, Ordering::Relaxed);
+                    *tx = Some(idle);
+                    *out = Some(buffer);
+                    return (None, restarts);
+                }
+            };
+        }
+        while AHEAD_BYTES - transfer.available_bytes() + STEREO_BYTES <= AHEAD_BYTES {
+            if !speech.next(&mut pcm, &mut pull) {
+                break 'play None;
+            }
+            transfer.push(&speaker::stereo(&pcm));
+            fed = Instant::now();
+        }
+        if fed.elapsed() >= STUCK {
+            error!("Audio: the speaker is stuck");
+            ble::stop_voice();
+            break 'play None;
+        }
+    };
+    amp.set_low();
+    let (idle, buffer) = transfer.stop();
+    *tx = Some(idle);
+    *out = Some(buffer);
+    PLAYING.store(false, Ordering::Relaxed);
+    (asked, restarts)
+}
+
+/// The chime that says the microphone opens, then the speaker falls silent. The microphone is not
+/// open yet.
+// As `play`.
+#[allow(clippy::large_stack_frames)]
+async fn open_chime(
     tx: &mut Option<Tx<'_>>,
     amp: &mut Output<'static>,
     buffers: &mut Buffers,
     turn: Turn,
 ) -> Option<End> {
-    // The transmitter first: without it, the sound stays in its place.
-    let idle = tx.take()?;
-    let Some(mut sound) = buffers.out.take() else {
-        *tx = Some(idle);
-        return None;
-    };
-    // Written each time: the voice goes through the same buffer. Full, it is sent once.
-    sound.push_with(|bytes| {
-        let (frames, _) = bytes.as_chunks_mut::<{ mic::FRAME_BYTES }>();
-        for (frame, slots) in frames.iter_mut().enumerate() {
-            let [low, high] = tone::beep(frame.wrapping_sub(BEEP_LEAD)).to_le_bytes();
-            *slots = [low, high, low, high];
-        }
-        bytes.len()
-    });
-    let transfer = match idle.write(sound) {
-        Ok(transfer) => transfer,
-        Err((err, idle, sound)) => {
-            error!("Audio: the beep did not start: {err:?}");
-            *tx = Some(idle);
-            buffers.out = Some(sound);
-            return None;
+    let mut at = 0;
+    let pull = |pcm: &mut [i16; BLOCK_SAMPLES]| {
+        if Chime::Open.block(at, pcm) {
+            at += 1;
+            Next::Ready
+        } else {
+            Next::Over
         }
     };
-    amp.set_high();
-    times::mark(Mark::Beep);
-    let limit = Instant::now() + BEEP_LIMIT;
-    // The first look comes after a sleep, once the transfer is under way.
-    let end = loop {
-        Timer::after_millis(2).await;
-        let end = asked(turn);
-        if end.is_some() || transfer.is_done() || Instant::now() >= limit {
-            break end;
-        }
-    };
-    amp.set_low();
-    let (idle, sound) = transfer.stop();
-    *tx = Some(idle);
-    buffers.out = Some(sound);
+    let speech = Speech::new(None);
+    let (end, _) = play(tx, amp, &mut buffers.out, speech, pull, || asked(turn)).await;
     match end {
         Some(end) => Some(end),
         None => wait(turn, Instant::now() + HUSH).await,
@@ -493,7 +549,7 @@ async fn stream(
     }
 }
 
-/// One take, from the beep to the closing of the microphone.
+/// One take, from its chime to the closing of the microphone.
 // The lint counts the capture, which lives in the static storage of the task.
 #[allow(clippy::large_stack_frames)]
 async fn take(
@@ -501,7 +557,7 @@ async fn take(
     amp: &mut Output<'static>,
     buffers: &mut Buffers,
     turn: Turn,
-    mut beeping: bool,
+    mut chiming: bool,
 ) -> End {
     let mut capture = Capture::new(turn);
     let mut watch = None;
@@ -511,8 +567,8 @@ async fn take(
             Some((tx, rx)) => (Some(tx), Some(rx)),
             None => (None, None),
         };
-        if core::mem::take(&mut beeping) {
-            if let Some(end) = beep(&mut tx, amp, buffers, turn).await {
+        if core::mem::take(&mut chiming) {
+            if let Some(end) = open_chime(&mut tx, amp, buffers, turn).await {
                 break end;
             }
             capture.after_beep();
@@ -546,11 +602,13 @@ async fn take(
     end
 }
 
-/// What is asked while the speaker talks, if it ends the voice.
+/// What is asked while the speaker plays, if it ends that. A chime is not hushed: a button cuts
+/// the voice.
 fn interrupted() -> Option<Command> {
     while let Ok(command) = COMMANDS.try_receive() {
         match command {
-            Command::Open { .. } | Command::Hush => return Some(command),
+            Command::Hush if !speaking() => {}
+            Command::Open { .. } | Command::Hush | Command::Chime(_) => return Some(command),
             // Its take has ended already.
             Command::Close(closing) => CLOSED.signal(closing),
             Command::Discard(_) => {}
@@ -562,7 +620,7 @@ fn interrupted() -> Option<Command> {
 /// The next block of the answer, for `Speech`.
 // As `ble::next_voice`.
 #[allow(clippy::large_stack_frames)]
-fn pull(pcm: &mut [i16; BLOCK_SAMPLES]) -> Next {
+fn pull_voice(pcm: &mut [i16; BLOCK_SAMPLES]) -> Next {
     match ble::next_voice(pcm) {
         ble::Voice::Sound => Next::Sound,
         ble::Voice::Wait => Next::Wait,
@@ -579,90 +637,70 @@ fn prefill(buffer: &mut DmaTxStreamBuf) {
     });
 }
 
-/// Says the answer that is in reserve, if there is one, until it ends or something else is asked,
-/// which is returned. The amplifier is off and the buffer is back when it returns.
-// The DMA transfer and the blocks pass through the stack of the audio thread.
+/// Plays `chime`, or else the answer that is in reserve if there is one, until it ends or
+/// something else is asked, which is returned. An answer that arrives during a chime takes its
+/// place, the amplifier still on.
+// The blocks pass through the stack of the audio thread.
 #[allow(clippy::large_stack_frames)]
-async fn speak(
+async fn sound(
     wires: &mut Wires,
     amp: &mut Output<'static>,
     buffers: &mut Buffers,
     logged: &mut Counters,
+    chime: Option<Chime>,
 ) -> Option<Command> {
-    let mut pcm = [0; BLOCK_SAMPLES];
-    let mut speech = match ble::next_voice(&mut pcm) {
-        ble::Voice::Sound => Speech::new(Some(pcm)),
-        ble::Voice::Wait => Speech::new(None),
-        ble::Voice::Over => return None,
+    let mut first = [0; BLOCK_SAMPLES];
+    // Since when the answer is heard, and its first block if it was taken.
+    let (first, mut voice) = match chime {
+        Some(_) => (None, None),
+        None => match ble::next_voice(&mut first) {
+            ble::Voice::Sound => (Some(first), Some(Instant::now())),
+            ble::Voice::Wait => (None, Some(Instant::now())),
+            ble::Voice::Over => return None,
+        },
     };
     let (tx, _rx) = bus(wires)?;
-    let mut buffer = buffers.out.take()?;
-    // The start of the silence that wakes the speaker, during which the reserve fills.
-    for _ in 0..AHEAD_BLOCKS {
-        speech.next(&mut pcm, |_| Next::Wait);
-    }
-    prefill(&mut buffer);
-    let mut transfer = match tx.write(buffer) {
-        Ok(transfer) => transfer,
-        Err((err, _, buffer)) => {
-            error!("Audio: the voice did not start: {err:?}");
-            buffers.out = Some(buffer);
-            return None;
-        }
-    };
-    SPEAKING.store(true, Ordering::Relaxed);
-    amp.set_high();
-    let start = Instant::now();
-    let mut fed = start;
-    let mut restarts = 0u32;
-    let asked = 'voice: loop {
-        Timer::after(POLL).await;
-        if let Some(command) = interrupted() {
-            break 'voice Some(command);
-        }
-        // The DMA ran out before it was fed: it starts again, the amplifier still on.
-        if transfer.is_done() {
-            restarts += 1;
-            let (tx, mut buffer) = transfer.stop();
-            prefill(&mut buffer);
-            transfer = match tx.write(buffer) {
-                Ok(transfer) => transfer,
-                Err((err, _, buffer)) => {
-                    error!("Audio: the voice did not start again: {err:?}");
-                    amp.set_low();
-                    buffers.out = Some(buffer);
-                    SPEAKING.store(false, Ordering::Relaxed);
-                    return None;
-                }
-            };
-        }
-        while BEEP_BYTES - transfer.available_bytes() + STEREO_BYTES <= AHEAD_BYTES {
-            if !speech.next(&mut pcm, pull) {
-                break 'voice None;
+    SPEAKING.store(voice.is_some(), Ordering::Relaxed);
+    let mut chime = chime.map(|chime| (chime, 0));
+    let pull = |pcm: &mut [i16; BLOCK_SAMPLES]| {
+        if let Some((which, at)) = &mut chime {
+            if !ble::voice_pending() && which.block(*at, pcm) {
+                *at += 1;
+                return Next::Ready;
             }
-            transfer.push(&speaker::stereo(&pcm));
-            fed = Instant::now();
+            chime = None;
         }
-        if fed.elapsed() >= STUCK {
-            error!("Audio: the voice is stuck");
-            ble::stop_voice();
-            break 'voice None;
+        let next = pull_voice(pcm);
+        if next != Next::Over {
+            voice.get_or_insert_with(Instant::now);
+            SPEAKING.store(true, Ordering::Relaxed);
         }
+        next
     };
-    amp.set_low();
-    buffers.out = Some(transfer.stop().1);
+    let speech = Speech::new(first);
+    let (asked, restarts) = play(
+        &mut Some(tx),
+        amp,
+        &mut buffers.out,
+        speech,
+        pull,
+        interrupted,
+    )
+    .await;
     SPEAKING.store(false, Ordering::Relaxed);
-    // Numbers only, never what was said.
-    let total = ble::voice_counters();
-    info!(
-        "Audio: voice received {}, lost {}, underruns {}, dropped {}, DMA restarts {restarts}, {} ms",
-        total.received - logged.received,
-        total.lost - logged.lost,
-        total.underruns - logged.underruns,
-        total.dropped - logged.dropped,
-        start.elapsed().as_millis()
-    );
-    *logged = total;
+    if let Some(start) = voice {
+        // Numbers only, never what was said.
+        let total = ble::voice_counters();
+        info!(
+            "Audio: voice received {}, lost {}, underruns {}, dropped {}, DMA restarts {restarts}, {} ms",
+            total.received - logged.received,
+            total.lost - logged.lost,
+            total.underruns - logged.underruns,
+            total.dropped - logged.dropped,
+            start.elapsed().as_millis()
+        );
+        *logged = total;
+    }
     // The speaker falls silent before the microphone may open.
     Timer::after(HUSH).await;
     asked
@@ -681,14 +719,20 @@ async fn audio_task(mut wires: Wires, mut amp: Output<'static>, mut buffers: Opt
                 Either::First(command) => command,
                 Either::Second(()) => {
                     if let Some(buffers) = buffers.as_mut() {
-                        next = speak(&mut wires, &mut amp, buffers, &mut logged).await;
+                        next = sound(&mut wires, &mut amp, buffers, &mut logged, None).await;
                     }
                     continue;
                 }
             },
         };
-        let (turn, beeping) = match command {
-            Command::Open { turn, beep } => (turn, beep),
+        let (turn, chiming) = match command {
+            Command::Open { turn, chime } => (turn, chime),
+            Command::Chime(chime) => {
+                if let Some(buffers) = buffers.as_mut() {
+                    next = sound(&mut wires, &mut amp, buffers, &mut logged, Some(chime)).await;
+                }
+                continue;
+            }
             Command::Close(turn) => {
                 CLOSED.signal(turn);
                 continue;
@@ -698,13 +742,13 @@ async fn audio_task(mut wires: Wires, mut amp: Output<'static>, mut buffers: Opt
         // The microphone and the speaker never serve at once.
         ble::stop_voice();
         let end = match buffers.as_mut() {
-            Some(buffers) => take(&mut wires, &mut amp, buffers, turn, beeping).await,
+            Some(buffers) => take(&mut wires, &mut amp, buffers, turn, chiming).await,
             // Without them, no take can hear anything.
             None => End::Dead,
         };
         OPENED.signal(());
         match end {
-            // Also for a beep cut by the close, whose take is empty.
+            // Also for a chime cut by the close, whose take is empty.
             End::Close => CLOSED.signal(turn),
             End::Drop => {
                 forget(turn);

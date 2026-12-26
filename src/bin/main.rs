@@ -57,6 +57,7 @@ use board_model::{
         memory::{Memory, Notes},
         messages::{Failure, FromPhone, ToPhone},
         session::{self, Session},
+        speaker::Chime,
         state::{Button as BadgeButton, Effect, WAKE_TURN, wake_take},
     },
     board::Key,
@@ -107,8 +108,8 @@ static IO_STACK: ConstStaticCell<Stack<8192>> = ConstStaticCell::new(Stack::new(
 static IO_EXECUTOR: StaticCell<Executor> = StaticCell::new();
 /// The I2C bus and the touch pins, given to the input thread once the codecs are set up.
 static IO_BUS: Signal<CriticalSectionRawMutex, IoBus> = Signal::new();
-/// Longest wait for the microphone of the wake take, beep included, before the radio starts.
-const OPEN_LIMIT: embassy_time::Duration = embassy_time::Duration::from_millis(600);
+/// Longest wait for the microphone of the wake take, chime included, before the radio starts.
+const OPEN_LIMIT: embassy_time::Duration = embassy_time::Duration::from_millis(1_000);
 /// Longest way to the deep sleep, all its own limits together with a margin.
 const SLEEP_LIMIT: embassy_time::Duration = embassy_time::Duration::from_secs(40);
 
@@ -687,7 +688,9 @@ async fn run_badge(
                         net::erase_phone();
                     }
                 }
-                Effect::Beep => beep = true,
+                Effect::Chime(Chime::Open) => beep = true,
+                // The take is closed, and what ends it has gone to the session.
+                Effect::Chime(chime) => audio::chime(chime),
                 Effect::Hush => audio::hush(),
             }
         }

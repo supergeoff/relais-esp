@@ -137,6 +137,11 @@ pub fn stop_voice() {
     VOICE.signal(());
 }
 
+/// Whether sound of the answer waits to be played.
+pub fn voice_pending() -> bool {
+    PLAYBACK.lock(|cell| cell.borrow().pending())
+}
+
 /// Frames received and lost, underruns and frames dropped, since the start.
 pub fn voice_counters() -> Counters {
     PLAYBACK.lock(|cell| cell.borrow().counters())
