@@ -10,7 +10,7 @@ use core::{
 
 use embassy_executor::Spawner;
 use embassy_futures::{
-    join::join,
+    join::{join, join3},
     select::{Either, select},
 };
 use embassy_sync::{
@@ -430,7 +430,8 @@ async fn advertise<'values, 'server, C: Controller>(
     Ok(advertiser.accept().await?.with_attribute_server(server)?)
 }
 
-/// Asks for the fast link: 15 ms interval, 251 byte packets and the 2M PHY. The phone may refuse.
+/// Asks for the fast link: 15 ms interval and 251 byte packets. The phone may refuse. The PHY stays
+/// at 1M, which hears a weaker signal than 2M and carries the voice with room to spare.
 async fn tune(stack: &Host<'_>, connection: &Connection<'_, DefaultPacketPool>) {
     let params = RequestedConnParams {
         min_connection_interval: Duration::from_millis(15),
@@ -454,10 +455,10 @@ async fn tune(stack: &Host<'_>, connection: &Connection<'_, DefaultPacketPool>) 
     {
         warn!("BLE: data length refused");
     }
-    if connection.set_phy(stack, PhyKind::Le2M).await.is_err() {
-        warn!("BLE: 2M PHY refused");
-    }
 }
+
+/// The code of the controller for the end of a link, and its name when it is a known error.
+type Reason = (u8, Option<Error>);
 
 /// What the parts of one connection share.
 struct Link {
@@ -466,6 +467,35 @@ struct Link {
     ready: Cell<bool>,
     /// A notification is under way.
     sending: Cell<bool>,
+    /// Why the link ended, once the controller has said it.
+    reason: Cell<Option<Reason>>,
+    /// The signal of the phone when last read, in dBm.
+    rssi: Cell<Option<i8>>,
+}
+
+/// Time between two reads of the signal.
+const RSSI_PERIOD: Duration = Duration::from_secs(5);
+
+/// Keeps the last signal of the phone, for the line that tells the end of the link.
+async fn signal(stack: &Host<'_>, connection: &Connection<'_, DefaultPacketPool>, link: &Link) {
+    loop {
+        if let Ok(rssi) = connection.rssi(stack).await {
+            link.rssi.set(Some(rssi));
+        }
+        Timer::after(RSSI_PERIOD).await;
+    }
+}
+
+/// Reads the events of a link that is being cut, up to its end.
+async fn ended(connection: &Connected<'_, '_>) -> Reason {
+    loop {
+        if let GattConnectionEvent::Disconnected { reason } = connection.next().await {
+            return (
+                reason.into_inner(),
+                reason.to_result().map_err(Error::Hci).err(),
+            );
+        }
+    }
 }
 
 /// Serves one connection until it ends.
@@ -496,10 +526,16 @@ async fn serve(stack: &Host<'_>, server: &Server<'_>, connection: &Connected<'_,
         code_shown: Cell::new(false),
         ready: Cell::new(false),
         sending: Cell::new(false),
+        reason: Cell::new(None),
+        rssi: Cell::new(None),
     };
+    let start = Instant::now();
     times::mark(Mark::Connection);
     times::sample_heap();
-    info!("BLE: connected, known phone: {known}");
+    info!(
+        "BLE: connected at {} s, known phone: {known}",
+        start.as_secs()
+    );
     if connection.raw().set_bondable(true).is_err() {
         warn!("BLE: the pairing mode was not set");
     }
@@ -508,9 +544,10 @@ async fn serve(stack: &Host<'_>, server: &Server<'_>, connection: &Connected<'_,
         warn!("BLE: the security request failed");
     }
 
-    let background = join(
+    let background = join3(
         tune(stack, connection.raw()),
         sender(server, connection, &link),
+        signal(stack, connection.raw(), &link),
     );
     // Only the events, the limit and a drop end.
     select(
@@ -520,7 +557,13 @@ async fn serve(stack: &Host<'_>, server: &Server<'_>, connection: &Connected<'_,
     .await;
     connection.raw().disconnect();
     // The host sends it meanwhile: `close` is followed by the deep sleep.
-    Timer::after(DISCONNECT).await;
+    let reason = match link.reason.take() {
+        Some(reason) => {
+            Timer::after(DISCONNECT).await;
+            Some(reason)
+        }
+        None => with_timeout(DISCONNECT, ended(connection)).await.ok(),
+    };
 
     // After the link: frames may still arrive while it drains.
     clear_voice();
@@ -533,7 +576,11 @@ async fn serve(stack: &Host<'_>, server: &Server<'_>, connection: &Connected<'_,
     EVENTS.send(Event::Closed(lost)).await;
     // Numbers to size the stack and the internal heap from.
     info!(
-        "BLE: disconnected, {} bytes of stack and {} bytes of internal heap free",
+        "BLE: disconnected after {} s, reason {:?} {:?}, last RSSI {:?} dBm, {} bytes of stack and {} bytes of internal heap free",
+        start.elapsed().as_secs(),
+        reason.as_ref().map(|(code, _)| code),
+        reason.as_ref().and_then(|(_, name)| name.as_ref()),
+        link.rssi.get(),
         BLE_PAINT.left(),
         esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into())
     );
@@ -649,7 +696,15 @@ async fn events(server: &Server<'_>, connection: &Connected<'_, '_>, link: &Link
     let mut subscribed = false;
     loop {
         match connection.next().await {
-            GattConnectionEvent::Disconnected { .. } => return,
+            GattConnectionEvent::Disconnected { reason } => {
+                let name = reason.to_result().map_err(Error::Hci).err();
+                link.reason.set(Some((reason.into_inner(), name)));
+                return;
+            }
+            // Only the phone can ask for another one.
+            GattConnectionEvent::PhyUpdated { tx_phy, rx_phy } => {
+                info!("BLE: PHY now {tx_phy:?} out, {rx_phy:?} in");
+            }
             GattConnectionEvent::PassKeyDisplay(key) => {
                 link.code_shown.set(true);
                 EVENTS.send(Event::Code(Some(key.value()))).await;
