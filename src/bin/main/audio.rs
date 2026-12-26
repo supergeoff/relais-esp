@@ -44,6 +44,10 @@ use esp_rtos::{
 use log::{error, info, warn};
 use static_cell::{ConstStaticCell, StaticCell};
 
+#[cfg(feature = "beep-probe")]
+#[path = "probe.rs"]
+pub mod probe;
+
 use crate::{
     axp2101, ble,
     times::{self, Mark},

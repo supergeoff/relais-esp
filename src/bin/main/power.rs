@@ -218,7 +218,7 @@ const ES7210: (u8, [[u8; 2]; 5]) = (
 /// the DAC down, digital reset, clocks off, and the reference down. `Es8311::standby` of the crate
 /// writes only two of them. `Es8311::init` sets registers 0x00, 0x01, 0x0D, 0x0E and 0x12 again at
 /// the next start, and `Es8311::volume_set` register 0x32.
-const ES8311: (u8, [[u8; 2]; 6]) = (
+pub(crate) const ES8311: (u8, [[u8; 2]; 6]) = (
     0x18,
     [
         [0x32, 0x00],

@@ -24,6 +24,7 @@ pub mod networks;
 pub mod ota_logic;
 pub mod persist_logic;
 pub mod power_logic;
+pub mod probe;
 pub mod release;
 pub mod rules;
 pub mod soak_logic;
