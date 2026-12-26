@@ -18,16 +18,12 @@ const FRAME_BYTES: usize = 4;
 const POP_SAMPLES: usize = 160;
 /// A microphone that gives nothing but zeros for this long is dead.
 pub const STALL_MS: u64 = 500;
+/// A microphone that worked this long after its reopening may be reopened again.
+pub const REARM_MS: u64 = 5_000;
 
 /// The level of the badge for a block of this RMS, a part of full scale.
 pub fn level(rms: f32) -> f32 {
     (rms * MIC_GAIN).min(1.0)
-}
-
-/// Whether a piece of the stream comes from a microphone. The clocks are the board's own, so the
-/// stream goes on without one, all zeros, which the noise of a working one never stays.
-pub fn alive(stereo: &[u8]) -> bool {
-    stereo.iter().any(|&byte| byte != 0)
 }
 
 /// `core` has no square root. Two Newton steps from a guess by the exponent are exact to 0.1%.
@@ -42,19 +38,33 @@ fn sqrt(x: f32) -> f32 {
     root
 }
 
-/// The level of these samples, without their constant offset.
-fn level_of(samples: &[i16]) -> f32 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let count = samples.len() as i64;
-    let (sum, squares) = samples.iter().fold((0, 0), |(sum, squares), &sample| {
+/// The samples of a block that count for its level: the silenced ones would make a constant
+/// offset pass for sound.
+#[derive(Default)]
+struct Sound {
+    count: i64,
+    sum: i64,
+    squares: i64,
+}
+
+impl Sound {
+    fn add(&mut self, sample: i16) {
         let sample = i64::from(sample);
-        (sum + sample, squares + sample * sample)
-    });
-    // Exact in integers, then a part of full scale.
-    let variance = (count * squares - sum * sum) as f32 / (count * count) as f32;
-    level(sqrt(variance) / 32_768.0)
+        self.count += 1;
+        self.sum += sample;
+        self.squares += sample * sample;
+    }
+
+    /// Their level, without their constant offset.
+    fn level(&self) -> f32 {
+        if self.count == 0 {
+            return 0.0;
+        }
+        // Exact in integers, then a part of full scale.
+        let spread = self.count * self.squares - self.sum * self.sum;
+        let variance = spread as f32 / (self.count * self.count) as f32;
+        level(sqrt(variance) / 32_768.0)
+    }
 }
 
 /// One take, from the opening of the microphone to its end.
@@ -71,9 +81,12 @@ pub struct Capture {
     /// The loudest block since the last reading, and of the whole take.
     peak: f32,
     loudest: f32,
-    /// The quietest whole block, the first one aside.
+    /// The quietest block with nothing silenced nor missing.
     floor: Option<f32>,
-    first: bool,
+    /// Of the block being filled.
+    sound: Sound,
+    /// A left sample that is not zero came since the last `heard`.
+    alive: bool,
 }
 
 impl Capture {
@@ -91,12 +104,27 @@ impl Capture {
             peak: 0.0,
             loudest: 0.0,
             floor: None,
-            first: true,
+            sound: Sound::default(),
+            alive: false,
         }
     }
 
     pub fn turn(&self) -> Turn {
         self.turn
+    }
+
+    /// The stream starts again: what was left of a frame is gone, and it clicks again. A DMA
+    /// may stop in the middle of a frame, which would give the other microphone from then on.
+    pub fn reopened(&mut self) {
+        self.framed = 0;
+        self.pop = POP_SAMPLES;
+    }
+
+    /// Whether the kept microphone gave anything since the last call. The clocks are the board's
+    /// own, so the stream goes on without it, all zeros, which the noise of a working one never
+    /// stays.
+    pub fn heard(&mut self) -> bool {
+        core::mem::take(&mut self.alive)
     }
 
     /// Takes a piece of the stereo stream, of any length, and gives each block that it completes.
@@ -108,11 +136,14 @@ impl Capture {
                 continue;
             }
             self.framed = 0;
+            let left = i16::from_le_bytes([self.frame[0], self.frame[1]]);
+            self.alive |= left != 0;
             self.pcm[self.filled] = if self.pop > 0 {
                 self.pop -= 1;
                 0
             } else {
-                i16::from_le_bytes([self.frame[0], self.frame[1]])
+                self.sound.add(left);
+                left
             };
             self.filled += 1;
             if self.filled == BLOCK_SAMPLES {
@@ -141,16 +172,11 @@ impl Capture {
 
     /// The samples gathered so far, as a block.
     fn block(&mut self) -> VoiceBlock {
-        // The silenced samples would make a constant offset pass for sound.
-        let silenced = if self.first {
-            (POP_SAMPLES - self.pop).min(self.filled)
-        } else {
-            0
-        };
-        let level = level_of(&self.pcm[silenced..self.filled]);
+        let sound = core::mem::take(&mut self.sound);
+        let level = sound.level();
         self.peak = self.peak.max(level);
         self.loudest = self.loudest.max(level);
-        if !core::mem::take(&mut self.first) && self.filled == BLOCK_SAMPLES {
+        if sound.count == BLOCK_SAMPLES as i64 {
             self.floor = Some(self.floor.map_or(level, |floor| floor.min(level)));
         }
         self.pcm[self.filled..].fill(0);
@@ -175,30 +201,39 @@ pub enum Stalled {
 /// Watches that the microphone of one take keeps giving. The clock only goes forward.
 pub struct Watch {
     heard_ms: u64,
-    reopened: bool,
+    /// When it was reopened, until it has worked long enough since.
+    reopened_ms: Option<u64>,
 }
 
 impl Watch {
     pub fn new(now_ms: u64) -> Watch {
         Watch {
             heard_ms: now_ms,
-            reopened: false,
+            reopened_ms: None,
         }
     }
 
     pub fn heard(&mut self, now_ms: u64) {
         self.heard_ms = now_ms;
+        self.reopened_ms
+            .take_if(|reopened| now_ms.saturating_sub(*reopened) >= REARM_MS);
     }
 
     pub fn check(&mut self, now_ms: u64) -> Option<Stalled> {
-        if now_ms.saturating_sub(self.heard_ms) < STALL_MS {
-            return None;
-        }
+        (now_ms.saturating_sub(self.heard_ms) >= STALL_MS).then(|| self.fail(now_ms))
+    }
+
+    /// The DMA ran full and stopped: there is nothing to wait for.
+    pub fn overrun(&mut self, now_ms: u64) -> Stalled {
+        self.fail(now_ms)
+    }
+
+    fn fail(&mut self, now_ms: u64) -> Stalled {
         self.heard_ms = now_ms;
-        if core::mem::replace(&mut self.reopened, true) {
-            Some(Stalled::GiveUp)
+        if self.reopened_ms.replace(now_ms).is_some() {
+            Stalled::GiveUp
         } else {
-            Some(Stalled::Reopen)
+            Stalled::Reopen
         }
     }
 }
@@ -345,10 +380,42 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_of_zeros_is_no_microphone() {
-        assert!(!alive(&[]));
-        assert!(!alive(&[0; 64]));
-        assert!(alive(&stereo(1, 8)));
+    fn a_stream_without_a_left_sample_is_no_microphone() {
+        let mut capture = Capture::new(1);
+        assert!(!capture.heard());
+        // The other microphone alone, cut in the middle of its frames.
+        let right = stereo(0, 64);
+        blocks(&mut capture, &right[..3]);
+        blocks(&mut capture, &right[3..]);
+        assert!(!capture.heard());
+        // Even while it is silenced.
+        blocks(&mut capture, &stereo(1, 8));
+        assert!(capture.heard());
+        assert!(!capture.heard());
+    }
+
+    #[test]
+    fn a_reopening_in_the_middle_of_a_frame_keeps_the_left_microphone() {
+        let mut capture = Capture::new(1);
+        blocks(&mut capture, &stereo(0, 256)[..1_022]);
+        capture.reopened();
+        let got = blocks(&mut capture, &stereo(0, BLOCK_SAMPLES * 3));
+        assert_eq!(got.len(), 3);
+        assert!(
+            got.iter()
+                .all(|block| samples(block).iter().all(|s| s.unsigned_abs() < 16))
+        );
+    }
+
+    #[test]
+    fn the_click_of_a_reopening_gives_no_level() {
+        let mut capture = Capture::new(1);
+        // The reopening falls in the middle of a block, and its pop goes over the next one.
+        blocks(&mut capture, &stereo(0, BLOCK_SAMPLES + 250));
+        capture.reopened();
+        blocks(&mut capture, &stereo(30_000, POP_SAMPLES));
+        blocks(&mut capture, &stereo(0, BLOCK_SAMPLES * 2));
+        assert_eq!(capture.peak(), 0.0);
     }
 
     #[test]
@@ -366,5 +433,21 @@ mod tests {
             watch.check(reopened + 100 + STALL_MS),
             Some(Stalled::GiveUp)
         );
+    }
+
+    #[test]
+    fn only_two_failures_close_together_end_a_take() {
+        let mut watch = Watch::new(0);
+        assert_eq!(watch.overrun(1_000), Stalled::Reopen);
+        watch.heard(1_000 + REARM_MS - 1);
+        assert_eq!(watch.overrun(1_000 + REARM_MS - 1), Stalled::GiveUp);
+        let mut watch = Watch::new(0);
+        assert_eq!(watch.overrun(1_000), Stalled::Reopen);
+        watch.heard(1_000 + REARM_MS);
+        let later = 600_000;
+        assert_eq!(watch.overrun(later), Stalled::Reopen);
+        // The time of the failure counts, so that the reopened one has its 500 ms.
+        assert_eq!(watch.check(later + STALL_MS - 1), None);
+        assert_eq!(watch.check(later + STALL_MS), Some(Stalled::GiveUp));
     }
 }

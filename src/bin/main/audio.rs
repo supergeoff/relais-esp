@@ -10,7 +10,7 @@ use core::{
 
 use board_model::{
     badge::{
-        capture::{self, Capture, Stalled, Watch},
+        capture::{Capture, Stalled, Watch},
         messages::Turn,
         session::VoiceBlock,
     },
@@ -33,7 +33,7 @@ use esp_hal::{
     gpio::Output,
     i2c::master::I2c,
     i2s::master::{I2s, I2sRx, I2sRxDmaTransfer, I2sTx, I2sTxDmaTransfer, TdmConfig},
-    peripherals::{DMA_CH1, GPIO8, GPIO9, GPIO10, GPIO16, GPIO45, I2S0},
+    peripherals::{DMA, DMA_CH1, GPIO8, GPIO9, GPIO10, GPIO16, GPIO45, I2S0},
     system::Cpu,
     time::Rate,
 };
@@ -158,9 +158,7 @@ pub fn start(wires: Wires, amp: Output<'static>) {
             .with_pinned_to(Cpu::current())
             .with_priority(AUDIO_PRIORITY)
             .spawn(move || {
-                let Some(buffers) = Buffers::new() else {
-                    return error!("Audio: DMA buffers unavailable");
-                };
+                let buffers = Buffers::new();
                 AUDIO_EXECUTOR
                     .init_with(Executor::new)
                     .run(|spawner: Spawner| match audio_task(wires, amp, buffers) {
@@ -320,11 +318,14 @@ async fn beep(
     };
     amp.set_high();
     let limit = Instant::now() + BEEP_LIMIT;
-    let mut end = None;
-    while end.is_none() && !transfer.is_done() && Instant::now() < limit {
+    // The first look comes after a sleep, once the transfer is under way.
+    let end = loop {
         Timer::after_millis(2).await;
-        end = asked(turn);
-    }
+        let end = asked(turn);
+        if end.is_some() || transfer.is_done() || Instant::now() >= limit {
+            break end;
+        }
+    };
     amp.set_low();
     let (idle, sound) = transfer.stop();
     *tx = Some(idle);
@@ -346,14 +347,13 @@ fn keep(turn: Turn, block: VoiceBlock) -> bool {
 #[allow(clippy::large_stack_frames)]
 fn drain(mic: &mut Mic<'_>, capture: &mut Capture) -> (bool, bool) {
     let turn = capture.turn();
-    let (mut heard, mut open, mut blocks) = (false, true, false);
+    let (mut open, mut blocks) = (true, false);
     let mut chunk = [0; 512];
     while open {
         let count = mic.input.pop(&mut chunk);
         if count == 0 {
             break;
         }
-        heard |= capture::alive(&chunk[..count]);
         capture.add(&chunk[..count], |block| {
             blocks = true;
             open &= keep(turn, block);
@@ -363,7 +363,19 @@ fn drain(mic: &mut Mic<'_>, capture: &mut Capture) -> (bool, bool) {
         let peak = capture.peak();
         LEVEL.lock(|cell| cell.set(Some(cell.get().map_or(peak, |level| level.max(peak)))));
     }
-    (heard, open)
+    (capture.heard(), open)
+}
+
+/// Whether the capture has filled the DMA, which has stopped. A new transfer clears it.
+fn overrun() -> bool {
+    // I2S0 uses the channel `DMA_CH1`.
+    DMA::regs()
+        .ch(1)
+        .in_int()
+        .raw()
+        .read()
+        .in_dscr_empty()
+        .bit_is_set()
 }
 
 /// Streams the microphone until the take ends, or `None` to have it reopened.
@@ -389,7 +401,10 @@ async fn stream(
             Some(end) => return Some(end),
             None => {}
         }
+        let mut full = false;
         if let Some(mic) = mic.as_deref_mut() {
+            // Read before the drain, which takes what it holds before the reopening.
+            full = overrun();
             let (heard, open) = drain(mic, capture);
             if !open {
                 return Some(End::Drop);
@@ -398,9 +413,15 @@ async fn stream(
                 watch.heard(Instant::now().as_millis());
             }
         }
-        match watch.check(Instant::now().as_millis()) {
+        let now_ms = Instant::now().as_millis();
+        let stalled = if full {
+            Some(watch.overrun(now_ms))
+        } else {
+            watch.check(now_ms)
+        };
+        match stalled {
             Some(Stalled::Reopen) => {
-                warn!("Audio: the microphone gives nothing, reopening it");
+                warn!("Audio: the microphone stopped (full: {full}), reopening it");
                 return None;
             }
             Some(Stalled::GiveUp) => return Some(End::Dead),
@@ -432,6 +453,9 @@ async fn take(
         {
             break end;
         }
+        if watch.is_some() {
+            capture.reopened();
+        }
         let mut mic = tx.zip(rx).and_then(|(tx, rx)| Mic::open(tx, rx, buffers));
         let watch = watch.get_or_insert_with(|| Watch::new(Instant::now().as_millis()));
         let end = stream(mic.as_mut(), &mut capture, watch).await;
@@ -444,14 +468,19 @@ async fn take(
     };
     // Numbers only, to set the gain.
     let (peak, floor) = capture.summary();
-    info!("Audio: take level peak {peak:.3}, noise floor {floor:.3}");
+    let thousandths = |level: f32| (level * 1_000.0) as u32;
+    info!(
+        "Audio: take level peak {}/1000, noise floor {}/1000",
+        thousandths(peak),
+        thousandths(floor)
+    );
     end
 }
 
 // The lint counts the future of a take, which lives in the executor's static storage.
 #[allow(clippy::large_stack_frames)]
 #[embassy_executor::task]
-async fn audio_task(mut wires: Wires, mut amp: Output<'static>, mut buffers: Buffers) {
+async fn audio_task(mut wires: Wires, mut amp: Output<'static>, mut buffers: Option<Buffers>) {
     let mut next = None;
     loop {
         let command = match next.take() {
@@ -466,7 +495,12 @@ async fn audio_task(mut wires: Wires, mut amp: Output<'static>, mut buffers: Buf
             }
             Command::Discard(_) => continue,
         };
-        match take(&mut wires, &mut amp, &mut buffers, turn, beeping).await {
+        let end = match buffers.as_mut() {
+            Some(buffers) => take(&mut wires, &mut amp, buffers, turn, beeping).await,
+            // Without them, no take can hear anything.
+            None => End::Dead,
+        };
+        match end {
             // Also for a beep cut by the close, whose take is empty.
             End::Close => CLOSED.signal(turn),
             End::Drop => {
