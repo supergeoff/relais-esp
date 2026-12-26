@@ -1,5 +1,5 @@
 //! Tests of `BadgeApp` over a window drawn in memory.
-#![cfg(all(feature = "badge", feature = "std"))]
+#![cfg(feature = "std")]
 
 mod common;
 

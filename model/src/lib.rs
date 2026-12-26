@@ -11,7 +11,6 @@ extern crate std;
 
 pub mod adpcm;
 pub mod app;
-#[cfg(feature = "badge")]
 pub mod badge;
 pub mod ble_logic;
 pub mod board;

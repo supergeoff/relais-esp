@@ -37,7 +37,7 @@ scripts/esp32sim.sh --tft-png ecran.png
 
 La commande émule 10 secondes, ce qui a pris environ 40 secondes sur un Mac, puis écrit l'image de la dalle dans `ecran.png`. Les options suivantes sont transmises à l'émulateur, par exemple `--max-seconds 20` ou un fichier de touchers avec `--script`. L'option `--build` s'arrête avant l'émulation. Les ROM de démarrage de la puce sont téléchargées depuis [espressif/esp-rom-elfs](https://github.com/espressif/esp-rom-elfs) (licence Apache-2.0), et elles ne sont pas dans ce dépôt.
 
-Le firmware est compilé avec la feature `sim`, qui saute le démarrage du Bluetooth parce qu'il bloque dans l'émulateur. Le Bluetooth est donc absent et l'écran garde la ligne « BLE : démarrage ». Le son n'est pas émulé, si bien que l'écran affiche « Micros indisponibles ». Le réveil de veille n'a pas été essayé.
+Le firmware est compilé avec la feature `sim`, qui saute le démarrage du Bluetooth parce qu'il bloque dans l'émulateur. Avec une flash vide, l'écran demande d'ouvrir RELAIS pour associer le téléphone. Le son n'est pas émulé, et le réveil de veille n'a pas été essayé.
 
 Pour changer de version, remplacez la ligne `rev` de `tools/esp32sim/upstream` par le commit voulu, puis relancez le script. Il s'arrête avec un message si le correctif ne s'applique plus.
 
@@ -47,8 +47,8 @@ La configuration de la racine vise Xtensa. Les tests se lancent donc depuis un d
 
 ```
 CARGO_TARGET_DIR=$HOME/.cache/board-esp-host cargo +1.100.1 test --manifest-path <dépôt>/model/Cargo.toml --features std
-CARGO_TARGET_DIR=$HOME/.cache/board-esp-host-badge cargo +1.100.1 test --manifest-path <dépôt>/model/Cargo.toml --features std,badge
 CARGO_TARGET_DIR=$HOME/.cache/board-esp-host cargo +1.100.1 test --manifest-path <dépôt>/board-web/Cargo.toml
+CARGO_TARGET_DIR=$HOME/.cache/board-esp-host-records cargo +1.100.1 test --release --manifest-path <dépôt>/host-tests/records/Cargo.toml
 ```
 
 ## Pour aller plus loin

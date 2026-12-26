@@ -4,11 +4,8 @@
 
 extern crate alloc;
 
-use alloc::{boxed::Box, rc::Rc, string::ToString};
-use core::{
-    sync::atomic::{AtomicU32, Ordering},
-    time::Duration,
-};
+use alloc::{boxed::Box, format, rc::Rc, string::ToString};
+use core::{sync::atomic::Ordering, time::Duration};
 
 use cst92xx::{CST92xx, Orientation, TouchConfig};
 
@@ -18,7 +15,7 @@ use embassy_futures::join::join;
 use embassy_sync::{
     blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, mutex::Mutex, signal::Signal,
 };
-use embassy_time::{Delay, Instant, Ticker, Timer};
+use embassy_time::{Delay, Instant, Timer};
 use esp_backtrace as _;
 use esp_hal::{
     Blocking,
@@ -26,9 +23,9 @@ use esp_hal::{
     dma_rx_buffer, dma_tx_buffer,
     gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
     i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout},
-    i2s::master::{I2s, TdmConfig},
     peripherals::{GPIO0, GPIO1, GPIO2, GPIO3, GPIO11, LPWR},
     psram::{Psram, PsramConfig, PsramMode, SpiRamFreq},
+    rng::Rng,
     rtc_cntl::Rtc,
     spi::{
         Mode,
@@ -44,13 +41,8 @@ use esp_rtos::{
     thread::{Stack, ThreadSpawner},
 };
 use log::{error, info};
-use qmi8658::{
-    DeviceAddress, Qmi8658Async,
-    config::{AccelConfig, GyroConfig},
-    registers::{AccelOdr, AccelRange, GyroRange, LpfMode, Odr, WHO_AM_I_VALUE},
-};
 use slint::{
-    ComponentHandle, PhysicalSize,
+    PhysicalSize,
     platform::{
         Platform, PlatformError, WindowAdapter,
         software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel},
@@ -60,29 +52,25 @@ use slint::{
 use static_cell::{ConstStaticCell, StaticCell};
 
 use board_model::{
-    app::{App, Inputs, Step},
-    ble_logic,
-    board::{Key, TiltSample},
-    button, clock, credentials, digits, mic, networks, ota_logic, persist_logic, power_logic,
-    release, soak_logic, tilt, tone, touch, volume,
+    badge::{
+        app::BadgeApp,
+        memory::{Memory, Notes},
+        messages::ToPhone,
+        session::Session,
+        state::{Button as BadgeButton, Effect},
+    },
+    board::Key,
+    button, clock, credentials, digits, networks, ota_logic, power_logic, release, touch,
 };
 
 #[path = "main/audio.rs"]
 mod audio;
 #[path = "../axp2101.rs"]
 mod axp2101;
-#[path = "main/ble.rs"]
-mod ble;
 #[path = "main/board_bus.rs"]
 mod board_bus;
-#[path = "main/files.rs"]
-mod files;
-#[path = "main/frame_stats.rs"]
-mod frame_stats;
 #[path = "main/framebuffer.rs"]
 mod framebuffer;
-#[path = "main/hardware.rs"]
-mod hardware;
 #[path = "main/http.rs"]
 mod http;
 #[path = "main/https.rs"]
@@ -91,24 +79,18 @@ mod https;
 mod https_time;
 #[path = "main/net.rs"]
 mod net;
-#[cfg(feature = "nlms")]
-#[path = "main/nlms.rs"]
-mod nlms;
 #[path = "main/ota.rs"]
 mod ota;
-#[path = "main/persist.rs"]
-mod persist;
 #[path = "main/power.rs"]
 mod power;
-#[path = "main/soak.rs"]
-mod soak;
+#[path = "main/records.rs"]
+mod records;
 #[path = "main/store.rs"]
 mod store;
 
 use button::{Button, Transition};
-use frame_stats::FrameStats;
 use framebuffer::{FRAME_HEIGHT, FRAME_WIDTH, FRAMEBUFFER_PIXELS};
-use hardware::Hardware;
+use store::Store;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
@@ -117,12 +99,11 @@ type Device = I2cDevice<'static, CriticalSectionRawMutex, Bus>;
 static I2C_BUS: StaticCell<Mutex<CriticalSectionRawMutex, Bus>> = StaticCell::new();
 static IO_STACK: ConstStaticCell<Stack<8192>> = ConstStaticCell::new(Stack::new());
 static IO_EXECUTOR: StaticCell<Executor> = StaticCell::new();
+/// The flash store. The control task holds it, so that its frame stays small.
+static STORE: StaticCell<Store> = StaticCell::new();
 const TOUCH_QUEUE_DEPTH: usize = 8;
 static TOUCH_EVENTS: Channel<CriticalSectionRawMutex, touch::Event, TOUCH_QUEUE_DEPTH> =
     Channel::new();
-static TOUCH_READS: AtomicU32 = AtomicU32::new(0);
-
-static TILT: Signal<CriticalSectionRawMutex, TiltSample> = Signal::new();
 
 const BUTTON_QUEUE_DEPTH: usize = 8;
 static BUTTON_EVENTS: Channel<CriticalSectionRawMutex, Key, BUTTON_QUEUE_DEPTH> = Channel::new();
@@ -151,7 +132,8 @@ async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
-    let amp = Output::new(peripherals.GPIO46, Level::Low, OutputConfig::default());
+    // The amplifier stays off until the badge beeps.
+    let _amp = Output::new(peripherals.GPIO46, Level::Low, OutputConfig::default());
     info!("Waveshare Rust: starting PSRAM detection");
     // Finish cache/PSRAM setup before starting any worker or scheduler interrupts.
     let psram = Psram::new(
@@ -185,34 +167,10 @@ async fn main(spawner: Spawner) -> ! {
             error!("CST92xx: disabled because I2C1 is unavailable");
         })
         .ok();
-    let audio = if let Some(bus) = i2c.as_mut() {
-        let config = TdmConfig::new_tdm_philips()
-            .with_sample_rate(Rate::from_hz(audio::SAMPLE_RATE))
-            .with_signal_loopback(true);
-        #[cfg(feature = "nlms")]
-        let config = config.with_channels(esp_hal::i2s::master::Channels::new(4, 0b1111, None));
-        match I2s::new(peripherals.I2S0, peripherals.DMA_CH1, config) {
-            Ok(i2s) => {
-                let mut i2s = i2s.with_mclk(peripherals.GPIO16);
-                i2s.i2s_rx = i2s.i2s_rx.with_din(peripherals.GPIO10);
-                i2s.i2s_tx = i2s
-                    .i2s_tx
-                    .with_bclk(peripherals.GPIO9)
-                    .with_ws(peripherals.GPIO45)
-                    .with_dout(peripherals.GPIO8);
-                audio::init_codec(bus)
-                    .await
-                    .then(|| (i2s, audio::init_mics(bus), amp))
-            }
-            Err(err) => {
-                error!("Audio: I2S0 configuration failed: {err:?}");
-                None
-            }
-        }
-    } else {
-        error!("Audio: disabled because I2C1 is unavailable");
-        None
-    };
+    match i2c.as_mut() {
+        Some(bus) => audio::init(bus).await,
+        None => error!("Audio: disabled because I2C1 is unavailable"),
+    }
     start_io_tasks(
         i2c,
         peripherals.GPIO2,
@@ -261,37 +219,30 @@ async fn main(spawner: Spawner) -> ! {
                 core::slice::from_raw_parts_mut(pixels, FRAMEBUFFER_PIXELS)
             };
             // esp-alloc allocates from the first region with room, in insertion order. The
-            // internal regions come after the PSRAM region, so Slint keeps using PSRAM and the
-            // internal RAM stays free for the radio.
+            // internal regions come after the PSRAM region, so Slint and the session keep using
+            // PSRAM and the internal RAM stays free for the radio.
             esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);
             esp_alloc::heap_allocator!(size: 36 * 1024);
             info!("Heap: {}", esp_alloc::HEAP.stats());
-            if let Some((i2s, mics, amp)) = audio {
-                audio::start(spawner, i2s, mics, amp);
-            }
             // The RWDT stays disarmed here. `ota::read_boot` arms it only while a self-test waits.
             ota::keep_watchdog(Rtc::new(peripherals.RTC_TIMER).rwdt);
-            // BLE comes first: its controller must exist before the Wi-Fi controller, as in the
-            // esp-hal coex example. Its tasks run in this executor (priority 0), next to Slint.
-            // The esp32sim emulator hangs here, so its build skips it.
-            if !cfg!(feature = "sim") {
-                ble::start(spawner, peripherals.BT);
+            // The store opens before the radios: the Bluetooth needs the pairing that it keeps.
+            let mut store = Store::new(peripherals.FLASH).and_then(|store| STORE.try_init(store));
+            let memory = match store.as_mut() {
+                Some(store) => store.load_memory().await,
+                None => Memory::default(),
+            };
+            // The control task runs in this executor (priority 0), next to Slint. The Wi-Fi starts
+            // later: the Bluetooth controller must exist before the Wi-Fi controller.
+            if let Some(store) = store {
+                net::start(spawner, peripherals.WIFI, store);
             }
-            // Network tasks run in this executor (priority 0), next to Slint.
-            net::start(spawner, peripherals.WIFI, peripherals.FLASH);
-            // Saves a changed volume. It starts once the control task has restored the saved one.
-            match persist::volume_task() {
-                Ok(token) => spawner.spawn(token),
-                Err(err) => error!("Volume: task allocation failed: {err}"),
-            }
-            // The coexistence soak test runs in this executor too, started from the update screen.
-            soak::spawn(spawner);
             match power::report_wake() {
                 Ok(token) => spawner.spawn(token),
                 Err(err) => error!("Wake: task allocation failed: {err}"),
             }
-            // `run_slint` returns `Ok` only for a requested sleep.
-            match run_slint(&mut display, framebuffer, bytes).await {
+            // `run_badge` returns `Ok` only for a sleep.
+            match run_badge(&mut display, framebuffer, memory).await {
                 Ok(()) => go_to_sleep(&mut display, peripherals.LPWR).await,
                 Err(err) => error!("Slint: startup failed: {err}"),
             }
@@ -348,10 +299,6 @@ fn start_io_tasks(
                             Ok(token) => spawner.spawn(token),
                             Err(err) => error!("AXP2101: task allocation failed: {err}"),
                         }
-                        match poll_imu(I2cDevice::new(bus)) {
-                            Ok(token) => spawner.spawn(token),
-                            Err(err) => error!("QMI8658: task allocation failed: {err}"),
-                        }
                         let reset = Output::new(reset, Level::High, OutputConfig::default());
                         match read_touch(I2cDevice::new(bus), reset, irq) {
                             Ok(token) => spawner.spawn(token),
@@ -394,88 +341,6 @@ async fn watch_button(mut pin: Input<'static>, key: Key) {
             info!("Button {key:?}: {transition:?}, high={high}");
             if transition == Transition::Press {
                 BUTTON_EVENTS.send(key).await;
-            }
-        }
-    }
-}
-
-async fn imu_address(device: &mut Device) -> Option<DeviceAddress> {
-    // init() resets the device, so check its identity before writing anything.
-    for address in [DeviceAddress::Primary, DeviceAddress::Secondary] {
-        let mut probe = Qmi8658Async::new_i2c(&mut *device, address, Delay);
-        if let Ok(id) = probe.device_id().await
-            && id.who_am_i == WHO_AM_I_VALUE
-        {
-            return Some(address);
-        }
-    }
-    None
-}
-
-#[embassy_executor::task]
-async fn poll_imu(mut device: Device) {
-    Timer::after_millis(15).await;
-    let Some(address) = imu_address(&mut device).await else {
-        error!("QMI8658: no matching device at 0x6A or 0x6B");
-        return;
-    };
-    // A previous sleep leaves the IMU with its oscillator off, which blocks the soft reset of init.
-    power::imu_wake(&mut device, address.as_u8()).await;
-    let mut imu = Qmi8658Async::new_i2c(device, address, Delay);
-    let config = qmi8658::config::Config::new()
-        .with_accel(
-            AccelConfig::new(AccelRange::G8, AccelOdr::SixDof(Odr::Hz448))
-                .with_lpf(LpfMode::Pct3_63),
-        )
-        .with_gyro(GyroConfig::new(GyroRange::Dps512, Odr::Hz448));
-    if let Err(err) = imu.init(config).await {
-        error!("QMI8658: init failed: {err:?}");
-        return;
-    }
-    info!("QMI8658: addr=0x{:02X}, keep board level", address.as_u8());
-    Timer::after_millis(160).await;
-    let mut calibration = tilt::LevelCalibration::default();
-    let mut ticks = Ticker::every(embassy_time::Duration::from_millis(10));
-    for _ in 0..200 {
-        ticks.next().await;
-        if imu
-            .data_ready()
-            .await
-            .is_ok_and(|status| status.accel_ready)
-            && let Ok(sample) = imu.read_sample().await
-        {
-            let [x, y, _] = sample.accel_g;
-            calibration.observe([x, y]);
-        }
-    }
-    let Some(bias_g) = calibration.bias_g() else {
-        error!("QMI8658: no calibration samples");
-        return;
-    };
-    info!("QMI8658: calibrated, bias_g={bias_g:?}");
-    let mut ticks = Ticker::every(embassy_time::Duration::from_millis(33));
-    let mut next_log = Instant::now();
-    loop {
-        ticks.next().await;
-        if !imu
-            .data_ready()
-            .await
-            .is_ok_and(|status| status.accel_ready)
-        {
-            continue;
-        }
-        if let Ok(sample) = imu.read_sample().await {
-            let [x, y, _] = sample.accel_g;
-            TILT.signal(TiltSample {
-                accel_g: [x, y],
-                bias_g,
-            });
-            if Instant::now() >= next_log {
-                info!(
-                    "QMI8658: accel_g={:?} gyro_dps={:?}",
-                    sample.accel_g, sample.gyro_dps
-                );
-                next_log = Instant::now() + embassy_time::Duration::from_millis(500);
             }
         }
     }
@@ -556,7 +421,6 @@ async fn read_touch(device: Device, reset: Output<'static>, mut irq: Input<'stat
         let mut pointer = touch::Pointer::default();
         loop {
             pending.wait().await;
-            TOUCH_READS.fetch_add(1, Ordering::Relaxed);
             let event = match driver.touches().await {
                 // The Waveshare report used by BoardBus contains only the first contact.
                 Ok([first, _]) => pointer.update([first.map(|p| (p.track_id, p.x, p.y)), None]),
@@ -567,8 +431,6 @@ async fn read_touch(device: Device, reset: Output<'static>, mut irq: Input<'stat
             };
             if let Some(event) = event {
                 info!("CST92xx: {event:?}");
-                #[cfg(feature = "nlms")]
-                nlms::TOUCH_EVENT_LOGS.fetch_add(1, Ordering::Relaxed);
                 TOUCH_EVENTS.send(event).await;
             }
             // An IRQ storm must not keep taking the bus or keep Slint from running.
@@ -595,130 +457,103 @@ fn init_display(
     Ok(display)
 }
 
-// C4 of the diagnostic campaign: sends the framebuffer as it is, without rendering it.
-#[cfg(feature = "nlms")]
-fn resend_frame(display: &mut Co5300<'_>, framebuffer: &[Rgb565Pixel]) {
-    let result = display.write_pixels(
-        0,
-        0,
-        FRAME_WIDTH,
-        FRAME_HEIGHT,
-        framebuffer.iter().map(|pixel| pixel.0),
-    );
-    if let Err(err) = result {
-        error!("CO5300: frame transfer failed: {err:?}");
-        return;
-    }
-    display.wait();
-    #[cfg(feature = "nlms")]
-    nlms::TRANSFERS.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Builds the application on the heap, outside `run_slint`, so that its frame stays small.
+/// Builds the badge on the heap, outside `run_badge`, so that its frame stays small.
 #[inline(never)]
-fn new_app() -> Result<Box<App<Hardware>>, PlatformError> {
-    App::new(Hardware, cfg!(feature = "nlms")).map(Box::new)
+fn new_app(now_ms: u64, memory: &Memory) -> Result<Box<BadgeApp>, PlatformError> {
+    BadgeApp::new(now_ms, memory).map(Box::new)
 }
 
-async fn run_slint(
+/// A conversation with the phone, identified at random at each start. Its reserve goes to PSRAM.
+#[inline(never)]
+fn new_session() -> Box<Session> {
+    let rng = Rng::new();
+    Box::new(Session::new(format!(
+        "{:08x}{:08x}",
+        rng.random(),
+        rng.random()
+    )))
+}
+
+/// The screen loop: the inputs go to the badge, its effects to the session and to the flash.
+async fn run_badge(
     display: &mut Co5300<'_>,
     framebuffer: &mut [Rgb565Pixel],
-    psram_bytes: usize,
+    mut memory: Memory,
 ) -> Result<(), PlatformError> {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
     slint::platform::set_platform(Box::new(DisplayPlatform(window.clone())))
         .map_err(|err| err.to_string())?;
-    let app = new_app()?;
-    let ui = app.ui();
+    let mut app = new_app(Instant::now().as_millis(), &memory)?;
     window.set_size(PhysicalSize::new(
         u32::from(FRAME_WIDTH),
         u32::from(FRAME_HEIGHT),
     ));
-    ui.show()?;
+    // Nothing drains it until the Bluetooth link is back.
+    let mut session = new_session();
 
-    let mut stats = FrameStats::default();
-    let mut window_start: Option<Instant> = None;
-    let mut next_heartbeat = Instant::now();
+    let mut power_shown = (0, false);
+    let mut first_frame = true;
     loop {
         let now_ms = Instant::now().as_millis();
-        let inputs = Inputs {
-            touch: &mut || TOUCH_EVENTS.try_receive().ok(),
-            key: &mut || BUTTON_EVENTS.try_receive().ok(),
-            tilt: TILT.try_take(),
-        };
-        if app.step(now_ms, inputs) == Step::Sleep {
-            return Ok(());
+        let (percent, usb) = power::sample();
+        if power_shown != (percent, usb) {
+            power_shown = (percent, usb);
+            app.power(now_ms, percent, usb);
+            session.battery(percent);
         }
-        #[cfg(feature = "nlms")]
-        ui.set_diag_progress(nlms::DIAG_PROGRESS.load(Ordering::Relaxed) as i32);
-        #[cfg(feature = "nlms")]
-        let mode = nlms::DisplayMode::from_code(nlms::DISPLAY_MODE.load(Ordering::Relaxed));
-        #[cfg(feature = "nlms")]
-        let draw = mode.renders();
-        #[cfg(not(feature = "nlms"))]
-        let draw = true;
-        if draw {
-            window.draw_if_needed(|renderer| {
-                let render_start = Instant::now();
-                renderer.render(framebuffer, usize::from(FRAME_WIDTH));
-                #[cfg(feature = "nlms")]
-                nlms::RENDERS.fetch_add(1, Ordering::Relaxed);
-                #[cfg(feature = "nlms")]
-                if !mode.transfers() {
-                    return;
-                }
-                let transfer_start = Instant::now();
-                let result = display.write_pixels(
-                    0,
-                    0,
-                    FRAME_WIDTH,
-                    FRAME_HEIGHT,
-                    framebuffer.iter().map(|pixel| pixel.0),
-                );
-                if let Err(err) = result {
-                    error!("CO5300: frame transfer failed: {err:?}");
-                    return;
-                }
-                display.wait();
-                #[cfg(feature = "nlms")]
-                nlms::TRANSFERS.fetch_add(1, Ordering::Relaxed);
-                let completed = Instant::now();
-                if let Some(start) = window_start {
-                    stats.record(
-                        (transfer_start - render_start).as_micros(),
-                        (completed - transfer_start).as_micros(),
-                    );
-                    if let Some(report) = stats.take_if_ready((completed - start).as_micros()) {
-                        window_start = Some(completed);
-                        soak::observe_fps(report.fps as f32);
-                        let target_status = if report.meets_fps_target() {
-                            "met"
-                        } else {
-                            "not met"
+        while let Ok(event) = TOUCH_EVENTS.try_receive() {
+            app.touch(now_ms, event);
+        }
+        while let Ok(key) = BUTTON_EVENTS.try_receive() {
+            let button = match key {
+                Key::Boot => BadgeButton::Boot,
+                Key::Pwr => BadgeButton::Pwr,
+            };
+            app.button(now_ms, button);
+        }
+        while let Some(effect) = app.step(now_ms) {
+            match effect {
+                Effect::Phone(message) => {
+                    if message == ToPhone::ForgetPhone {
+                        memory.bond = None;
+                        memory.notes = Notes {
+                            beep: memory.notes.beep,
+                            ..Notes::default()
                         };
-                        info!(
-                            "Slint: {:.2} FPS (20 FPS target: {target_status}), mean render={} us, mean transfer={} us",
-                            report.fps, report.mean_render_us, report.mean_transfer_us
-                        );
+                        net::erase_phone();
                     }
-                } else {
-                    window_start = Some(completed);
-                    info!("CO5300: first Slint frame sent ({FRAME_WIDTH}x{FRAME_HEIGHT})");
-                    ota::SCREEN_READY.store(true, Ordering::Relaxed);
-                    power::first_frame(completed.as_millis());
+                    session.push(message);
                 }
-            });
+                // The beep comes with the capture.
+                Effect::Beep => {}
+            }
         }
-        #[cfg(feature = "nlms")]
-        if !draw && mode.transfers() {
-            // A C4 take sends the last frame again, without rendering it.
-            resend_frame(display, framebuffer);
+        if let Some(notes) = app.take_notes() {
+            memory.notes = notes;
+            net::keep(memory.clone());
         }
-        let now = Instant::now();
-        if now >= next_heartbeat {
-            let reads = TOUCH_READS.load(Ordering::Relaxed);
-            info!("Waveshare Rust: PSRAM={psram_bytes} bytes, CST92xx reads={reads}");
-            next_heartbeat = now + embassy_time::Duration::from_secs(1);
+        window.draw_if_needed(|renderer| {
+            renderer.render(framebuffer, usize::from(FRAME_WIDTH));
+            let result = display.write_pixels(
+                0,
+                0,
+                FRAME_WIDTH,
+                FRAME_HEIGHT,
+                framebuffer.iter().map(|pixel| pixel.0),
+            );
+            if let Err(err) = result {
+                error!("CO5300: frame transfer failed: {err:?}");
+                return;
+            }
+            display.wait();
+            if core::mem::take(&mut first_frame) {
+                info!("CO5300: first Slint frame sent ({FRAME_WIDTH}x{FRAME_HEIGHT})");
+                ota::SCREEN_READY.store(true, Ordering::Relaxed);
+                power::first_frame(Instant::now().as_millis());
+            }
+        });
+        if app.asleep() && !power::blocked() {
+            return Ok(());
         }
         Timer::after_ticks(1).await;
     }

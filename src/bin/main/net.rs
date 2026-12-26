@@ -1,7 +1,12 @@
-//! Wi-Fi radio: joins the saved network, runs the screen's commands and keeps the clock in sync.
+//! The control task: it owns the flash store, writes the records, and runs the Wi-Fi radio.
 //!
-//! The tasks run in the main executor (priority 0), next to Slint. The screen reads `status` and
-//! `take_scan` without waiting, and sends `request`. The transitions live in `net_state.rs`.
+//! The radio is created at the first network command, or at boot when the image waits for its
+//! self-test, which needs the network time. Without it the task still reports the boot, writes what
+//! the badge keeps and erases the phone. The tasks run in the main executor (priority 0), next to
+//! Slint. The screen reads `status` and `take_scan` without waiting, and sends `request`. The
+//! transitions live in `net_state.rs`.
+//!
+//! The Bluetooth controller must exist before the Wi-Fi controller.
 
 pub use board_model::board::{Command, Work};
 use board_model::net_state as state;
@@ -9,9 +14,9 @@ use board_model::rules::{command_accepted, update_offered, work_of};
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     convert::Infallible,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use embassy_executor::Spawner;
@@ -23,10 +28,7 @@ use embassy_sync::{
     signal::Signal,
 };
 use embassy_time::{Duration, Instant, Timer, with_timeout};
-use esp_hal::{
-    peripherals::{FLASH, WIFI},
-    rng::Trng,
-};
+use esp_hal::{peripherals::WIFI, rng::Trng};
 use esp_radio::wifi::{
     AuthenticationMethod, AuthenticationMethodConfig, Config as RadioConfig, ConnectionError,
     ControllerConfig, DisconnectReason, Interface, Password, PowerSaveMode, Ssid, WifiController,
@@ -39,16 +41,15 @@ use static_cell::StaticCell;
 use state::{Effect, Event, Kind, Phase};
 pub use state::{Failure, Status};
 
+use board_model::badge::memory::Memory;
+
 use crate::credentials::Credentials;
 use crate::https_time;
 use crate::networks::{Auth, MAX_NETWORKS, Network, rank};
 use crate::ota::{self, SCREEN_READY, TOUCH_READY};
 use crate::ota_logic::{self, BootReport, CHECK_RETRY_SECS, VERIFY_SECS};
-use crate::persist::{self, Job, StorageState};
 use crate::release::{Release, Version};
-use crate::soak_logic::Outcome;
 use crate::store::Store;
-use crate::volume;
 
 /// Longest wait for the association, and for the DHCP address after it.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -62,18 +63,18 @@ const RADIO_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const SOCKETS: usize = 3;
 
 /// Result of the last scan: the networks by signal, and how many are valid.
+#[expect(dead_code, reason = "the Wi-Fi and update screens of the badge use it")]
 #[derive(Clone, Copy)]
 struct ScanResult {
     networks: [Option<Network>; MAX_NETWORKS],
     count: usize,
 }
 
-/// Status line for the screen. It starts as `Connecting`, since the board reads its record and joins.
+/// Status line for the screen. It starts as `Unconfigured`, since no radio runs at boot.
 static STATUS: Mutex<CriticalSectionRawMutex, Cell<Status>> =
-    Mutex::new(Cell::new(Status::Connecting));
-/// True from the moment a command is accepted until the control task has finished it. The soak
-/// test reads it through `read_cell`.
-pub(crate) static BUSY: Mutex<CriticalSectionRawMutex, Cell<bool>> = Mutex::new(Cell::new(false));
+    Mutex::new(Cell::new(Status::Unconfigured));
+/// True from the moment a command is accepted until the control task has finished it.
+static BUSY: Mutex<CriticalSectionRawMutex, Cell<bool>> = Mutex::new(Cell::new(false));
 /// The work of the accepted command, or of the automatic update check. It is set and cleared
 /// together with `BUSY`, inside the same lock.
 static WORK: Mutex<CriticalSectionRawMutex, Cell<Option<Work>>> = Mutex::new(Cell::new(None));
@@ -85,24 +86,63 @@ static SLEEP: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static SLEEP_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// Set once the control task runs. Before that, `request` refuses every command.
 static RUNNING: AtomicBool = AtomicBool::new(false);
-/// Link losses seen since boot. The coexistence soak test reads it.
-static LINK_LOSSES: AtomicU32 = AtomicU32::new(0);
-/// Result of the soak time request, signalled by the control task.
-static SOAK_TIME: Signal<CriticalSectionRawMutex, bool> = Signal::new();
 static COMMANDS: Channel<CriticalSectionRawMutex, Command, 1> = Channel::new();
 static SCAN: Mutex<CriticalSectionRawMutex, Cell<Option<ScanResult>>> = Mutex::new(Cell::new(None));
 /// Version of the newest release, when it is newer than the running firmware.
 static AVAILABLE: Mutex<CriticalSectionRawMutex, Cell<Option<Version>>> =
     Mutex::new(Cell::new(None));
 static RESOURCES: StaticCell<StackResources<SOCKETS>> = StaticCell::new();
-/// The saved record and the flash map. The control task holds a reference, so that its frame
-/// stays small: the record has an inline buffer.
-static STORE: StaticCell<Store> = StaticCell::new();
+/// What the control task has to write to the flash.
+static PENDING: Mutex<CriticalSectionRawMutex, RefCell<Pending>> =
+    Mutex::new(RefCell::new(Pending {
+        erase: false,
+        keep: None,
+    }));
+/// Raised when `PENDING` changed.
+static RECORDS: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// The writes that wait. An erase goes before a record kept after it.
+#[derive(Default)]
+struct Pending {
+    erase: bool,
+    keep: Option<Memory>,
+}
+
+/// Gives the control task what the badge keeps, to write it. Only the latest record waits.
+pub fn keep(memory: Memory) {
+    PENDING.lock(|pending| pending.borrow_mut().keep = Some(memory));
+    RECORDS.signal(());
+}
+
+/// Asks the control task to erase everything about the phone.
+pub fn erase_phone() {
+    PENDING.lock(|pending| {
+        *pending.borrow_mut() = Pending {
+            erase: true,
+            keep: None,
+        };
+    });
+    RECORDS.signal(());
+}
+
+/// Writes what waits.
+async fn write_pending(store: &mut Store) {
+    let pending = PENDING.lock(|pending| pending.take());
+    if pending.erase && !store.erase_phone().await {
+        warn!("Store: the phone is not fully erased");
+    }
+    if let Some(memory) = pending.keep
+        && !store.save_memory(&memory).await
+    {
+        warn!("Store: the badge memory is not saved");
+    }
+}
 
 /// Asks the control task to run `command`. Returns `false` and changes nothing when a command is
 /// already queued or running, when an attempt is in progress, when the radio is not running, when
 /// the network's security mode cannot be joined, or when an update command runs before the network
 /// time is known.
+#[expect(dead_code, reason = "the Wi-Fi and update screens of the badge use it")]
 pub fn request(command: Command) -> bool {
     let work = work_of(&command);
     let accepted = BUSY.lock(|busy| {
@@ -156,9 +196,8 @@ pub async fn prepare_sleep() {
     }
 }
 
-/// Copy of the value held by a critical-section cell, read without waiting. The soak test reads its
-/// own state through it too.
-pub(crate) fn read_cell<T: Copy>(cell: &Mutex<CriticalSectionRawMutex, Cell<T>>) -> T {
+/// Copy of the value held by a critical-section cell, read without waiting.
+fn read_cell<T: Copy>(cell: &Mutex<CriticalSectionRawMutex, Cell<T>>) -> T {
     cell.lock(|cell| cell.get())
 }
 
@@ -168,32 +207,14 @@ pub fn status() -> Status {
 }
 
 /// Version of the newest release, when it is newer than the running firmware. Read without waiting.
+#[expect(dead_code, reason = "the Wi-Fi and update screens of the badge use it")]
 pub fn available() -> Option<Version> {
     read_cell(&AVAILABLE)
 }
 
-/// Link losses seen since boot. Read without waiting.
-pub fn link_losses() -> u32 {
-    LINK_LOSSES.load(Ordering::Relaxed)
-}
-
-/// Asks for the time request of the soak test. `Skipped` whenever the control task refuses the
-/// command: it is busy (an update check, for example), the status is not `Ready`, or the radio is
-/// not running. Otherwise waits for the result.
-pub async fn soak_request() -> Outcome {
-    SOAK_TIME.reset();
-    if !request(Command::SoakTime) {
-        return Outcome::Skipped;
-    }
-    if SOAK_TIME.wait().await {
-        Outcome::Ok
-    } else {
-        Outcome::Failed
-    }
-}
-
 /// Returns the last scan once, with its networks in `out` and their count. `None` when no new scan
 /// finished since the last call.
+#[expect(dead_code, reason = "the Wi-Fi and update screens of the badge use it")]
 pub fn take_scan(out: &mut [Network; MAX_NETWORKS]) -> Option<usize> {
     let result = SCAN.lock(|cell| cell.replace(None))?;
     for (slot, entry) in out
@@ -208,22 +229,30 @@ pub fn take_scan(out: &mut [Network; MAX_NETWORKS]) -> Option<usize> {
     Some(result.count)
 }
 
-/// Starts the radio and its two tasks in `spawner`, the main executor. A failure is logged and
-/// leaves `Failed(Radio)`: the screen, the touch and the audio keep running.
-pub fn start(spawner: Spawner, wifi: WIFI<'static>, flash: FLASH<'static>) {
-    let Some(store) = Store::new(flash) else {
-        return fail_radio();
-    };
-    let Some(store) = STORE.try_init(store) else {
-        error!("Wi-Fi: flash store already taken");
-        return fail_radio();
-    };
+/// Starts the control task, which takes over the flash store, in `spawner`, the main executor.
+pub fn start(spawner: Spawner, wifi: WIFI<'static>, store: &'static mut Store) {
+    match control_task(spawner, wifi, store) {
+        Ok(token) => spawner.spawn(token),
+        Err(err) => error!("Wi-Fi: control task allocation failed: {err}"),
+    }
+}
+
+/// What the radio gives once it runs.
+struct Radio {
+    controller: WifiController<'static>,
+    stack: Stack<'static>,
+    trng: Trng,
+}
+
+/// Creates the Wi-Fi controller and its network stack, and spawns the task that runs it. A failure
+/// is logged and gives `None`: the badge keeps running.
+fn create_radio(spawner: Spawner, wifi: WIFI<'static>) -> Option<Radio> {
     // The controller starts the radio. The random source is only usable after that.
     let mut controller = match WifiController::new(wifi, ControllerConfig::default()) {
         Ok(controller) => controller,
         Err(err) => {
             error!("Wi-Fi: controller unavailable: {err:?}");
-            return fail_radio();
+            return None;
         }
     };
     // Minimum power save, as in the esp-hal coex example, which shares the radio with BLE. A
@@ -233,18 +262,18 @@ pub fn start(spawner: Spawner, wifi: WIFI<'static>, flash: FLASH<'static>) {
     }
     let Some(interface) = Interface::try_station() else {
         error!("Wi-Fi: station interface already taken");
-        return fail_radio();
+        return None;
     };
     let trng = match Trng::try_new() {
         Ok(trng) => trng,
         Err(err) => {
             error!("Wi-Fi: random source unavailable: {err:?}");
-            return fail_radio();
+            return None;
         }
     };
     let Some(resources) = RESOURCES.try_init(StackResources::new()) else {
         error!("Wi-Fi: network resources already taken");
-        return fail_radio();
+        return None;
     };
     let seed = (u64::from(trng.random()) << 32) | u64::from(trng.random());
     let (stack, runner) = embassy_net::new(
@@ -257,26 +286,14 @@ pub fn start(spawner: Spawner, wifi: WIFI<'static>, flash: FLASH<'static>) {
         Ok(token) => spawner.spawn(token),
         Err(err) => {
             error!("Wi-Fi: network task allocation failed: {err}");
-            return fail_radio();
+            return None;
         }
     }
-    match control_task(controller, stack, store, trng) {
-        Ok(token) => spawner.spawn(token),
-        Err(err) => {
-            error!("Wi-Fi: control task allocation failed: {err}");
-            fail_radio()
-        }
-    }
-}
-
-fn fail_radio() {
-    set_status(Status::Failed(Failure::Radio));
-    // No control task runs, so nothing checks the storage: it stays unavailable.
-    persist::set_storage(StorageState::Unavailable);
-    warn!(
-        "Persist: no control task, volume stays at {}, recordings are not saved",
-        volume::INITIAL
-    );
+    Some(Radio {
+        controller,
+        stack,
+        trng,
+    })
 }
 
 fn set_status(status: Status) {
@@ -289,30 +306,72 @@ async fn network_task(mut runner: Runner<'static, Interface>) {
 }
 
 #[embassy_executor::task]
-async fn control_task(
-    controller: WifiController<'static>,
-    stack: Stack<'static>,
-    store: &'static mut Store,
-    trng: Trng,
-) {
+async fn control_task(spawner: Spawner, wifi: WIFI<'static>, store: &'static mut Store) {
     RUNNING.store(true, Ordering::Relaxed);
+    // The self-test deadline of an update is armed first, before any flash work of this boot. An
+    // image that waits for its self-test gets its deadline here: `VERIFY_SECS` after the boot,
+    // since the embassy clock starts at the boot.
+    let verify_by = (ota::read_boot(store) == BootReport::PendingVerify)
+        .then(|| Instant::from_secs(VERIFY_SECS));
+    // The sleep branch is polled first. When it wins, `serve` is dropped with whatever it waits
+    // for: a Wi-Fi join, a scan or a request, which have their own timeouts anyway. The flash calls
+    // never wait, so none is cut.
+    let Either::First(()) =
+        select(SLEEP.wait(), serve(spawner, wifi, &mut *store, verify_by)).await;
+    write_pending(store).await;
+    SLEEP_DONE.signal(());
+    core::future::pending::<()>().await;
+}
+
+/// Writes the records until a command asks for the radio, then creates it and serves it.
+async fn serve(
+    spawner: Spawner,
+    wifi: WIFI<'static>,
+    store: &mut Store,
+    verify_by: Option<Instant>,
+) -> Infallible {
+    let first = match verify_by {
+        // The self-test needs the network time.
+        Some(_) => None,
+        None => Some(wait_for_command(store).await),
+    };
+    let Some(radio) = create_radio(spawner, wifi) else {
+        set_status(Status::Failed(Failure::Radio));
+        if first.is_some() {
+            end_busy();
+        }
+        loop {
+            wait_for_command(store).await;
+            end_busy();
+        }
+    };
     let mut control = Control {
-        controller,
-        stack,
+        controller: radio.controller,
+        stack: radio.stack,
         store,
-        trng,
+        trng: radio.trng,
         phase: Phase::Unconfigured,
         link: false,
         deadline: None,
         pending: None,
         saved: None,
         heap_logged: false,
-        verify_by: None,
+        verify_by,
         passed: false,
         check_at: None,
         available: None,
     };
-    control.run().await
+    control.run(first).await
+}
+
+/// Writes the records as they come, until a command does.
+async fn wait_for_command(store: &mut Store) -> Command {
+    loop {
+        match select(RECORDS.wait(), COMMANDS.receive()).await {
+            Either::First(()) => write_pending(store).await,
+            Either::Second(command) => return command,
+        }
+    }
 }
 
 /// What wakes the control task while it waits.
@@ -320,15 +379,16 @@ enum Trigger {
     Command(Command),
     LinkLost,
     Timer,
-    /// A flash job of the persistence: a volume or a clip to save, or a clip to load.
-    Job(Job),
+    /// Records to write.
+    Records,
 }
 
-/// State of the control task. Only that task touches the radio, the flash and the time.
-struct Control {
+/// State of the control task once the radio runs. Only that task touches the radio, the flash and
+/// the time.
+struct Control<'a> {
     controller: WifiController<'static>,
     stack: Stack<'static>,
-    store: &'static mut Store,
+    store: &'a mut Store,
     trng: Trng,
     phase: Phase,
     /// The radio is associated. Set by `join`, cleared when the link drops.
@@ -353,34 +413,21 @@ struct Control {
     available: Option<Release>,
 }
 
-impl Control {
-    async fn run(&mut self) {
+impl Control<'_> {
+    /// Boot dispatch and the command that asked for the radio, then the loop of commands, link
+    /// events, timers and records.
+    async fn run(&mut self, first: Option<Command>) -> Infallible {
         self.saved = self.store.load().await;
         let saved = self.saved.is_some();
         info!(
             "Wi-Fi: saved network {}",
             if saved { "found" } else { "absent" }
         );
-        // The self-test deadline of an update is armed first, before any flash work of this boot.
-        self.read_boot();
-        self.boot_volume().await;
-        self.check_storage();
-        // The sleep branch is polled first. When it wins, `serve` is dropped with whatever it
-        // waits for: a Wi-Fi join, a scan or a request, which have their own timeouts anyway. A
-        // flash job that has begun ends first, since `serve` runs during `job_done`.
-        let sleep = async {
-            SLEEP.wait().await;
-            persist::job_done().await;
-        };
-        let Either::First(()) = select(sleep, self.serve(saved)).await;
-        self.flush_jobs().await;
-        SLEEP_DONE.signal(());
-        core::future::pending::<()>().await;
-    }
-
-    /// Boot dispatch, then the loop of commands, link events, timers and flash jobs.
-    async fn serve(&mut self, saved: bool) -> Infallible {
         self.dispatch(Event::Boot { saved }).await;
+        if let Some(command) = first {
+            self.command(command).await;
+            end_busy();
+        }
         loop {
             // Before each wait, and so also after the boot dispatch, which reaches `Ready` on its
             // own: waiting first would delay the first update check until the next trigger.
@@ -393,7 +440,6 @@ impl Control {
                     end_busy();
                 }
                 Trigger::LinkLost => {
-                    LINK_LOSSES.fetch_add(1, Ordering::Relaxed);
                     self.link = false;
                     self.dispatch(Event::Lost).await;
                 }
@@ -403,74 +449,8 @@ impl Control {
                         self.dispatch(Event::Timer).await;
                     }
                 }
-                Trigger::Job(job) => self.job(job).await,
+                Trigger::Records => write_pending(self.store).await,
             }
-        }
-    }
-
-    /// Reads the volume saved in `nvs` and applies it. A missing or unreadable record keeps the
-    /// initial volume, which the persistence then treats as saved.
-    async fn boot_volume(&mut self) {
-        let stored = self.store.load_volume().await;
-        match stored {
-            Some(level) => info!("Volume: restored {level} from flash"),
-            None => info!("Volume: none saved, starting at {}", volume::INITIAL),
-        }
-        persist::restore_volume(stored);
-    }
-
-    /// Checks the `storage` partition at boot, and publishes its state for the screen.
-    fn check_storage(&mut self) {
-        // `check_files` disables the storage when it fails, so `publish_storage` reports it.
-        let _ = self.store.check_files();
-        self.publish_storage();
-    }
-
-    /// Publishes the usage of the `storage` partition, and whether a clip is saved. A clip never
-    /// counts in the `nlms` build, which has no ordinary capture to replay.
-    fn publish_storage(&mut self) {
-        let state = match self.store.usage() {
-            Some((used_kib, free_kib)) => StorageState::Ready {
-                used_kib,
-                free_kib,
-                clip: cfg!(not(feature = "nlms")) && self.store.clip_present(),
-            },
-            None => StorageState::Unavailable,
-        };
-        persist::set_storage(state);
-    }
-
-    /// Runs a flash job of the persistence. It leaves `BUSY` and the Wi-Fi state alone: a command
-    /// received meanwhile waits for the job to end.
-    async fn job(&mut self, job: Job) {
-        persist::set_job_running(true);
-        self.run_job(job).await;
-        persist::set_job_running(false);
-    }
-
-    async fn run_job(&mut self, job: Job) {
-        match job {
-            Job::SaveVolume(level) => {
-                if self.store.save_volume(level).await {
-                    info!("Volume: saved {level}");
-                }
-            }
-            Job::SaveClip(clip) => {
-                // The published state follows the flash, whether or not the save worked.
-                if !self.store.save_clip(&clip).await {
-                    warn!("Persist: clip not saved");
-                }
-                self.publish_storage();
-            }
-            Job::LoadClip => persist::load_finished(self.store.load_clip()),
-        }
-    }
-
-    /// Reads what the bootloader left at boot. An image that waits for its self-test gets its
-    /// deadline here: `VERIFY_SECS` after the boot, since the embassy clock starts at the boot.
-    fn read_boot(&mut self) {
-        if ota::read_boot(self.store) == BootReport::PendingVerify {
-            self.verify_by = Some(Instant::from_secs(VERIFY_SECS));
         }
     }
 
@@ -497,11 +477,11 @@ impl Control {
                 None => core::future::pending::<()>().await,
             }
         };
-        match select4(COMMANDS.receive(), lost, timer, persist::next_job()).await {
+        match select4(COMMANDS.receive(), lost, timer, RECORDS.wait()).await {
             Either4::First(command) => Trigger::Command(command),
             Either4::Second(()) => Trigger::LinkLost,
             Either4::Third(()) => Trigger::Timer,
-            Either4::Fourth(job) => Trigger::Job(job),
+            Either4::Fourth(()) => Trigger::Records,
         }
     }
 
@@ -537,10 +517,8 @@ impl Control {
                 self.check_update().await;
             }
             Command::Install => self.install().await,
-            Command::SoakTime => {
-                let ok = self.soak_time().await;
-                SOAK_TIME.signal(ok);
-            }
+            // The soak test of the demo has gone.
+            Command::SoakTime => {}
         }
     }
 
@@ -617,17 +595,6 @@ impl Control {
         }
     }
 
-    /// Runs the saves still queued, and a volume change still inside its delay, so that the reset
-    /// of an update does not drop them.
-    async fn flush_jobs(&mut self) {
-        while let Some(job) = persist::queued_job() {
-            self.job(job).await;
-        }
-        if let Some(level) = persist::flush_volume() {
-            self.job(Job::SaveVolume(level)).await;
-        }
-    }
-
     /// Installs `available`. `ota::install` returns only when the update stopped, and the update
     /// screen shows why. The Wi-Fi state carries on as before.
     async fn install(&mut self) {
@@ -635,7 +602,8 @@ impl Control {
             warn!("OTA: no newer release to install");
             return;
         };
-        self.flush_jobs().await;
+        // The reset of an update must not drop a record.
+        write_pending(self.store).await;
         let install = Box::pin(ota::install(
             self.stack,
             &mut self.trng,
@@ -807,26 +775,6 @@ impl Control {
             Err(_) => {
                 warn!("HTTPS: no answer within 30 s");
                 Event::TimeFailed
-            }
-        }
-    }
-
-    /// Time request of the soak test. It only reports success: the state machine is not involved.
-    async fn soak_time(&mut self) -> bool {
-        let request = https_time::fetch_unix(self.stack, &mut self.trng);
-        match with_timeout(REQUEST_TIMEOUT, request).await {
-            Ok(Ok(unix)) => {
-                https_time::set_clock(unix);
-                info!("Soak: HTTPS: clock set");
-                true
-            }
-            Ok(Err(err)) => {
-                warn!("Soak: HTTPS: time request failed: {err:?}");
-                false
-            }
-            Err(_) => {
-                warn!("Soak: HTTPS: no answer within 30 s");
-                false
             }
         }
     }

@@ -105,7 +105,6 @@ pub fn decode_volume(record: &[u8], max: u8) -> Option<u8> {
 /// Tells whether a finished take is copied for saving. It must have played to its end, must not come
 /// from the coexistence test (which presses the button itself and would replace the saved take), and
 /// the storage must be available to take it.
-#[cfg(not(feature = "nlms"))]
 pub fn keeps_take(played_to_end: bool, from_test: bool, storage_available: bool) -> bool {
     played_to_end && !from_test && storage_available
 }

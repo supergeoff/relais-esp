@@ -1,10 +1,8 @@
-//! Deep sleep: the request from the screen, the shutdown of the I2C peripherals, the wait for the
-//! wake pins to rest, and the sleep itself. The pure decisions live in `power_logic`.
+//! The battery and the deep sleep: what the gauge reports, what forbids a sleep, the shutdown of
+//! the I2C peripherals, the wait for the wake pins to rest, and the sleep itself. The pure
+//! decisions live in `power_logic` and `rules`, and the badge decides when it sleeps.
 
-use core::{
-    cell::Cell,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use core::cell::Cell;
 
 use embassy_embedded_hal::shared_bus::I2cDeviceError;
 use embassy_sync::{
@@ -20,13 +18,9 @@ use esp_hal::{
 };
 use log::{error, info};
 
-use board_model::rules::{SleepInputs, activity, confirm_sleep};
+use board_model::rules::{SleepInputs, activity};
 
-use crate::{
-    BUTTON_EVENTS, Device, TOUCH_EVENTS, audio, axp2101, net, ota, persist,
-    power_logic::{Battery, Blocker, blocker, runs_on_battery},
-    soak,
-};
+use crate::{BUTTON_EVENTS, Device, TOUCH_EVENTS, axp2101, net, ota, power_logic::blocker};
 
 /// The shared I2C bus.
 type BusMutex = embassy_sync::mutex::Mutex<CriticalSectionRawMutex, crate::Bus>;
@@ -45,10 +39,6 @@ const REST_STEPS: u32 = 6;
 /// Delay after which the wake line is logged again, from the start of the program.
 const REPORT_AFTER_MS: u64 = 10_000;
 
-/// Set by the screen, read by the Slint loop.
-static REQUESTED: AtomicBool = AtomicBool::new(false);
-/// Whether the pending request comes from the idle delay and not from the user.
-static AUTOMATIC: AtomicBool = AtomicBool::new(false);
 /// Asks `bus_task` to power the peripherals down.
 static STOP_BUS: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// Raised by `bus_task` once the peripherals are down.
@@ -64,111 +54,40 @@ static WAKE_PIN: Mutex<CriticalSectionRawMutex, Cell<Option<&'static str>>> =
 static FIRST_FRAME_MS: Mutex<CriticalSectionRawMutex, Cell<Option<u64>>> =
     Mutex::new(Cell::new(None));
 
-/// Last gauge reading.
-static BATTERY: Mutex<CriticalSectionRawMutex, Cell<Battery>> =
-    Mutex::new(Cell::new(Battery::Unknown));
-/// Whether the reading changed since `take_battery_change` looked. True at the start, so that the
-/// first frame shows the line.
-static BATTERY_CHANGED: AtomicBool = AtomicBool::new(true);
-/// Whether a battery is connected and USB is absent. False until the first good reading.
-static ON_BATTERY: AtomicBool = AtomicBool::new(false);
+/// Charge in percent, and whether USB is present, from the last good gauge reading.
+static SAMPLE: Mutex<CriticalSectionRawMutex, Cell<(u8, bool)>> = Mutex::new(Cell::new((0, false)));
 
-/// Records the result of a gauge read. `None` (a failed read) shows an unknown battery and keeps
-/// the last `on_battery`, so that a bus error neither starts nor prevents a sleep.
+/// Records the result of a gauge read. `None` (a failed read) keeps the last one, so that a bus
+/// error neither starts nor prevents a sleep.
 pub fn publish(sample: Option<&axp2101::Telemetry>) {
     let Some(sample) = sample else {
-        set_battery(Battery::Unknown);
         return;
     };
-    let charging = sample.flow == axp2101::Flow::Charging;
-    set_battery(Battery::from_gauge(sample.battery_percent, charging));
-    ON_BATTERY.store(
-        runs_on_battery(sample.battery_percent.is_some(), sample.usb_present),
-        Ordering::Relaxed,
-    );
+    SAMPLE.lock(|cell| {
+        let percent = sample.battery_percent.unwrap_or(cell.get().0);
+        cell.set((percent, sample.usb_present));
+    });
 }
 
-fn set_battery(battery: Battery) {
-    if BATTERY.lock(|cell| cell.replace(battery)) != battery {
-        BATTERY_CHANGED.store(true, Ordering::Relaxed);
-    }
+/// The charge in percent and whether USB is present. 0 % and no USB until the first good reading.
+pub fn sample() -> (u8, bool) {
+    SAMPLE.lock(Cell::get)
 }
 
-/// The last gauge reading, once after each change.
-pub fn take_battery_change() -> Option<Battery> {
-    BATTERY_CHANGED
-        .swap(false, Ordering::Relaxed)
-        .then(|| BATTERY.lock(Cell::get))
-}
-
-/// Whether the board runs on its battery.
-pub fn on_battery() -> bool {
-    ON_BATTERY.load(Ordering::Relaxed)
-}
-
-/// The activity that forbids a sleep now, if any.
-pub fn current_blocker() -> Option<Blocker> {
+/// Whether an activity forbids a sleep now: an update, a self-test or a Wi-Fi join. A flash save
+/// does not: `net::prepare_sleep` waits for it.
+pub fn blocked() -> bool {
     blocker(activity(SleepInputs {
         update: ota::status(),
         work: net::work(),
         self_test: ota::awaiting_verdict(),
-        mic: audio::mic_state(),
-        replay_pending: persist::replay_pending(),
-        tone: audio::tone_active(),
-        campaign: nlms_campaign_running(),
-        soak: soak::active(),
+        mic: None,
+        replay_pending: false,
+        tone: false,
+        campaign: false,
+        soak: false,
     }))
-}
-
-#[cfg(feature = "nlms")]
-fn nlms_campaign_running() -> bool {
-    crate::nlms::CAMPAIGN_RUNNING.load(Ordering::Relaxed)
-}
-
-#[cfg(not(feature = "nlms"))]
-fn nlms_campaign_running() -> bool {
-    false
-}
-
-/// Asks for a deep sleep. Refused with the blocker when an activity runs.
-pub fn request() -> Result<(), Blocker> {
-    match current_blocker() {
-        Some(blocker) => Err(blocker),
-        None => {
-            AUTOMATIC.store(false, Ordering::Relaxed);
-            REQUESTED.store(true, Ordering::Relaxed);
-            Ok(())
-        }
-    }
-}
-
-/// Asks for a deep sleep after an idle delay. Like `request`, but a late refusal by
-/// `confirm_request` stays silent, since the user asked for nothing.
-pub fn request_automatic() -> Result<(), Blocker> {
-    request()?;
-    AUTOMATIC.store(true, Ordering::Relaxed);
-    Ok(())
-}
-
-/// Called by the Slint loop when it sees a request: an activity may have started since it was
-/// accepted. `None` when nothing is requested or when an automatic request was cancelled, `Ok` to
-/// go to sleep, `Err` with the blocker after cancelling a request of the user.
-pub fn confirm_request() -> Option<Result<(), Blocker>> {
-    if !requested() {
-        return None;
-    }
-    let blocker = current_blocker();
-    let mut automatic = false;
-    if blocker.is_some() {
-        REQUESTED.store(false, Ordering::Relaxed);
-        automatic = AUTOMATIC.swap(false, Ordering::Relaxed);
-    }
-    confirm_sleep(blocker, automatic)
-}
-
-/// Whether a deep sleep is requested.
-pub fn requested() -> bool {
-    REQUESTED.load(Ordering::Relaxed)
+    .is_some()
 }
 
 /// Keeps the name of the pin that woke the board, or `None` after a power-on or a reset.
@@ -230,24 +149,6 @@ const IMU_WHO_AM_I: u8 = 0x00;
 const IMU_CTRL1: u8 = 0x02;
 /// QMI8658 CTRL7 register (sensor enables).
 const IMU_CTRL7: u8 = 0x08;
-
-/// Clears the oscillator-off bit that `imu_stop` left in CTRL1. The IMU stays powered through the
-/// reset and refuses the driver's soft reset while the bit is set. A normal boot finds the bit
-/// clear and writes nothing. A failure is logged: the caller still tries the init.
-pub async fn imu_wake(device: &mut Device, address: u8) {
-    let mut ctrl1 = [0];
-    match transact(device, address, &[IMU_CTRL1], &mut ctrl1).await {
-        Ok(()) if ctrl1[0] & 1 == 0 => {}
-        Ok(()) => {
-            if let Err(err) = transact(device, address, &[IMU_CTRL1, ctrl1[0] & !1], &mut []).await
-            {
-                error!("QMI8658: clearing the power-down bit failed: {err:?}");
-            }
-            Timer::after_millis(5).await;
-        }
-        Err(err) => error!("QMI8658: reading CTRL1 failed: {err:?}"),
-    }
-}
 
 /// Puts the IMU in power-down. It looks for the chip at 0x6B, then at 0x6A, and tells whether it
 /// found one.

@@ -21,10 +21,6 @@ pub enum Event {
     Cancel,
     Finished,
     Fault,
-    #[cfg_attr(
-        feature = "nlms",
-        allow(dead_code, reason = "the nlms build has no replay")
-    )]
     Replay,
 }
 

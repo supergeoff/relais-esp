@@ -1,0 +1,20 @@
+[package]
+name = "board-esp-records-host"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+board-model = { path = "../../model", features = ["std"] }
+embedded-storage-async = "0.4.1"
+futures = "0.3"
+log = "0.4.27"
+# `_test` gives the mock flash, which cuts the power at a chosen byte.
+sequential-storage = { version = "=8.0.2", features = ["_test"] }
+
+# An empty workspace keeps this crate out of any parent workspace.
+[workspace]
