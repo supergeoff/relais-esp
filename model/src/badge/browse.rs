@@ -10,6 +10,8 @@ use super::state::{Badge, NEW_CONVERSATION, PLAYING_LIMIT_MS, Screen};
 pub const SLEEP_MS: u64 = 15_000;
 /// A badge without a phone leaves the time to associate one.
 pub const UNPAIRED_SLEEP_MS: u64 = 120_000;
+/// The Wi-Fi and update pages leave the time to type a password.
+pub const NETWORK_SLEEP_MS: u64 = 120_000;
 
 /// Whether the content under the finger is scrolled to each end. Both for fixed content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,7 +33,7 @@ impl Badge {
             Gesture::Down => !scroll.top,
             _ => false,
         };
-        if scrolls || self.forgetting {
+        if scrolls || self.forgetting || self.installing() {
             return;
         }
         match self.browsing {
@@ -44,7 +46,7 @@ impl Badge {
     }
 
     fn open(&mut self, gesture: &Gesture) {
-        self.browsing = match gesture {
+        let page = match gesture {
             Gesture::Left | Gesture::Right => Some(Screen::Conversations),
             Gesture::Up => {
                 self.send(ToPhone::AskMessages);
@@ -54,10 +56,21 @@ impl Badge {
             Gesture::Hold(..) => return self.replay(),
             Gesture::Tap(..) => None,
         };
+        self.browse(page);
     }
 
     /// A horizontal swipe closes, and so does the swipe opposite to the one that opened.
     fn close(&mut self, consulted: Screen, gesture: &Gesture) {
+        // A network page goes back to the settings. The keyboard has its button.
+        if matches!(consulted, Screen::Networks | Screen::Update) {
+            if matches!(gesture, Gesture::Left | Gesture::Right) {
+                self.browse(Some(Screen::Settings));
+            }
+            return;
+        }
+        if consulted == Screen::Password {
+            return;
+        }
         let back = matches!(
             (consulted, gesture),
             (_, Gesture::Left | Gesture::Right)
@@ -70,7 +83,11 @@ impl Badge {
     }
 
     pub(super) fn leave_browsing(&mut self) {
-        self.browsing = None;
+        // Nothing hides an install.
+        if self.installing() {
+            return;
+        }
+        self.browse(None);
         self.ready = false;
         self.forgetting = false;
     }
@@ -189,8 +206,13 @@ impl Badge {
     pub(super) fn sleep_when_due(&mut self, now_ms: u64) {
         // The pairing screen without a code only waits for an association.
         let pairing = self.screen == Screen::Pairing;
-        let delay = if pairing { UNPAIRED_SLEEP_MS } else { SLEEP_MS };
+        let delay = match self.browsing {
+            Some(Screen::Networks | Screen::Password | Screen::Update) => NETWORK_SLEEP_MS,
+            _ if pairing => UNPAIRED_SLEEP_MS,
+            _ => SLEEP_MS,
+        };
         let busy = self.usb
+            || self.installing()
             || self.call_open
             // A replay is said outside any call.
             || self.saying
@@ -200,6 +222,8 @@ impl Badge {
             || self.pairing_code.is_some() && pairing
             || matches!(self.screen, Screen::Listening | Screen::Working);
         if !busy && now_ms.saturating_sub(self.active_ms) >= delay {
+            // The radio goes off with the page.
+            self.leave_browsing();
             self.asleep = true;
         }
     }

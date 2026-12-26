@@ -56,6 +56,7 @@ use board_model::{
         app::BadgeApp,
         memory::{Memory, Notes},
         messages::{Failure, FromPhone, ToPhone},
+        network,
         session::{self, Session},
         speaker::Chime,
         state::{Button as BadgeButton, Effect, WAKE_TURN, wake_take},
@@ -544,10 +545,55 @@ fn init_display(
     Ok(display)
 }
 
+/// The radio and the update as the pages of the badge see them.
+struct Wifi;
+
+impl network::Radio for Wifi {
+    fn on(&self) {
+        net::on();
+    }
+
+    fn off(&self) {
+        net::off();
+    }
+
+    fn request(&self, command: network::Command) -> bool {
+        net::request(command)
+    }
+
+    fn status(&self) -> network::Status {
+        net::status()
+    }
+
+    fn take_scan(&self, out: &mut [network::Network; network::MAX_NETWORKS]) -> Option<usize> {
+        net::take_scan(out)
+    }
+
+    fn saved(&self) -> Option<network::Network> {
+        net::saved()
+    }
+
+    fn update(&self) -> network::UpdateStatus {
+        ota::status()
+    }
+
+    fn available(&self) -> Option<network::Version> {
+        net::available()
+    }
+
+    fn boot_info(&self) -> network::BootInfo {
+        ota::boot_info()
+    }
+
+    fn awaiting_verdict(&self) -> bool {
+        ota::awaiting_verdict()
+    }
+}
+
 /// Builds the badge on the heap, outside `run_badge`, so that its frame stays small.
 #[inline(never)]
 fn new_app(now_ms: u64, memory: &Memory) -> Result<Box<BadgeApp>, PlatformError> {
-    BadgeApp::new(now_ms, memory).map(Box::new)
+    BadgeApp::new(now_ms, memory, Rc::new(Wifi)).map(Box::new)
 }
 
 /// A conversation with the phone, identified at random at each start. Its reserve goes to PSRAM.

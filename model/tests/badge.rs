@@ -39,9 +39,15 @@ fn every_screen_draws_inside_the_circle() {
         }
         assert!(pixels.iter().any(|&p| p != BACKGROUND), "{name}: blank");
         // A scrolled content may run under the edge; a fixed text may not.
-        let scrolls = ["conversations", "messages", "reglages-pretes", "reglages"]
-            .iter()
-            .any(|list| name.starts_with(list) && name != "reglages-oublier");
+        let scrolls = [
+            "conversations",
+            "messages",
+            "reglages-pretes",
+            "reglages",
+            "wifi",
+        ]
+        .iter()
+        .any(|list| name.starts_with(list) && name != "reglages-oublier");
         let edge = pixels
             .iter()
             .enumerate()
@@ -358,4 +364,20 @@ fn a_second_device_does_not_turn_the_clock_back() {
     let mut first = Device::new();
     first.wait(1_000);
     assert!(Device::new().now_ms >= first.now_ms);
+}
+
+#[test]
+fn the_settings_rows_open_the_pages_and_the_keyboard_types() {
+    let page = |name| show(name, &Texts::mockup()).app.scene().get_page();
+    assert_eq!(page("wifi-liste"), Page::Networks);
+    assert_eq!(page("clavier-vide"), Page::Password);
+    assert_eq!(page("maj-disponible"), Page::Update);
+    let typed = show("clavier-saisie", &Texts::mockup());
+    assert_eq!(typed.app.scene().get_password(), "••••••••");
+    assert!(typed.app.scene().get_can_connect());
+    let refused = show("clavier-refuse", &Texts::mockup());
+    assert_eq!(
+        refused.app.scene().get_password_note(),
+        "Mot de passe refusé"
+    );
 }

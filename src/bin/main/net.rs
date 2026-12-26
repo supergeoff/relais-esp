@@ -1,6 +1,6 @@
 //! The control task: it owns the flash store, writes the records, and runs the Wi-Fi radio.
 //!
-//! The radio is created at the first network command, or at boot when the image waits for its
+//! The radio is created when a network page opens (`on`), or at boot when the image waits for its
 //! self-test, which needs the network time. Without it the task still reports the boot, writes what
 //! the badge keeps and erases the phone. The tasks run in the main executor (priority 0), next to
 //! Slint. The screen reads `status` and `take_scan` without waiting, and sends `request`. The
@@ -63,7 +63,6 @@ const RADIO_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const SOCKETS: usize = 3;
 
 /// Result of the last scan: the networks by signal, and how many are valid.
-#[expect(dead_code, reason = "the Wi-Fi and update screens of the badge use it")]
 #[derive(Clone, Copy)]
 struct ScanResult {
     networks: [Option<Network>; MAX_NETWORKS],
@@ -88,6 +87,10 @@ static SLEEP_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static COMMANDS: Channel<CriticalSectionRawMutex, Command, 1> = Channel::new();
 static SCAN: Mutex<CriticalSectionRawMutex, Cell<Option<ScanResult>>> = Mutex::new(Cell::new(None));
+/// The network kept in flash, without its password, for the screen.
+static SAVED: Mutex<CriticalSectionRawMutex, Cell<Option<Network>>> = Mutex::new(Cell::new(None));
+/// Raised by `on`.
+static ON: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// Version of the newest release, when it is newer than the running firmware.
 static AVAILABLE: Mutex<CriticalSectionRawMutex, Cell<Option<Version>>> =
     Mutex::new(Cell::new(None));
@@ -160,7 +163,6 @@ async fn write_pending(store: &mut Store) {
 /// already queued or running, when an attempt is in progress, when the radio is not running, when
 /// the network's security mode cannot be joined, or when an update command runs before the network
 /// time is known.
-#[expect(dead_code, reason = "the Wi-Fi and update screens of the badge use it")]
 pub fn request(command: Command) -> bool {
     let work = work_of(&command);
     let accepted = BUSY.lock(|busy| {
@@ -214,6 +216,24 @@ pub async fn prepare_sleep() {
     }
 }
 
+/// Starts the radio, which then joins the saved network. Nothing happens when it already has.
+pub fn on() {
+    ON.signal(());
+}
+
+/// The radio stays on until the next sleep, whose wake is a full start.
+pub fn off() {}
+
+/// The network kept in flash, read without waiting.
+pub fn saved() -> Option<Network> {
+    read_cell(&SAVED)
+}
+
+fn publish_saved(credentials: Option<&Credentials>) {
+    let network = credentials.and_then(|c| Network::new(c.ssid(), 0, auth_of_saved(c)));
+    SAVED.lock(|cell| cell.set(network));
+}
+
 /// Copy of the value held by a critical-section cell, read without waiting.
 fn read_cell<T: Copy>(cell: &Mutex<CriticalSectionRawMutex, Cell<T>>) -> T {
     cell.lock(|cell| cell.get())
@@ -225,14 +245,12 @@ pub fn status() -> Status {
 }
 
 /// Version of the newest release, when it is newer than the running firmware. Read without waiting.
-#[expect(dead_code, reason = "the Wi-Fi and update screens of the badge use it")]
 pub fn available() -> Option<Version> {
     read_cell(&AVAILABLE)
 }
 
 /// Returns the last scan once, with its networks in `out` and their count. `None` when no new scan
 /// finished since the last call.
-#[expect(dead_code, reason = "the Wi-Fi and update screens of the badge use it")]
 pub fn take_scan(out: &mut [Network; MAX_NETWORKS]) -> Option<usize> {
     let result = SCAN.lock(|cell| cell.replace(None))?;
     for (slot, entry) in out
@@ -331,6 +349,8 @@ async fn control_task(spawner: Spawner, wifi: WIFI<'static>, store: &'static mut
     // since the embassy clock starts at the boot.
     let verify_by = (ota::read_boot(store) == BootReport::PendingVerify)
         .then(|| Instant::from_secs(VERIFY_SECS));
+    // The screen shows the saved network while the radio is off.
+    publish_saved(store.load().await.as_ref());
     // The sleep branch is polled first. When it wins, `serve` is dropped with whatever it waits
     // for: a Wi-Fi join, a scan or a request, which have their own timeouts anyway. The flash calls
     // never wait, so none is cut.
@@ -341,7 +361,7 @@ async fn control_task(spawner: Spawner, wifi: WIFI<'static>, store: &'static mut
     core::future::pending::<()>().await;
 }
 
-/// Writes the records until a command asks for the radio, then creates it and serves it.
+/// Writes the records until a page or a command asks for the radio, then creates it and serves it.
 async fn serve(
     spawner: Spawner,
     wifi: WIFI<'static>,
@@ -351,8 +371,13 @@ async fn serve(
     let first = match verify_by {
         // The self-test needs the network time.
         Some(_) => None,
-        None => Some(wait_for_command(store).await),
+        None => match select(wait_for_command(store), ON.wait()).await {
+            Either::First(command) => Some(command),
+            Either::Second(()) => None,
+        },
     };
+    // Raised together with the first command, it would join before that command has run.
+    ON.reset();
     let Some(radio) = create_radio(spawner, wifi) else {
         set_status(Status::Failed(Failure::Radio));
         if first.is_some() {
@@ -399,6 +424,8 @@ enum Trigger {
     Timer,
     /// Records to write.
     Records,
+    /// A network page opened.
+    On,
 }
 
 /// State of the control task once the radio runs. Only that task touches the radio, the flash and
@@ -441,10 +468,22 @@ impl Control<'_> {
             "Wi-Fi: saved network {}",
             if saved { "found" } else { "absent" }
         );
-        self.dispatch(Event::Boot { saved }).await;
-        if let Some(command) = first {
-            self.command(command).await;
-            end_busy();
+        match first {
+            // The list comes first, so that it does not wait for an absent saved network: that
+            // one is joined only when the scan has seen it.
+            Some(Command::Scan) => {
+                self.command(Command::Scan).await;
+                end_busy();
+                let seen = self.saved_in_scan();
+                self.dispatch(Event::Boot { saved: seen }).await;
+            }
+            first => {
+                self.dispatch(Event::Boot { saved }).await;
+                if let Some(command) = first {
+                    self.command(command).await;
+                    end_busy();
+                }
+            }
         }
         loop {
             // Before each wait, and so also after the boot dispatch, which reaches `Ready` on its
@@ -468,8 +507,27 @@ impl Control<'_> {
                     }
                 }
                 Trigger::Records => write_pending(self.store).await,
+                // The saved network that the first scan did not see.
+                Trigger::On => {
+                    if self.phase == Phase::Unconfigured && self.saved.is_some() {
+                        self.dispatch(Event::Boot { saved: true }).await;
+                    }
+                }
             }
         }
+    }
+
+    /// Whether the last scan, not yet taken by the screen, holds the saved network.
+    fn saved_in_scan(&self) -> bool {
+        let Some(saved) = &self.saved else {
+            return false;
+        };
+        SCAN.lock(|cell| {
+            cell.get().is_some_and(|result| {
+                let mut found = result.networks.iter().flatten();
+                found.any(|network| network.ssid() == saved.ssid())
+            })
+        })
     }
 
     /// True when the phase timer has run out.
@@ -495,11 +553,13 @@ impl Control<'_> {
                 None => core::future::pending::<()>().await,
             }
         };
-        match select4(COMMANDS.receive(), lost, timer, RECORDS.wait()).await {
+        let asked = select(RECORDS.wait(), ON.wait());
+        match select4(COMMANDS.receive(), lost, timer, asked).await {
             Either4::First(command) => Trigger::Command(command),
             Either4::Second(()) => Trigger::LinkLost,
             Either4::Third(()) => Trigger::Timer,
-            Either4::Fourth(()) => Trigger::Records,
+            Either4::Fourth(Either::First(())) => Trigger::Records,
+            Either4::Fourth(Either::Second(())) => Trigger::On,
         }
     }
 
@@ -678,6 +738,7 @@ impl Control<'_> {
                     warn!("Wi-Fi: the saved record stays in flash");
                 }
                 self.saved = None;
+                publish_saved(None);
                 Some(Event::Erased)
             }
             Effect::Disconnect => {
@@ -743,6 +804,7 @@ impl Control<'_> {
         if !self.store.save(&credentials).await {
             warn!("Wi-Fi: the network works, but it was not saved in flash");
         }
+        publish_saved(Some(&credentials));
         self.saved = Some(credentials);
     }
 

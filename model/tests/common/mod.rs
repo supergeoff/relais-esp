@@ -13,6 +13,10 @@ use board_model::{
         app::BadgeApp,
         memory::Memory,
         messages::{Conversation, Failure, FromPhone, Message},
+        network::{
+            Auth, BootInfo, Command, Failure as NetworkFailure, MAX_NETWORKS, Network, Radio,
+            Status, UpdateFailure, UpdateStatus, Version,
+        },
         state::{Button, Effect},
     },
     touch,
@@ -47,30 +51,113 @@ impl Platform for InMemory {
     }
 }
 
+/// A radio whose state the screens to draw set directly. It refuses nothing.
+pub struct FakeRadio {
+    pub status: Cell<Status>,
+    pub update: Cell<UpdateStatus>,
+    pub available: Cell<Option<Version>>,
+    pub saved: Cell<Option<Network>>,
+    pub scan: RefCell<Option<Vec<Network>>>,
+    /// The version that runs.
+    pub version: Cell<Version>,
+}
+
+pub const OLD: Version = Version {
+    major: 1,
+    minor: 0,
+    patch: 0,
+};
+pub const NEWER: Version = Version {
+    major: 1,
+    minor: 1,
+    patch: 0,
+};
+
+impl Default for FakeRadio {
+    fn default() -> FakeRadio {
+        FakeRadio {
+            status: Cell::new(Status::Unconfigured),
+            update: Cell::new(UpdateStatus::Idle),
+            available: Cell::new(None),
+            saved: Cell::new(None),
+            scan: RefCell::new(None),
+            version: Cell::new(OLD),
+        }
+    }
+}
+
+impl Radio for FakeRadio {
+    fn on(&self) {}
+    fn off(&self) {}
+    fn request(&self, _: Command) -> bool {
+        true
+    }
+    fn status(&self) -> Status {
+        self.status.get()
+    }
+    fn take_scan(&self, out: &mut [Network; MAX_NETWORKS]) -> Option<usize> {
+        let found = self.scan.borrow_mut().take()?;
+        out[..found.len()].copy_from_slice(&found);
+        Some(found.len())
+    }
+    fn saved(&self) -> Option<Network> {
+        self.saved.get()
+    }
+    fn update(&self) -> UpdateStatus {
+        self.update.get()
+    }
+    fn available(&self) -> Option<Version> {
+        self.available.get()
+    }
+    fn boot_info(&self) -> BootInfo {
+        BootInfo {
+            version: self.version.get(),
+            slot: 0,
+            rolled_back: false,
+            rejected: None,
+        }
+    }
+    fn awaiting_verdict(&self) -> bool {
+        false
+    }
+}
+
 /// A badge and its window, with the time that its scene sees.
 pub struct Device {
     pub app: BadgeApp,
+    pub radio: Rc<FakeRadio>,
     window: Rc<MinimalSoftwareWindow>,
     pub now_ms: u64,
 }
 
 impl Device {
     pub fn new() -> Device {
+        Device::with(Some([0; 40]))
+    }
+
+    /// A badge that no phone is associated with.
+    pub fn unpaired() -> Device {
+        Device::with(None)
+    }
+
+    fn with(bond: Option<[u8; 40]>) -> Device {
         if !INSTALLED.replace(true) {
             slint::platform::set_platform(Box::new(InMemory)).expect("platform");
         }
         // Slint's clock never goes back on a thread.
         let now_ms = CLOCK_MS.get();
         let memory = Memory {
-            bond: Some([0; 40]),
+            bond,
             ..Memory::default()
         };
-        let app = BadgeApp::new(now_ms, &memory).expect("scene");
+        let radio = Rc::new(FakeRadio::default());
+        let app = BadgeApp::new(now_ms, &memory, radio.clone()).expect("scene");
         let window = WINDOW
             .with(|last| last.borrow_mut().take())
             .expect("a window");
         Device {
             app,
+            radio,
             window,
             now_ms,
         }
@@ -205,7 +292,7 @@ const CONVERSATIONS: [(&str, &str); 10] = [
 ];
 
 /// Every screen and every failure, named as in the mockup where it has them.
-pub const SCREENS: [&str; 29] = [
+pub const SCREENS: [&str; 53] = [
     "accueil",
     "accueil-annulee",
     "accueil-hors-ligne",
@@ -235,6 +322,30 @@ pub const SCREENS: [&str; 29] = [
     "panne-echec",
     "session",
     "veille",
+    "reglages-connecte",
+    "reglages-eteint",
+    "reglages-maj",
+    "wifi-recherche",
+    "wifi-vide",
+    "wifi-liste",
+    "wifi-echec",
+    "clavier-vide",
+    "clavier-saisie",
+    "clavier-majuscules",
+    "clavier-chiffres",
+    "clavier-symboles",
+    "clavier-refuse",
+    "maj-a-jour",
+    "maj-disponible",
+    "maj-telechargement",
+    "maj-installee",
+    "maj-echec",
+    "association-sans-telephone",
+    "version-badge",
+    "version-telephone",
+    "wifi-liste-bas",
+    "maj-redemarree",
+    "maj-sans-reseau",
 ];
 
 fn linked(texts: &Texts) -> Device {
@@ -298,6 +409,7 @@ fn answer(device: &mut Device, texts: &Texts) {
 pub fn show(name: &str, texts: &Texts) -> Device {
     let mut device = match name {
         "panne-telephone" => Device::new(),
+        "association-sans-telephone" => Device::unpaired(),
         _ => linked(texts),
     };
     device.wait(16);
@@ -326,6 +438,19 @@ pub fn show(name: &str, texts: &Texts) -> Device {
             sent(&mut device);
             device.wait(11_000);
         }
+        "association-sans-telephone" => {}
+        "version-badge" => device.phone(FromPhone::Incompatible(Failure::BadgeOutdated)),
+        "version-telephone" => device.phone(FromPhone::Incompatible(Failure::PhoneOutdated)),
+        _ if name.starts_with("reglages-")
+            && name != "reglages-pretes"
+            && name != "reglages-oublier" =>
+        {
+            settings_states(&mut device, name);
+        }
+        _ if name.starts_with("wifi-") || name.starts_with("clavier-") => {
+            network_pages(&mut device, name);
+        }
+        _ if name.starts_with("maj-") => update_pages(&mut device, name),
         _ => after_sending(&mut device, name, texts),
     }
     if name == "reglages-oublier" {
@@ -388,4 +513,145 @@ fn ask_forget(device: &mut Device) {
     // Past the fling.
     device.wait(2_000);
     device.tap(233, 305);
+}
+
+fn network(name: &str, rssi: i8, auth: Auth) -> Network {
+    Network::new(name.as_bytes(), rssi, auth).expect("a name")
+}
+
+/// A network joined and saved.
+fn connected(device: &Device) {
+    device
+        .radio
+        .saved
+        .set(Some(network("Maison", -50, Auth::Wpa2)));
+    device.radio.status.set(Status::Ready);
+}
+
+fn open_settings(device: &mut Device) {
+    device.drag((233, 120), (233, 320));
+}
+
+fn settings_states(device: &mut Device, name: &str) {
+    match name {
+        "reglages-connecte" => {
+            connected(device);
+            device.radio.update.set(UpdateStatus::UpToDate);
+        }
+        "reglages-eteint" => device
+            .radio
+            .saved
+            .set(Some(network("Maison", -50, Auth::Wpa2))),
+        "reglages-maj" => {
+            connected(device);
+            device.radio.update.set(UpdateStatus::Available(NEWER));
+        }
+        _ => panic!("unknown screen {name}"),
+    }
+    open_settings(device);
+    // The two rows are at the bottom.
+    device.drag((233, 360), (233, 200));
+    device.wait(2_000);
+}
+
+/// The list of networks, then the keyboard of its second line.
+fn network_pages(device: &mut Device, name: &str) {
+    let found = match name {
+        "wifi-recherche" => None,
+        "wifi-vide" => Some(vec![]),
+        _ => {
+            device
+                .radio
+                .saved
+                .set(Some(network("Maison", -50, Auth::Wpa2)));
+            device.radio.status.set(Status::Ready);
+            Some(vec![
+                network("Maison", -50, Auth::Wpa2),
+                network("Atelier du fond", -60, Auth::Wpa2Wpa3),
+                network("Cafe de la gare", -72, Auth::Open),
+                network("Voisin", -84, Auth::Wpa2),
+                network("Bureau", -86, Auth::Wpa3),
+            ])
+        }
+    };
+    *device.radio.scan.borrow_mut() = found;
+    open_settings(device);
+    device.tap(233, 330);
+    if name.starts_with("wifi-") {
+        if name == "wifi-echec" {
+            // An open network that does not answer.
+            device.tap(233, 340);
+            device.radio.status.set(Status::Connecting);
+            device.wait(100);
+            device
+                .radio
+                .status
+                .set(Status::Failed(NetworkFailure::Dhcp));
+            device.wait(100);
+        }
+        if name == "wifi-liste-bas" {
+            device.drag((233, 420), (233, 40));
+            device.wait(2_000);
+            device.drag((233, 420), (233, 40));
+            device.wait(2_000);
+        }
+        return;
+    }
+    device.tap(233, 250);
+    match name {
+        "clavier-vide" => {}
+        "clavier-majuscules" => device.tap(100, 276),
+        "clavier-chiffres" => device.tap(125, 320),
+        "clavier-symboles" => {
+            device.tap(125, 320);
+            device.tap(382, 276);
+        }
+        "clavier-saisie" | "clavier-refuse" => {
+            // « azertyui », obviously not a password.
+            for x in 0..8 {
+                device.tap(85 + 33 * x, 188);
+            }
+            if name == "clavier-refuse" {
+                device.tap(313, 374);
+                device.radio.status.set(Status::Connecting);
+                device.wait(100);
+                device
+                    .radio
+                    .status
+                    .set(Status::Failed(NetworkFailure::Auth));
+                device.wait(100);
+            }
+        }
+        _ => panic!("unknown screen {name}"),
+    }
+}
+
+fn update_pages(device: &mut Device, name: &str) {
+    connected(device);
+    match name {
+        "maj-a-jour" => device.radio.update.set(UpdateStatus::UpToDate),
+        "maj-installee" => device.radio.update.set(UpdateStatus::Restarting),
+        "maj-redemarree" => {
+            device.radio.version.set(NEWER);
+            device.radio.update.set(UpdateStatus::UpToDate);
+        }
+        "maj-sans-reseau" => device
+            .radio
+            .status
+            .set(Status::Failed(NetworkFailure::Dhcp)),
+        _ => {
+            device.radio.update.set(UpdateStatus::Available(NEWER));
+            device.radio.available.set(Some(NEWER));
+        }
+    }
+    open_settings(device);
+    device.tap(233, 420);
+    match name {
+        "maj-telechargement" => device.radio.update.set(UpdateStatus::Downloading(42)),
+        "maj-echec" => device
+            .radio
+            .update
+            .set(UpdateStatus::Failed(UpdateFailure::Network)),
+        _ => {}
+    }
 }

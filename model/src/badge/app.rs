@@ -16,6 +16,7 @@ use super::browse::ScrollEdge;
 use super::gesture::{Gesture, Recognizer, STILL_PX};
 use super::memory::{Memory, Notes};
 use super::messages::{Conversation, Failure, FromPhone, Message};
+use super::network::{Action as UpdateAction, Line, NetworkView, Radio};
 use super::state::{Badge, Button, Effect, NEW_CONVERSATION, Screen, View};
 use super::text::{printable, title};
 use crate::app::dispatch_touch;
@@ -38,6 +39,19 @@ enum Action {
     Choose(usize),
     AskForget,
     AnswerForget(bool),
+    OpenWifi,
+    OpenUpdate,
+    OpenNetworks,
+    Rescan,
+    Pick(usize),
+    ForgetNetwork,
+    Key(SharedString),
+    Erase,
+    ToggleShown,
+    Connect,
+    Cancel,
+    CheckUpdate,
+    Install,
 }
 
 /// What the finger touches, from its press to its release.
@@ -119,6 +133,7 @@ struct Shown {
     current: Option<String>,
     conversations: Vec<Conversation>,
     messages: Vec<Message>,
+    networks: Vec<Line>,
 }
 
 /// What a turn changed in the lists.
@@ -149,15 +164,21 @@ impl BadgeApp {
     /// Builds and shows the scene. The caller installs the Slint platform first.
     // Called once at start-up; the large frame is the generated scene's.
     #[allow(clippy::large_stack_frames)]
-    pub fn new(now_ms: u64, memory: &Memory) -> Result<BadgeApp, PlatformError> {
+    pub fn new(
+        now_ms: u64,
+        memory: &Memory,
+        radio: Rc<dyn Radio>,
+    ) -> Result<BadgeApp, PlatformError> {
         let ui = BadgeScene::new()?;
         let actions = Rc::new(RefCell::new(VecDeque::new()));
         wire(&ui, &actions);
         ui.window().set_size(PhysicalSize::new(SIZE, SIZE));
         ui.show()?;
+        let mut badge = Badge::new(now_ms, memory);
+        badge.set_radio(radio);
         let mut app = BadgeApp {
             ui,
-            badge: Badge::new(now_ms, memory),
+            badge,
             recognizer: Recognizer::default(),
             actions,
             press: None,
@@ -269,6 +290,19 @@ impl BadgeApp {
                 Some(Action::Choose(row)) => self.badge.choose(now_ms, row),
                 Some(Action::AskForget) => self.badge.ask_forget(now_ms),
                 Some(Action::AnswerForget(yes)) => self.badge.answer_forget(now_ms, yes),
+                Some(Action::OpenWifi) => self.badge.open_wifi(now_ms),
+                Some(Action::OpenUpdate) => self.badge.open_update(now_ms),
+                Some(Action::OpenNetworks) => self.badge.open_networks(now_ms),
+                Some(Action::Rescan) => self.badge.rescan(now_ms),
+                Some(Action::Pick(row)) => self.badge.pick(now_ms, row),
+                Some(Action::ForgetNetwork) => self.badge.forget_network(now_ms),
+                Some(Action::Key(text)) => self.badge.key(now_ms, &text),
+                Some(Action::Erase) => self.badge.erase(now_ms),
+                Some(Action::ToggleShown) => self.badge.toggle_shown(now_ms),
+                Some(Action::Connect) => self.badge.connect(now_ms),
+                Some(Action::Cancel) => self.badge.cancel(now_ms),
+                Some(Action::CheckUpdate) => self.badge.check_update(now_ms),
+                Some(Action::Install) => self.badge.install(now_ms),
                 None => break,
             }
         }
@@ -369,11 +403,14 @@ impl BadgeApp {
         let opened = self.shown.opens((screen, view.confirm_forget));
         let renewed = lists.renewed || answered || opened;
         let notice = notice(screen, &view, ready);
+        let network = self.badge.network_view();
+        let relisted = screen == Screen::Networks && self.shown.networks(ui, &network.lines);
         if let Some(press) = self.press.as_mut() {
-            press.stale |= opened || lists.rebuilt || ui.get_notice() != notice;
+            press.stale |= opened || lists.rebuilt || relisted || ui.get_notice() != notice;
         }
         show_state(ui, screen, &view);
         show_texts(ui, &view);
+        show_network(ui, network);
         ui.set_battery(self.battery_text());
         ui.set_notice(notice.into());
         if renewed {
@@ -392,6 +429,24 @@ impl BadgeApp {
 }
 
 impl Shown {
+    /// Gives the scene a new list of networks, and tells whether it changed.
+    fn networks(&mut self, ui: &BadgeScene, lines: &[Line]) -> bool {
+        if self.networks == lines {
+            return false;
+        }
+        self.networks = lines.to_vec();
+        let rows: Vec<ConversationRow> = lines
+            .iter()
+            .map(|line| ConversationRow {
+                title: line.name.as_str().into(),
+                sub: line.sub.into(),
+                selected: line.joined,
+            })
+            .collect();
+        ui.set_networks(ModelRc::new(VecModel::from(rows)));
+        true
+    }
+
     /// Gives the scene new lists when they changed.
     fn lists(&mut self, ui: &BadgeScene, view: &View<'_>) -> Lists {
         let first = self.screen.is_none();
@@ -467,11 +522,39 @@ fn show_texts(ui: &BadgeScene, view: &View<'_>) {
     ui.set_phone(phone.into());
 }
 
+fn show_network(ui: &BadgeScene, view: NetworkView) {
+    ui.set_wifi_row(view.wifi_row.into());
+    ui.set_update_row(view.update_row.into());
+    ui.set_network_note(view.note.into());
+    ui.set_can_forget(view.can_forget);
+    ui.set_network_name(view.ssid.into());
+    ui.set_password(view.password.into());
+    ui.set_password_shown(view.shown);
+    ui.set_password_note(view.password_note.into());
+    ui.set_password_failed(view.password_failed);
+    ui.set_can_connect(view.can_connect);
+    ui.set_version(view.version.into());
+    ui.set_headline(view.headline.into());
+    ui.set_detail(view.detail.into());
+    ui.set_failed(view.failed);
+    ui.set_percent(view.percent.map_or(-1, i32::from));
+    ui.set_action(match view.action {
+        UpdateAction::None => 0,
+        UpdateAction::Check => 1,
+        UpdateAction::Install => 2,
+    });
+    ui.set_offers_networks(view.offers_networks);
+}
+
 /// The pill over a consulted screen.
 fn notice(screen: Screen, view: &View<'_>, ready: bool) -> &'static str {
     let consulted = matches!(
         screen,
-        Screen::Conversations | Screen::Messages | Screen::Settings
+        Screen::Conversations
+            | Screen::Messages
+            | Screen::Settings
+            | Screen::Networks
+            | Screen::Update
     );
     if !consulted || view.confirm_forget {
         ""
@@ -566,6 +649,9 @@ fn page(screen: Screen) -> Page {
         Screen::Conversations => Page::Conversations,
         Screen::Messages => Page::Messages,
         Screen::Settings => Page::Settings,
+        Screen::Networks => Page::Networks,
+        Screen::Password => Page::Password,
+        Screen::Update => Page::Update,
         Screen::Asleep => Page::Asleep,
     }
 }
@@ -593,4 +679,30 @@ fn wire(ui: &BadgeScene, actions: &Rc<RefCell<VecDeque<Action>>>) {
     ui.on_forget(move || queue.borrow_mut().push_back(Action::AskForget));
     let queue = actions.clone();
     ui.on_forgetting(move |yes| queue.borrow_mut().push_back(Action::AnswerForget(yes)));
+    let queue = actions.clone();
+    ui.on_open_wifi(move || queue.borrow_mut().push_back(Action::OpenWifi));
+    let queue = actions.clone();
+    ui.on_open_update(move || queue.borrow_mut().push_back(Action::OpenUpdate));
+    let queue = actions.clone();
+    ui.on_open_networks(move || queue.borrow_mut().push_back(Action::OpenNetworks));
+    let queue = actions.clone();
+    ui.on_rescan(move || queue.borrow_mut().push_back(Action::Rescan));
+    let queue = actions.clone();
+    ui.on_forget_network(move || queue.borrow_mut().push_back(Action::ForgetNetwork));
+    let queue = actions.clone();
+    ui.on_erase(move || queue.borrow_mut().push_back(Action::Erase));
+    let queue = actions.clone();
+    ui.on_toggle_shown(move || queue.borrow_mut().push_back(Action::ToggleShown));
+    let queue = actions.clone();
+    ui.on_connect(move || queue.borrow_mut().push_back(Action::Connect));
+    let queue = actions.clone();
+    ui.on_cancel(move || queue.borrow_mut().push_back(Action::Cancel));
+    let queue = actions.clone();
+    ui.on_check_update(move || queue.borrow_mut().push_back(Action::CheckUpdate));
+    let queue = actions.clone();
+    ui.on_install(move || queue.borrow_mut().push_back(Action::Install));
+    let queue = actions.clone();
+    ui.on_picked(move |row| queue.borrow_mut().push_back(Action::Pick(row as usize)));
+    let queue = actions.clone();
+    ui.on_key(move |text| queue.borrow_mut().push_back(Action::Key(text)));
 }

@@ -3,7 +3,7 @@
 import "stack-ui/Figtree-Variable.ttf";
 import { Stack } from "stack_tokens.slint";
 
-export enum Page { home, listening, working, answer, failure, approval, pairing, conversations, messages, settings, asleep }
+export enum Page { home, listening, working, answer, failure, approval, pairing, conversations, messages, settings, networks, password, update, asleep }
 export enum Fault { phone-missing, no-network, link-lost, voice-unavailable, not-understood, model-failed, session-expired, badge-outdated, phone-outdated }
 
 export struct ConversationRow { title: string, sub: string, selected: bool }
@@ -536,20 +536,308 @@ component Messages inherits List {
 component Settings inherits List {
     in property <string> battery;
     in property <string> phone;
+    in property <string> wifi;
+    in property <string> update;
     callback forget();
+    callback wifi-chosen();
+    callback update-chosen();
 
     Caption { text: "Réglages"; }
     Group {
         Row { title: "Batterie"; sub: root.battery; first: true; }
         Row { title: "Téléphone associé"; sub: root.phone; separator: true; }
-        Row { title: "Wi-Fi"; sub: "Éteint, utile pour la mise à jour"; separator: true; }
-        Row { title: "Mise à jour"; sub: "Version 1.0.0, à jour"; separator: true; last: true; }
+        Row { title: "Wi-Fi"; sub: root.wifi; separator: true; clicked => { root.wifi-chosen(); } }
+        Row {
+            title: "Mise à jour";
+            sub: root.update;
+            separator: true;
+            last: true;
+            clicked => { root.update-chosen(); }
+        }
     }
     Button {
         text: "Oublier le téléphone";
         ink: Stack.button-danger-text;
         surface: Stack.button-danger-bg;
         clicked => { root.forget(); }
+    }
+}
+
+component Networks inherits List {
+    in property <[ConversationRow]> rows;
+    in property <string> note;
+    in property <bool> can-forget;
+    callback picked(int);
+    callback rescan();
+    callback forget();
+
+    Caption { text: "Wi-Fi"; }
+    if root.note != "": Pill { text: root.note; }
+    if root.rows.length > 0: Group {
+        for row[i] in root.rows: Row {
+            title: row.title;
+            sub: row.sub;
+            selected: row.selected;
+            separator: i > 0;
+            first: i == 0;
+            last: i == root.rows.length - 1;
+            clicked => { root.picked(i); }
+        }
+    }
+    if root.note != "Recherche…": Button {
+        text: "Actualiser";
+        clicked => { root.rescan(); }
+    }
+    if root.can-forget: Button {
+        text: "Oublier le réseau";
+        ink: Stack.button-danger-text;
+        surface: Stack.button-danger-bg;
+        clicked => { root.forget(); }
+    }
+}
+
+// A key of the keyboard, at the place and size proved by finger.
+component Key inherits Rectangle {
+    in property <string> label;
+    callback clicked();
+
+    height: 40px;
+    width: 30px;
+    border-radius: Stack.radius-sm;
+    background: touch.pressed ? Stack.accent : Stack.button-secondary-bg;
+
+    Text {
+        text: root.label;
+        color: Stack.foreground;
+        font-size: Stack.caption-strong-size;
+        font-weight: Stack.caption-strong-weight;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+component Password inherits Rectangle {
+    in property <string> network;
+    in property <string> typed;
+    in property <bool> shown;
+    in property <string> note;
+    in property <bool> failed;
+    in property <bool> ready;
+    callback key(string);
+    callback erase();
+    callback toggle();
+    callback connect();
+    callback cancel();
+    // 0 letters, 1 capitals, 2 digits, 3 other symbols.
+    property <int> keys: 0;
+
+    ItemTitle {
+        x: 108px;
+        y: 44px;
+        width: 250px;
+        height: 32px;
+        text: root.network;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+
+    Rectangle {
+        x: 68px;
+        y: 86px;
+        width: 204px;
+        height: 44px;
+        border-radius: Stack.radius-sm;
+        border-width: 1px;
+        border-color: Stack.border;
+        background: Stack.card;
+
+        Text {
+            x: 12px;
+            width: parent.width - 24px;
+            text: root.typed == "" ? "Mot de passe" : root.typed;
+            color: root.typed == "" ? Stack.muted-foreground : Stack.foreground;
+            font-size: Stack.caption-size;
+            font-weight: Stack.caption-weight;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    Button {
+        x: 280px;
+        y: 86px;
+        width: 118px;
+        height: 44px;
+        text: root.shown ? "Masquer" : "Afficher";
+        clicked => { root.toggle(); }
+    }
+
+    Caption {
+        x: 68px;
+        y: 134px;
+        width: 330px;
+        height: 25px;
+        text: root.note;
+        color: root.failed ? Stack.destructive : Stack.muted-foreground;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+
+    if root.keys < 2: Rectangle {
+        for letter[i] in ["a", "z", "e", "r", "t", "y", "u", "i", "o", "p"]: Key {
+            x: 70px + i * 33px;
+            y: 168px;
+            label: root.keys == 1 ? letter.to-uppercase() : letter;
+            clicked => { root.key(self.label); }
+        }
+        for letter[i] in ["q", "s", "d", "f", "g", "h", "j", "k", "l", "m"]: Key {
+            x: 70px + i * 33px;
+            y: 212px;
+            label: root.keys == 1 ? letter.to-uppercase() : letter;
+            clicked => { root.key(self.label); }
+        }
+        Key { x: 76px; y: 256px; width: 48px; label: "Maj"; clicked => { root.keys = root.keys == 1 ? 0 : 1; } }
+        for letter[i] in ["w", "x", "c", "v", "b", "n"]: Key {
+            x: 127px + i * 33px;
+            y: 256px;
+            label: root.keys == 1 ? letter.to-uppercase() : letter;
+            clicked => { root.key(self.label); }
+        }
+        Key { x: 325px; y: 256px; width: 64px; label: "Effacer"; clicked => { root.erase(); } }
+        Key { x: 95px; y: 300px; width: 60px; label: "123"; clicked => { root.keys = 2; } }
+        Key { x: 158px; y: 300px; width: 180px; label: "espace"; clicked => { root.key(" "); } }
+        Key { x: 341px; y: 300px; label: "'"; clicked => { root.key("'"); } }
+    }
+
+    if root.keys == 2: Rectangle {
+        for digit[i] in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]: Key {
+            x: 70px + i * 33px;
+            y: 168px;
+            label: digit;
+            clicked => { root.key(digit); }
+        }
+        for symbol[i] in ["@", "#", "&", "_", "-", "+", "(", ")", "/", "*"]: Key {
+            x: 70px + i * 33px;
+            y: 212px;
+            label: symbol;
+            clicked => { root.key(symbol); }
+        }
+        for symbol[i] in ["!", "?", ":", ";", ",", ".", "%", "=", "~"]: Key {
+            x: 70px + i * 33px;
+            y: 256px;
+            label: symbol;
+            clicked => { root.key(symbol); }
+        }
+        Key { x: 367px; y: 256px; width: 42px; label: "#+="; clicked => { root.keys = 3; } }
+    }
+
+    if root.keys == 3: Rectangle {
+        for symbol[i] in ["$", "\"", "^", "[", "]", "{", "}", "<", ">", "\\"]: Key {
+            x: 70px + i * 33px;
+            y: 168px;
+            label: symbol;
+            clicked => { root.key(symbol); }
+        }
+        for symbol[i] in ["|", "`"]: Key {
+            x: 70px + i * 33px;
+            y: 212px;
+            label: symbol;
+            clicked => { root.key(symbol); }
+        }
+        Key { x: 367px; y: 212px; width: 42px; label: "123"; clicked => { root.keys = 2; } }
+    }
+
+    if root.keys >= 2: Rectangle {
+        Key { x: 78px; y: 300px; width: 60px; label: "ABC"; clicked => { root.keys = 0; } }
+        Key { x: 141px; y: 300px; width: 180px; label: "espace"; clicked => { root.key(" "); } }
+        Key { x: 324px; y: 300px; width: 64px; label: "Effacer"; clicked => { root.erase(); } }
+    }
+
+    Button {
+        x: 78px;
+        y: 350px;
+        width: 150px;
+        height: 48px;
+        text: "Annuler";
+        clicked => { root.cancel(); }
+    }
+    Button {
+        x: 238px;
+        y: 350px;
+        width: 150px;
+        height: 48px;
+        text: "Connecter";
+        ink: root.ready ? Stack.background : Stack.muted-foreground;
+        surface: root.ready ? Stack.foreground : Stack.muted;
+        clicked => { root.connect(); }
+    }
+}
+
+component Update inherits Rectangle {
+    in property <string> version;
+    in property <string> headline;
+    in property <string> detail;
+    in property <bool> failed;
+    // Of a download; negative without one.
+    in property <int> percent;
+    // 0 no button, 1 « Rechercher », 2 « Installer ».
+    in property <int> action;
+    in property <bool> offers-networks;
+    callback check();
+    callback install();
+    callback networks();
+
+    Center {
+        spacing: 14px;
+        Caption { text: "Mise à jour\n" + root.version; }
+        ModalTitle {
+            text: root.headline;
+            color: root.failed ? Stack.destructive : Stack.foreground;
+        }
+        if root.percent >= 0: HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 260px;
+                height: 14px;
+                border-radius: 7px;
+                background: Stack.muted;
+                Rectangle {
+                    x: 0px;
+                    width: max(14px, parent.width * root.percent / 100);
+                    border-radius: 7px;
+                    background: Stack.foreground;
+                }
+            }
+        }
+        if root.detail != "": Caption {
+            text: root.detail;
+            color: root.failed ? Stack.destructive : Stack.muted-foreground;
+        }
+        if root.action == 2: HorizontalLayout {
+            alignment: center;
+            Button {
+                text: "Installer";
+                ink: Stack.background;
+                surface: Stack.foreground;
+                clicked => { root.install(); }
+            }
+        }
+        if root.action == 1: HorizontalLayout {
+            alignment: center;
+            Button {
+                text: "Rechercher";
+                clicked => { root.check(); }
+            }
+        }
+        if root.offers-networks: HorizontalLayout {
+            alignment: center;
+            Button {
+                text: "Réseaux";
+                clicked => { root.networks(); }
+            }
+        }
     }
 }
 
@@ -576,6 +864,24 @@ export component BadgeScene inherits Window {
     in property <[ConversationRow]> conversations;
     in property <[MessageRow]> messages;
     in property <bool> confirm;
+    in property <string> wifi-row;
+    in property <string> update-row;
+    in property <[ConversationRow]> networks;
+    in property <string> network-note;
+    in property <bool> can-forget;
+    in property <string> network-name;
+    in property <string> password;
+    in property <bool> password-shown;
+    in property <string> password-note;
+    in property <bool> password-failed;
+    in property <bool> can-connect;
+    in property <string> version;
+    in property <string> headline;
+    in property <string> detail;
+    in property <bool> failed;
+    in property <int> percent: -1;
+    in property <int> action;
+    in property <bool> offers-networks;
     // « Réponse prête » or « Sans la voix », over a consulted screen.
     in property <string> notice;
 
@@ -585,9 +891,22 @@ export component BadgeScene inherits Window {
     callback chosen(int);
     callback forget();
     callback forgetting(bool);
+    callback open-wifi();
+    callback open-update();
+    callback open-networks();
+    callback rescan();
+    callback picked(int);
+    callback forget-network();
+    callback key(string);
+    callback erase();
+    callback toggle-shown();
+    callback connect();
+    callback cancel();
+    callback check-update();
+    callback install();
 
     property <bool> listing: root.page == Page.conversations || root.page == Page.messages
-        || (root.page == Page.settings && !root.confirm);
+        || root.page == Page.networks || (root.page == Page.settings && !root.confirm);
     property <bool> answering: root.page == Page.answer;
 
     width: 466px;
@@ -619,6 +938,31 @@ export component BadgeScene inherits Window {
     if root.page == Page.pairing: Pairing { code: root.code; }
     if root.page == Page.settings && root.confirm: Confirm {
         answered(yes) => { root.forgetting(yes); }
+    }
+    if root.page == Page.password: Password {
+        network: root.network-name;
+        typed: root.password;
+        shown: root.password-shown;
+        note: root.password-note;
+        failed: root.password-failed;
+        ready: root.can-connect;
+        key(text) => { root.key(text); }
+        erase => { root.erase(); }
+        toggle => { root.toggle-shown(); }
+        connect => { root.connect(); }
+        cancel => { root.cancel(); }
+    }
+    if root.page == Page.update: Update {
+        version: root.version;
+        headline: root.headline;
+        detail: root.detail;
+        failed: root.failed;
+        percent: root.percent;
+        action: root.action;
+        offers-networks: root.offers-networks;
+        check => { root.check-update(); }
+        install => { root.install(); }
+        networks => { root.open-networks(); }
     }
 
     // One scrolled area for every screen that has one.
@@ -658,7 +1002,20 @@ export component BadgeScene inherits Window {
                 ready: root.notice != "";
                 battery: root.battery;
                 phone: root.phone;
+                wifi: root.wifi-row;
+                update: root.update-row;
                 forget => { root.forget(); }
+                wifi-chosen => { root.open-wifi(); }
+                update-chosen => { root.open-update(); }
+            }
+            if root.page == Page.networks: Networks {
+                ready: root.notice != "";
+                rows: root.networks;
+                note: root.network-note;
+                can-forget: root.can-forget;
+                picked(row) => { root.picked(row); }
+                rescan => { root.rescan(); }
+                forget => { root.forget-network(); }
             }
         }
     }

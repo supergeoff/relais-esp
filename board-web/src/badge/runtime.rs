@@ -22,7 +22,10 @@ use super::{
     phone::{FakePhone, Phone},
     relay::RelayPhone,
 };
-use crate::screen::{CLOCK_MS, SIZE, new_window, render};
+use crate::{
+    screen::{CLOCK_MS, SIZE, new_window, render},
+    sim::{Saved, Scenario, SimBoard, SimRadio},
+};
 
 /// The battery until the page sets it.
 const BATTERY_PERCENT: u8 = 82;
@@ -53,6 +56,8 @@ impl Phone for Handset {
 
 pub struct Runtime {
     app: BadgeApp,
+    /// The simulated board behind the Wi-Fi and update pages.
+    board: SimBoard,
     phone: Handset,
     /// Battery and USB, then earphones and loudspeaker, as the page last set them.
     power: (u8, bool),
@@ -68,6 +73,12 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn new(now_ms: u64) -> Result<Runtime, PlatformError> {
+        let runtime = Runtime::with(now_ms, Saved::default())?;
+        runtime.board.set_scenario(Scenario::NewVersion);
+        Ok(runtime)
+    }
+
+    fn with(now_ms: u64, saved: Saved) -> Result<Runtime, PlatformError> {
         CLOCK_MS.set(now_ms);
         let window = new_window();
         // The page starts with its phone already associated.
@@ -75,10 +86,12 @@ impl Runtime {
             bond: Some([0; 40]),
             ..Memory::default()
         };
-        let mut app = BadgeApp::new(now_ms, &memory)?;
+        let board = SimBoard::new(saved, now_ms);
+        let mut app = BadgeApp::new(now_ms, &memory, Rc::new(SimRadio(board.clone())))?;
         app.power(now_ms, Some(BATTERY_PERCENT), false);
         Ok(Runtime {
             app,
+            board,
             phone: Handset::Fake(FakePhone::new(now_ms)),
             power: (BATTERY_PERCENT, false),
             output: (true, false),
@@ -95,12 +108,31 @@ impl Runtime {
     pub fn frame(&mut self, now_ms: u64) -> Option<&[u8]> {
         self.now_ms = now_ms.max(self.now_ms);
         CLOCK_MS.set(self.now_ms);
+        self.board.advance(self.now_ms, self.now_ms / 1_000);
+        if self.board.restart_due() {
+            self.restart();
+        }
         self.exchange();
         if self.app.asleep() {
             return self.black_frame();
         }
         self.black_sent = false;
         render(&self.window, &mut self.pixels, &mut self.rgba).then_some(&self.rgba[..])
+    }
+
+    /// The restart that ends an install: a new badge over what the board kept.
+    fn restart(&mut self) {
+        // A scene that cannot be built leaves the old badge, as a board that fails to start.
+        let Ok(mut next) = Runtime::with(self.now_ms, self.board.saved()) else {
+            return;
+        };
+        next.board.set_scenario(Scenario::UpToDate);
+        if matches!(self.phone, Handset::Relay(_)) {
+            next.phone = Handset::Relay(RelayPhone::default());
+        }
+        next.power(self.power.0, self.power.1);
+        next.output(self.output.0, self.output.1);
+        *self = next;
     }
 
     /// Passes effects and messages both ways until neither side has more.
@@ -250,6 +282,9 @@ impl Runtime {
             Page::Conversations => "Conversations",
             Page::Messages => "Derniers messages",
             Page::Settings => "Réglages",
+            Page::Networks => "Wi-Fi",
+            Page::Password => "Mot de passe",
+            Page::Update => "Mise à jour",
             Page::Asleep => "Veille",
         }
     }

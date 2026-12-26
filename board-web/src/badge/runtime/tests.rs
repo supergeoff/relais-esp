@@ -592,3 +592,41 @@ fn a_finger_beyond_the_screen_stops_at_its_last_pixel() {
     sim.swipe((385.0, 233.0), (1_000.0, 233.0));
     assert_eq!(sim.status(), "Conversations");
 }
+
+#[test]
+fn a_network_joined_from_the_settings_brings_an_update_that_installs() {
+    let mut sim = Sim::new();
+    let tap = |sim: &mut Sim, y: f32| sim.swipe((233.0, y), (233.0, y));
+    sim.swipe((233.0, 120.0), (233.0, 320.0));
+    tap(&mut sim, 330.0);
+    assert_eq!(sim.status(), "Wi-Fi");
+    sim.run(1_000);
+    // The first network of the simulated board is open.
+    tap(&mut sim, 150.0);
+    sim.run(4_000);
+    sim.swipe((110.0, 233.0), (330.0, 233.0));
+    assert_eq!(sim.runtime.scene().get_wifi_row(), "Connecté à demo");
+    tap(&mut sim, 420.0);
+    assert_eq!(sim.status(), "Mise à jour");
+    assert_eq!(
+        sim.runtime.scene().get_headline(),
+        "Version 1.1.0 disponible"
+    );
+    // « Installer ».
+    tap(&mut sim, 320.0);
+    assert!(
+        sim.runtime
+            .scene()
+            .get_headline()
+            .starts_with("Téléchargement")
+    );
+    sim.run(13_000);
+    assert_eq!(sim.status(), "Accueil");
+    sim.swipe((233.0, 120.0), (233.0, 320.0));
+    assert!(
+        sim.runtime
+            .scene()
+            .get_update_row()
+            .starts_with("Version 1.1.0")
+    );
+}

@@ -6,6 +6,7 @@ pub mod capture;
 pub mod gesture;
 pub mod memory;
 pub mod messages;
+pub mod network;
 pub mod playback;
 pub mod session;
 pub mod speaker;

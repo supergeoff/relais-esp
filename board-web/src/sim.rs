@@ -7,6 +7,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use board_model::{
+    badge::network::Radio,
     ble_logic::BleStatus,
     board::{Board, BootInfo, Command, ReplayNotice, StorageState, UpdateStatus, Work},
     mic,
@@ -608,6 +609,49 @@ impl SimBoard {
     /// The install ended in a restart, which the page performs by building a new board.
     pub fn restart_due(&self) -> bool {
         self.0.borrow().restart_due()
+    }
+}
+
+/// The simulated board as the badge sees it. Its radio is always there, so on and off change
+/// nothing.
+pub struct SimRadio(pub SimBoard);
+
+impl Radio for SimRadio {
+    fn on(&self) {}
+
+    fn off(&self) {}
+
+    fn request(&self, command: Command) -> bool {
+        self.0.request(command)
+    }
+
+    fn status(&self) -> Status {
+        self.0.network_status()
+    }
+
+    fn take_scan(&self, out: &mut [Network; MAX_NETWORKS]) -> Option<usize> {
+        self.0.take_scan(out)
+    }
+
+    fn saved(&self) -> Option<Network> {
+        let name = self.0.saved().network?;
+        Network::new(name.as_bytes(), 0, Auth::Open)
+    }
+
+    fn update(&self) -> UpdateStatus {
+        self.0.update_status()
+    }
+
+    fn available(&self) -> Option<Version> {
+        Board::available(&self.0)
+    }
+
+    fn boot_info(&self) -> BootInfo {
+        self.0.boot_info()
+    }
+
+    fn awaiting_verdict(&self) -> bool {
+        false
     }
 }
 

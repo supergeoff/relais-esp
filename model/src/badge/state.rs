@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 
 use super::memory::{self, Memory, Notes};
 use super::messages::{Conversation, Failure, FromPhone, Message, ToPhone, Turn};
+use super::network::Pages;
 use super::speaker::Chime;
 
 /// The microphone closes after this long without speech.
@@ -58,6 +59,9 @@ pub enum Screen {
     Conversations,
     Messages,
     Settings,
+    Networks,
+    Password,
+    Update,
     Asleep,
 }
 
@@ -128,6 +132,8 @@ pub struct Badge {
     pub(super) pairing_code: Option<u32>,
     /// The consulted screen, drawn over `screen`, which keeps going underneath.
     pub(super) browsing: Option<Screen>,
+    /// The Wi-Fi and update pages.
+    pub(super) pages: Pages,
     /// An answer arrived behind the consulted screen.
     pub(super) ready: bool,
     pub(super) forgetting: bool,
@@ -192,6 +198,7 @@ impl Badge {
             cut: false,
             pairing_code: None,
             browsing: None,
+            pages: Pages::new(),
             ready: false,
             forgetting: false,
             asleep: false,
@@ -287,6 +294,9 @@ impl Badge {
             self.tick(now_ms);
         }
         self.active_ms = now_ms;
+        if self.installing() {
+            return;
+        }
         match button {
             Button::Boot if self.asleep => self.wake(now_ms),
             Button::Boot if self.forgetting => {}
@@ -420,6 +430,7 @@ impl Badge {
         {
             self.close_mic();
         }
+        self.follow_radio(now_ms);
         self.sleep_when_due(now_ms);
     }
 
