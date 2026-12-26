@@ -433,7 +433,9 @@ async fn serve(
                 let seed = (u64::from(trng.random()) << 32) | u64::from(trng.random());
                 stack = create_stack(spawner, seed);
             }
-            Some((controller, trng, stack?))
+            // Unpacked before the tuple, so that a failure drops `trng` before `controller`.
+            let stack = stack?;
+            Some((controller, trng, stack))
         });
         let Some((controller, trng, stack)) = radio else {
             set_status(Status::Failed(Failure::Radio));
@@ -471,7 +473,11 @@ async fn wait_for_wish(store: &mut Store) -> Option<Command> {
     loop {
         match select3(RECORDS.wait(), COMMANDS.receive(), WISH.wait()).await {
             Either3::First(()) => write_pending(store).await,
-            Either3::Second(command) => return Some(command),
+            Either3::Second(command) => {
+                // `WANTED` keeps the level: a stale wish would join a network the scan did not see.
+                WISH.reset();
+                return Some(command);
+            }
             // The command asked with the page goes first, so that the join does not run before it.
             Either3::Third(()) if WANTED.load(Ordering::Relaxed) => {
                 return COMMANDS.try_receive().ok();
@@ -501,10 +507,11 @@ enum Stop {
 
 /// One radio session. Only the control task touches the radio, the flash and the time.
 struct Control<'a, 'd> {
+    /// Declared before the controller: it is dropped first, as the controller drop panics while it lives.
+    trng: Trng,
     controller: WifiController<'d>,
     stack: Stack<'static>,
     store: &'a mut Store,
-    trng: Trng,
     phase: Phase,
     /// The radio is associated. Set by `join`, cleared when the link drops.
     link: bool,
@@ -550,10 +557,8 @@ impl Control<'_, '_> {
         loop {
             // Before each wait, and so also after the boot dispatch, which reaches `Ready` on its
             // own: waiting first would delay the first update check until the next trigger.
-            // A check that failed is not tried again once no page wants the radio.
-            if self.after_dispatch()
-                && (WANTED.load(Ordering::Relaxed) || self.kept.check_at.is_none())
-            {
+            // No check starts once no page wants the radio.
+            if self.after_dispatch() && WANTED.load(Ordering::Relaxed) {
                 self.auto_check().await;
             }
             if self.stopping || (!WANTED.load(Ordering::Relaxed) && self.kept.verify_by.is_none()) {
@@ -839,6 +844,13 @@ impl Control<'_, '_> {
             }
             Effect::Disconnect => {
                 self.drop_link().await;
+                None
+            }
+            // No TLS request starts once the pages are left, except for the self-test.
+            Effect::FetchTime
+                if !WANTED.load(Ordering::Relaxed) && self.kept.verify_by.is_none() =>
+            {
+                self.stopping = true;
                 None
             }
             Effect::FetchTime => Some(self.fetch_time().await),

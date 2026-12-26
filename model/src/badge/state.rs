@@ -385,6 +385,8 @@ impl Badge {
             self.saying = true;
         } else if !on && self.voice == Some(turn) {
             self.drop_voice();
+            // Nothing is left to mute.
+            self.sent = None;
             self.active_ms = now_ms;
         }
     }

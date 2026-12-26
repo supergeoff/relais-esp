@@ -1234,4 +1234,14 @@ pub(super) mod tests {
         badge.open_update(10);
         assert_eq!(badge.network_view().action, Action::None);
     }
+
+    #[test]
+    fn a_voice_that_has_ended_is_not_muted_by_a_network_page() {
+        let (mut badge, _radio) = awaiting();
+        badge.phone(400, FromPhone::Speaking(1, true));
+        badge.phone(450, FromPhone::Speaking(1, false));
+        drain(&mut badge);
+        badge.open_wifi(500);
+        assert_eq!(drain(&mut badge), []);
+    }
 }

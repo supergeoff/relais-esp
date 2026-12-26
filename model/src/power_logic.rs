@@ -65,100 +65,6 @@ pub fn awaits_gauge(read: bool, since_boot_ms: u64) -> bool {
     !read && since_boot_ms < GAUGE_WAIT_MS
 }
 
-/// What the battery gauge tells.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Battery {
-    /// The last read failed.
-    Unknown,
-    /// No battery is connected.
-    Absent,
-    Present {
-        percent: u8,
-        charging: bool,
-    },
-}
-
-impl Battery {
-    /// The state that the gauge reports: `percent` is `None` when no battery is connected.
-    pub fn from_gauge(percent: Option<u8>, charging: bool) -> Self {
-        match percent {
-            Some(percent) => Self::Present { percent, charging },
-            None => Self::Absent,
-        }
-    }
-}
-
-/// Longest battery line, in bytes.
-const LINE_BYTES: usize = 32;
-
-/// The battery line of the screen, built in a fixed buffer because the module has no allocator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BatteryText {
-    bytes: [u8; LINE_BYTES],
-    len: usize,
-}
-
-impl BatteryText {
-    fn from_str(text: &str) -> Self {
-        let mut line = Self {
-            bytes: [0; LINE_BYTES],
-            len: 0,
-        };
-        line.push_str(text);
-        line
-    }
-
-    /// Appends `text`. A text that does not fit is left out, so the line holds whole texts.
-    fn push_str(&mut self, text: &str) {
-        let end = self.len + text.len();
-        if end <= LINE_BYTES {
-            self.bytes[self.len..end].copy_from_slice(text.as_bytes());
-            self.len = end;
-        }
-    }
-
-    /// Appends `number` in decimal.
-    fn push_number(&mut self, mut number: u8) {
-        let mut digits = [0u8; 3];
-        let mut at = digits.len();
-        loop {
-            at -= 1;
-            digits[at] = b'0' + number % 10;
-            number /= 10;
-            if number == 0 {
-                break;
-            }
-        }
-        let end = self.len + digits.len() - at;
-        if end <= LINE_BYTES {
-            self.bytes[self.len..end].copy_from_slice(&digits[at..]);
-            self.len = end;
-        }
-    }
-
-    /// The text of the line. Only whole UTF-8 texts are pushed, so the bytes are UTF-8.
-    pub fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
-    }
-}
-
-/// Text of the battery line.
-pub fn battery_text(battery: Battery) -> BatteryText {
-    match battery {
-        Battery::Unknown => BatteryText::from_str("Batterie inconnue"),
-        Battery::Absent => BatteryText::from_str("Sans batterie"),
-        Battery::Present { percent, charging } => {
-            let mut line = BatteryText::from_str("Batterie ");
-            line.push_number(percent);
-            line.push_str(" %");
-            if charging {
-                line.push_str(", en charge");
-            }
-            line
-        }
-    }
-}
-
 /// An activity that keeps the board awake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Blocker {
@@ -235,37 +141,11 @@ mod tests {
     }
 
     #[test]
-    fn battery_texts() {
-        let text = |percent, charging| battery_text(Battery::Present { percent, charging });
-        assert_eq!(text(87, false).as_str(), "Batterie 87 %");
-        assert_eq!(text(100, true).as_str(), "Batterie 100 %, en charge");
-        assert_eq!(text(0, false).as_str(), "Batterie 0 %");
-        assert_eq!(battery_text(Battery::Absent).as_str(), "Sans batterie");
-    }
-
-    #[test]
     fn the_sleep_waits_two_minutes_for_the_first_reading() {
         assert!(awaits_gauge(false, 0));
         assert!(awaits_gauge(false, 119_999));
         assert!(!awaits_gauge(false, 120_000));
         assert!(!awaits_gauge(true, 0));
-    }
-
-    #[test]
-    fn gauge_states() {
-        assert_eq!(
-            Battery::from_gauge(Some(40), true),
-            Battery::Present {
-                percent: 40,
-                charging: true
-            }
-        );
-        assert_eq!(Battery::from_gauge(None, true), Battery::Absent);
-    }
-
-    #[test]
-    fn unknown_battery_text() {
-        assert_eq!(battery_text(Battery::Unknown).as_str(), "Batterie inconnue");
     }
 
     #[test]
