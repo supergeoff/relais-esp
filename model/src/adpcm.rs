@@ -37,11 +37,16 @@ impl Adpcm {
     #[allow(clippy::large_stack_frames)]
     pub fn decode(&mut self, data: &[u8; BLOCK_BYTES]) -> [i16; BLOCK_SAMPLES] {
         let mut pcm = [0; BLOCK_SAMPLES];
+        self.decode_into(data, &mut pcm);
+        pcm
+    }
+
+    /// As `decode`, without a block by value.
+    pub fn decode_into(&mut self, data: &[u8; BLOCK_BYTES], pcm: &mut [i16; BLOCK_SAMPLES]) {
         for (pair, &byte) in pcm.as_chunks_mut::<2>().0.iter_mut().zip(data) {
             pair[0] = self.decode_sample(byte & 0x0f);
             pair[1] = self.decode_sample(byte >> 4);
         }
-        pcm
     }
 
     fn step(&mut self) -> i32 {

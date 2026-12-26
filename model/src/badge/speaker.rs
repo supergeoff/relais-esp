@@ -64,41 +64,36 @@ fn level(pcm: &mut [i16; BLOCK_SAMPLES]) {
     }
 }
 
-// A block of samples passes by value: 640 bytes, 1,280 in stereo.
-#[allow(clippy::large_stack_frames)]
-/// The block as the I2S takes it, the same sample in both slots.
-pub fn stereo(pcm: &[i16; BLOCK_SAMPLES]) -> [u8; STEREO_BYTES] {
-    let mut bytes = [0; STEREO_BYTES];
+/// Writes the block as the I2S takes it, the same sample in both slots.
+pub fn stereo(pcm: &[i16; BLOCK_SAMPLES], bytes: &mut [u8; STEREO_BYTES]) {
     let (frames, _) = bytes.as_chunks_mut::<4>();
     for (frame, sample) in frames.iter_mut().zip(pcm) {
         let [low, high] = sample.to_le_bytes();
         *frame = [low, high, low, high];
     }
-    bytes
 }
 
 /// One run of the speaker, from the amplifier's rise to its fall.
 pub struct Speech {
     lead: usize,
-    /// The block that was taken to learn that there was something to play.
-    first: Option<[i16; BLOCK_SAMPLES]>,
     /// Blocks of the tail already given.
     tail: usize,
 }
 
+impl Default for Speech {
+    fn default() -> Speech {
+        Speech::new()
+    }
+}
+
 impl Speech {
-    // A block of samples passes by value: 640 bytes, 1,280 in stereo.
-    #[allow(clippy::large_stack_frames)]
-    pub fn new(first: Option<[i16; BLOCK_SAMPLES]>) -> Speech {
+    pub fn new() -> Speech {
         Speech {
             lead: LEAD_BLOCKS,
-            first,
             tail: 0,
         }
     }
 
-    // A block of samples passes by value: 640 bytes, 1,280 in stereo.
-    #[allow(clippy::large_stack_frames)]
     /// Fills `pcm` with the next 20 ms, taking them from `pull` once the lead is over. `false`
     /// once the tail is out: the amplifier may go off.
     pub fn next(
@@ -109,9 +104,6 @@ impl Speech {
         let next = if self.lead > 0 {
             self.lead -= 1;
             Next::Wait
-        } else if let Some(first) = self.first.take() {
-            *pcm = first;
-            Next::Sound
         } else {
             pull(pcm)
         };
@@ -170,23 +162,13 @@ mod tests {
     #[test]
     fn the_voice_comes_after_220_ms_of_silence() {
         assert_eq!(LEAD_BLOCKS * 20, 220);
-        let mut speech = awake(Speech::new(None));
+        let mut speech = awake(Speech::new());
         assert_eq!(next(&mut speech, sound), Some(4_095));
     }
 
     #[test]
-    fn a_block_taken_to_start_comes_first() {
-        let mut speech = awake(Speech::new(Some(LOUD)));
-        assert_eq!(
-            next(&mut speech, |_| panic!("one block at a time")),
-            Some(4_095)
-        );
-        assert_eq!(next(&mut speech, |_| Next::Wait), Some(0));
-    }
-
-    #[test]
     fn it_ends_after_a_tail_of_silence() {
-        let mut speech = awake(Speech::new(None));
+        let mut speech = awake(Speech::new());
         for _ in 0..TAIL_BLOCKS {
             assert_eq!(next(&mut speech, |_| Next::Over), Some(0));
         }
@@ -196,7 +178,7 @@ mod tests {
     #[test]
     fn a_voice_that_goes_on_during_the_tail_needs_no_lead() {
         for more in [Next::Wait, Next::Sound] {
-            let mut speech = awake(Speech::new(None));
+            let mut speech = awake(Speech::new());
             next(&mut speech, |_| Next::Over);
             next(&mut speech, |_| more);
             if more == Next::Sound {
@@ -213,7 +195,8 @@ mod tests {
     fn both_slots_of_a_frame_hold_the_sample() {
         let mut pcm = [0; BLOCK_SAMPLES];
         pcm[1] = 0x1234;
-        let bytes = stereo(&pcm);
+        let mut bytes = [7; STEREO_BYTES];
+        stereo(&pcm, &mut bytes);
         assert_eq!(bytes[..8], [0, 0, 0, 0, 0x34, 0x12, 0x34, 0x12]);
     }
 
@@ -232,7 +215,7 @@ mod tests {
 
     #[test]
     fn a_block_at_its_level_is_left_as_it_is() {
-        let mut speech = awake(Speech::new(None));
+        let mut speech = awake(Speech::new());
         assert_eq!(
             next(&mut speech, |pcm| {
                 *pcm = LOUD;

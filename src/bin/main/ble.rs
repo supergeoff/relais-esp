@@ -114,14 +114,15 @@ pub enum Voice {
 
 /// Fills `pcm` with the next 20 ms of the answer, 16 kHz mono. The player asks once for each
 /// block that it plays. It leaves `pcm` as it was for anything else than `Voice::Sound`.
-// The samples of a block pass by value: 640 bytes.
-#[allow(clippy::large_stack_frames)]
 pub fn next_voice(pcm: &mut [i16; BLOCK_SAMPLES]) -> Voice {
     let now_ms = Instant::now().as_millis();
     // The block is decoded outside the lock.
     match PLAYBACK.lock(|cell| cell.borrow_mut().pull(now_ms)) {
         Pull::Sound(block) => {
-            *pcm = block.map_or([0; BLOCK_SAMPLES], |block| block.samples());
+            match block {
+                Some(block) => block.samples(pcm),
+                None => pcm.fill(0),
+            }
             Voice::Sound
         }
         Pull::Wait => Voice::Wait,

@@ -20,10 +20,11 @@ const POP_SAMPLES: usize = 160;
 /// Samples after the beep that count for no level, 150 ms: the room still rings with it, and that
 /// must not pass for speech, or a silent take would be sent. They are kept in the voice.
 const ECHO_SAMPLES: usize = 2_400;
-/// Blocks as loud as speech that a take needs before any counts as such: 100 ms in all. The click
+/// Blocks as loud as speech that a take needs before any counts as such: 80 ms in all, since a
+/// word said as the microphone opens loses the start to `ECHO_SAMPLES`. The click
 /// of a button or a knock lasts one to three blocks, a short « oui » ten and more. The logs of the
 /// board give peaks only: 174 to 319 thousandths for speech, 59 for a take without words.
-pub const SPEECH_BLOCKS: u32 = 5;
+pub const SPEECH_BLOCKS: u32 = 4;
 /// A microphone that gives nothing but zeros for this long is dead.
 pub const STALL_MS: u64 = 500;
 /// A microphone that worked this long after its reopening may be reopened again.
@@ -198,6 +199,11 @@ impl Capture {
     /// right after the beep, which counts for neither.
     pub fn summary(&self) -> (f32, f32, f32) {
         (self.loudest, self.floor.unwrap_or(0.0), self.echoed)
+    }
+
+    /// Blocks of the take as loud as speech, for the log.
+    pub fn loud(&self) -> u32 {
+        self.loud
     }
 
     /// The samples gathered so far, as a block.
@@ -382,8 +388,9 @@ mod tests {
             &stereo(30_000, BLOCK_SAMPLES * (SPEECH_BLOCKS as usize - 1)),
         );
         assert!(capture.peak() < SPEECH_LEVEL);
-        // The log still tells how loud it was.
+        // The log still tells how loud it was, and for how long.
         assert_eq!(capture.summary().0, 1.0);
+        assert_eq!(capture.loud(), 3);
     }
 
     #[test]

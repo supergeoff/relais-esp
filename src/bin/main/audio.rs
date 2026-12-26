@@ -51,6 +51,7 @@ use static_cell::{ConstStaticCell, StaticCell};
 
 use crate::{
     axp2101, ble,
+    stack::Painted,
     times::{self, Mark},
 };
 
@@ -116,7 +117,11 @@ static SPEAKING: AtomicBool = AtomicBool::new(false);
 /// The loudest level not read yet.
 static LEVEL: Mutex<CriticalSectionRawMutex, Cell<Option<f32>>> = Mutex::new(Cell::new(None));
 
-static AUDIO_STACK: ConstStaticCell<Stack<8192>> = ConstStaticCell::new(Stack::new());
+static AUDIO_STACK: ConstStaticCell<Stack<16384>> = ConstStaticCell::new(Stack::new());
+static AUDIO_PAINT: Painted = Painted::new();
+/// The block that the speaker is being given, in samples then in stereo: too big for a frame.
+static SAMPLES: ConstStaticCell<[i16; BLOCK_SAMPLES]> = ConstStaticCell::new([0; BLOCK_SAMPLES]);
+static STEREO: ConstStaticCell<[u8; STEREO_BYTES]> = ConstStaticCell::new([0; STEREO_BYTES]);
 static AUDIO_EXECUTOR: StaticCell<Executor> = StaticCell::new();
 /// Below the Bluetooth, above the screen, whose frames must not let the DMA run full.
 const AUDIO_PRIORITY: usize = 1;
@@ -214,11 +219,15 @@ fn ask(command: Command) {
 /// Starts the audio thread.
 /// `amp` enables the speaker amplifier.
 pub fn start(wires: Wires, amp: Output<'static>) {
+    let stack = AUDIO_STACK.take();
+    let bottom = core::ptr::from_mut(stack).expose_provenance();
     drop(
-        ThreadSpawner::from_static(AUDIO_STACK.take())
+        ThreadSpawner::from_static(stack)
             .with_pinned_to(Cpu::current())
             .with_priority(AUDIO_PRIORITY)
             .spawn(move || {
+                // SAFETY: `bottom` is the start of the stack of this thread.
+                unsafe { AUDIO_PAINT.paint(bottom) };
                 let buffers = Buffers::new();
                 AUDIO_EXECUTOR
                     .init_with(Executor::new)
@@ -234,6 +243,8 @@ pub fn start(wires: Wires, amp: Output<'static>) {
 struct Buffers {
     /// What goes to the speaker.
     out: Option<DmaTxStreamBuf>,
+    samples: &'static mut [i16; BLOCK_SAMPLES],
+    stereo: &'static mut [u8; STEREO_BYTES],
     /// The zeros that clock the microphones.
     silence: Option<DmaLoopBuf>,
     data: Option<DmaRxStreamBuf>,
@@ -245,6 +256,8 @@ impl Buffers {
     fn new() -> Option<Buffers> {
         Some(Buffers {
             out: Some(dma_tx_stream_buffer!(AHEAD_BYTES, AHEAD_CHUNK)),
+            samples: SAMPLES.take(),
+            stereo: STEREO.take(),
             silence: Some(dma_loop_buffer!(DMA_CHUNK)),
             data: Some(dma_rx_stream_buffer!(STREAM_BYTES, DMA_CHUNK)),
         })
@@ -370,12 +383,17 @@ fn give_up() {
 async fn play<T>(
     tx: &mut Option<Tx<'_>>,
     amp: &mut Output<'static>,
-    out: &mut Option<DmaTxStreamBuf>,
+    buffers: &mut Buffers,
     mut speech: Speech,
     mut pull: impl FnMut(&mut [i16; BLOCK_SAMPLES]) -> Next,
     mut interrupted: impl FnMut() -> Option<T>,
 ) -> (Option<T>, u32) {
-    let mut pcm = [0; BLOCK_SAMPLES];
+    let Buffers {
+        out,
+        samples: pcm,
+        stereo,
+        ..
+    } = buffers;
     let mut restarts = 0;
     // The transmitter first: without it, the buffer stays in its place.
     let Some(idle) = tx.take() else {
@@ -387,7 +405,7 @@ async fn play<T>(
     };
     // The start of the silence that wakes the speaker, during which a reserve fills.
     for _ in 0..AHEAD_BLOCKS {
-        speech.next(&mut pcm, |_| Next::Wait);
+        speech.next(pcm, |_| Next::Wait);
     }
     prefill(&mut buffer);
     let mut transfer = match idle.write(buffer) {
@@ -428,10 +446,11 @@ async fn play<T>(
             };
         }
         while AHEAD_BYTES - transfer.available_bytes() + STEREO_BYTES <= AHEAD_BYTES {
-            if !speech.next(&mut pcm, &mut pull) {
+            if !speech.next(pcm, &mut pull) {
                 break 'play None;
             }
-            transfer.push(&speaker::stereo(&pcm));
+            speaker::stereo(pcm, stereo);
+            transfer.push(&stereo[..]);
             fed = Instant::now();
         }
         if fed.elapsed() >= STUCK {
@@ -467,8 +486,8 @@ async fn open_chime(
             Next::Over
         }
     };
-    let speech = Speech::new(None);
-    let (end, _) = play(tx, amp, &mut buffers.out, speech, pull, || asked(turn)).await;
+    let (end, _) = play(tx, amp, buffers, Speech::new(), pull, || asked(turn)).await;
+    log_stack();
     match end {
         Some(end) => Some(end),
         None => wait(turn, Instant::now() + HUSH).await,
@@ -614,10 +633,11 @@ async fn take(
     let (peak, floor, echo) = capture.summary();
     let thousandths = |level: f32| (level * 1_000.0) as u32;
     info!(
-        "Audio: take level peak {}/1000, noise floor {}/1000, echo {}/1000",
+        "Audio: take level peak {}/1000, noise floor {}/1000, echo {}/1000, loud blocks {}",
         thousandths(peak),
         thousandths(floor),
-        thousandths(echo)
+        thousandths(echo),
+        capture.loud()
     );
     end
 }
@@ -648,6 +668,11 @@ fn pull_voice(pcm: &mut [i16; BLOCK_SAMPLES]) -> Next {
     }
 }
 
+/// The smallest free space that the stack of the audio thread has had, to size it.
+fn log_stack() {
+    info!("Audio: {} bytes of stack free", AUDIO_PAINT.left());
+}
+
 /// Puts silence ahead of a transfer, which would else send what the buffer last held.
 fn prefill(buffer: &mut DmaTxStreamBuf) {
     buffer.push_with(|bytes| {
@@ -669,16 +694,11 @@ async fn sound(
     logged: &mut Counters,
     chime: Option<Chime>,
 ) -> Option<Command> {
-    let mut first = [0; BLOCK_SAMPLES];
-    // Since when the answer is heard, and its first block if it was taken.
-    let (first, mut voice) = match chime {
-        Some(_) => (None, None),
-        None => match ble::next_voice(&mut first) {
-            ble::Voice::Sound => (Some(first), Some(Instant::now())),
-            ble::Voice::Wait => (None, Some(Instant::now())),
-            ble::Voice::Over => return None,
-        },
-    };
+    if chime.is_none() && !ble::voice_pending() {
+        return None;
+    }
+    // Since when the answer is heard.
+    let mut voice = chime.is_none().then(Instant::now);
     SPEAKING.store(voice.is_some(), Ordering::Relaxed);
     let Some((tx, _rx)) = bus(wires) else {
         give_up();
@@ -701,12 +721,11 @@ async fn sound(
         }
         next
     };
-    let speech = Speech::new(first);
     let (asked, restarts) = play(
         &mut Some(tx),
         amp,
-        &mut buffers.out,
-        speech,
+        buffers,
+        Speech::new(),
         pull,
         interrupted,
     )
@@ -725,6 +744,7 @@ async fn sound(
         );
         *logged = total;
     }
+    log_stack();
     // The speaker falls silent before the microphone may open.
     Timer::after(HUSH).await;
     asked

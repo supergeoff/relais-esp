@@ -26,11 +26,9 @@ pub struct Block {
 }
 
 impl Block {
-    // The samples are returned by value: 640 bytes.
-    #[allow(clippy::large_stack_frames)]
-    pub fn samples(&self) -> [i16; BLOCK_SAMPLES] {
+    pub fn samples(&self, pcm: &mut [i16; BLOCK_SAMPLES]) {
         let mut state = self.state;
-        state.decode(&self.data)
+        state.decode_into(&self.data, pcm);
     }
 }
 
@@ -256,7 +254,11 @@ mod tests {
     /// The first sample of the next block: 0 for silence, else 1000 + `seq`.
     fn sound(playback: &mut Playback, at: u64) -> i16 {
         match playback.pull(at) {
-            Pull::Sound(Some(block)) => block.samples()[0],
+            Pull::Sound(Some(block)) => {
+                let mut pcm = [0; BLOCK_SAMPLES];
+                block.samples(&mut pcm);
+                pcm[0]
+            }
             Pull::Sound(None) => 0,
             other => panic!("no sound: {other:?}"),
         }
