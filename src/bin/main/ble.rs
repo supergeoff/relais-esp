@@ -137,6 +137,11 @@ pub fn stop_voice() {
     VOICE.signal(());
 }
 
+/// Lets the next answer be heard at once, even just after a button: the phone is asked to say it.
+pub fn release_voice() {
+    PLAYBACK.lock(|cell| cell.borrow_mut().release());
+}
+
 /// Whether sound of the answer waits to be played.
 pub fn voice_pending() -> bool {
     PLAYBACK.lock(|cell| cell.borrow().pending())

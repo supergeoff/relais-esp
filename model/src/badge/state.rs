@@ -108,6 +108,9 @@ pub struct Badge {
     /// The badge's own speaker plays, since this time. It may go on after `voice` has ended: the
     /// badge still has a reserve to play.
     pub(super) playing: Option<u64>,
+    /// Since when the speaker is on, chimes included, and whether that still holds the flash.
+    sounding_since: Option<u64>,
+    sounding: bool,
     pub(super) linked: bool,
     opened_ms: u64,
     speech_ms: u64,
@@ -172,6 +175,8 @@ impl Badge {
             voice: None,
             saying: false,
             playing: None,
+            sounding_since: None,
+            sounding: false,
             linked: false,
             opened_ms: now_ms,
             speech_ms: now_ms,
@@ -235,15 +240,24 @@ impl Badge {
         }
     }
 
+    /// The speaker is on or off, chimes included, as the firmware sees it at each turn.
+    pub fn sounding(&mut self, now_ms: u64, on: bool) {
+        self.sounding_since = on.then(|| self.sounding_since.unwrap_or(now_ms));
+        self.sounding = self
+            .sounding_since
+            .is_some_and(|since| now_ms.saturating_sub(since) < PLAYING_LIMIT_MS);
+    }
+
     /// A voice is heard, or about to be: a button may cut it.
     pub(super) fn speaks(&self) -> bool {
         self.voice.is_some() || self.playing.is_some()
     }
 
-    /// No take nor call: the flash may be written, which stops the processor for a moment.
+    /// No take, call nor sound: the flash may be written, which stops the processor for a moment
+    /// and would make a hole in the sound.
     pub fn quiet(&self) -> bool {
         // The phone may close the call of a take while the microphone is still open.
-        !self.call_open && self.screen != Screen::Listening
+        !self.call_open && self.screen != Screen::Listening && !self.sounding
     }
 
     /// What to write to the flash, when it changed. Never during a call nor a take.
@@ -1752,5 +1766,23 @@ pub(super) mod tests {
                     .any(|effect| matches!(effect, Effect::Chime(_)))
             );
         }
+    }
+
+    #[test]
+    fn the_flash_waits_for_the_speaker() {
+        let mut badge = linked();
+        badge.phone(10, FromPhone::Settings { beep: false });
+        badge.sounding(20, true);
+        assert!(!badge.quiet());
+        assert_eq!(badge.take_notes(), None);
+        badge.sounding(30, false);
+        assert!(badge.quiet());
+        assert!(badge.take_notes().is_some());
+        // A stuck speaker does not hold it for ever.
+        badge.sounding(40, true);
+        badge.sounding(40 + PLAYING_LIMIT_MS - 1, true);
+        assert!(!badge.quiet());
+        badge.sounding(40 + PLAYING_LIMIT_MS, true);
+        assert!(badge.quiet());
     }
 }

@@ -319,6 +319,11 @@ impl BadgeApp {
         self.badge.playing(now_ms, on);
     }
 
+    /// See `Badge::sounding`.
+    pub fn sounding(&mut self, now_ms: u64, on: bool) {
+        self.badge.sounding(now_ms, on);
+    }
+
     pub fn power(&mut self, now_ms: u64, percent: Option<u8>, usb: bool) {
         self.battery = percent;
         self.usb = usb;

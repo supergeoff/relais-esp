@@ -33,7 +33,7 @@ use es8311::{ClockConfig, Es8311, Resolution};
 use esp_hal::{
     Async, Blocking,
     delay::Delay,
-    dma::{DmaLoopBuf, DmaRxStreamBuf, DmaTxStreamBuf},
+    dma::{DmaLoopBuf, DmaRxStreamBuf, DmaTxBuffer, DmaTxStreamBuf},
     dma_loop_buffer, dma_rx_stream_buffer, dma_tx_stream_buffer,
     gpio::Output,
     i2c::master::I2c,
@@ -170,13 +170,18 @@ pub fn hush() {
 pub async fn silence() {
     hush();
     let off = async {
-        while PLAYING.load(Ordering::Relaxed) {
+        while playing() {
             Timer::after(POLL).await;
         }
     };
     if with_timeout(CLOSE_LIMIT, off).await.is_err() {
         warn!("Audio: the speaker did not stop in time");
     }
+}
+
+/// Whether the speaker is on, for a chime or an answer.
+pub fn playing() -> bool {
+    PLAYING.load(Ordering::Relaxed)
 }
 
 /// Whether the speaker says an answer.
@@ -344,6 +349,19 @@ async fn wait(turn: Turn, until: Instant) -> Option<End> {
     asked(turn)
 }
 
+/// A buffer that a transfer refused comes back with what it was given: the next one would send
+/// that first.
+fn emptied(buffer: DmaTxStreamBuf) -> DmaTxStreamBuf {
+    DmaTxStreamBuf::from_view(buffer.into_view())
+}
+
+/// The speaker cannot say the answer: it is dropped, rather than tried again at each frame.
+fn give_up() {
+    if speaking() {
+        ble::stop_voice();
+    }
+}
+
 /// Plays what `speech` takes from `pull`, until its end or until `interrupted` gives something,
 /// which is returned. The amplifier is off and the buffer is back when it returns. Also gives the
 /// times the DMA had to start again.
@@ -376,8 +394,9 @@ async fn play<T>(
         Ok(transfer) => transfer,
         Err((err, idle, buffer)) => {
             error!("Audio: the speaker did not start: {err:?}");
+            give_up();
             *tx = Some(idle);
-            *out = Some(buffer);
+            *out = Some(emptied(buffer));
             return (None, restarts);
         }
     };
@@ -401,8 +420,9 @@ async fn play<T>(
                     error!("Audio: the speaker did not start again: {err:?}");
                     amp.set_low();
                     PLAYING.store(false, Ordering::Relaxed);
+                    give_up();
                     *tx = Some(idle);
-                    *out = Some(buffer);
+                    *out = Some(emptied(buffer));
                     return (None, restarts);
                 }
             };
@@ -659,8 +679,12 @@ async fn sound(
             ble::Voice::Over => return None,
         },
     };
-    let (tx, _rx) = bus(wires)?;
     SPEAKING.store(voice.is_some(), Ordering::Relaxed);
+    let Some((tx, _rx)) = bus(wires) else {
+        give_up();
+        SPEAKING.store(false, Ordering::Relaxed);
+        return None;
+    };
     let mut chime = chime.map(|chime| (chime, 0));
     let pull = |pcm: &mut [i16; BLOCK_SAMPLES]| {
         if let Some((which, at)) = &mut chime {

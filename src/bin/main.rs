@@ -664,6 +664,7 @@ async fn run_badge(
                         // The last blocks of the voice go before it.
                         ToPhone::Send(turn) => audio::close(turn).await,
                         ToPhone::Discard(turn) => audio::discard(turn),
+                        ToPhone::Replay => ble::release_voice(),
                         _ => {}
                     }
                     let forgetting = message == ToPhone::ForgetPhone;
@@ -694,6 +695,8 @@ async fn run_badge(
                 Effect::Hush => audio::hush(),
             }
         }
+        // After the effects, whose chimes have started by now.
+        app.sounding(now_ms, audio::playing());
         if let Some(notes) = app.take_notes() {
             memory.notes = notes;
             unsaved = true;

@@ -195,6 +195,12 @@ impl Playback {
         self.silence();
     }
 
+    /// Lifts the hold of a stop: the phone is asked to say something again. What was stopped
+    /// stays so.
+    pub fn release(&mut self) {
+        self.held_until_ms = 0;
+    }
+
     /// Silences the current stream for good.
     fn silence(&mut self) {
         self.blocks.clear();
@@ -444,6 +450,17 @@ mod tests {
         assert!(playback.pending());
         playback.stop(0);
         assert!(!playback.pending());
+    }
+
+    #[test]
+    fn a_replay_is_heard_right_after_a_cut() {
+        let mut playback = playing();
+        playback.stop(0);
+        playback.release();
+        push(&mut playback, 1, 10..30, 1);
+        assert!(matches!(playback.pull(1), Pull::Over));
+        push(&mut playback, 2, 0..10, 1);
+        assert_eq!(sound(&mut playback, 1), 1000);
     }
 
     #[test]
