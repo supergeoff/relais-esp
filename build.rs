@@ -1,6 +1,11 @@
 fn main() {
     linker_be_nice();
     check_xtensa_linker_available();
+    // Refuses an image whose data would reach the bytes of the bootloader.
+    let root = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+    println!("cargo:rerun-if-changed=rtc_retain.x");
+    println!("cargo:rustc-link-search={root}");
+    println!("cargo:rustc-link-arg=-Trtc_retain.x");
     // make sure linkall.x is the last linker script (otherwise might cause problems with flip-link)
     println!("cargo:rustc-link-arg=-Tlinkall.x");
 }

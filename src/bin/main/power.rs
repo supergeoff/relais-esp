@@ -316,12 +316,24 @@ fn hold_outputs() {
         .modify(|_, w| w.touch_pad1().set_bit().touch_pad2().set_bit());
 }
 
+/// Keeps the RTC fast memory powered through the deep sleep. The bootloader notes the address of
+/// the running image there, at its end, and skips the check of the image at the wake when it finds
+/// it (`CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP`). The bit is written by hand: esp-hal
+/// clears it when it starts, and `RtcSleepConfig::set_rtc_fastmem_pd_en` writes no register on the
+/// ESP32-S3. ESP-IDF sets it before every sleep.
+fn keep_rtc_fast_memory() {
+    LPWR::regs()
+        .pwc()
+        .modify(|_, w| w.fastmem_force_lpu().set_bit());
+}
+
 /// Arms the wake pins that rested and sleeps. It comes back only when the sleep was refused.
 fn arm_and_sleep(mut pins: [Input<'_>; 3], armed: [bool; 3], lpwr: LPWR<'static>) {
     // One critical section for the arming and the sleep: without it, the interrupt handler of the
     // asynchronous pin tasks would remove the listening before the chip sleeps.
     critical_section::with(|_| {
         hold_outputs();
+        keep_rtc_fast_memory();
         ota::disarm_watchdog();
         let config = WakeupConfig::default().with_low_power_path(true);
         let events = [Event::LowLevel, Event::LowLevel, Event::HighLevel];

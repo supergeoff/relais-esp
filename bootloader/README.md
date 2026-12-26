@@ -1,6 +1,6 @@
 # Bootloader ESP-IDF de board-esp
 
-Le dossier contient le second étage de démarrage, `bootloader.bin`, compilé depuis ESP-IDF avec le retour arrière activé. Le module OTA de `esp-bootloader-esp-idf` ne peut annuler une mise à jour après un plantage qu'avec ce bootloader. Les bootloaders fournis par espflash ne contiennent pas cette option.
+Le dossier contient le second étage de démarrage, `bootloader.bin`, compilé depuis ESP-IDF avec le retour arrière et le réveil rapide activés. Le module OTA de `esp-bootloader-esp-idf` ne peut annuler une mise à jour après un plantage qu'avec ce bootloader. Les bootloaders fournis par espflash ne contiennent pas cette option.
 
 ## Version d'ESP-IDF
 
@@ -32,15 +32,24 @@ Le script utilise `podman` s'il est installé, sinon `docker`. Il crée un proje
 
 ## Options
 
-`sdkconfig.defaults` ne contient que ces trois lignes. Le reste reprend les valeurs par défaut d'ESP-IDF.
+`sdkconfig.defaults` ne contient que ces quatre lignes. Le reste reprend les valeurs par défaut d'ESP-IDF.
 
 | Option | Valeur | Rôle |
 |---|---|---|
 | `CONFIG_IDF_TARGET` | `"esp32s3"` | Cible du bootloader |
 | `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` | `y` | Retour arrière après un plantage |
 | `CONFIG_PARTITION_TABLE_OFFSET` | `0x8000` | Adresse de la table de partitions |
+| `CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP` | `y` | Image non revérifiée au réveil du sommeil profond |
 
 La taille de flash du bootloader reste à la valeur par défaut d'ESP-IDF (2 Mo dans l'en-tête). Espflash réécrit le mode, la taille et la fréquence de flash dans l'en-tête lors du flash, si bien que la valeur du fichier n'a pas d'effet sur la carte.
+
+## Réveil du sommeil profond
+
+Sans la quatrième option, le bootloader calcule l'empreinte de toute l'image à chaque réveil, ce qui prend environ 0,8 s. La touche qui réveille le badge ouvre le micro, et cette attente coupait le début de la phrase. La décision est donc de sauter ce contrôle au seul réveil du sommeil profond. Tous les autres démarrages (mise sous tension, redémarrage logiciel, flash par USB, plantage) vérifient l'image comme avant.
+
+Le bootloader note l'adresse de l'image qu'il lance, protégée par un CRC, dans les 16 derniers octets de la mémoire RTC rapide, à `0x600FFFF0`. L'option réserve ces octets (`CONFIG_BOOTLOADER_RESERVE_RTC_MEM`). Le firmware laisse cette mémoire alimentée pendant le sommeil (`keep_rtc_fast_memory`), et le script `rtc_retain.x` arrête la compilation si ses données atteignent ces octets. Si le CRC est faux, le bootloader reprend le démarrage normal.
+
+La console série du bootloader affiche `Fast booting app from partition at offset 0x…` au réveil rapide, et `Fast booting is not successful` quand il revient au démarrage normal. L'USB se reconnecte au réveil, si bien qu'un ordinateur manque en général ces lignes. Le temps `beep` de la ligne `Times` du firmware est alors l'indice le plus simple.
 
 ## Vérification
 
@@ -50,10 +59,10 @@ Résultat de la dernière compilation :
 |---|---|
 | `strings bootloader/bootloader.bin \| grep -E "v6\.[0-9]"` | `v6.1` |
 | Octets d'en-tête | `e9 03 02 1f …`, identifiant de puce `09 00` (ESP32-S3) |
-| Taille | 21 200 octets |
-| SHA-256 | `c3727c6162dadad0ab919c5d5f870f297618093aebcb4171441c470815cd86cb` |
+| Taille | 21 680 octets |
+| SHA-256 | `3d04d874eb1ae958cf7dd77f95bbea2db4e19be48970e8288dba3279ab0bd084` |
 
-Le fichier `sdkconfig` généré par la compilation contient les trois options ci-dessus, dont `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`.
+Le fichier `sdkconfig` généré par la compilation contient les quatre options ci-dessus, ainsi que `CONFIG_BOOTLOADER_RESERVE_RTC_MEM=y` et `CONFIG_BOOTLOADER_RESERVE_RTC_SIZE=0x10`.
 
 ## Mise à jour
 
