@@ -573,7 +573,7 @@ impl Badge {
     }
 
     /// Cuts the voice being said, or else mutes the awaited one ahead of time.
-    fn mute(&mut self) {
+    pub(super) fn mute(&mut self) {
         // Even with nothing heard yet: the voice may be on its way.
         self.effects.push_back(Effect::Hush);
         if let Some(turn) = self.drop_voice().or(self.turn) {
@@ -786,6 +786,20 @@ pub(super) mod tests {
         badge.phone(10, FromPhone::CallClosed(1));
         assert!(!badge.quiet());
         badge.button(20, Button::Boot);
+        assert!(badge.quiet());
+    }
+
+    #[test]
+    fn the_flash_waits_for_the_speaker_and_the_call() {
+        let mut badge = linked();
+        badge.sounding(10, true);
+        assert!(!badge.quiet());
+        badge.sounding(20, false);
+        assert!(badge.quiet());
+        // Sent, so the call goes on until the phone closes it.
+        let mut badge = working();
+        assert!(!badge.quiet());
+        badge.phone(400, FromPhone::CallClosed(1));
         assert!(badge.quiet());
     }
 

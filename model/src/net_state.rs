@@ -180,6 +180,14 @@ impl Phase {
         }
     }
 
+    /// Whether a page that opens may join the saved network, which nothing else would.
+    pub fn joins_on_request(self) -> bool {
+        matches!(
+            self,
+            Phase::Unconfigured | Phase::Failed { saved: false, .. }
+        )
+    }
+
     /// What the status line shows in this phase.
     pub fn status(self) -> Status {
         match self {
@@ -482,5 +490,18 @@ mod tests {
             .status(),
             Status::Failed(Failure::Time)
         );
+    }
+
+    #[test]
+    fn a_page_joins_when_nothing_else_would() {
+        assert!(Phase::Unconfigured.joins_on_request());
+        let failed = |saved| Phase::Failed {
+            failure: Failure::Auth,
+            saved,
+        };
+        // A typed network failed before any was saved; one may have been saved since.
+        assert!(failed(false).joins_on_request());
+        assert!(!failed(true).joins_on_request());
+        assert!(!Phase::Ready.joins_on_request());
     }
 }

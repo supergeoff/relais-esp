@@ -701,6 +701,8 @@ async fn run_badge(
             };
             app.button(now_ms, button);
         }
+        // Before the effects, which may open the microphone.
+        net::set_quiet(app.quiet());
         // The beep that was asked before the take that comes next.
         let mut beep = false;
         while let Some(effect) = app.step(now_ms) {

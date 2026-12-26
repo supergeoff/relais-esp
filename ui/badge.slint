@@ -782,7 +782,7 @@ component Update inherits Rectangle {
     in property <bool> failed;
     // Of a download; negative without one.
     in property <int> percent;
-    // 0 no button, 1 « Rechercher », 2 « Installer ».
+    // 0 no button, 1 « Rechercher », 2 « Installer », 3 « Réessayer » an install.
     in property <int> action;
     in property <bool> offers-networks;
     callback check();
@@ -815,10 +815,10 @@ component Update inherits Rectangle {
             text: root.detail;
             color: root.failed ? Stack.destructive : Stack.muted-foreground;
         }
-        if root.action == 2: HorizontalLayout {
+        if root.action >= 2: HorizontalLayout {
             alignment: center;
             Button {
-                text: "Installer";
+                text: root.action == 3 ? "Réessayer" : "Installer";
                 ink: Stack.background;
                 surface: Stack.foreground;
                 clicked => { root.install(); }

@@ -204,6 +204,7 @@ pub(crate) enum Action {
     None,
     Check,
     Install,
+    Retry,
 }
 
 /// A line of the list of networks.
@@ -300,7 +301,10 @@ impl Badge {
         }
         self.browsing = page;
         if is && !was {
-            self.cut_voice();
+            // A voice still awaited must not start over the page either.
+            if self.speaks() || self.sent.is_some() {
+                self.mute();
+            }
             self.pages.radio.on();
         } else if was && !is {
             self.pages.radio.off();
@@ -376,7 +380,10 @@ impl Badge {
 
     /// A line of the list. An open network connects at once, a protected one asks its password.
     pub fn pick(&mut self, now_ms: u64, index: usize) {
-        if !self.on_page(now_ms, Screen::Networks) || index >= self.pages.count {
+        if !self.on_page(now_ms, Screen::Networks)
+            || self.pages.attempt.is_some()
+            || index >= self.pages.count
+        {
             return;
         }
         let network = self.pages.scanned[index];
@@ -479,15 +486,15 @@ impl Badge {
         if !self.on_page(now_ms, Screen::Update) {
             return;
         }
-        self.cut_voice();
-        // A voice still to come would sound over the download.
-        self.sent = None;
         if self.call_open {
             self.pages.error = "Attends la fin de l'appel";
             self.pages.refused = Some(self.pages.radio.update());
-        } else {
-            self.pages.install_asked = self.update_request(Command::Install);
+            return;
         }
+        self.cut_voice();
+        // A voice still to come would sound over the download.
+        self.sent = None;
+        self.pages.install_asked = self.update_request(Command::Install);
     }
 
     fn update_request(&mut self, command: Command) -> bool {
@@ -511,6 +518,10 @@ impl Badge {
             return;
         }
         let pages = &mut self.pages;
+        // Accepted only until the offer goes: a later offer locks nothing.
+        if !matches!(pages.radio.update(), UpdateStatus::Available(_)) {
+            pages.install_asked = false;
+        }
         if pages.wanted && !pages.scanning {
             pages.scanning = pages.radio.request(Command::Scan);
         }
@@ -600,10 +611,12 @@ impl Badge {
             "Recherche…"
         } else if pages.attempt.is_some() || status == Status::Connecting {
             CONNECTING
+        } else if let Status::Failed(failure) = status
+            && failure != Failure::Time
+        {
+            failure_line(failure)
         } else if pages.count == 0 {
             "Aucun réseau trouvé"
-        } else if let Status::Failed(failure) = status {
-            failure_line(failure)
         } else {
             ""
         };
@@ -640,7 +653,11 @@ impl Badge {
         view.action = if view.installing {
             Action::None
         } else if ota_logic::installable(offered, state, pending) {
-            Action::Install
+            if matches!(update, UpdateStatus::Failed(_)) {
+                Action::Retry
+            } else {
+                Action::Install
+            }
         } else if joined(status) && update != UpdateStatus::Checking {
             Action::Check
         } else {
@@ -734,7 +751,7 @@ pub(super) mod tests {
     use crate::badge::gesture::Gesture;
     use crate::badge::messages::FromPhone;
     use crate::badge::messages::ToPhone;
-    use crate::badge::state::tests::{answered, drain, linked, speak};
+    use crate::badge::state::tests::{answered, drain, linked, speak, working};
     use crate::badge::state::{Button, Effect};
     use alloc::rc::Rc;
     use alloc::vec;
@@ -1089,5 +1106,100 @@ pub(super) mod tests {
             drain(&mut badge),
             [Effect::Hush, Effect::Phone(ToPhone::Mute(1))]
         );
+    }
+
+    #[test]
+    fn a_failed_install_does_not_lock_the_next_offer() {
+        let (mut badge, radio) = installing();
+        radio
+            .update
+            .set(UpdateStatus::Failed(UpdateFailure::Network));
+        badge.tick(40);
+        // The check that is tried again offers the release once more.
+        radio.update.set(UpdateStatus::Available(NEWER));
+        badge.tick(50);
+        badge.gesture(60, &Gesture::Right, BOTH);
+        assert_eq!(badge.screen(), Screen::Settings);
+        badge.button(70, Button::Pwr);
+        assert_eq!(badge.screen(), Screen::Listening);
+    }
+
+    #[test]
+    fn a_late_failure_stays_long_enough_to_be_read() {
+        let (mut badge, radio) = installing();
+        badge.tick(1_000_000);
+        radio
+            .update
+            .set(UpdateStatus::Failed(UpdateFailure::Network));
+        badge.tick(1_000_100);
+        assert_eq!(badge.screen(), Screen::Update);
+        badge.tick(1_000_000 + NETWORK_SLEEP_MS);
+        assert_eq!(badge.screen(), Screen::Asleep);
+    }
+
+    #[test]
+    fn a_retried_install_says_so() {
+        let (mut badge, radio) = installing();
+        radio
+            .update
+            .set(UpdateStatus::Failed(UpdateFailure::Network));
+        badge.tick(40);
+        assert_eq!(badge.network_view().action, Action::Retry);
+        // A check that failed has nothing to install.
+        radio.available.set(None);
+        assert_eq!(badge.network_view().action, Action::Check);
+    }
+
+    /// An exchange whose answer is awaited, on the settings.
+    fn awaiting() -> (Badge, Rc<Fake>) {
+        on_settings(working())
+    }
+
+    #[test]
+    fn an_awaited_voice_is_muted_by_a_network_page() {
+        let (mut badge, _radio) = awaiting();
+        badge.open_wifi(500);
+        assert_eq!(
+            drain(&mut badge),
+            [Effect::Hush, Effect::Phone(ToPhone::Mute(1))]
+        );
+        badge.phone(600, FromPhone::Speaking(1, true));
+        assert!(!badge.view(600).speaking);
+    }
+
+    #[test]
+    fn an_install_refused_during_a_call_keeps_the_sound() {
+        let (mut badge, radio) = on_settings(answered());
+        radio.saved.set(Some(network("maison", Auth::Wpa2)));
+        radio.status.set(Status::Ready);
+        radio.update.set(UpdateStatus::Available(NEWER));
+        radio.available.set(Some(NEWER));
+        badge.open_update(500);
+        drain(&mut badge);
+        radio.calls();
+        badge.playing(510, true);
+        badge.install(520);
+        assert_eq!(drain(&mut badge), []);
+        assert_eq!(radio.calls(), [""; 0]);
+        assert_eq!(badge.network_view().detail, "Attends la fin de l'appel");
+    }
+
+    #[test]
+    fn no_other_line_is_picked_while_a_network_is_joined() {
+        let (mut badge, radio) = listed();
+        badge.pick(30, 1);
+        badge.pick(40, 0);
+        assert_eq!(badge.screen(), Screen::Networks);
+        assert_eq!(radio.calls(), ["connect"]);
+    }
+
+    #[test]
+    fn a_radio_that_cannot_start_says_so() {
+        let (mut badge, radio) = settings();
+        badge.open_wifi(10);
+        radio.status.set(Status::Failed(Failure::Radio));
+        *radio.scan.borrow_mut() = Some(vec![]);
+        badge.tick(20);
+        assert_eq!(badge.network_view().note, "Wi-Fi indisponible");
     }
 }

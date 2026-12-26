@@ -542,6 +542,7 @@ fn show_network(ui: &BadgeScene, view: NetworkView) {
         UpdateAction::None => 0,
         UpdateAction::Check => 1,
         UpdateAction::Install => 2,
+        UpdateAction::Retry => 3,
     });
     ui.set_offers_networks(view.offers_networks);
 }

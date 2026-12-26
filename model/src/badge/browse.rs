@@ -204,6 +204,10 @@ impl Badge {
     }
 
     pub(super) fn sleep_when_due(&mut self, now_ms: u64) {
+        // The idle time starts when an install stops, so that its failure can be read.
+        if self.installing() {
+            self.active_ms = now_ms;
+        }
         // The pairing screen without a code only waits for an association.
         let pairing = self.screen == Screen::Pairing;
         let delay = match self.browsing {
@@ -212,7 +216,6 @@ impl Badge {
             _ => SLEEP_MS,
         };
         let busy = self.usb
-            || self.installing()
             || self.call_open
             // A replay is said outside any call.
             || self.saying

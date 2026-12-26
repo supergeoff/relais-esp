@@ -89,6 +89,10 @@ static COMMANDS: Channel<CriticalSectionRawMutex, Command, 1> = Channel::new();
 static SCAN: Mutex<CriticalSectionRawMutex, Cell<Option<ScanResult>>> = Mutex::new(Cell::new(None));
 /// The network kept in flash, without its password, for the screen.
 static SAVED: Mutex<CriticalSectionRawMutex, Cell<Option<Network>>> = Mutex::new(Cell::new(None));
+/// No take, call nor sound, as the screen loop last saw it: a flash write stops the processor.
+static QUIET: AtomicBool = AtomicBool::new(false);
+/// How often a waiting write looks at `QUIET` again.
+const QUIET_POLL: Duration = Duration::from_millis(100);
 /// Raised by `on`.
 static ON: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// Version of the newest release, when it is newer than the running firmware.
@@ -213,6 +217,17 @@ pub async fn prepare_sleep() {
         .is_err()
     {
         warn!("Sleep: the saves did not finish in 15 s");
+    }
+}
+
+/// Said by the screen loop at each turn, before the effects that open the microphone.
+pub fn set_quiet(quiet: bool) {
+    QUIET.store(quiet, Ordering::Relaxed);
+}
+
+async fn wait_quiet() {
+    while !QUIET.load(Ordering::Relaxed) {
+        Timer::after(QUIET_POLL).await;
     }
 }
 
@@ -380,11 +395,14 @@ async fn serve(
     ON.reset();
     let Some(radio) = create_radio(spawner, wifi) else {
         set_status(Status::Failed(Failure::Radio));
+        // An empty result ends the search on the list, which then shows the failure.
+        publish_scan(&[]);
         if first.is_some() {
             end_busy();
         }
         loop {
             wait_for_command(store).await;
+            publish_scan(&[]);
             end_busy();
         }
     };
@@ -509,7 +527,7 @@ impl Control<'_> {
                 Trigger::Records => write_pending(self.store).await,
                 // The saved network that the first scan did not see.
                 Trigger::On => {
-                    if self.phase == Phase::Unconfigured && self.saved.is_some() {
+                    if self.phase.joins_on_request() && self.saved.is_some() {
                         self.dispatch(Event::Boot { saved: true }).await;
                     }
                 }
@@ -734,6 +752,7 @@ impl Control<'_> {
                 Some(Event::Saved)
             }
             Effect::Erase => {
+                wait_quiet().await;
                 if !self.store.forget().await {
                     warn!("Wi-Fi: the saved record stays in flash");
                 }
@@ -801,10 +820,12 @@ impl Control<'_> {
         let Some((credentials, _)) = self.pending.take() else {
             return;
         };
+        // The screen knows the network at once, the flash once no sound can suffer.
+        publish_saved(Some(&credentials));
+        wait_quiet().await;
         if !self.store.save(&credentials).await {
             warn!("Wi-Fi: the network works, but it was not saved in flash");
         }
-        publish_saved(Some(&credentials));
         self.saved = Some(credentials);
     }
 
