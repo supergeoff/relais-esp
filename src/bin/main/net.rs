@@ -689,7 +689,10 @@ impl Control<'_, '_> {
     async fn command(&mut self, command: Command) {
         match command {
             Command::Scan => self.dispatch(Event::Command(Kind::Scan)).await,
-            Command::Rejoin => self.dispatch(Event::Command(Kind::Rejoin)).await,
+            Command::Rejoin => {
+                self.dispatch(self.phase.rejoin_event(self.saved.is_some()))
+                    .await
+            }
             Command::Forget => self.dispatch(Event::Command(Kind::Forget)).await,
             Command::Connect(credentials, auth) => {
                 self.pending = Some((credentials, auth));

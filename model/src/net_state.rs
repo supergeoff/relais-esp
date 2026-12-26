@@ -215,6 +215,16 @@ impl Phase {
         )
     }
 
+    /// The event of a tap on the saved network. `saved` tells whether a record exists, which a
+    /// phase such as `Unconfigured` does not know: the scan may not have seen the network.
+    pub fn rejoin_event(self, saved: bool) -> Event {
+        if saved && self.joins_on_request() {
+            Event::Boot { saved: true }
+        } else {
+            Event::Command(Kind::Rejoin)
+        }
+    }
+
     /// What the status line shows in this phase.
     pub fn status(self) -> Status {
         match self {
@@ -585,5 +595,20 @@ mod tests {
         assert_eq!(effect, Some(Effect::Connect { screen: false }));
         let none = Phase::Unconfigured;
         assert_eq!(none.next(Event::Command(Kind::Rejoin)), (none, None));
+    }
+
+    #[test]
+    fn a_rejoin_joins_a_saved_network_that_the_phase_does_not_know() {
+        let unseen = Phase::Unconfigured;
+        let refused_another = Phase::Failed {
+            failure: Failure::Auth,
+            saved: false,
+        };
+        for phase in [unseen, refused_another] {
+            let (next, effect) = phase.next(phase.rejoin_event(true));
+            assert!(next.automatic_join(), "{phase:?}");
+            assert_eq!(effect, Some(Effect::Connect { screen: false }));
+            assert_eq!(phase.next(phase.rejoin_event(false)), (phase, None));
+        }
     }
 }

@@ -439,7 +439,7 @@ async fn tune(stack: &Host<'_>, connection: &Connection<'_, DefaultPacketPool>) 
         max_latency: 0,
         min_event_length: Duration::from_millis(0),
         max_event_length: Duration::from_millis(0),
-        supervision_timeout: Duration::from_secs(4),
+        supervision_timeout: Duration::from_secs(6),
     };
     if connection
         .update_connection_params(stack, &params)
