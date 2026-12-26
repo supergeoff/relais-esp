@@ -5,7 +5,7 @@
 use alloc::{boxed::Box, string::String};
 use core::{
     cell::{Cell, RefCell},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use embassy_executor::Spawner;
@@ -52,6 +52,12 @@ const FLUSH: Duration = Duration::from_millis(200);
 const DISCONNECT: Duration = Duration::from_millis(100);
 /// Wait before a notification that found no memory is tried again.
 const NOTIFY_RETRY: Duration = Duration::from_millis(5);
+/// Fills the part of the Bluetooth stack that no frame has reached yet.
+const PAINT: u32 = 0x5AFE_57AC;
+/// Bytes left alone at the bottom of that stack, where `esp-rtos` keeps its guard.
+const GUARD_SKIP: usize = 128;
+/// Bytes left alone below the frame that paints.
+const PAINT_MARGIN: usize = 256;
 
 pub type Bond = [u8; BOND_LEN];
 
@@ -130,6 +136,8 @@ async fn drop_link() {
     }
 }
 
+// The lint flags the generated constructors of the service, which return it by value. They run
+// once, at the start of the Bluetooth thread.
 #[allow(clippy::large_stack_frames)]
 mod gatt {
     use board_model::adpcm::BLOCK_BYTES;
@@ -165,6 +173,8 @@ type Host<'a> = trouble_host::Stack<'a, Ble, DefaultPacketPool>;
 type Connected<'a, 'b> = GattConnection<'a, 'b, DefaultPacketPool>;
 
 static BLE_STACK: ConstStaticCell<Stack<16384>> = ConstStaticCell::new(Stack::new());
+/// The lowest painted address of that stack.
+static PAINT_BOTTOM: AtomicUsize = AtomicUsize::new(0);
 static BLE_EXECUTOR: StaticCell<Executor> = StaticCell::new();
 const BLE_PRIORITY: usize = 2;
 
@@ -172,11 +182,17 @@ const BLE_PRIORITY: usize = 2;
 /// created, as their coexistence wants. A controller failure is logged: the badge runs offline.
 pub fn start(bt: BT<'static>, bond: Option<Bond>) {
     BOND.lock(|cell| cell.set(bond));
+    let stack = BLE_STACK.take();
+    PAINT_BOTTOM.store(
+        core::ptr::from_mut(stack).expose_provenance() + GUARD_SKIP,
+        Ordering::Relaxed,
+    );
     drop(
-        ThreadSpawner::from_static(BLE_STACK.take())
+        ThreadSpawner::from_static(stack)
             .with_pinned_to(Cpu::current())
             .with_priority(BLE_PRIORITY)
             .spawn(move || {
+                paint_stack();
                 BLE_EXECUTOR
                     .init_with(Executor::new)
                     .run(|spawner: Spawner| match ble_task(bt) {
@@ -185,6 +201,26 @@ pub fn start(bt: BT<'static>, bond: Option<Bond>) {
                     });
             }),
     );
+}
+
+/// Paints what the thread has not used yet. It must run on that thread, before anything deep.
+fn paint_stack() {
+    let frame = 0u32;
+    let top = core::ptr::from_ref(core::hint::black_box(&frame)).addr() - PAINT_MARGIN;
+    for address in (PAINT_BOTTOM.load(Ordering::Relaxed)..top).step_by(4) {
+        // SAFETY: the address is in the stack of this thread, below every frame in use.
+        unsafe { core::ptr::with_exposed_provenance_mut::<u32>(address).write_volatile(PAINT) };
+    }
+}
+
+/// The smallest free space that the stack of the Bluetooth thread has ever had, at least.
+fn stack_left() -> usize {
+    let bottom = PAINT_BOTTOM.load(Ordering::Relaxed);
+    let painted = |address: &usize| {
+        // SAFETY: the word is in the stack that `paint_stack` has painted.
+        unsafe { core::ptr::with_exposed_provenance::<u32>(*address).read_volatile() == PAINT }
+    };
+    4 * (bottom..).step_by(4).take_while(painted).count()
 }
 
 fn encode_bond(bond: &BondInformation) -> Bond {
@@ -245,6 +281,8 @@ fn reconcile(stack: &Host<'_>) {
     }
 }
 
+// The lint counts the future of the task, which lives in the executor's static storage. The
+// frames that do use the thread's stack are measured by `stack_left`.
 #[allow(clippy::large_stack_frames)]
 #[embassy_executor::task]
 async fn ble_task(bt: BT<'static>) {
@@ -358,8 +396,6 @@ async fn tune(stack: &Host<'_>, connection: &Connection<'_, DefaultPacketPool>) 
 
 /// What the parts of one connection share.
 struct Link {
-    /// This phone may pair.
-    may_pair: bool,
     code_shown: Cell<bool>,
     /// Encrypted, authenticated and subscribed.
     ready: Cell<bool>,
@@ -371,23 +407,30 @@ struct Link {
 // As for `events`.
 #[allow(clippy::large_stack_frames)]
 async fn serve(stack: &Host<'_>, server: &Server<'_>, connection: &Connected<'_, '_>) {
-    DROP.reset();
-    CONNECTED.store(true, Ordering::Relaxed);
     let peer = connection.raw().peer_address();
-    // A controller that resolves the address itself gives the kinds 2 and 3 for 0 and 1.
-    let peer = Address::new(AddrKind::new(peer.kind.as_raw() & 1), peer.addr);
     let bond = BOND.lock(Cell::get).map(|bond| decode_bond(&bond));
+    // A private address resolves with the key of the pairing. A controller that has resolved it
+    // already gives the identity with the kind 2 or 3, which compares equal to 0 or 1.
     let known = bond
         .as_ref()
         .is_some_and(|bond| bond.identity.match_address(&peer));
+    // The only connection is not kept for a phone that may not pair, nor for one accepted while
+    // a change or a stop was asked.
+    if CHANGED.signaled() || !may_pair(bond.is_some(), known) {
+        info!("BLE: connection refused, known phone: {known}");
+        connection.raw().disconnect();
+        Timer::after(DISCONNECT).await;
+        return;
+    }
+    DROP.reset();
+    CONNECTED.store(true, Ordering::Relaxed);
     let link = Link {
-        may_pair: may_pair(bond.is_some(), known),
         code_shown: Cell::new(false),
         ready: Cell::new(false),
         sending: Cell::new(false),
     };
     info!("BLE: connected, known phone: {known}");
-    if connection.raw().set_bondable(link.may_pair).is_err() {
+    if connection.raw().set_bondable(true).is_err() {
         warn!("BLE: the pairing mode was not set");
     }
     // The known phone encrypts again. A phone that pairs starts by itself.
@@ -416,7 +459,12 @@ async fn serve(stack: &Host<'_>, server: &Server<'_>, connection: &Connected<'_,
         EVENTS.send(Event::Code(None)).await;
     }
     EVENTS.send(Event::Closed(lost)).await;
-    info!("BLE: disconnected");
+    // Numbers to size the stack and the internal heap from.
+    info!(
+        "BLE: disconnected, {} bytes of stack and {} bytes of internal heap free",
+        stack_left(),
+        esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into())
+    );
 }
 
 /// Ends once the link stayed unready for too long. The end of a code starts the time again, so
@@ -502,14 +550,12 @@ async fn events(server: &Server<'_>, connection: &Connected<'_, '_>, link: &Link
     loop {
         match connection.next().await {
             GattConnectionEvent::Disconnected { .. } => return,
-            GattConnectionEvent::PassKeyDisplay(key) if link.may_pair => {
+            GattConnectionEvent::PassKeyDisplay(key) => {
                 link.code_shown.set(true);
                 EVENTS.send(Event::Code(Some(key.value()))).await;
             }
-            // An unknown phone while one is bonded, or a pairing without a code to show.
-            GattConnectionEvent::PassKeyDisplay(_)
-            | GattConnectionEvent::PassKeyConfirm(_)
-            | GattConnectionEvent::PassKeyInput => {
+            // A pairing without a code to show.
+            GattConnectionEvent::PassKeyConfirm(_) | GattConnectionEvent::PassKeyInput => {
                 let _ = connection.raw().pass_key_cancel();
                 return refuse();
             }
@@ -521,19 +567,20 @@ async fn events(server: &Server<'_>, connection: &Connected<'_, '_>, link: &Link
                     return refuse();
                 }
                 // Encrypting again with the stored pairing also ends here, without a bond.
-                if let Some(bond) = bond.filter(|_| link.may_pair) {
+                if let Some(bond) = bond {
                     let bond = encode_bond(&bond);
                     BOND.lock(|cell| cell.set(Some(bond)));
                     EVENTS.send(Event::Bonded(bond)).await;
                     info!("BLE: phone paired");
+                } else if BOND.lock(Cell::get).is_none() {
+                    // A phone that keeps no pairing would never be known again.
+                    return refuse();
                 }
                 if link.code_shown.replace(false) {
                     EVENTS.send(Event::Code(None)).await;
                 }
             }
             GattConnectionEvent::PairingFailed(_) => return refuse(),
-            // Said when the bonded phone pairs again.
-            GattConnectionEvent::BondLost if !link.may_pair => return refuse(),
             GattConnectionEvent::Gatt { event } => {
                 asked |= matches!(&event, GattEvent::Write(write)
                     if Some(write.handle()) == server.relais.to_phone.cccd_handle);

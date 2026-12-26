@@ -179,10 +179,10 @@ impl Session {
 
     /// The link ended. A take that the phone has only begun to receive is lost with it, and so
     /// is one sent whole before the phone said that it is linked, since the badge would not
-    /// learn of this end: the next link starts by discarding it, and its number is returned. The caller must then give
-    /// `FromPhone::Failed(turn, Failure::LinkLost)` to the badge, which may not have heard of
-    /// this link yet and would wait for ever. A take whose `Start` has not left stays, and so
-    /// does one that left whole.
+    /// learn of this end. The next link starts by discarding it, and its number is returned:
+    /// the caller must give `FromPhone::Failed(turn, Failure::LinkLost)` to the badge, which
+    /// may not have heard of this link yet and would wait for ever. A take whose `Start` has
+    /// not left stays, and so does one that left whole.
     pub fn closed(&mut self) -> Option<Turn> {
         let cut = !self.fragments.is_empty() || matches!(self.refused, Some(Out::Message(_)));
         let cut_end = cut && matches!(self.under, About::Send(_) | About::Discard(_));
@@ -200,6 +200,10 @@ impl Session {
         }
         if core::mem::take(&mut self.ready) {
             self.battery = None;
+        }
+        // The pairing goes with the forgotten phone: nothing queued for it may reach the next.
+        if core::mem::take(&mut self.forgotten) {
+            self.queue.clear();
         }
         self.number = self.number.wrapping_add(1);
         self.mtu = None;
@@ -831,6 +835,15 @@ mod tests {
         assert_eq!(drain(&mut session), []);
         session.push(ToPhone::ForgetPhone);
         assert_eq!(drain(&mut session), [text(ToPhone::ForgetPhone)]);
+    }
+
+    #[test]
+    fn a_forget_that_did_not_leave_is_not_told_to_the_next_phone() {
+        let mut session = linked();
+        session.push(ToPhone::ForgetPhone);
+        session.closed();
+        link(&mut session);
+        assert_eq!(drain(&mut session), []);
     }
 
     #[test]

@@ -234,12 +234,12 @@ async fn main(spawner: Spawner) -> ! {
                 Some(store) => store.load_memory().await,
                 None => Memory::default(),
             };
+            ble::install(new_session());
             // The Bluetooth controller must exist before the Wi-Fi controller. The emulator has no
             // radio.
             if !cfg!(feature = "sim") {
                 ble::start(peripherals.BT, memory.bond);
             }
-            ble::install(new_session());
             // The control task runs in this executor (priority 0), next to Slint. The Wi-Fi starts
             // later.
             if let Some(store) = store {
