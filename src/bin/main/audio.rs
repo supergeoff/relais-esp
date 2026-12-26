@@ -54,11 +54,14 @@ const MCLK_RATIO: u32 = 256;
 const DMA_CHUNK: usize = 1024;
 /// 256 ms of stereo at 16 kHz.
 const STREAM_BYTES: usize = DMA_CHUNK * 16;
-/// Silence before the beep, while the amplifier wakes, and after it, so that it ends in silence.
-const BEEP_PAD: usize = tone::SAMPLE_RATE as usize * 16 / 1_000;
-const BEEP_BYTES: usize = (BEEP_PAD + tone::BEEP_FRAMES + BEEP_PAD) * mic::FRAME_BYTES;
-/// Longest wait for the end of the beep, 92 ms long.
-const BEEP_LIMIT: Duration = Duration::from_millis(200);
+/// Silence before the beep, 40 ms, while the amplifier wakes, which would eat the start of the
+/// sound. The start-up time of the NS4150B is not noted in the project: this is a margin.
+const BEEP_LEAD: usize = tone::SAMPLE_RATE as usize * 40 / 1_000;
+/// Silence after it, 16 ms, so that it ends in silence.
+const BEEP_TAIL: usize = tone::SAMPLE_RATE as usize * 16 / 1_000;
+const BEEP_BYTES: usize = (BEEP_LEAD + tone::BEEP_FRAMES + BEEP_TAIL) * mic::FRAME_BYTES;
+/// Longest wait for the end of the beep and its silences, 116 ms long.
+const BEEP_LIMIT: Duration = Duration::from_millis(250);
 /// Time for the speaker and the room to fall silent once the amplifier is off.
 const HUSH: Duration = Duration::from_millis(20);
 /// How often the thread looks at the DMA and at what it was asked.
@@ -194,7 +197,7 @@ impl Buffers {
         let mut beep = dma_tx_buffer!(BEEP_BYTES).ok()?;
         let (frames, _) = beep.as_mut_slice().as_chunks_mut::<{ mic::FRAME_BYTES }>();
         for (frame, slots) in frames.iter_mut().enumerate() {
-            let [low, high] = tone::beep(frame.wrapping_sub(BEEP_PAD)).to_le_bytes();
+            let [low, high] = tone::beep(frame.wrapping_sub(BEEP_LEAD)).to_le_bytes();
             *slots = [low, high, low, high];
         }
         Some(Buffers {
@@ -459,10 +462,11 @@ async fn take(
             Some((tx, rx)) => (Some(tx), Some(rx)),
             None => (None, None),
         };
-        if core::mem::take(&mut beeping)
-            && let Some(end) = beep(&mut tx, amp, buffers, turn).await
-        {
-            break end;
+        if core::mem::take(&mut beeping) {
+            if let Some(end) = beep(&mut tx, amp, buffers, turn).await {
+                break end;
+            }
+            capture.after_beep();
         }
         if watch.is_some() {
             capture.reopened();

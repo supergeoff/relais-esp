@@ -16,6 +16,9 @@ const FRAME_BYTES: usize = 4;
 /// Samples silenced at the start, 10 ms: the clocks restart there, and a click would pass for
 /// speech.
 const POP_SAMPLES: usize = 160;
+/// Samples after the beep that count for no level, 150 ms: the room still rings with it, and that
+/// must not pass for speech, or a silent take would be sent. They are kept in the voice.
+const ECHO_SAMPLES: usize = 2_400;
 /// A microphone that gives nothing but zeros for this long is dead.
 pub const STALL_MS: u64 = 500;
 /// A microphone that worked this long after its reopening may be reopened again.
@@ -78,6 +81,8 @@ pub struct Capture {
     framed: usize,
     /// Samples still to silence.
     pop: usize,
+    /// Samples still to keep out of the level.
+    echo: usize,
     /// The loudest block since the last reading, and of the whole take.
     peak: f32,
     loudest: f32,
@@ -101,6 +106,7 @@ impl Capture {
             frame: [0; FRAME_BYTES],
             framed: 0,
             pop: POP_SAMPLES,
+            echo: 0,
             peak: 0.0,
             loudest: 0.0,
             floor: None,
@@ -111,6 +117,11 @@ impl Capture {
 
     pub fn turn(&self) -> Turn {
         self.turn
+    }
+
+    /// The beep has just been played: its echo is no speech.
+    pub fn after_beep(&mut self) {
+        self.echo = ECHO_SAMPLES;
     }
 
     /// The stream starts again: what was left of a frame is gone, and it clicks again. A DMA
@@ -138,13 +149,14 @@ impl Capture {
             self.framed = 0;
             let left = i16::from_le_bytes([self.frame[0], self.frame[1]]);
             self.alive |= left != 0;
-            self.pcm[self.filled] = if self.pop > 0 {
-                self.pop -= 1;
-                0
-            } else {
+            let popped = self.pop > 0;
+            self.pop = self.pop.saturating_sub(1);
+            self.pcm[self.filled] = if popped { 0 } else { left };
+            let echo = self.echo > 0;
+            self.echo = self.echo.saturating_sub(1);
+            if !popped && !echo {
                 self.sound.add(left);
-                left
-            };
+            }
             self.filled += 1;
             if self.filled == BLOCK_SAMPLES {
                 out(self.block());
@@ -377,6 +389,19 @@ mod tests {
         for x in [0.0f32, 1e-9, 2.5e-5, 0.01, 0.25, 1.0] {
             assert!((sqrt(x) - x.sqrt()).abs() <= x.sqrt() * 1e-3, "{x}");
         }
+    }
+
+    #[test]
+    fn the_echo_of_the_beep_is_sent_but_not_heard_as_speech() {
+        let mut capture = Capture::new(1);
+        capture.after_beep();
+        let got = blocks(&mut capture, &stereo(20_000, ECHO_SAMPLES));
+        assert!(samples(&got[2]).iter().any(|s| s.unsigned_abs() > 10_000));
+        assert_eq!(capture.peak(), 0.0);
+        assert_eq!(capture.summary(), (0.0, 0.0));
+        // What comes after is heard.
+        blocks(&mut capture, &stereo(400, BLOCK_SAMPLES));
+        assert!(capture.peak() > SPEECH_LEVEL);
     }
 
     #[test]

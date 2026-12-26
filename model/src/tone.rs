@@ -47,23 +47,25 @@ pub fn sample(frame: usize, level: u8) -> i16 {
     if level == 0 {
         return 0;
     }
-    wave(frame, FRAMES, 512 << (level.min(4) - 1))
+    wave(frame, FRAMES, 441, 512 << (level.min(4) - 1))
 }
 
-/// The beep, at the discreet level of the first tone. Silence past its end.
+/// The beep, silence past its end: 1 kHz, which a very small speaker gives better than the test
+/// tone, at the loudest level of that tone. It peaks at a quarter of full scale, which the +6 dB of
+/// the codec brings to half: 6 dB are left before clipping.
 pub fn beep(frame: usize) -> i16 {
     if frame < BEEP_FRAMES {
-        wave(frame, BEEP_FRAMES, 512)
+        wave(frame, BEEP_FRAMES, 1_000, 4_096)
     } else {
         0
     }
 }
 
-/// A 441 Hz triangle of `frames` samples, with ramps at both ends.
-fn wave(frame: usize, frames: usize, peak: i32) -> i16 {
+/// A triangle of `hz` and of `frames` samples, with ramps at both ends. It peaks at twice `peak`.
+fn wave(frame: usize, frames: usize, hz: u32, peak: i32) -> i16 {
     let half = SAMPLE_RATE as i32 / 2;
     const RAMP: i32 = 36;
-    let phase = ((frame as u32 * 441) % SAMPLE_RATE) as i32;
+    let phase = ((frame as u32 * hz) % SAMPLE_RATE) as i32;
     let triangle = 2 * (phase - half).abs() - half;
     let envelope = frame
         .min((frames - 1).saturating_sub(frame))
@@ -120,15 +122,37 @@ mod tests {
     }
 
     #[test]
-    fn the_beep_is_short_discreet_and_silent_at_its_edges() {
+    fn the_beep_is_loud_at_1000_hz_and_ramps_at_its_edges() {
         assert_eq!(BEEP_MS, 60);
         assert_eq!(BEEP_FRAMES, 960);
-        assert_eq!(beep(0), 0);
-        assert_eq!(beep(BEEP_FRAMES - 1), 0);
         assert_eq!(beep(BEEP_FRAMES), 0);
         assert_eq!(beep(usize::MAX), 0);
+        let cycles = (1..BEEP_FRAMES)
+            .filter(|&i| beep(i - 1) <= 0 && beep(i) > 0)
+            .count();
+        // The first climb from zero counts as one more.
+        assert!((60..=61).contains(&cycles));
         let max = (0..BEEP_FRAMES).map(|i| beep(i).abs()).max().unwrap();
-        assert!((1_020..=1_024).contains(&max));
+        assert_eq!(max, 8_192);
+        // No click: the first and last samples climb from zero.
+        for i in 0..36 {
+            let ramp = 8_192 * i as i32 / 36;
+            assert!(i32::from(beep(i)).abs() <= ramp);
+            assert!(i32::from(beep(BEEP_FRAMES - 1 - i)).abs() <= ramp);
+        }
+    }
+
+    /// The web simulator plays it: the beep's own wave must not change it.
+    #[test]
+    fn the_test_tone_keeps_its_exact_samples() {
+        let mut hash = 0u32;
+        for level in 1..=4 {
+            for frame in 0..FRAMES {
+                let sample = u32::from(sample(frame, level) as u16);
+                hash = hash.wrapping_mul(31).wrapping_add(sample);
+            }
+        }
+        assert_eq!(hash, 3_286_242_756);
     }
 
     #[test]
