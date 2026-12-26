@@ -50,6 +50,8 @@ const DRAIN_LIMIT: Duration = Duration::from_secs(2);
 const FLUSH: Duration = Duration::from_millis(200);
 /// Time for the disconnection to leave.
 const DISCONNECT: Duration = Duration::from_millis(100);
+/// Time for a phone that is refused to fail its encryption and leave.
+const REFUSED_STAY: Duration = Duration::from_secs(3);
 /// Wait before a notification that found no memory is tried again.
 const NOTIFY_RETRY: Duration = Duration::from_millis(5);
 /// Fills the part of the Bluetooth stack that no frame has reached yet.
@@ -204,6 +206,8 @@ pub fn start(bt: BT<'static>, bond: Option<Bond>) {
 }
 
 /// Paints what the thread has not used yet. It must run on that thread, before anything deep.
+// Its frame is the limit of what it paints: inlined, that would be the frame of its caller.
+#[inline(never)]
 fn paint_stack() {
     let frame = 0u32;
     let top = core::ptr::from_ref(core::hint::black_box(&frame)).addr() - PAINT_MARGIN;
@@ -418,6 +422,9 @@ async fn serve(stack: &Host<'_>, server: &Server<'_>, connection: &Connected<'_,
     // a change or a stop was asked.
     if CHANGED.signaled() || !may_pair(bond.is_some(), known) {
         info!("BLE: connection refused, known phone: {known}");
+        if !CHANGED.signaled() {
+            let_fail(connection).await;
+        }
         connection.raw().disconnect();
         Timer::after(DISCONNECT).await;
         return;
@@ -465,6 +472,30 @@ async fn serve(stack: &Host<'_>, server: &Server<'_>, connection: &Connected<'_,
         stack_left(),
         esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into())
     );
+}
+
+/// Leaves a forgotten phone, still bonded on its side, ask for the encryption: the stack has no
+/// key for it, and it learns from that failure that it is forgotten. Cut at once, it would take
+/// the end for a normal one and come back for ever. Nothing it asks is shown nor accepted.
+async fn let_fail(connection: &Connected<'_, '_>) {
+    if connection.raw().set_bondable(false).is_err() {
+        warn!("BLE: the pairing mode was not set");
+    }
+    let gone = async {
+        loop {
+            match connection.next().await {
+                GattConnectionEvent::Disconnected { .. } => break,
+                GattConnectionEvent::PassKeyDisplay(_)
+                | GattConnectionEvent::PassKeyConfirm(_)
+                | GattConnectionEvent::PassKeyInput => {
+                    let _ = connection.raw().pass_key_cancel();
+                }
+                _ => {}
+            }
+        }
+    };
+    // A change or a stop cuts at once.
+    let _ = with_timeout(REFUSED_STAY, select(gone, CHANGED.wait())).await;
 }
 
 /// Ends once the link stayed unready for too long. The end of a code starts the time again, so
