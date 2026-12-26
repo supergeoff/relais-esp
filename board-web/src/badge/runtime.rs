@@ -75,7 +75,7 @@ impl Runtime {
             ..Memory::default()
         };
         let mut app = BadgeApp::new(now_ms, &memory)?;
-        app.power(now_ms, BATTERY_PERCENT, false);
+        app.power(now_ms, Some(BATTERY_PERCENT), false);
         Ok(Runtime {
             app,
             phone: Handset::Fake(FakePhone::new(now_ms)),
@@ -160,7 +160,7 @@ impl Runtime {
 
     pub fn power(&mut self, percent: u8, usb: bool) {
         self.power = (percent, usb);
-        self.app.power(self.now_ms, percent, usb);
+        self.app.power(self.now_ms, Some(percent), usb);
     }
 
     /// A simulated fault, which the relay ignores.

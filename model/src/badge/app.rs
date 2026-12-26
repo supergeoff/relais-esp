@@ -139,7 +139,8 @@ pub struct BadgeApp {
     motion: Motion,
     /// The touch that woke the badge does nothing else, up to its release.
     swallowing: bool,
-    battery: u8,
+    /// The charge in percent, once read.
+    battery: Option<u8>,
     usb: bool,
     shown: Shown,
 }
@@ -162,7 +163,7 @@ impl BadgeApp {
             press: None,
             motion: Motion::default(),
             swallowing: false,
-            battery: 0,
+            battery: None,
             usb: false,
             shown: Shown::default(),
         };
@@ -301,7 +302,7 @@ impl BadgeApp {
         self.sync(now_ms);
     }
 
-    pub fn power(&mut self, now_ms: u64, percent: u8, usb: bool) {
+    pub fn power(&mut self, now_ms: u64, percent: Option<u8>, usb: bool) {
         self.battery = percent;
         self.usb = usb;
         self.badge.set_usb(now_ms, usb);
@@ -360,8 +361,11 @@ impl BadgeApp {
     }
 
     fn battery_text(&self) -> SharedString {
+        let Some(percent) = self.battery else {
+            return SharedString::new();
+        };
         let charging = if self.usb { ", en charge" } else { "" };
-        format!("{} %{charging}", self.battery).into()
+        format!("{percent} %{charging}").into()
     }
 }
 

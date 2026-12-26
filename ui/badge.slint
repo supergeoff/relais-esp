@@ -144,7 +144,7 @@ component Home inherits Rectangle {
             dot: true;
             hollow: root.offline;
         }
-        Pill { text: root.battery; }
+        if root.battery != "": Pill { text: root.battery; }
     }
 
     Center {

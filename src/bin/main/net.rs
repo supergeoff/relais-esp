@@ -125,17 +125,35 @@ pub fn erase_phone() {
     RECORDS.signal(());
 }
 
-/// Writes what waits.
+/// Writes what waits. A failed write stays pending, without raising `RECORDS`: it is tried again
+/// with the next record, or before a sleep or an update.
 async fn write_pending(store: &mut Store) {
-    let pending = PENDING.lock(|pending| pending.take());
-    if pending.erase && !store.erase_phone().await {
-        warn!("Store: the phone is not fully erased");
+    let mut pending = PENDING.lock(|pending| pending.take());
+    if pending.erase {
+        if store.erase_phone().await {
+            pending.erase = false;
+        } else {
+            warn!("Store: the phone is not fully erased");
+        }
     }
-    if let Some(memory) = pending.keep
-        && !store.save_memory(&memory).await
+    // A record kept after an erase waits for it: a later erase would drop it.
+    if !pending.erase
+        && let Some(memory) = &pending.keep
     {
-        warn!("Store: the badge memory is not saved");
+        if store.save_memory(memory).await {
+            pending.keep = None;
+        } else {
+            warn!("Store: the badge memory is not saved");
+        }
     }
+    PENDING.lock(|cell| {
+        let mut newer = cell.borrow_mut();
+        // A newer erase replaces all that failed here, and a newer record the older one.
+        if !newer.erase {
+            newer.erase = pending.erase;
+            newer.keep = newer.keep.take().or(pending.keep);
+        }
+    });
 }
 
 /// Asks the control task to run `command`. Returns `false` and changes nothing when a command is
@@ -793,7 +811,6 @@ async fn join(
         warn!("Wi-Fi: the password does not fit {auth:?}");
         return Event::AuthFailed;
     };
-    let ssid = core::str::from_utf8(credentials.ssid()).unwrap_or("(SSID not UTF-8)");
     if *link {
         disconnect(controller).await;
         *link = false;
@@ -802,7 +819,7 @@ async fn join(
         error!("Wi-Fi: configuration refused: {err:?}");
         return Event::RadioFailed;
     }
-    info!("Wi-Fi: joining {ssid}");
+    info!("Wi-Fi: joining");
     let started = Instant::now();
     match with_timeout(CONNECT_TIMEOUT, controller.connect_async()).await {
         Err(_) => {

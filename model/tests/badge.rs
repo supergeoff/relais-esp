@@ -67,6 +67,16 @@ fn every_screen_is_reached() {
 }
 
 #[test]
+fn a_charge_never_read_is_not_shown() {
+    let mut device = Device::new();
+    assert_eq!(device.app.scene().get_battery(), "");
+    device.app.power(device.now_ms, None, true);
+    assert_eq!(device.app.scene().get_battery(), "");
+    device.app.power(device.now_ms, Some(40), false);
+    assert_eq!(device.app.scene().get_battery(), "40 %");
+}
+
+#[test]
 fn french_letters_have_glyphs() {
     let mut device = Device::new();
     assert_eq!(device.app.scene().get_charset(), CHARSET);
@@ -133,7 +143,7 @@ fn a_new_content_starts_at_the_top() {
     let mut device = listing();
     device.drag((233, 320), (233, 120));
     assert!(device.app.scene().get_scroll() < 0.0);
-    device.app.power(device.now_ms, 40, false);
+    device.app.power(device.now_ms, Some(40), false);
     device.wait(1_000);
     assert!(
         device.app.scene().get_scroll() < 0.0,

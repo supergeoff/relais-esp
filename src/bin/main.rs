@@ -356,23 +356,25 @@ async fn poll_axp2101(mut i2c: Device) {
                 I2cDeviceError::Config => unreachable!("I2cDevice does not reconfigure the bus"),
             })
     };
-    match axp2101::probe(&mut transport).await {
-        Ok(id) => info!("AXP2101: addr=0x34 id=0x{id:02X}"),
-        Err(err) => {
-            error!("AXP2101: probe failed: {err:?}");
-            power::publish(None);
-            return;
-        }
-    }
+    // A failed probe is tried again: without a reading, the sleep cannot tell about the USB.
+    let mut probed = false;
     loop {
-        match axp2101::sample(&mut transport).await {
-            Ok(sample) => {
-                info!("AXP2101: {sample}");
-                power::publish(Some(&sample));
+        if !probed {
+            match axp2101::probe(&mut transport).await {
+                Ok(id) => {
+                    info!("AXP2101: addr=0x34 id=0x{id:02X}");
+                    probed = true;
+                }
+                Err(err) => error!("AXP2101: probe failed: {err:?}"),
             }
-            Err(err) => {
-                error!("AXP2101: sample failed: {err:?}");
-                power::publish(None);
+        }
+        if probed {
+            match axp2101::sample(&mut transport).await {
+                Ok(sample) => {
+                    info!("AXP2101: {sample}");
+                    power::publish(&sample);
+                }
+                Err(err) => error!("AXP2101: sample failed: {err:?}"),
             }
         }
         Timer::after_secs(5).await;
@@ -430,7 +432,6 @@ async fn read_touch(device: Device, reset: Output<'static>, mut irq: Input<'stat
                 }
             };
             if let Some(event) = event {
-                info!("CST92xx: {event:?}");
                 TOUCH_EVENTS.send(event).await;
             }
             // An IRQ storm must not keep taking the bus or keep Slint from running.
@@ -491,15 +492,19 @@ async fn run_badge(
     // Nothing drains it until the Bluetooth link is back.
     let mut session = new_session();
 
-    let mut power_shown = (0, false);
+    let mut power_shown = None;
     let mut first_frame = true;
     loop {
         let now_ms = Instant::now().as_millis();
-        let (percent, usb) = power::sample();
-        if power_shown != (percent, usb) {
-            power_shown = (percent, usb);
+        let sample = power::sample();
+        if let Some((percent, usb)) = sample
+            && power_shown != sample
+        {
+            power_shown = sample;
             app.power(now_ms, percent, usb);
-            session.battery(percent);
+            if let Some(percent) = percent {
+                session.battery(percent);
+            }
         }
         while let Ok(event) = TOUCH_EVENTS.try_receive() {
             app.touch(now_ms, event);

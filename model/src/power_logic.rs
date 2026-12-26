@@ -6,6 +6,15 @@
 /// Milliseconds without activity after which the board sleeps on battery.
 pub const IDLE_MS: u64 = 120_000;
 
+/// Longest hold of the sleep, from the boot, for the first reading of the gauge.
+pub const GAUGE_WAIT_MS: u64 = 120_000;
+
+/// Whether the sleep waits for the first reading of the gauge, since the board may be on USB.
+/// Past the delay, the board counts as on its battery.
+pub fn awaits_gauge(read: bool, since_boot_ms: u64) -> bool {
+    !read && since_boot_ms < GAUGE_WAIT_MS
+}
+
 /// What the battery gauge tells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Battery {
@@ -189,6 +198,14 @@ mod tests {
         assert_eq!(text(100, true).as_str(), "Batterie 100 %, en charge");
         assert_eq!(text(0, false).as_str(), "Batterie 0 %");
         assert_eq!(battery_text(Battery::Absent).as_str(), "Sans batterie");
+    }
+
+    #[test]
+    fn the_sleep_waits_two_minutes_for_the_first_reading() {
+        assert!(awaits_gauge(false, 0));
+        assert!(awaits_gauge(false, 119_999));
+        assert!(!awaits_gauge(false, 120_000));
+        assert!(!awaits_gauge(true, 0));
     }
 
     #[test]

@@ -164,9 +164,9 @@ mod tests {
 
     #[test]
     fn a_cut_save_gives_the_old_or_the_new_memory() {
-        // Every number of earlier saves, so that the cut save also lands on a page change and on
-        // the reuse of the first page.
-        for saves in 1..=14 {
+        // Every number of earlier saves over the first pages, so that the cut save also lands on a
+        // page change. Then around the 31st save, the first that erases a page and migrates it.
+        for saves in (1..=14).chain(29..=38) {
             let mut flash = blank();
             assert!(save_wifi(&mut flash, &wifi("home")));
             for n in 0..saves {
@@ -197,7 +197,7 @@ mod tests {
 
     #[test]
     fn a_cut_erase_never_brings_back_an_older_phone() {
-        for saves in [1, 3, 6, 11, 14] {
+        for saves in [1, 3, 6, 11, 14, 30, 31, 36] {
             let mut flash = blank();
             assert!(save_wifi(&mut flash, &wifi("home")));
             for n in 0..saves {

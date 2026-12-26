@@ -20,7 +20,10 @@ use log::{error, info};
 
 use board_model::rules::{SleepInputs, activity};
 
-use crate::{BUTTON_EVENTS, Device, TOUCH_EVENTS, axp2101, net, ota, power_logic::blocker};
+use crate::{
+    BUTTON_EVENTS, Device, TOUCH_EVENTS, axp2101, net, ota,
+    power_logic::{awaits_gauge, blocker},
+};
 
 /// The shared I2C bus.
 type BusMutex = embassy_sync::mutex::Mutex<CriticalSectionRawMutex, crate::Bus>;
@@ -54,29 +57,33 @@ static WAKE_PIN: Mutex<CriticalSectionRawMutex, Cell<Option<&'static str>>> =
 static FIRST_FRAME_MS: Mutex<CriticalSectionRawMutex, Cell<Option<u64>>> =
     Mutex::new(Cell::new(None));
 
-/// Charge in percent, and whether USB is present, from the last good gauge reading.
-static SAMPLE: Mutex<CriticalSectionRawMutex, Cell<(u8, bool)>> = Mutex::new(Cell::new((0, false)));
+/// The last charge read, in percent, and whether USB is present.
+type Reading = (Option<u8>, bool);
 
-/// Records the result of a gauge read. `None` (a failed read) keeps the last one, so that a bus
-/// error neither starts nor prevents a sleep.
-pub fn publish(sample: Option<&axp2101::Telemetry>) {
-    let Some(sample) = sample else {
-        return;
-    };
+/// The last reading of the gauge, `None` before the first good one.
+static SAMPLE: Mutex<CriticalSectionRawMutex, Cell<Option<Reading>>> = Mutex::new(Cell::new(None));
+
+/// Records a good gauge reading. A failed read is not published, so the last reading stays, and
+/// so does the last charge read while no battery is connected.
+pub fn publish(sample: &axp2101::Telemetry) {
     SAMPLE.lock(|cell| {
-        let percent = sample.battery_percent.unwrap_or(cell.get().0);
-        cell.set((percent, sample.usb_present));
+        let last = cell.get().and_then(|(percent, _)| percent);
+        cell.set(Some((sample.battery_percent.or(last), sample.usb_present)));
     });
 }
 
-/// The charge in percent and whether USB is present. 0 % and no USB until the first good reading.
-pub fn sample() -> (u8, bool) {
+/// The charge in percent, if ever read, and whether USB is present. `None` until the first good
+/// reading.
+pub fn sample() -> Option<Reading> {
     SAMPLE.lock(Cell::get)
 }
 
-/// Whether an activity forbids a sleep now: an update, a self-test or a Wi-Fi join. A flash save
-/// does not: `net::prepare_sleep` waits for it.
+/// Whether the sleep must wait now: for an update, a self-test, a Wi-Fi join, or the first gauge
+/// reading. A flash save does not: `net::prepare_sleep` waits for it.
 pub fn blocked() -> bool {
+    if awaits_gauge(sample().is_some(), Instant::now().as_millis()) {
+        return true;
+    }
     blocker(activity(SleepInputs {
         update: ota::status(),
         work: net::work(),

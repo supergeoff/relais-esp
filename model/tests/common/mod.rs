@@ -239,7 +239,7 @@ pub const SCREENS: [&str; 29] = [
 
 fn linked(texts: &Texts) -> Device {
     let mut device = Device::new();
-    device.app.power(device.now_ms, 82, false);
+    device.app.power(device.now_ms, Some(82), false);
     device.phone(FromPhone::Link(true));
     device.phone(FromPhone::Phone {
         name: "Pixel de poche".into(),
