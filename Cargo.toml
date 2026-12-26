@@ -32,7 +32,8 @@ esp-rtos = { version = "0.5.0", features = ["embassy", "esp32s3", "log-04", "esp
 
 esp-bootloader-esp-idf = { version = "0.7.0", features = ["esp32s3", "log-04", "unstable-hal", "embedded-storage"] }
 esp-radio = { version = "=1.0.0-rc.0", features = ["esp32s3", "wifi", "ble", "coex", "unstable", "log-04"] }
-trouble-host = { version = "=0.8.0", default-features = false, features = ["peripheral", "gatt", "derive", "default-packet-pool", "log", "security", "connection-event-queue-size-8"] }
+# The voice of an answer comes in bursts of writes: 16 may wait, as many as the packets.
+trouble-host = { version = "=0.8.0", default-features = false, features = ["peripheral", "gatt", "derive", "default-packet-pool", "log", "security", "connection-event-queue-size-8", "l2cap-rx-queue-size-16"] }
 # The Bluetooth host takes a written value in this type, which it does not re-export.
 heapless = "0.9"
 embassy-net = { version = "=0.9.1", features = ["dhcpv4", "dns", "tcp", "medium-ethernet"] }

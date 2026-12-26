@@ -30,7 +30,11 @@ use static_cell::{ConstStaticCell, StaticCell};
 use trouble_host::prelude::*;
 
 use board_model::{
-    badge::session::{Out, Session},
+    adpcm::BLOCK_SAMPLES,
+    badge::{
+        playback::{Counters, Playback, Pull},
+        session::{Out, Session},
+    },
     ble_logic::{link_overdue, may_pair, static_address},
 };
 
@@ -91,6 +95,62 @@ static DROP: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// Raised once that link is gone.
 static DROPPED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
+/// The voice of the answer, from the frames of the phone to the player. Every hold is short.
+static PLAYBACK: Mutex<CriticalSectionRawMutex, RefCell<Playback>> =
+    Mutex::new(RefCell::new(Playback::new()));
+/// Raised when a frame of the voice arrived, or when the reserve was emptied. It serves one
+/// waiter: the player.
+pub static VOICE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// What `next_voice` gave.
+#[expect(dead_code, reason = "the player of the next task reads it")]
+pub enum Voice {
+    /// The buffer holds the next 20 ms.
+    Sound,
+    /// Nothing yet: ask again in 10 ms or at `VOICE`.
+    Wait,
+    /// Nothing to play until `VOICE`.
+    Over,
+}
+
+/// Fills `pcm` with the next 20 ms of the answer, 16 kHz mono. The player asks once for each
+/// block that it plays. It leaves `pcm` as it was for anything else than `Voice::Sound`.
+#[expect(dead_code, reason = "the player of the next task calls it")]
+// The samples of a block pass by value: 640 bytes.
+#[allow(clippy::large_stack_frames)]
+pub fn next_voice(pcm: &mut [i16; BLOCK_SAMPLES]) -> Voice {
+    let now_ms = Instant::now().as_millis();
+    // The block is decoded outside the lock.
+    match PLAYBACK.lock(|cell| cell.borrow_mut().pull(now_ms)) {
+        Pull::Sound(block) => {
+            *pcm = block.map_or([0; BLOCK_SAMPLES], |block| block.samples());
+            Voice::Sound
+        }
+        Pull::Wait => Voice::Wait,
+        Pull::Over => Voice::Over,
+    }
+}
+
+/// Silences the answer that the phone is sending, as PWR or BOOT does. Its later frames are
+/// ignored; the next answer is heard.
+#[expect(dead_code, reason = "the player of the next task calls it")]
+pub fn stop_voice() {
+    PLAYBACK.lock(|cell| cell.borrow_mut().stop());
+    VOICE.signal(());
+}
+
+/// Frames received and lost, underruns and frames dropped, since the start.
+#[expect(dead_code, reason = "the player of the next task logs them")]
+pub fn voice_counters() -> Counters {
+    PLAYBACK.lock(|cell| cell.borrow().counters())
+}
+
+/// Empties the reserve of the voice.
+fn clear_voice() {
+    PLAYBACK.lock(|cell| cell.borrow_mut().clear());
+    VOICE.signal(());
+}
+
 /// Gives the conversation to the link. Before that, `session` does nothing.
 pub fn install(session: Box<Session>) {
     SESSION.lock(|cell| *cell.borrow_mut() = Some(session));
@@ -112,6 +172,7 @@ fn locked<R>(f: impl FnOnce(&mut Session) -> R) -> Option<R> {
 pub async fn close() {
     STOPPED.store(true, Ordering::Relaxed);
     CHANGED.signal(());
+    clear_voice();
     drop_link().await;
 }
 
@@ -121,6 +182,7 @@ pub async fn forget() {
     // The stack keeps it until the link is gone.
     BOND.lock(|cell| cell.set(None));
     CHANGED.signal(());
+    clear_voice();
     drop_link().await;
 }
 
@@ -163,6 +225,10 @@ mod gatt {
             permissions(authenticated)
         )]
         pub to_badge: heapless::Vec<u8, FRAGMENT_MAX>,
+        // Last, so that the handles that a bonded phone has kept do not move. Its frames go to
+        // the reserve of the voice, never to this value.
+        #[characteristic(uuid = "6f1d0005-5b0e-4c55-9d0a-3f2b7c1e8a40", write_without_response, permissions(authenticated), value = [0; 9 + BLOCK_BYTES])]
+        pub speaker: [u8; 9 + BLOCK_BYTES],
     }
 }
 
@@ -435,6 +501,8 @@ async fn serve(stack: &Host<'_>, server: &Server<'_>, connection: &Connected<'_,
     // The host sends it meanwhile: `close` is followed by the deep sleep.
     Timer::after(DISCONNECT).await;
 
+    // After the link: frames may still arrive while it drains.
+    clear_voice();
     CONNECTED.store(false, Ordering::Relaxed);
     DROPPED.signal(());
     let lost = locked(Session::closed).flatten();
@@ -595,7 +663,9 @@ async fn events(server: &Server<'_>, connection: &Connected<'_, '_>, link: &Link
             GattConnectionEvent::Gatt { event } => {
                 asked |= matches!(&event, GattEvent::Write(write)
                     if Some(write.handle()) == server.relais.to_phone.cccd_handle);
-                answer(server, event).await;
+                if let Some(event) = take_voice(server, event) {
+                    answer(server, event).await;
+                }
             }
             _ => {}
         }
@@ -613,6 +683,29 @@ async fn events(server: &Server<'_>, connection: &Connected<'_, '_>, link: &Link
 
 fn refuse() {
     warn!("BLE: pairing or encryption refused");
+}
+
+/// Takes a frame of the answer's voice, and gives back any other event. 50 frames come each
+/// second: they are only copied, and a write command has no reply.
+fn take_voice<'stack, 'server>(
+    server: &Server<'_>,
+    event: GattEvent<'stack, 'server, DefaultPacketPool>,
+) -> Option<GattEvent<'stack, 'server, DefaultPacketPool>> {
+    match event {
+        GattEvent::Write(write) if write.handle() == server.relais.speaker.handle => {
+            let now_ms = Instant::now().as_millis();
+            write.with_data(|_, frame| {
+                PLAYBACK.lock(|cell| cell.borrow_mut().push(frame, now_ms));
+            });
+            VOICE.signal(());
+            // Dropping the reply sends what a write request would want.
+            if write.accept_unprocessed().is_err() {
+                warn!("BLE: GATT reply failed");
+            }
+            None
+        }
+        event => Some(event),
+    }
 }
 
 async fn answer(server: &Server<'_>, event: GattEvent<'_, '_, DefaultPacketPool>) {

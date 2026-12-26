@@ -19,7 +19,7 @@ const LAST: u8 = 0x40;
 const NUMBER: u8 = 0x3f;
 /// The header byte and the 3 bytes of the ATT notification or write.
 const OVERHEAD: usize = 4;
-const HEADER_BYTES: usize = 9;
+pub(super) const HEADER_BYTES: usize = 9;
 const FRAME_BYTES: usize = HEADER_BYTES + BLOCK_BYTES;
 
 /// The lists that the badge shows are bounded.
@@ -107,6 +107,33 @@ pub fn voice_frame(
     frame[8] = state.index;
     frame[HEADER_BYTES..].copy_from_slice(data);
     frame
+}
+
+/// A frame of the answer's voice, laid out as `voice_frame` writes one.
+pub struct SpeakerFrame<'a> {
+    pub stream: u32,
+    pub seq: u16,
+    /// `None` in the frame without sound, which stops its stream.
+    pub sound: Option<(Adpcm, &'a [u8; BLOCK_BYTES])>,
+}
+
+/// `None` for another length than a header alone or a whole frame.
+pub fn speaker_frame(frame: &[u8]) -> Option<SpeakerFrame<'_>> {
+    let (header, data) = frame.split_first_chunk::<HEADER_BYTES>()?;
+    let [s0, s1, s2, s3, q0, q1, p0, p1, index] = *header;
+    let state = Adpcm {
+        predictor: i16::from_le_bytes([p0, p1]),
+        index,
+    };
+    let sound = match data.len() {
+        0 => None,
+        _ => Some((state, data.try_into().ok()?)),
+    };
+    Some(SpeakerFrame {
+        stream: u32::from_le_bytes([s0, s1, s2, s3]),
+        seq: u16::from_le_bytes([q0, q1]),
+        sound,
+    })
 }
 
 /// What the badge says first on a link. `session` changes at each start of the badge.
