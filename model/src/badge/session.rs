@@ -40,6 +40,7 @@ enum About {
     Mute(Turn),
     Battery,
     NewConversation,
+    Select,
     AskMessages,
     Other,
 }
@@ -116,6 +117,10 @@ pub struct Session {
     /// The last take whose `Start` left on this link, and whether its end left too.
     started: Option<Turn>,
     ended: bool,
+    /// Its end is a `Send`: the badge waits for an answer to it.
+    awaited: bool,
+    /// The phone has said on this link that it is linked, so the badge knows the link.
+    heard_link: bool,
     /// What the last message to leave is about: it may still be under way.
     under: About,
     battery: Option<u8>,
@@ -136,6 +141,8 @@ impl Session {
             seq: 0,
             started: None,
             ended: false,
+            awaited: false,
+            heard_link: false,
             under: About::Other,
             battery: None,
         }
@@ -143,21 +150,27 @@ impl Session {
 
     /// The phone listens: `hello` goes first.
     pub fn subscribed(&mut self, mtu: usize) {
+        self.heard_link = false;
         self.mtu = Some(mtu);
         self.ready = false;
         self.refused = None;
         self.fragments = wire::fragments(&self.hello, mtu).collect();
     }
 
-    /// The link ended. A take that the phone has only begun to receive is lost with it: the
-    /// next link starts by discarding it, and its number is returned. The caller must then give
+    /// The link ended. A take that the phone has only begun to receive is lost with it, and so
+    /// is one sent whole before the phone said that it is linked, since the badge would not
+    /// learn of this end: the next link starts by discarding it, and its number is returned. The caller must then give
     /// `FromPhone::Failed(turn, Failure::LinkLost)` to the badge, which may not have heard of
     /// this link yet and would wait for ever. A take whose `Start` has not left stays, and so
     /// does one that left whole.
     pub fn closed(&mut self) -> Option<Turn> {
         let cut = !self.fragments.is_empty() || matches!(self.refused, Some(Out::Message(_)));
         let cut_end = cut && matches!(self.under, About::Send(_) | About::Discard(_));
-        let lost = self.started.take().filter(|_| !self.ended || cut_end);
+        let unnoticed = self.awaited && !core::mem::take(&mut self.heard_link);
+        let lost = self
+            .started
+            .take()
+            .filter(|_| !self.ended || cut_end || unnoticed);
         if let Some(turn) = lost {
             self.close(turn);
             self.queue.retain(|item| item.turn() != Some(turn));
@@ -197,7 +210,10 @@ impl Session {
                 };
                 alloc::vec![FromPhone::Incompatible(outdated)]
             }
-            Incoming::Message(message) if self.ready => alloc::vec![message],
+            Incoming::Message(message) if self.ready => {
+                self.heard_link |= message == FromPhone::Link(true);
+                alloc::vec![message]
+            }
             Incoming::Message(_) => Vec::new(),
         }
     }
@@ -237,6 +253,7 @@ impl Session {
             // One of each waits at most, so that the queue keeps to its allocation offline.
             ToPhone::NewConversation if self.waits(About::NewConversation) => return,
             ToPhone::NewConversation => About::NewConversation,
+            ToPhone::Select(_) => About::Select,
             ToPhone::AskMessages if self.waits(About::AskMessages) => return,
             ToPhone::AskMessages => About::AskMessages,
             _ => About::Other,
@@ -249,8 +266,8 @@ impl Session {
         self.queue.push_back(Item::Message { about, text });
     }
 
-    /// Whether such a message already waits since the last take: one asked after a take counts
-    /// again.
+    /// Whether such a message already waits since the last take or chosen conversation: one
+    /// asked after either counts again.
     fn waits(&self, about: About) -> bool {
         let since = self.queue.iter().rev();
         since
@@ -258,7 +275,7 @@ impl Session {
                 !matches!(
                     item,
                     Item::Message {
-                        about: About::Start(_),
+                        about: About::Start(_) | About::Select,
                         ..
                     }
                 )
@@ -342,9 +359,11 @@ impl Session {
                     About::Start(turn) => {
                         self.started = Some(turn);
                         self.ended = false;
+                        self.awaited = false;
                     }
                     About::Send(turn) | About::Discard(turn) => {
                         self.ended |= self.started == Some(turn);
+                        self.awaited |= about == About::Send(turn) && self.started == Some(turn);
                     }
                     _ => {}
                 }
@@ -430,6 +449,11 @@ mod tests {
         session.subscribed(247);
         assert_eq!(drain(session), [hello()]);
         assert_eq!(hear(session, PHONE_HELLO), []);
+    }
+
+    fn heard_link(session: &mut Session) {
+        let link = hear(session, r#"{"type":"link","on":true}"#);
+        assert_eq!(link, [FromPhone::Link(true)]);
     }
 
     fn block(n: u8) -> VoiceBlock {
@@ -697,6 +721,7 @@ mod tests {
     #[test]
     fn a_take_fully_sent_is_not_lost_with_the_link() {
         let mut session = linked();
+        heard_link(&mut session);
         session.push(ToPhone::Start(1));
         session.push(ToPhone::Send(1));
         drain(&mut session);
@@ -766,6 +791,43 @@ mod tests {
         assert_eq!(drain(&mut session), []);
         session.push(ToPhone::ForgetPhone);
         assert_eq!(drain(&mut session), [text(ToPhone::ForgetPhone)]);
+    }
+
+    #[test]
+    fn a_take_handed_over_before_the_phone_said_linked_is_lost_with_the_link() {
+        let mut session = linked();
+        session.push(ToPhone::Start(1));
+        session.push(ToPhone::Send(1));
+        drain(&mut session);
+        assert_eq!(session.closed(), Some(1));
+        link(&mut session);
+        assert_eq!(drain(&mut session), [text(ToPhone::Discard(1))]);
+        // A take that the badge gave up needs nothing, and the word of an earlier link is stale.
+        heard_link(&mut session);
+        session.closed();
+        link(&mut session);
+        session.push(ToPhone::Start(2));
+        session.next();
+        session.push(ToPhone::Discard(2));
+        drain(&mut session);
+        assert_eq!(session.closed(), None);
+    }
+
+    #[test]
+    fn a_new_conversation_counts_again_after_a_chosen_one() {
+        let mut session = Session::new(String::from("abc"));
+        session.push(ToPhone::NewConversation);
+        session.push(ToPhone::Select(String::from("7")));
+        session.push(ToPhone::NewConversation);
+        link(&mut session);
+        assert_eq!(
+            drain(&mut session),
+            [
+                text(ToPhone::NewConversation),
+                text(ToPhone::Select(String::from("7"))),
+                text(ToPhone::NewConversation)
+            ]
+        );
     }
 
     #[test]
