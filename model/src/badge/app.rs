@@ -9,7 +9,9 @@ use core::cell::RefCell;
 
 use log::error;
 use slint::{
-    ComponentHandle, ModelRc, PhysicalSize, PlatformError, SharedString, VecModel, Window,
+    ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, PlatformError, SharedString, VecModel,
+    Window,
+    platform::{PointerEventButton, WindowEvent},
 };
 
 use super::browse::ScrollEdge;
@@ -19,7 +21,6 @@ use super::messages::{Conversation, Failure, FromPhone, Message};
 use super::network::{Action as UpdateAction, Line, NetworkView, Radio};
 use super::state::{Badge, Button, Effect, NEW_CONVERSATION, Screen, View};
 use super::text::{printable, title};
-use crate::app::dispatch_touch;
 use crate::touch;
 
 mod ui {
@@ -706,4 +707,28 @@ fn wire(ui: &BadgeScene, actions: &Rc<RefCell<VecDeque<Action>>>) {
     ui.on_picked(move |row| queue.borrow_mut().push_back(Action::Pick(row as usize)));
     let queue = actions.clone();
     ui.on_key(move |text| queue.borrow_mut().push_back(Action::Key(text)));
+}
+
+fn dispatch_touch(window: &Window, event: touch::Event) -> Result<(), PlatformError> {
+    let position = |x, y| LogicalPosition::new(f32::from(x), f32::from(y));
+    let button = PointerEventButton::Left;
+    let pointer_event = match event {
+        touch::Event::Press(x, y) => WindowEvent::PointerPressed {
+            position: position(x, y),
+            button,
+        },
+        touch::Event::Move(x, y) => WindowEvent::PointerMoved {
+            position: position(x, y),
+        },
+        touch::Event::Release(x, y) => WindowEvent::PointerReleased {
+            position: position(x, y),
+            button,
+        },
+        touch::Event::Cancel => WindowEvent::PointerExited,
+    };
+    window.dispatch_event_with_result(pointer_event)?;
+    if matches!(event, touch::Event::Release(..)) {
+        window.dispatch_event_with_result(WindowEvent::PointerExited)?;
+    }
+    Ok(())
 }

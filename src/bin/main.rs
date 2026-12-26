@@ -61,8 +61,8 @@ use board_model::{
         speaker::Chime,
         state::{Button as BadgeButton, Effect, WAKE_TURN, wake_take},
     },
-    board::Key,
-    button, clock, credentials, digits, networks, ota_logic, power_logic, release, touch,
+    button::{self, Key},
+    clock, credentials, digits, networks, ota_logic, power_logic, release, touch,
 };
 
 #[path = "main/audio.rs"]

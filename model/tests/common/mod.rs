@@ -293,7 +293,7 @@ const CONVERSATIONS: [(&str, &str); 10] = [
 ];
 
 /// Every screen and every failure, named as in the mockup where it has them.
-pub const SCREENS: [&str; 53] = [
+pub const SCREENS: [&str; 55] = [
     "accueil",
     "accueil-annulee",
     "accueil-hors-ligne",
@@ -330,6 +330,8 @@ pub const SCREENS: [&str; 53] = [
     "wifi-vide",
     "wifi-liste",
     "wifi-echec",
+    "wifi-connexion",
+    "clavier-connexion",
     "clavier-vide",
     "clavier-saisie",
     "clavier-majuscules",
@@ -579,6 +581,11 @@ fn network_pages(device: &mut Device, name: &str) {
     open_settings(device);
     device.tap(233, 330);
     if name.starts_with("wifi-") {
+        if name == "wifi-connexion" {
+            device.tap(233, 340);
+            device.radio.status.set(Status::Connecting);
+            device.wait(100);
+        }
         if name == "wifi-echec" {
             // An open network that does not answer.
             device.tap(233, 340);
@@ -607,10 +614,15 @@ fn network_pages(device: &mut Device, name: &str) {
             device.tap(125, 320);
             device.tap(382, 276);
         }
-        "clavier-saisie" | "clavier-refuse" => {
+        "clavier-saisie" | "clavier-refuse" | "clavier-connexion" => {
             // « azertyui », obviously not a password.
             for x in 0..8 {
                 device.tap(85 + 33 * x, 188);
+            }
+            if name == "clavier-connexion" {
+                device.tap(313, 374);
+                device.radio.status.set(Status::Connecting);
+                device.wait(100);
             }
             if name == "clavier-refuse" {
                 device.tap(313, 374);

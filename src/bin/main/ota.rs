@@ -29,7 +29,7 @@ use esp_hal::rtc_cntl::{Rwdt, RwdtStage, RwdtStageAction};
 use log::{error, info, warn};
 use sha2::{Digest, Sha256};
 
-pub use board_model::board::{BootInfo, UpdateStatus};
+pub use board_model::badge::network::{BootInfo, UpdateStatus};
 
 use crate::{
     http,

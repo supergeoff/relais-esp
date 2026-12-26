@@ -1,5 +1,4 @@
-//! The voice badge in a web page, with a fictitious phone or the relay of the Mac. It shares the wasm binary and the
-//! Slint platform of the demonstration page; a page starts only one of the two.
+//! The voice badge in a web page, with a fictitious phone or the relay of the Mac.
 
 pub mod phone;
 pub mod relay;

@@ -26,7 +26,7 @@ use esp_hal::{
 use log::{error, info};
 
 use board_model::{
-    board::Key,
+    button::Key,
     power_logic::{Reset, Rest, timer_wake_ms, wake_key},
     rules::{SleepInputs, activity},
     touch,
@@ -98,11 +98,6 @@ pub fn blocked() -> bool {
         update: ota::status(),
         work: net::work(),
         self_test: ota::awaiting_verdict(),
-        mic: None,
-        replay_pending: false,
-        tone: false,
-        campaign: false,
-        soak: false,
     }))
     .is_some()
 }

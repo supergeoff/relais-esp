@@ -4,13 +4,11 @@ use std::{collections::BTreeSet, env, fs, path::PathBuf};
 type Style = (u32, u32);
 
 fn main() {
-    slint_build::compile_with_config("../ui/phase3.slint", embedded())
-        .expect("compile Phase 3 Slint scene");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let badge = out.join("badge.rs");
     slint_build::compile_with_output_path("../ui/badge.slint", &badge, embedded())
         .expect("compile the badge Slint scene");
-    // Unlike `compile_with_config`, this does not tell Cargo which files it read.
+    // This does not tell Cargo which files it read.
     for file in [
         "badge.slint",
         "stack_tokens.slint",

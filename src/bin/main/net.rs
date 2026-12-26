@@ -9,7 +9,7 @@
 //!
 //! The Bluetooth controller must exist before the Wi-Fi controller.
 
-pub use board_model::board::{Command, Work};
+pub use board_model::badge::network::{Command, Work};
 use board_model::net_state as state;
 use board_model::rules::{command_accepted, judged_status, update_offered, work_of};
 
@@ -687,8 +687,6 @@ impl Control<'_, '_> {
                 self.check_update().await;
             }
             Command::Install => self.install().await,
-            // The soak test of the demo has gone.
-            Command::SoakTime => {}
         }
     }
 

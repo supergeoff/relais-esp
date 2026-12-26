@@ -10,15 +10,12 @@ extern crate alloc;
 extern crate std;
 
 pub mod adpcm;
-pub mod app;
 pub mod badge;
 pub mod ble_logic;
-pub mod board;
 pub mod button;
 pub mod clock;
 pub mod credentials;
 pub mod digits;
-pub mod mic;
 pub mod net_state;
 pub mod networks;
 pub mod ota_logic;
@@ -26,19 +23,5 @@ pub mod persist_logic;
 pub mod power_logic;
 pub mod release;
 pub mod rules;
-pub mod soak_logic;
-pub mod status_views;
-pub mod tilt;
 pub mod tone;
 pub mod touch;
-pub mod volume;
-mod wifi_screen;
-
-mod ui {
-    slint::include_modules!();
-}
-pub use ui::{Phase3, WifiRow};
-
-// The volume at boot is the one the button path starts from. Both constants stay equal, and a
-// change to either one fails the build here.
-const _: () = assert!(volume::INITIAL == tone::INITIAL);

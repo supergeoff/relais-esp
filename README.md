@@ -8,7 +8,7 @@ Ce dépôt contient un firmware Rust pour la carte Waveshare ESP32-S3-Touch-AMOL
 | --- | --- |
 | `src/` (racine) | Firmware : esp-hal, drivers, radio, branchement de Slint |
 | `ui/` | Fichiers `.slint` de l'interface |
-| `model/` | Logique des écrans partagée et trait `Board` |
+| `model/` | Logique du badge et de ses écrans, sans matériel |
 | `board-web/` | Simulateur : la même logique compilée en WebAssembly |
 | `tools/esp32sim/` | Révision et correctif de l'émulateur esp32sim |
 | `docs/` | `plan.md` (le plan) et `phases/` (une spécification par phase) |
@@ -21,9 +21,9 @@ Prérequis : Rust 1.100.1 avec la cible `wasm32-unknown-unknown`, et `wasm-bindg
 scripts/web.sh
 ```
 
-Le script compile la page puis la sert sur `http://127.0.0.1:8765/`. Les écrans, la navigation et la logique sont ceux du firmware. Le Wi-Fi, les mises à jour, les capteurs et l'audio sont simulés par la page, et le micro vient de celui du navigateur.
+Le script compile la page puis la sert sur `http://127.0.0.1:8765/`. Les écrans, la navigation et la logique sont ceux du firmware. Le téléphone, le Wi-Fi et les mises à jour sont simulés par la page, et le micro vient de celui du navigateur.
 
-La démonstration des écrans de la carte est à l'adresse `http://127.0.0.1:8765/index.html`. Le simulateur du badge vocal, avec son téléphone fictif, est à l'adresse `http://127.0.0.1:8765/badge.html`.
+La page est le simulateur du badge vocal, avec son téléphone fictif. Les réseaux sont fictifs : `demo` (ouvert), `Voisin` (protégé, mot de passe `demo1234`) et `Bureau` (non pris en charge).
 
 ## Lancer le firmware dans esp32sim
 
@@ -53,4 +53,4 @@ CARGO_TARGET_DIR=$HOME/.cache/board-esp-host-records cargo +1.100.1 test --relea
 
 ## Pour aller plus loin
 
-Le plan et les objectifs sont dans `docs/plan.md`, et chaque phase a sa spécification dans `docs/phases/`. La publication d'une version passe par `scripts/release.sh`. Un tour de deux minutes qui montre chaque composant de la carte, sur la carte et dans la page web, est décrit dans [docs/demo.md](docs/demo.md).
+Le plan et les objectifs sont dans `docs/plan.md`, et chaque phase a sa spécification dans `docs/phases/`. La publication d'une version passe par `scripts/release.sh`. La démonstration des composants de la carte reste disponible à l'étiquette Git `poc-0.6.1`, et son tour de deux minutes est décrit dans [docs/demo.md](docs/demo.md).

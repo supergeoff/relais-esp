@@ -1,5 +1,5 @@
 //! The loop of the badge page: what the page does goes to `BadgeApp`, its effects go to the
-//! phone, the phone's messages come back, and the scene is drawn like the demonstration's.
+//! phone, the phone's messages come back, and the scene is drawn.
 
 use std::rc::Rc;
 
@@ -108,7 +108,7 @@ impl Runtime {
     pub fn frame(&mut self, now_ms: u64) -> Option<&[u8]> {
         self.now_ms = now_ms.max(self.now_ms);
         CLOCK_MS.set(self.now_ms);
-        self.board.advance(self.now_ms, self.now_ms / 1_000);
+        self.board.advance(self.now_ms);
         if self.board.restart_due() {
             self.restart();
         }

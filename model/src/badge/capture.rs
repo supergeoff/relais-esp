@@ -282,6 +282,30 @@ impl Watch {
     }
 }
 
+/// Turns on the two microphones of the ES7210 at `gain`, through `write`.
+pub fn activate_pair<E>(
+    gain: u8,
+    mut write: impl FnMut([u8; 2]) -> Result<(), E>,
+) -> Result<(), E> {
+    for pair in [
+        [0x01, 0x34], // CLOCK_OFF: 0x3f with the shared and MIC1/2 clocks enabled.
+        [0x06, 0x00],
+        [0x40, 0x43],
+        [0x43, gain],
+        [0x44, gain],
+        [0x45, gain],
+        [0x46, gain],
+        [0x4b, 0xff],
+        [0x4c, 0xff],
+        [0x4b, 0x00],
+        [0x43, 0x10 | gain],
+        [0x44, 0x10 | gain],
+    ] {
+        write(pair)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::large_stack_frames)]
@@ -544,5 +568,27 @@ mod tests {
         // The time of the failure counts, so that the reopened one has its 500 ms.
         assert_eq!(watch.check(later + STALL_MS - 1), None);
         assert_eq!(watch.check(later + STALL_MS), Some(Stalled::GiveUp));
+    }
+
+    #[test]
+    fn stereo_activation_disables_the_unused_pair_and_stops_on_fault() {
+        let mut regs = [0xff; 256];
+        activate_pair(6, |[reg, value]| {
+            regs[reg as usize] = value;
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert_eq!((regs[1], regs[6], regs[0x40]), (0x34, 0, 0x43));
+        assert_eq!(&regs[0x43..=0x46], &[0x16, 0x16, 6, 6]);
+        assert_eq!(&regs[0x4b..=0x4c], &[0, 0xff]);
+        let mut writes = 0;
+        assert_eq!(
+            activate_pair(6, |_| {
+                writes += 1;
+                Err(42)
+            }),
+            Err(42)
+        );
+        assert_eq!(writes, 1);
     }
 }

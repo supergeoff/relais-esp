@@ -19,7 +19,7 @@ const NOTICES = {
   down: ["warning", "Relais non lancé. Tape cette commande dans un terminal :"],
   version: ["destructive", "La page et le relais n'ont pas la même version. Mets-les à jour, puis reprends ici."],
   replaced: ["warning", "Une autre page utilise maintenant le relais."],
-  origin: ["warning", `Le relais n'accepte que l'adresse ${PAGE_ORIGIN}/badge.html. Ouvre la page à cette adresse.`],
+  origin: ["warning", `Le relais n'accepte que l'adresse ${PAGE_ORIGIN}/. Ouvre la page à cette adresse.`],
 };
 // Turns the RMS of a block into a level: a normal voice passes 0.05, a quiet room stays under.
 const LEVEL_GAIN = 5;

@@ -3,7 +3,7 @@
 //!
 //! This file uses `core` only, so `cargo test` in `model/` runs its tests on the Mac.
 
-use crate::board::Key;
+use crate::button::Key;
 
 /// Looks in a row for which a wake pin must rest before it is armed.
 pub const REST_STEPS: u32 = 6;
@@ -56,9 +56,6 @@ pub fn wake_key(reset: Reset, pressed: bool, boot: bool, pwr: bool) -> Option<Ke
     }
 }
 
-/// Milliseconds without activity after which the board sleeps on battery.
-pub const IDLE_MS: u64 = 120_000;
-
 /// Longest hold of the sleep, from the boot, for the first reading of the gauge.
 pub const GAUGE_WAIT_MS: u64 = 120_000;
 
@@ -89,11 +86,6 @@ impl Battery {
             None => Self::Absent,
         }
     }
-}
-
-/// Whether the board runs on its battery: one is connected and USB is absent.
-pub fn runs_on_battery(battery_present: bool, usb_present: bool) -> bool {
-    battery_present && !usb_present
 }
 
 /// Longest battery line, in bytes.
@@ -172,24 +164,7 @@ pub fn battery_text(battery: Battery) -> BatteryText {
 pub enum Blocker {
     Update,
     SelfTest,
-    Recording,
-    Playback,
-    Soak,
     Connecting,
-}
-
-impl Blocker {
-    /// Text that tells the user why the board does not sleep.
-    pub fn text(self) -> &'static str {
-        match self {
-            Self::Update => "Mise à jour en cours",
-            Self::SelfTest => "Autotest en cours",
-            Self::Recording => "Enregistrement en cours",
-            Self::Playback => "Lecture en cours",
-            Self::Soak => "Essai en cours",
-            Self::Connecting => "Connexion Wi-Fi en cours",
-        }
-    }
 }
 
 /// Which activities run now.
@@ -197,9 +172,6 @@ impl Blocker {
 pub struct Activity {
     pub update: bool,
     pub self_test: bool,
-    pub recording: bool,
-    pub playback: bool,
-    pub soak: bool,
     pub connecting: bool,
 }
 
@@ -208,36 +180,10 @@ pub fn blocker(activity: Activity) -> Option<Blocker> {
     [
         (activity.update, Blocker::Update),
         (activity.self_test, Blocker::SelfTest),
-        (activity.recording, Blocker::Recording),
-        (activity.playback, Blocker::Playback),
-        (activity.soak, Blocker::Soak),
         (activity.connecting, Blocker::Connecting),
     ]
     .into_iter()
     .find_map(|(running, blocker)| running.then_some(blocker))
-}
-
-/// Counts the idle time that leads to an automatic sleep.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IdleTimer {
-    since_ms: Option<u64>,
-}
-
-impl IdleTimer {
-    pub const fn new() -> Self {
-        Self { since_ms: None }
-    }
-
-    /// Tells whether `IDLE_MS` have passed since the last call where `active` or `blocked` was
-    /// true, or where the board was not on battery. The first call starts the delay.
-    pub fn step(&mut self, now_ms: u64, active: bool, blocked: bool, on_battery: bool) -> bool {
-        let since = match self.since_ms {
-            Some(since) if !(active || blocked || !on_battery) => since,
-            _ => now_ms,
-        };
-        self.since_ms = Some(since);
-        now_ms.saturating_sub(since) >= IDLE_MS
-    }
 }
 
 #[cfg(test)]
@@ -318,31 +264,8 @@ mod tests {
     }
 
     #[test]
-    fn battery_power_needs_a_battery_and_no_usb() {
-        assert!(runs_on_battery(true, false));
-        assert!(!runs_on_battery(true, true));
-        assert!(!runs_on_battery(false, false));
-        assert!(!runs_on_battery(false, true));
-    }
-
-    #[test]
     fn unknown_battery_text() {
         assert_eq!(battery_text(Battery::Unknown).as_str(), "Batterie inconnue");
-    }
-
-    #[test]
-    fn each_blocker_has_its_text() {
-        let texts = [
-            (Blocker::Update, "Mise à jour en cours"),
-            (Blocker::SelfTest, "Autotest en cours"),
-            (Blocker::Recording, "Enregistrement en cours"),
-            (Blocker::Playback, "Lecture en cours"),
-            (Blocker::Soak, "Essai en cours"),
-            (Blocker::Connecting, "Connexion Wi-Fi en cours"),
-        ];
-        for (blocker, text) in texts {
-            assert_eq!(blocker.text(), text);
-        }
     }
 
     #[test]
@@ -355,55 +278,13 @@ mod tests {
         let all = Activity {
             update: true,
             self_test: true,
-            recording: true,
-            playback: true,
-            soak: true,
             connecting: true,
         };
         assert_eq!(blocker(all), Some(Blocker::Update));
         let later = Activity {
-            playback: true,
             connecting: true,
             ..Activity::default()
         };
-        assert_eq!(blocker(later), Some(Blocker::Playback));
-    }
-
-    #[test]
-    fn sleeps_after_two_minutes() {
-        let mut timer = IdleTimer::new();
-        assert!(!timer.step(1_000, false, false, true));
-        assert!(!timer.step(1_000 + 119_999, false, false, true));
-        assert!(timer.step(1_000 + 120_000, false, false, true));
-    }
-
-    #[test]
-    fn activity_restarts_the_delay() {
-        let mut timer = IdleTimer::new();
-        assert!(!timer.step(0, false, false, true));
-        assert!(!timer.step(100_000, true, false, true));
-        assert!(!timer.step(219_999, false, false, true));
-        assert!(timer.step(220_000, false, false, true));
-    }
-
-    #[test]
-    fn end_of_blocker_restarts_the_delay() {
-        let mut timer = IdleTimer::new();
-        assert!(!timer.step(0, false, false, true));
-        assert!(!timer.step(500_000, false, true, true));
-        assert!(!timer.step(500_001, false, false, true));
-        assert!(!timer.step(619_999, false, false, true));
-        assert!(timer.step(620_000, false, false, true));
-    }
-
-    #[test]
-    fn usb_restarts_the_delay() {
-        let mut timer = IdleTimer::new();
-        assert!(!timer.step(0, false, false, false));
-        assert!(!timer.step(1_000_000, false, false, false));
-        // Unplugging after a long idle time does not sleep at once.
-        assert!(!timer.step(1_000_001, false, false, true));
-        assert!(!timer.step(1_119_999, false, false, true));
-        assert!(timer.step(1_120_000, false, false, true));
+        assert_eq!(blocker(later), Some(Blocker::Connecting));
     }
 }

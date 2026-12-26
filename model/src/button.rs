@@ -1,3 +1,10 @@
+/// A button of the board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Boot,
+    Pwr,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Transition {
     Press,

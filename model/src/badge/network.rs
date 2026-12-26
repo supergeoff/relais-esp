@@ -30,7 +30,6 @@ pub enum Command {
     Forget,
     CheckUpdate,
     Install,
-    SoakTime,
 }
 
 /// Network work that keeps the board awake: joining a network, or reading or installing an update.
@@ -811,7 +810,6 @@ pub(super) mod tests {
                 Command::Forget => "forget",
                 Command::CheckUpdate => "check",
                 Command::Install => "install",
-                Command::SoakTime => "soak",
             });
             self.accept.get()
         }

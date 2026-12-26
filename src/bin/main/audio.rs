@@ -12,13 +12,13 @@ use core::{
 use board_model::{
     adpcm::BLOCK_SAMPLES,
     badge::{
-        capture::{Capture, Stalled, Watch},
+        capture::{self, Capture, Stalled, Watch},
         messages::Turn,
         playback::Counters,
         session::VoiceBlock,
         speaker::{self, Chime, Next, STEREO_BYTES, Speech},
     },
-    mic, tone,
+    tone,
 };
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
@@ -888,7 +888,8 @@ fn init_mics(bus: &mut I2c<'static, Blocking>) {
     // The generic driver powers all four PGAs. Apply the BSP stereo selection before restart.
     let gain = config.mic_gain as u8;
     let result = codec.config_codec(bus, &config).and_then(|()| {
-        mic::activate_pair(gain, |pair| bus.write(0x40u8, &pair)).map_err(es7210::Error::I2c)?;
+        capture::activate_pair(gain, |pair| bus.write(0x40u8, &pair))
+            .map_err(es7210::Error::I2c)?;
         codec.enable(bus)
     });
     if let Err(err) = result {

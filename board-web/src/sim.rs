@@ -1,26 +1,19 @@
-//! The simulated board: the network, the update, the battery, the sleep and the ten-minute test
-//! run on timelines driven by `advance`. It needs no browser, so the tests below run on the Mac.
+//! The simulated network and update of the badge page. They run on timelines driven by `advance`,
+//! and need no browser, so the tests below run on the Mac.
 //!
-//! The state machines move only through `advance(now_ms, unix)`. Each step of a chain is dated
-//! from the end of the previous one, so one late call finishes everything that came due.
+//! The state machines move only through `advance(now_ms)`. Each step of a chain is dated from the
+//! end of the previous one, so one late call finishes everything that came due.
 
 use std::{cell::RefCell, rc::Rc};
 
 use board_model::{
-    badge::network::Radio,
-    ble_logic::BleStatus,
-    board::{Board, BootInfo, Command, ReplayNotice, StorageState, UpdateStatus, Work},
-    mic,
+    badge::network::{BootInfo, Command, Radio, UpdateStatus},
     net_state::{Effect, Event, Kind, Phase, Status},
     networks::{Auth, MAX_NETWORKS, Network},
     ota_logic::UpdateFailure,
-    power_logic::{self, Battery, Blocker},
     release::Version,
-    rules::{self, SleepInputs},
-    soak_logic::{self, Outcome, Refusal, Soak, Verdict},
+    rules,
 };
-
-use crate::recorder::{Recorder, Sound};
 
 /// Password that the simulated protected networks accept.
 pub const PASSWORD: &str = "demo1234";
@@ -32,9 +25,6 @@ const CHECK_MS: u64 = 1_000;
 const DOWNLOAD_MS: u64 = 10_000;
 const VERIFY_MS: u64 = 500;
 const RESTART_MS: u64 = 1_000;
-/// One audio cycle of the ten-minute test: 5 s of recording, 5 s for each channel, then the beep
-/// and its pause (see `src/bin/main/soak.rs`).
-const AUDIO_CYCLE_MS: u64 = 16_000;
 /// A failing download stops half way.
 const FAIL_AT_MS: u64 = DOWNLOAD_MS / 2;
 
@@ -57,10 +47,9 @@ const NETWORKS: [(&str, i8, Auth, u8); 3] = [
     ("Bureau", -75, Auth::Wpa3, 11),
 ];
 
-/// What the board keeps across a restart. The page keeps it across a reload.
+/// What the board keeps across a restart.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Saved {
-    pub volume: u8,
     /// The name of the joined network. The password is never kept.
     pub network: Option<String>,
     pub version: Version,
@@ -72,7 +61,6 @@ pub struct Saved {
 impl Default for Saved {
     fn default() -> Saved {
         Saved {
-            volume: board_model::volume::INITIAL,
             network: None,
             version: START,
             slot: 0,
@@ -110,17 +98,10 @@ struct Install {
     applied: bool,
 }
 
-struct Gauge {
-    present: bool,
-    percent: u8,
-    usb: bool,
-}
-
 struct Sim {
     saved: Saved,
     booted: BootInfo,
     now_ms: u64,
-    unix: u64,
     phase: Phase,
     job: Option<(u64, Job)>,
     joining: Option<String>,
@@ -135,18 +116,10 @@ struct Sim {
     status: UpdateStatus,
     available: Option<Version>,
     install: Option<Install>,
-    battery: Gauge,
-    reported: Option<Battery>,
-    ble: bool,
-    sleep: Option<bool>,
-    soak: Option<Soak>,
-    soak_requests: u64,
-    soak_cycles: u64,
-    recorder: Recorder,
 }
 
 impl Sim {
-    fn new(saved: Saved, clip: Option<Vec<u8>>, now_ms: u64) -> Sim {
+    fn new(saved: Saved, now_ms: u64) -> Sim {
         let booted = BootInfo {
             version: saved.version,
             slot: saved.slot,
@@ -156,7 +129,6 @@ impl Sim {
         let mut sim = Sim {
             booted,
             now_ms,
-            unix: 0,
             phase: Phase::Unconfigured,
             job: None,
             joining: None,
@@ -168,18 +140,6 @@ impl Sim {
             status: UpdateStatus::Idle,
             available: None,
             install: None,
-            battery: Gauge {
-                present: true,
-                percent: 80,
-                usb: true,
-            },
-            reported: None,
-            ble: false,
-            sleep: None,
-            soak: None,
-            soak_requests: 0,
-            soak_cycles: 0,
-            recorder: Recorder::new(clip),
             saved,
         };
         let saved = sim.saved.network.is_some();
@@ -235,14 +195,6 @@ impl Sim {
         self.job.is_some() || self.install.is_some()
     }
 
-    fn work(&self) -> Option<Work> {
-        match (&self.job, &self.install) {
-            (_, Some(_)) | (Some((_, Job::Check)), _) => Some(Work::Update),
-            (Some((_, Job::Connect { .. } | Job::Time)), _) => Some(Work::Join),
-            _ => None,
-        }
-    }
-
     fn request(&mut self, command: Command) -> bool {
         // A typed join takes the place of the automatic one, whose job it drops.
         let automatic = self.phase.automatic_join();
@@ -262,7 +214,6 @@ impl Sim {
                 self.job = Some((self.now_ms + CHECK_MS, Job::Check));
             }
             Command::Install => return self.start_install(),
-            Command::SoakTime => {}
         }
         true
     }
@@ -299,9 +250,8 @@ impl Sim {
         true
     }
 
-    fn advance(&mut self, now_ms: u64, unix: u64) {
+    fn advance(&mut self, now_ms: u64) {
         self.now_ms = self.now_ms.max(now_ms);
-        self.unix = unix;
         while let Some((at, is_retry)) = self.next_due() {
             if is_retry {
                 self.retry = None;
@@ -311,8 +261,6 @@ impl Sim {
             }
         }
         self.run_install();
-        self.run_soak();
-        self.recorder.advance(self.now_ms, self.saved.volume);
     }
 
     /// The earliest step that is due now, and whether it is the retry. The retry waits for a
@@ -406,112 +354,6 @@ impl Sim {
             self.now_ms.saturating_sub(install.start_ms) >= DOWNLOAD_MS + VERIFY_MS + RESTART_MS
         })
     }
-
-    /// A tone is played when the rules of the audio path allow it.
-    fn play(&mut self, level: u8) {
-        if rules::check_tone(level, true, self.recorder.state()).is_ok() {
-            // A full queue refuses the tone, which then leaves no trace.
-            let _ = self.recorder.tone(level, self.now_ms);
-        }
-    }
-
-    /// "Relire" starts under the rules of the board. The clip is read at once, since the
-    /// simulation has no flash to wait for.
-    fn request_replay(&mut self) {
-        let accepted = rules::replay_accepted(
-            self.recorder.storage(),
-            self.soak_active(),
-            false,
-            self.recorder.state(),
-        );
-        if accepted {
-            self.recorder.replay(self.now_ms, self.saved.volume);
-        }
-    }
-
-    fn blocker(&self) -> Option<Blocker> {
-        power_logic::blocker(rules::activity(SleepInputs {
-            update: self.status,
-            work: self.work(),
-            self_test: false,
-            mic: self.recorder.state(),
-            replay_pending: false,
-            tone: self.recorder.tone_active(self.now_ms),
-            campaign: false,
-            soak: self.soak_active(),
-        }))
-    }
-
-    fn soak_active(&self) -> bool {
-        self.soak.is_some_and(|soak| !soak.finished(self.now_ms))
-    }
-
-    fn soak_start(&mut self) -> Result<(), Refusal> {
-        let wifi_ready = self.phase.status() == Status::Ready;
-        soak_logic::check_start(
-            false,
-            self.busy() || self.soak_active(),
-            wifi_ready,
-            self.ble,
-        )?;
-        self.soak = Some(Soak::new(self.now_ms, 0, 0));
-        self.soak_requests = 0;
-        self.soak_cycles = 0;
-        Ok(())
-    }
-
-    /// Counts what a running test would: a request every 15 s, and the state of the phone.
-    fn run_soak(&mut self) {
-        let (now, ble) = (self.now_ms, self.ble);
-        let Some(soak) = self.soak.as_mut() else {
-            return;
-        };
-        if !soak.finished(now) {
-            soak.observe_ble(ble);
-        }
-        if soak.verdict(now) == Verdict::Failed {
-            return;
-        }
-        // The elapsed time stops at the deadline and at a stop, so a late call catches up to there.
-        let due = soak.elapsed_ms(now) / soak_logic::REQUEST_PERIOD_MS;
-        for _ in self.soak_requests..due {
-            soak.record_request(Outcome::Ok);
-        }
-        self.soak_requests = due;
-        // The cycles use the microphone and the speaker, which the test does not drive here: they
-        // are counted at the period of the board.
-        let cycles = soak.elapsed_ms(now) / AUDIO_CYCLE_MS;
-        for _ in self.soak_cycles..cycles {
-            soak.cycle_done();
-        }
-        self.soak_cycles = cycles;
-    }
-
-    fn battery_now(&self) -> Battery {
-        if self.battery.present {
-            Battery::Present {
-                percent: self.battery.percent,
-                charging: self.battery.usb,
-            }
-        } else {
-            Battery::Absent
-        }
-    }
-
-    fn take_battery_change(&mut self) -> Option<Battery> {
-        let now = self.battery_now();
-        (self.reported.replace(now) != Some(now)).then_some(now)
-    }
-
-    fn confirm_sleep(&mut self) -> Option<Result<(), Blocker>> {
-        self.sleep?;
-        let blocker = self.blocker();
-        let mut automatic = false;
-        if blocker.is_some() {
-            automatic = self.sleep.take() == Some(true);
-        }
-        rules::confirm_sleep(blocker, automatic)
-    }
 }
 
 fn listed_networks() -> Vec<Network> {
@@ -545,79 +387,27 @@ fn install_status(elapsed: u64) -> UpdateStatus {
     }
 }
 
-/// The simulated board. A clone shares the state, so the screens and the page see the same board.
+/// The simulated board. A clone shares the state, so the badge and the page see the same board.
 #[derive(Clone)]
 pub struct SimBoard(Rc<RefCell<Sim>>);
 
 impl SimBoard {
     /// A board that just started from `saved`. A saved network is joined again.
     pub fn new(saved: Saved, now_ms: u64) -> SimBoard {
-        SimBoard::with_clip(saved, None, now_ms)
+        SimBoard(Rc::new(RefCell::new(Sim::new(saved, now_ms))))
     }
 
-    /// As `new`, with the clip that the board kept: the file as it was written.
-    pub fn with_clip(saved: Saved, clip: Option<Vec<u8>>, now_ms: u64) -> SimBoard {
-        SimBoard(Rc::new(RefCell::new(Sim::new(saved, clip, now_ms))))
-    }
-
-    /// Moves every timeline to `now_ms`. `unix` is the computer clock, in seconds.
-    pub fn advance(&self, now_ms: u64, unix: u64) {
-        self.0.borrow_mut().advance(now_ms, unix);
+    /// Moves every timeline to `now_ms`.
+    pub fn advance(&self, now_ms: u64) {
+        self.0.borrow_mut().advance(now_ms);
     }
 
     pub fn saved(&self) -> Saved {
         self.0.borrow().saved.clone()
     }
 
-    pub fn set_battery(&self, present: bool, percent: u8, usb: bool) {
-        self.0.borrow_mut().battery = Gauge {
-            present,
-            percent: percent.min(100),
-            usb,
-        };
-    }
-
-    pub fn set_ble(&self, connected: bool) {
-        self.0.borrow_mut().ble = connected;
-    }
-
     pub fn set_scenario(&self, scenario: Scenario) {
         self.0.borrow_mut().scenario = scenario;
-    }
-
-    /// The page has a microphone, or lost it. Losing it cancels a take in progress.
-    pub fn set_mic(&self, available: bool) {
-        let mut sim = self.0.borrow_mut();
-        if available {
-            sim.recorder.enable();
-        } else {
-            sim.recorder.disable();
-        }
-    }
-
-    /// A block of the browser's capture, mono, at `rate` Hz.
-    pub fn push_capture(&self, block: &[f32], rate: u32) {
-        self.0.borrow_mut().recorder.push(block, rate);
-    }
-
-    /// A take is recording: the page captures only then.
-    pub fn capturing(&self) -> bool {
-        self.mic_state() == Some(mic::State::Recording)
-    }
-
-    /// The next thing to do with the speaker.
-    pub fn take_sound(&self) -> Option<Sound> {
-        self.0.borrow_mut().recorder.take_sound()
-    }
-
-    /// The clip that the last finished take made, once.
-    pub fn take_clip_change(&self) -> Option<Vec<u8>> {
-        self.0.borrow_mut().recorder.take_clip_change()
-    }
-
-    /// The clip that the board keeps.
-    pub fn clip(&self) -> Option<Vec<u8>> {
-        self.0.borrow().recorder.clip()
     }
 
     /// The install ended in a restart, which the page performs by building a new board.
@@ -640,15 +430,17 @@ impl Radio for SimRadio {
     }
 
     fn request(&self, command: Command) -> bool {
-        self.0.request(command)
+        self.0.0.borrow_mut().request(command)
     }
 
     fn status(&self) -> Status {
-        self.0.network_status()
+        self.0.0.borrow().phase.status()
     }
 
     fn take_scan(&self, out: &mut [Network; MAX_NETWORKS]) -> Option<usize> {
-        self.0.take_scan(out)
+        let found = self.0.0.borrow_mut().scanned.take()?;
+        out[..found.len()].copy_from_slice(&found);
+        Some(found.len())
     }
 
     fn saved(&self) -> Option<Network> {
@@ -657,206 +449,56 @@ impl Radio for SimRadio {
     }
 
     fn update(&self) -> UpdateStatus {
-        self.0.update_status()
+        self.0.0.borrow().status
     }
 
     fn available(&self) -> Option<Version> {
-        Board::available(&self.0)
+        self.0.0.borrow().available
     }
 
     fn boot_info(&self) -> BootInfo {
-        self.0.boot_info()
+        self.0.0.borrow().booted
     }
 
     fn awaiting_verdict(&self) -> bool {
         false
-    }
-}
-
-impl Board for SimBoard {
-    fn request(&self, command: Command) -> bool {
-        self.0.borrow_mut().request(command)
-    }
-
-    fn network_status(&self) -> Status {
-        self.0.borrow().phase.status()
-    }
-
-    fn take_scan(&self, out: &mut [Network; MAX_NETWORKS]) -> Option<usize> {
-        let found = self.0.borrow_mut().scanned.take()?;
-        out[..found.len()].copy_from_slice(&found);
-        Some(found.len())
-    }
-
-    fn available(&self) -> Option<Version> {
-        self.0.borrow().available
-    }
-
-    fn now_unix(&self) -> Option<u64> {
-        let sim = self.0.borrow();
-        (sim.phase.status() == Status::Ready).then_some(sim.unix)
-    }
-
-    fn update_status(&self) -> UpdateStatus {
-        self.0.borrow().status
-    }
-
-    fn boot_info(&self) -> BootInfo {
-        self.0.borrow().booted
-    }
-
-    fn awaiting_verdict(&self) -> bool {
-        false
-    }
-
-    fn play(&self, level: u8) {
-        self.0.borrow_mut().play(level);
-    }
-
-    fn set_volume(&self, level: u8) {
-        let mut sim = self.0.borrow_mut();
-        sim.saved.volume = level;
-        if level == 0 {
-            let now = sim.now_ms;
-            sim.recorder.mute(now);
-        }
-    }
-
-    fn mic_press(&self) -> bool {
-        let mut sim = self.0.borrow_mut();
-        let (now, from_test) = (sim.now_ms, sim.soak_active());
-        sim.recorder.press(now, from_test)
-    }
-
-    fn mic_end(&self, released: bool) {
-        let mut sim = self.0.borrow_mut();
-        let (now, level) = (sim.now_ms, sim.saved.volume);
-        sim.recorder.end(released, now, level);
-    }
-
-    fn mic_state(&self) -> Option<mic::State> {
-        self.0.borrow().recorder.state()
-    }
-
-    fn storage(&self) -> StorageState {
-        self.0.borrow().recorder.storage()
-    }
-
-    fn take_replay_notice(&self) -> ReplayNotice {
-        self.0.borrow_mut().recorder.take_notice()
-    }
-
-    fn replay_pending(&self) -> bool {
-        false
-    }
-
-    fn request_replay(&self) {
-        self.0.borrow_mut().request_replay();
-    }
-
-    fn take_battery_change(&self) -> Option<Battery> {
-        self.0.borrow_mut().take_battery_change()
-    }
-
-    fn on_battery(&self) -> bool {
-        let sim = self.0.borrow();
-        power_logic::runs_on_battery(sim.battery.present, sim.battery.usb)
-    }
-
-    fn sleep_blocker(&self) -> Option<Blocker> {
-        self.0.borrow().blocker()
-    }
-
-    fn request_sleep(&self, automatic: bool) -> Result<(), Blocker> {
-        let mut sim = self.0.borrow_mut();
-        match sim.blocker() {
-            Some(blocker) => Err(blocker),
-            None => {
-                sim.sleep = Some(automatic);
-                Ok(())
-            }
-        }
-    }
-
-    fn sleep_requested(&self) -> bool {
-        self.0.borrow().sleep.is_some()
-    }
-
-    fn confirm_sleep(&self) -> Option<Result<(), Blocker>> {
-        self.0.borrow_mut().confirm_sleep()
-    }
-
-    fn soak_start(&self) -> Result<(), Refusal> {
-        self.0.borrow_mut().soak_start()
-    }
-
-    fn soak_stop(&self) {
-        let mut sim = self.0.borrow_mut();
-        let now = sim.now_ms;
-        if let Some(soak) = sim.soak.as_mut() {
-            soak.stop(now);
-        }
-    }
-
-    fn soak_clear(&self) {
-        let mut sim = self.0.borrow_mut();
-        if !sim.soak_active() {
-            sim.soak = None;
-        }
-    }
-
-    fn soak_active(&self) -> bool {
-        self.0.borrow().soak_active()
-    }
-
-    fn soak(&self) -> Option<(Soak, u64)> {
-        let sim = self.0.borrow();
-        sim.soak.map(|soak| (soak, sim.now_ms))
-    }
-
-    fn ble_status(&self) -> BleStatus {
-        if self.0.borrow().ble {
-            BleStatus::Connected
-        } else {
-            BleStatus::Advertising
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use board_model::{
-        board::{Board, Command, UpdateStatus},
+        badge::network::{Command, Radio, UpdateStatus},
         credentials::Credentials,
         net_state::{Failure, Status},
         networks::{Auth, MAX_NETWORKS, Network},
-        soak_logic::{Refusal, Verdict},
     };
 
     use super::*;
 
-    fn board() -> SimBoard {
-        SimBoard::new(Saved::default(), 0)
+    /// The board behind the badge's radio, with what the page drives.
+    fn board() -> SimRadio {
+        SimRadio(SimBoard::new(Saved::default(), 0))
     }
 
-    fn connect(board: &SimBoard, ssid: &[u8], password: &[u8], auth: Auth) -> bool {
+    fn connect(board: &SimRadio, ssid: &[u8], password: &[u8], auth: Auth) -> bool {
         board.request(Command::Connect(
             Credentials::new(ssid, password).unwrap(),
             auth,
         ))
     }
 
-    fn ready_on_demo(board: &SimBoard, at: u64) {
+    fn ready_on_demo(board: &SimRadio, at: u64) {
         assert!(connect(board, b"demo", b"", Auth::Open));
         // Joined, timed, and the automatic update check over.
-        board.advance(at + 2_700, 1_000);
-        assert_eq!(board.network_status(), Status::Ready);
+        board.0.advance(at + 2_700);
+        assert_eq!(board.status(), Status::Ready);
     }
 
-    fn check_update(board: &SimBoard, scenario: Scenario, at: u64) {
-        board.set_scenario(scenario);
+    fn check_update(board: &SimRadio, scenario: Scenario, at: u64) {
+        board.0.set_scenario(scenario);
         assert!(board.request(Command::CheckUpdate));
-        board.advance(at + 1_000, 1_000);
+        board.0.advance(at + 1_000);
     }
 
     #[test]
@@ -874,10 +516,10 @@ mod tests {
     fn scan_lists_three_networks() {
         let board = board();
         assert!(board.request(Command::Scan));
-        board.advance(499, 1_000);
+        board.0.advance(499);
         let mut out = [Network::new(b"x", 0, Auth::Open).unwrap(); MAX_NETWORKS];
         assert_eq!(board.take_scan(&mut out), None);
-        board.advance(500, 1_000);
+        board.0.advance(500);
         assert_eq!(board.take_scan(&mut out), Some(3));
         let names: Vec<&[u8]> = out[..3].iter().map(Network::ssid).collect();
         assert_eq!(names, [&b"demo"[..], b"Voisin", b"Bureau"]);
@@ -889,33 +531,30 @@ mod tests {
     fn open_network_gives_the_time() {
         let board = board();
         assert!(connect(&board, b"demo", b"", Auth::Open));
-        assert_eq!(board.network_status(), Status::Connecting);
-        board.advance(1_000, 1_234);
-        assert_eq!(board.network_status(), Status::Fetching);
-        assert_eq!(board.now_unix(), None);
-        board.advance(1_699, 1_234);
-        assert_eq!(board.now_unix(), None);
-        board.advance(1_700, 1_234);
-        assert_eq!(board.network_status(), Status::Ready);
-        assert_eq!(board.now_unix(), Some(1_234));
+        assert_eq!(board.status(), Status::Connecting);
+        board.0.advance(1_000);
+        assert_eq!(board.status(), Status::Fetching);
+        board.0.advance(1_699);
+        board.0.advance(1_700);
+        assert_eq!(board.status(), Status::Ready);
     }
 
     #[test]
     fn wrong_password_is_refused() {
         let board = board();
         assert!(connect(&board, b"Voisin", b"wrongpass1", Auth::Wpa2));
-        board.advance(1_000, 1_000);
-        assert_eq!(board.network_status(), Status::Failed(Failure::Auth));
-        assert_eq!(board.saved().network, None);
+        board.0.advance(1_000);
+        assert_eq!(board.status(), Status::Failed(Failure::Auth));
+        assert_eq!(board.0.saved().network, None);
     }
 
     #[test]
     fn right_password_saves_only_the_name() {
         let board = board();
         assert!(connect(&board, b"Voisin", b"demo1234", Auth::Wpa2));
-        board.advance(1_700, 1_000);
-        assert_eq!(board.network_status(), Status::Ready);
-        let saved = board.saved();
+        board.0.advance(1_700);
+        assert_eq!(board.status(), Status::Ready);
+        let saved = board.0.saved();
         assert_eq!(saved.network.as_deref(), Some("Voisin"));
         assert!(!format!("{saved:?}").contains("demo1234"));
     }
@@ -925,21 +564,20 @@ mod tests {
         let board = board();
         ready_on_demo(&board, 0);
         assert!(board.request(Command::Forget));
-        assert_eq!(board.network_status(), Status::Unconfigured);
-        assert_eq!(board.saved().network, None);
-        assert_eq!(board.now_unix(), None);
+        assert_eq!(board.status(), Status::Unconfigured);
+        assert_eq!(board.0.saved().network, None);
     }
 
     #[test]
     fn restart_keeps_network_and_version() {
         let board = board();
         ready_on_demo(&board, 0);
-        let saved = board.saved();
-        let again = SimBoard::new(saved.clone(), 0);
-        assert_eq!(again.network_status(), Status::Connecting);
-        again.advance(1_700, 2_000);
-        assert_eq!(again.network_status(), Status::Ready);
-        assert_eq!(again.saved(), saved);
+        let saved = board.0.saved();
+        let again = SimRadio(SimBoard::new(saved.clone(), 0));
+        assert_eq!(again.status(), Status::Connecting);
+        again.0.advance(1_700);
+        assert_eq!(again.status(), Status::Ready);
+        assert_eq!(again.0.saved(), saved);
         assert_eq!(again.boot_info().version, START);
     }
 
@@ -948,26 +586,26 @@ mod tests {
         let board = board();
         ready_on_demo(&board, 0);
         check_update(&board, Scenario::NewVersion, 2_700);
-        assert_eq!(board.update_status(), UpdateStatus::Available(NEXT));
+        assert_eq!(board.update(), UpdateStatus::Available(NEXT));
         assert_eq!(board.available(), Some(NEXT));
         assert!(board.request(Command::Install));
         let start = 3_700;
         let mut last = 0;
         let mut seen_full = false;
         for at in (start..start + 11_500).step_by(100) {
-            board.advance(at, 1_000);
-            if let UpdateStatus::Downloading(percent) = board.update_status() {
+            board.0.advance(at);
+            if let UpdateStatus::Downloading(percent) = board.update() {
                 assert!(percent >= last, "progress went back");
                 last = percent;
                 seen_full |= percent == 100;
             }
         }
         assert!(seen_full);
-        assert!(!board.restart_due());
-        board.advance(start + 11_500, 1_000);
-        assert_eq!(board.update_status(), UpdateStatus::Restarting);
-        assert!(board.restart_due());
-        let saved = board.saved();
+        assert!(!board.0.restart_due());
+        board.0.advance(start + 11_500);
+        assert_eq!(board.update(), UpdateStatus::Restarting);
+        assert!(board.0.restart_due());
+        let saved = board.0.saved();
         assert_eq!((saved.version, saved.slot), (NEXT, 1));
         assert!(!saved.rolled_back);
     }
@@ -978,11 +616,11 @@ mod tests {
         ready_on_demo(&board, 0);
         check_update(&board, Scenario::DownloadFails, 2_700);
         assert!(board.request(Command::Install));
-        board.advance(30_000, 1_000);
-        assert!(matches!(board.update_status(), UpdateStatus::Failed(_)));
-        assert!(!board.restart_due());
-        assert_eq!(board.saved().version, START);
-        assert_eq!(board.saved().slot, 0);
+        board.0.advance(30_000);
+        assert!(matches!(board.update(), UpdateStatus::Failed(_)));
+        assert!(!board.0.restart_due());
+        assert_eq!(board.0.saved().version, START);
+        assert_eq!(board.0.saved().slot, 0);
     }
 
     #[test]
@@ -991,18 +629,18 @@ mod tests {
         ready_on_demo(&board, 0);
         check_update(&board, Scenario::RolledBack, 2_700);
         assert!(board.request(Command::Install));
-        board.advance(3_700 + 11_500, 1_000);
-        assert!(board.restart_due());
-        let saved = board.saved();
+        board.0.advance(3_700 + 11_500);
+        assert!(board.0.restart_due());
+        let saved = board.0.saved();
         assert!(saved.rolled_back);
         assert_eq!(saved.rejected, Some(NEXT));
         assert_eq!((saved.version, saved.slot), (START, 0));
 
-        let again = SimBoard::new(saved, 0);
-        again.advance(2_700, 2_000);
-        assert_eq!(again.network_status(), Status::Ready);
+        let again = SimRadio(SimBoard::new(saved, 0));
+        again.0.advance(2_700);
+        assert_eq!(again.status(), Status::Ready);
         check_update(&again, Scenario::RolledBack, 2_700);
-        assert_eq!(again.update_status(), UpdateStatus::Rejected(NEXT));
+        assert_eq!(again.update(), UpdateStatus::Rejected(NEXT));
     }
 
     #[test]
@@ -1011,52 +649,9 @@ mod tests {
         ready_on_demo(&board, 0);
         check_update(&board, Scenario::NewVersion, 2_700);
         assert!(board.request(Command::Install));
-        board.advance(3_700 + 60_000, 1_000);
-        assert_eq!(board.update_status(), UpdateStatus::Restarting);
-        assert!(board.restart_due());
-    }
-
-    #[test]
-    fn soak_counts_a_passed_test() {
-        let board = board();
-        ready_on_demo(&board, 0);
-        assert_eq!(board.soak_start(), Err(Refusal::PhoneNotConnected));
-        board.set_ble(true);
-        assert!(board.soak_start().is_ok());
-        assert!(board.soak_active());
-        board.advance(2_700 + 600_000, 1_000);
-        let (soak, now) = board.soak().unwrap();
-        assert_eq!(soak.verdict(now), Verdict::Passed);
-        assert_eq!(soak.min_free, [usize::MAX; 2]);
-        assert_eq!(soak.counters.audio_cycles, 37);
-        assert!(!board.soak_active());
-    }
-
-    #[test]
-    fn soak_catches_up_after_a_long_gap() {
-        let board = board();
-        ready_on_demo(&board, 0);
-        board.set_ble(true);
-        board.soak_start().unwrap();
-        board.advance(2_700 + 60_000, 1_000);
-        assert_eq!(board.soak().unwrap().0.counters.https_ok, 4);
-        assert_eq!(board.soak().unwrap().0.counters.audio_cycles, 3);
-        board.advance(2_700 + 700_000, 1_000);
-        assert_eq!(board.soak().unwrap().0.counters.https_ok, 40);
-        assert_eq!(board.soak().unwrap().0.counters.audio_cycles, 37);
-    }
-
-    #[test]
-    fn soak_counts_nothing_after_a_stop() {
-        let board = board();
-        ready_on_demo(&board, 0);
-        board.set_ble(true);
-        board.soak_start().unwrap();
-        board.advance(2_700 + 31_000, 1_000);
-        board.soak_stop();
-        board.advance(2_700 + 300_000, 1_000);
-        assert_eq!(board.soak().unwrap().0.counters.https_ok, 2);
-        assert_eq!(board.soak().unwrap().0.counters.audio_cycles, 1);
+        board.0.advance(3_700 + 60_000);
+        assert_eq!(board.update(), UpdateStatus::Restarting);
+        assert!(board.0.restart_due());
     }
 
     #[test]
@@ -1066,22 +661,22 @@ mod tests {
         check_update(&board, Scenario::NewVersion, 2_700);
         assert_eq!(board.available(), Some(NEXT));
         check_update(&board, Scenario::UpToDate, 3_700);
-        assert_eq!(board.update_status(), UpdateStatus::UpToDate);
+        assert_eq!(board.update(), UpdateStatus::UpToDate);
         assert_eq!(board.available(), None);
     }
 
     #[test]
     fn the_time_starts_an_automatic_check() {
         let board = board();
-        board.set_scenario(Scenario::NewVersion);
+        board.0.set_scenario(Scenario::NewVersion);
         assert!(connect(&board, b"demo", b"", Auth::Open));
-        board.advance(1_700, 1_000);
-        assert_eq!(board.update_status(), UpdateStatus::Checking);
+        board.0.advance(1_700);
+        assert_eq!(board.update(), UpdateStatus::Checking);
         assert!(!board.request(Command::CheckUpdate));
-        board.advance(2_699, 1_000);
+        board.0.advance(2_699);
         assert_eq!(board.available(), None);
-        board.advance(2_700, 1_000);
-        assert_eq!(board.update_status(), UpdateStatus::Available(NEXT));
+        board.0.advance(2_700);
+        assert_eq!(board.update(), UpdateStatus::Available(NEXT));
         assert_eq!(board.available(), Some(NEXT));
     }
 
@@ -1090,15 +685,14 @@ mod tests {
         let board = board();
         ready_on_demo(&board, 0);
         assert!(connect(&board, b"Voisin", b"wrongpass1", Auth::Wpa2));
-        board.advance(3_700, 1_000);
-        assert_eq!(board.network_status(), Status::Failed(Failure::Auth));
-        assert!(board.sleep_blocker().is_none());
-        board.advance(3_700 + 29_999, 1_000);
-        assert_eq!(board.network_status(), Status::Failed(Failure::Auth));
-        board.advance(3_700 + 30_000, 1_000);
-        assert_eq!(board.network_status(), Status::Connecting);
-        board.advance(3_700 + 31_700, 1_000);
-        assert_eq!(board.network_status(), Status::Ready);
+        board.0.advance(3_700);
+        assert_eq!(board.status(), Status::Failed(Failure::Auth));
+        board.0.advance(3_700 + 29_999);
+        assert_eq!(board.status(), Status::Failed(Failure::Auth));
+        board.0.advance(3_700 + 30_000);
+        assert_eq!(board.status(), Status::Connecting);
+        board.0.advance(3_700 + 31_700);
+        assert_eq!(board.status(), Status::Ready);
     }
 
     #[test]
@@ -1106,10 +700,10 @@ mod tests {
         let board = board();
         ready_on_demo(&board, 0);
         assert!(connect(&board, b"Voisin", b"wrongpass1", Auth::Wpa2));
-        board.advance(3_700, 1_000);
+        board.0.advance(3_700);
         assert!(board.request(Command::Scan));
-        board.advance(3_700 + 60_000, 1_000);
-        assert_eq!(board.network_status(), Status::Ready);
+        board.0.advance(3_700 + 60_000);
+        assert_eq!(board.status(), Status::Ready);
     }
 
     #[test]
@@ -1117,15 +711,15 @@ mod tests {
         let board = board();
         ready_on_demo(&board, 0);
         assert!(connect(&board, b"Voisin", b"wrongpass1", Auth::Wpa2));
-        board.advance(3_700, 1_000);
-        board.advance(3_700 + 29_800, 1_000);
+        board.0.advance(3_700);
+        board.0.advance(3_700 + 29_800);
         assert!(board.request(Command::Scan));
-        board.advance(3_700 + 30_000, 1_000);
+        board.0.advance(3_700 + 30_000);
         let mut out = [Network::new(b"x", 0, Auth::Open).unwrap(); MAX_NETWORKS];
         assert_eq!(board.take_scan(&mut out), None);
-        board.advance(3_700 + 60_000, 1_000);
+        board.0.advance(3_700 + 60_000);
         assert_eq!(board.take_scan(&mut out), Some(3));
-        assert_eq!(board.network_status(), Status::Ready);
+        assert_eq!(board.status(), Status::Ready);
     }
 
     #[test]
@@ -1134,411 +728,21 @@ mod tests {
             let board = board();
             ready_on_demo(&board, 0);
             assert!(connect(&board, b"Voisin", b"wrongpass1", Auth::Wpa2));
-            board.advance(3_700, 1_000);
+            board.0.advance(3_700);
             if forget {
                 assert!(board.request(Command::Forget));
             } else {
                 assert!(connect(&board, b"Voisin", b"wrongpass2", Auth::Wpa2));
             }
             // The old retry was due at 33 700 ms, and a new attempt only fails at 4 700 ms.
-            board.advance(34_000, 1_000);
+            board.0.advance(34_000);
             let expected = if forget {
                 Status::Unconfigured
             } else {
                 Status::Failed(Failure::Auth)
             };
-            assert_eq!(board.network_status(), expected);
+            assert_eq!(board.status(), expected);
         }
-    }
-
-    use board_model::{
-        board::{ReplayNotice, StorageState},
-        mic::State,
-        persist_logic,
-        power_logic::Blocker,
-    };
-
-    use crate::{recorder::Sound, store};
-
-    fn listening() -> SimBoard {
-        let board = board();
-        board.set_mic(true);
-        board
-    }
-
-    /// A take of `seconds` of a steady sound, started and fed at 16 kHz. The resampler keeps the
-    /// last sample of a block until the next one comes, hence the one more.
-    fn record(board: &SimBoard, seconds: usize) {
-        assert!(board.mic_press());
-        board.push_capture(&vec![0.5; 16_000 * seconds + 1], 16_000);
-    }
-
-    fn sounds(board: &SimBoard) -> Vec<Sound> {
-        std::iter::from_fn(|| board.take_sound()).collect()
-    }
-
-    fn lengths(sounds: &[Sound]) -> Vec<Option<usize>> {
-        sounds
-            .iter()
-            .map(|sound| match sound {
-                Sound::Play(samples) => Some(samples.len()),
-                Sound::Stop => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn mic_is_unavailable_until_enabled() {
-        let board = board();
-        assert_eq!(board.mic_state(), None);
-        assert!(!board.mic_press());
-        board.set_mic(true);
-        assert_eq!(board.mic_state(), Some(State::Idle));
-        board.set_mic(false);
-        assert_eq!(board.mic_state(), None);
-    }
-
-    #[test]
-    fn a_take_plays_a_then_b_and_is_kept() {
-        let board = listening();
-        record(&board, 1);
-        assert_eq!(board.mic_state(), Some(State::Recording));
-        board.mic_end(true);
-        assert_eq!(board.mic_state(), Some(State::PlayingA));
-        assert_eq!(lengths(&sounds(&board)), [Some(16_000)]);
-        board.advance(999, 0);
-        assert_eq!(board.mic_state(), Some(State::PlayingA));
-        board.advance(1_000, 0);
-        assert_eq!(board.mic_state(), Some(State::PlayingB));
-        assert_eq!(lengths(&sounds(&board)), [Some(16_000)]);
-        assert_eq!(board.take_clip_change(), None);
-        board.advance(2_000, 0);
-        assert_eq!(board.mic_state(), Some(State::Idle));
-        let file = board.take_clip_change().expect("the take is kept");
-        assert_eq!(file.len(), persist_logic::HEADER_BYTES + 16_000 * 4);
-        assert_eq!(board.take_clip_change(), None);
-        // 16 KiB, plus 64 020 bytes rounded up to 4 KiB.
-        assert_eq!(
-            board.storage(),
-            StorageState::Ready {
-                used_kib: 16 + 64,
-                free_kib: 4_096 - 80,
-                clip: true
-            }
-        );
-    }
-
-    #[test]
-    fn a_long_gap_finishes_the_whole_take() {
-        let board = listening();
-        record(&board, 2);
-        board.mic_end(true);
-        // Channel A was queued at the release. Both stages are over at 60 s: nothing of B is
-        // queued, so nothing can outlive the state.
-        board.advance(60_000, 0);
-        assert_eq!(board.mic_state(), Some(State::Idle));
-        assert!(board.take_clip_change().is_some());
-        assert_eq!(lengths(&sounds(&board)), [Some(32_000)]);
-    }
-
-    #[test]
-    fn returning_in_the_middle_of_b_queues_the_rest_of_b() {
-        let board = listening();
-        record(&board, 1);
-        board.mic_end(true);
-        sounds(&board);
-        board.advance(1_500, 0);
-        assert_eq!(board.mic_state(), Some(State::PlayingB));
-        assert_eq!(lengths(&sounds(&board)), [Some(8_000)]);
-        board.set_volume(0);
-        assert_eq!(board.mic_state(), Some(State::Idle));
-        assert_eq!(lengths(&sounds(&board)), [None]);
-    }
-
-    #[test]
-    fn muting_drops_the_sound_that_was_not_taken_yet() {
-        let board = listening();
-        record(&board, 1);
-        board.mic_end(true);
-        board.set_volume(0);
-        assert_eq!(lengths(&sounds(&board)), [None]);
-    }
-
-    #[test]
-    fn a_press_is_refused_while_a_tone_plays() {
-        let board = listening();
-        board.play(2);
-        assert!(!board.mic_press());
-        board.advance(204, 0);
-        assert!(board.mic_press());
-    }
-
-    #[test]
-    fn at_most_one_tone_waits_behind_the_one_that_plays() {
-        let board = board();
-        board.play(1);
-        board.play(1);
-        board.play(1);
-        assert_eq!(sounds(&board).len(), 2);
-        board.advance(204, 0);
-        board.play(1);
-        assert_eq!(sounds(&board).len(), 1);
-    }
-
-    #[test]
-    fn a_replay_after_a_tone_starts_with_its_sound() {
-        let data = vec![0x40; 16_000 * 4];
-        let board = SimBoard::with_clip(Saved::default(), Some(store::clip_file(&data)), 0);
-        board.set_mic(true);
-        board.play(1);
-        board.request_replay();
-        assert_eq!(board.mic_state(), Some(State::PlayingA));
-        board.advance(204 + 999, 0);
-        assert_eq!(board.mic_state(), Some(State::PlayingA));
-        board.advance(204 + 1_000, 0);
-        assert_eq!(board.mic_state(), Some(State::PlayingB));
-    }
-
-    #[test]
-    fn the_worklet_is_told_to_capture_only_during_a_take() {
-        let board = listening();
-        assert!(!board.capturing());
-        assert!(board.mic_press());
-        assert!(board.capturing());
-        board.mic_end(false);
-        assert!(!board.capturing());
-    }
-
-    #[test]
-    fn empty_storage_shows_16_kib() {
-        assert_eq!(
-            board().storage(),
-            StorageState::Ready {
-                used_kib: 16,
-                free_kib: 4_080,
-                clip: false
-            }
-        );
-    }
-
-    #[test]
-    fn take_stops_after_five_seconds() {
-        let board = listening();
-        record(&board, 1);
-        board.advance(4_999, 0);
-        assert_eq!(board.mic_state(), Some(State::Recording));
-        board.advance(5_000, 0);
-        assert_eq!(board.mic_state(), Some(State::Waiting));
-        // Later blocks are dropped, and the release still plays what was captured.
-        board.push_capture(&vec![0.5; 16_000], 16_000);
-        board.mic_end(true);
-        assert_eq!(lengths(&sounds(&board)), [Some(16_000)]);
-    }
-
-    #[test]
-    fn a_take_stops_at_five_seconds_of_samples() {
-        let board = listening();
-        record(&board, 7);
-        assert_eq!(board.mic_state(), Some(State::Waiting));
-        board.mic_end(true);
-        assert_eq!(lengths(&sounds(&board)), [Some(80_000)]);
-    }
-
-    #[test]
-    fn samples_outside_a_take_are_dropped() {
-        let board = listening();
-        board.push_capture(&vec![0.5; 16_000], 16_000);
-        assert!(board.mic_press());
-        board.mic_end(true);
-        assert_eq!(board.mic_state(), Some(State::Idle));
-        assert!(sounds(&board).is_empty());
-    }
-
-    #[test]
-    fn a_48_khz_take_lasts_as_long() {
-        let board = listening();
-        assert!(board.mic_press());
-        for _ in 0..10 {
-            board.push_capture(&vec![0.5; 4_800], 48_000);
-        }
-        board.mic_end(true);
-        let played = lengths(&sounds(&board))[0].unwrap();
-        assert!((15_990..=16_000).contains(&played), "{played}");
-    }
-
-    #[test]
-    fn cancelled_take_keeps_the_previous_clip() {
-        let previous = store::clip_file(&[9; 400]);
-        let board = SimBoard::with_clip(Saved::default(), Some(previous.clone()), 0);
-        board.set_mic(true);
-        record(&board, 1);
-        board.mic_end(false);
-        assert_eq!(board.mic_state(), Some(State::Idle));
-        board.advance(10_000, 0);
-        assert_eq!(board.take_clip_change(), None);
-        assert!(sounds(&board).is_empty());
-        assert_eq!(board.clip(), Some(previous));
-    }
-
-    #[test]
-    fn a_second_take_replaces_the_clip() {
-        let board = SimBoard::with_clip(Saved::default(), Some(store::clip_file(&[9; 400])), 0);
-        board.set_mic(true);
-        record(&board, 1);
-        board.mic_end(true);
-        board.advance(2_000, 0);
-        let file = board.take_clip_change().unwrap();
-        assert_eq!(board.clip(), Some(file));
-    }
-
-    #[test]
-    fn damaged_clip_is_unreadable() {
-        for clip in [vec![1, 2, 3], store::clip_file(&[1; 8])[..24].to_vec()] {
-            let board = SimBoard::with_clip(Saved::default(), Some(clip), 0);
-            board.set_mic(true);
-            assert!(matches!(
-                board.storage(),
-                StorageState::Ready { clip: true, .. }
-            ));
-            board.request_replay();
-            assert_eq!(board.take_replay_notice(), ReplayNotice::Unreadable);
-            assert_eq!(board.take_replay_notice(), ReplayNotice::None);
-            assert_eq!(board.mic_state(), Some(State::Idle));
-            assert!(sounds(&board).is_empty());
-        }
-    }
-
-    #[test]
-    fn replay_plays_both_channels_without_keeping_the_clip() {
-        let data = vec![0x40; 16_000 * 4];
-        let board = SimBoard::with_clip(Saved::default(), Some(store::clip_file(&data)), 0);
-        board.set_mic(true);
-        board.request_replay();
-        assert_eq!(board.mic_state(), Some(State::PlayingA));
-        assert_eq!(board.sleep_blocker(), Some(Blocker::Playback));
-        board.advance(1_000, 0);
-        assert_eq!(board.mic_state(), Some(State::PlayingB));
-        board.advance(2_000, 0);
-        assert_eq!(board.mic_state(), Some(State::Idle));
-        assert_eq!(lengths(&sounds(&board)), [Some(16_000), Some(16_000)]);
-        assert_eq!(board.take_clip_change(), None);
-    }
-
-    #[test]
-    fn replay_needs_a_clip_and_an_idle_microphone() {
-        let board = listening();
-        board.request_replay();
-        assert_eq!(board.mic_state(), Some(State::Idle));
-        let kept = SimBoard::with_clip(Saved::default(), Some(store::clip_file(&[1; 8])), 0);
-        kept.request_replay();
-        assert_eq!(kept.mic_state(), None, "the microphone is not enabled");
-        assert!(sounds(&kept).is_empty());
-    }
-
-    #[test]
-    fn volume_zero_stops_the_playback() {
-        let board = listening();
-        record(&board, 1);
-        board.mic_end(true);
-        sounds(&board);
-        board.set_volume(0);
-        assert_eq!(board.mic_state(), Some(State::Idle));
-        assert_eq!(lengths(&sounds(&board)), [None]);
-        board.advance(5_000, 0);
-        assert_eq!(board.take_clip_change(), None);
-        assert!(sounds(&board).is_empty());
-    }
-
-    #[test]
-    fn a_take_released_at_volume_zero_plays_nothing() {
-        let board = listening();
-        board.set_volume(0);
-        record(&board, 1);
-        board.mic_end(true);
-        assert_eq!(board.mic_state(), Some(State::Idle));
-        assert!(sounds(&board).is_empty());
-    }
-
-    #[test]
-    fn turning_the_microphone_off_cancels_the_take() {
-        let board = listening();
-        record(&board, 1);
-        board.set_mic(false);
-        assert_eq!(board.mic_state(), None);
-        board.advance(10_000, 0);
-        assert_eq!(board.take_clip_change(), None);
-        board.set_mic(true);
-        assert_eq!(board.mic_state(), Some(State::Idle));
-        assert!(board.mic_press());
-    }
-
-    #[test]
-    fn turning_the_microphone_off_stops_a_playback() {
-        let board = listening();
-        record(&board, 1);
-        board.mic_end(true);
-        sounds(&board);
-        board.set_mic(false);
-        assert_eq!(lengths(&sounds(&board)), [None]);
-        board.advance(5_000, 0);
-        assert_eq!(board.take_clip_change(), None);
-    }
-
-    #[test]
-    fn tone_follows_the_board_rules() {
-        let board = board();
-        board.play(0);
-        assert!(sounds(&board).is_empty(), "muted");
-        // The microphone is not enabled, which counts as idle: the tone plays.
-        board.play(4);
-        assert_eq!(lengths(&sounds(&board)), [Some(board_model::tone::FRAMES)]);
-        assert_eq!(board.sleep_blocker(), Some(Blocker::Playback));
-        board.advance(203, 0);
-        assert_eq!(board.sleep_blocker(), Some(Blocker::Playback));
-        board.advance(204, 0);
-        assert_eq!(board.sleep_blocker(), None);
-    }
-
-    #[test]
-    fn tone_is_refused_during_a_take() {
-        let board = listening();
-        record(&board, 1);
-        board.play(2);
-        assert!(sounds(&board).is_empty());
-        board.mic_end(true);
-        sounds(&board);
-        board.play(2);
-        assert!(sounds(&board).is_empty());
-    }
-
-    #[test]
-    fn muting_cuts_a_tone() {
-        let board = board();
-        board.play(3);
-        sounds(&board);
-        board.set_volume(0);
-        assert_eq!(lengths(&sounds(&board)), [None]);
-        assert_eq!(board.sleep_blocker(), None);
-    }
-
-    #[test]
-    fn the_microphone_blocks_the_sleep() {
-        let board = listening();
-        assert_eq!(board.sleep_blocker(), None);
-        record(&board, 1);
-        assert_eq!(board.sleep_blocker(), Some(Blocker::Recording));
-        board.advance(5_000, 0);
-        assert_eq!(board.mic_state(), Some(State::Waiting));
-        assert_eq!(board.sleep_blocker(), Some(Blocker::Recording));
-        board.mic_end(true);
-        assert_eq!(board.sleep_blocker(), Some(Blocker::Playback));
-    }
-
-    #[test]
-    fn a_pressed_microphone_refuses_a_second_press() {
-        let board = listening();
-        assert!(board.mic_press());
-        assert!(!board.mic_press());
     }
 
     #[test]
@@ -1547,20 +751,20 @@ mod tests {
             network: Some(String::from("demo")),
             ..Saved::default()
         };
-        let board = SimBoard::new(saved, 0);
-        assert_eq!(board.network_status(), Status::Connecting);
+        let board = SimRadio(SimBoard::new(saved, 0));
+        assert_eq!(board.status(), Status::Connecting);
         assert!(connect(&board, b"Voisin", PASSWORD.as_bytes(), Auth::Wpa2));
-        board.advance(2_700, 1_000);
-        assert_eq!(board.saved().network.as_deref(), Some("Voisin"));
+        board.0.advance(2_700);
+        assert_eq!(board.0.saved().network.as_deref(), Some("Voisin"));
     }
 
     #[test]
     fn a_cancelled_join_saves_nothing() {
         let board = board();
         assert!(connect(&board, b"demo", b"", Auth::Open));
-        SimRadio(board.clone()).cancel();
-        board.advance(2_700, 1_000);
-        assert_eq!(board.network_status(), Status::Unconfigured);
-        assert_eq!(board.saved().network, None);
+        board.cancel();
+        board.0.advance(2_700);
+        assert_eq!(board.status(), Status::Unconfigured);
+        assert_eq!(board.0.saved().network, None);
     }
 }

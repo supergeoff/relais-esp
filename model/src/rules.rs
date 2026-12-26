@@ -1,12 +1,11 @@
 //! Acceptance rules that the firmware and the web simulator share: which commands the network
-//! takes, which tones and replays play, which activities keep the board awake.
+//! takes, and which activities keep the board awake.
 
 use crate::{
-    board::{Command, StorageState, UpdateStatus, Work},
-    mic,
+    badge::network::{Command, UpdateStatus, Work},
     net_state::Status,
     networks::Auth,
-    power_logic::{self, Blocker},
+    power_logic,
     release::Version,
 };
 
@@ -16,7 +15,7 @@ pub fn work_of(command: &Command) -> Option<Work> {
         // « Oublier » counts as a join: a sleep that dropped it would leave the network saved.
         Command::Connect(..) | Command::Forget => Some(Work::Join),
         Command::CheckUpdate | Command::Install => Some(Work::Update),
-        Command::Scan | Command::SoakTime => None,
+        Command::Scan => None,
     }
 }
 
@@ -24,11 +23,7 @@ pub fn work_of(command: &Command) -> Option<Work> {
 fn joinable(command: &Command) -> bool {
     match command {
         Command::Connect(_, auth) => !matches!(auth, Auth::Wpa3 | Auth::Unsupported),
-        Command::Scan
-        | Command::Forget
-        | Command::CheckUpdate
-        | Command::Install
-        | Command::SoakTime => true,
+        Command::Scan | Command::Forget | Command::CheckUpdate | Command::Install => true,
     }
 }
 
@@ -36,7 +31,7 @@ fn joinable(command: &Command) -> bool {
 /// depend on it. `Ready` is the status in which the link is up and the time is known.
 fn time_ok_for(command: &Command, status: Status) -> bool {
     match command {
-        Command::CheckUpdate | Command::Install | Command::SoakTime => status == Status::Ready,
+        Command::CheckUpdate | Command::Install => status == Status::Ready,
         Command::Scan | Command::Connect(_, _) | Command::Forget => true,
     }
 }
@@ -61,49 +56,11 @@ pub fn judged_status(status: Status, automatic_join: bool, command: &Command) ->
     }
 }
 
-/// Why a tone does not play.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ToneRefusal {
-    Muted,
-    NotReady,
-    MicBusy,
-}
-
-/// Checks a tone request, in the order of the audio path: muted, codec not ready, microphone busy.
-pub fn check_tone(level: u8, ready: bool, mic: Option<mic::State>) -> Result<(), ToneRefusal> {
-    if level == 0 {
-        Err(ToneRefusal::Muted)
-    } else if !ready {
-        Err(ToneRefusal::NotReady)
-    } else if !matches!(mic, None | Some(mic::State::Idle)) {
-        Err(ToneRefusal::MicBusy)
-    } else {
-        Ok(())
-    }
-}
-
-/// Whether a "Relire" starts: a clip is saved, no soak test runs, no replay is pending and the
-/// microphone is idle.
-pub fn replay_accepted(
-    storage: StorageState,
-    soak: bool,
-    pending: bool,
-    mic: Option<mic::State>,
-) -> bool {
-    let has_clip = matches!(storage, StorageState::Ready { clip: true, .. });
-    has_clip && !soak && !pending && mic == Some(mic::State::Idle)
-}
-
 /// What the board does now, as far as sleeping is concerned.
 pub struct SleepInputs {
     pub update: UpdateStatus,
     pub work: Option<Work>,
     pub self_test: bool,
-    pub mic: Option<mic::State>,
-    pub replay_pending: bool,
-    pub tone: bool,
-    pub campaign: bool,
-    pub soak: bool,
 }
 
 /// The activities that run now.
@@ -118,28 +75,7 @@ pub fn activity(inputs: SleepInputs) -> power_logic::Activity {
                     | UpdateStatus::Restarting
             ),
         self_test: inputs.self_test,
-        recording: matches!(
-            inputs.mic,
-            Some(mic::State::Recording | mic::State::Waiting)
-        ),
-        playback: matches!(
-            inputs.mic,
-            Some(mic::State::PlayingA | mic::State::PlayingB)
-        ) || inputs.replay_pending
-            || inputs.tone
-            || inputs.campaign,
-        soak: inputs.soak,
         connecting: inputs.work == Some(Work::Join),
-    }
-}
-
-/// The answer to a sleep request that the screen loop confirms. `None` for an automatic request
-/// that an activity blocked, since the user asked for nothing.
-pub fn confirm_sleep(blocker: Option<Blocker>, automatic: bool) -> Option<Result<(), Blocker>> {
-    match blocker {
-        Some(_) if automatic => None,
-        Some(blocker) => Some(Err(blocker)),
-        None => Some(Ok(())),
     }
 }
 
@@ -153,9 +89,8 @@ pub fn update_offered(latest: Version, running: Version, rejected: Option<Versio
 mod tests {
     use super::*;
     use crate::{
-        board::{Command, StorageState, UpdateStatus, Work},
+        badge::network::{Command, UpdateStatus, Work},
         credentials::Credentials,
-        mic::State,
         net_state::{Failure, Status},
         networks::Auth,
         power_logic::Blocker,
@@ -166,23 +101,14 @@ mod tests {
         Command::Connect(Credentials::new(b"home", b"password1").unwrap(), auth)
     }
 
-    fn all_commands() -> [Command; 6] {
+    fn all_commands() -> [Command; 5] {
         [
             Command::Scan,
             connect(Auth::Wpa2),
             Command::Forget,
             Command::CheckUpdate,
             Command::Install,
-            Command::SoakTime,
         ]
-    }
-
-    fn ready_storage(clip: bool) -> StorageState {
-        StorageState::Ready {
-            used_kib: 4,
-            free_kib: 100,
-            clip,
-        }
     }
 
     fn inputs() -> SleepInputs {
@@ -190,11 +116,6 @@ mod tests {
             update: UpdateStatus::Idle,
             work: None,
             self_test: false,
-            mic: Some(State::Idle),
-            replay_pending: false,
-            tone: false,
-            campaign: false,
-            soak: false,
         }
     }
 
@@ -205,7 +126,6 @@ mod tests {
         assert_eq!(work_of(&Command::CheckUpdate), Some(Work::Update));
         assert_eq!(work_of(&Command::Install), Some(Work::Update));
         assert_eq!(work_of(&Command::Scan), None);
-        assert_eq!(work_of(&Command::SoakTime), None);
     }
 
     #[test]
@@ -246,7 +166,7 @@ mod tests {
             Status::Fetching,
             Status::Failed(Failure::Radio),
         ];
-        for command in [Command::CheckUpdate, Command::Install, Command::SoakTime] {
+        for command in [Command::CheckUpdate, Command::Install] {
             for status in statuses {
                 assert!(!command_accepted(true, false, status, &command));
             }
@@ -266,57 +186,6 @@ mod tests {
                 assert!(command_accepted(true, false, status, &command));
             }
         }
-    }
-
-    #[test]
-    fn muted_tone_is_refused_first() {
-        assert_eq!(
-            check_tone(0, false, Some(State::Recording)),
-            Err(ToneRefusal::Muted)
-        );
-        assert_eq!(check_tone(1, false, None), Err(ToneRefusal::NotReady));
-        assert_eq!(check_tone(1, true, None), Ok(()));
-    }
-
-    #[test]
-    fn busy_mic_refuses_a_tone() {
-        for state in [
-            State::Recording,
-            State::Waiting,
-            State::PlayingA,
-            State::PlayingB,
-        ] {
-            assert_eq!(check_tone(2, true, Some(state)), Err(ToneRefusal::MicBusy));
-        }
-        assert_eq!(check_tone(2, true, Some(State::Idle)), Ok(()));
-    }
-
-    #[test]
-    fn replay_needs_a_clip_and_an_idle_mic() {
-        let idle = Some(State::Idle);
-        assert!(replay_accepted(ready_storage(true), false, false, idle));
-        assert!(!replay_accepted(ready_storage(false), false, false, idle));
-        assert!(!replay_accepted(StorageState::Pending, false, false, idle));
-        assert!(!replay_accepted(
-            StorageState::Unavailable,
-            false,
-            false,
-            idle
-        ));
-        assert!(!replay_accepted(ready_storage(true), false, false, None));
-        assert!(!replay_accepted(
-            ready_storage(true),
-            false,
-            false,
-            Some(State::Recording)
-        ));
-    }
-
-    #[test]
-    fn soak_or_pending_replay_refuses_a_replay() {
-        let idle = Some(State::Idle);
-        assert!(!replay_accepted(ready_storage(true), true, false, idle));
-        assert!(!replay_accepted(ready_storage(true), false, true, idle));
     }
 
     #[test]
@@ -354,67 +223,6 @@ mod tests {
             crate::power_logic::blocker(activity(SleepInputs { work, ..inputs() })),
             Some(Blocker::Update)
         );
-    }
-
-    #[test]
-    fn activity_maps_the_other_inputs() {
-        let blocker = |inputs| crate::power_logic::blocker(activity(inputs));
-        let self_test = SleepInputs {
-            self_test: true,
-            ..inputs()
-        };
-        assert_eq!(blocker(self_test), Some(Blocker::SelfTest));
-        for mic in [State::Recording, State::Waiting] {
-            let mic = Some(mic);
-            assert_eq!(
-                blocker(SleepInputs { mic, ..inputs() }),
-                Some(Blocker::Recording)
-            );
-        }
-        for mic in [State::PlayingA, State::PlayingB] {
-            let mic = Some(mic);
-            assert_eq!(
-                blocker(SleepInputs { mic, ..inputs() }),
-                Some(Blocker::Playback)
-            );
-        }
-        let playback = [
-            SleepInputs {
-                replay_pending: true,
-                ..inputs()
-            },
-            SleepInputs {
-                tone: true,
-                ..inputs()
-            },
-            SleepInputs {
-                campaign: true,
-                ..inputs()
-            },
-        ];
-        for case in playback {
-            assert_eq!(blocker(case), Some(Blocker::Playback));
-        }
-        let soak = SleepInputs {
-            soak: true,
-            ..inputs()
-        };
-        assert_eq!(blocker(soak), Some(Blocker::Soak));
-    }
-
-    #[test]
-    fn blocked_automatic_sleep_is_silent() {
-        assert_eq!(confirm_sleep(Some(Blocker::Soak), true), None);
-        assert_eq!(confirm_sleep(None, true), Some(Ok(())));
-    }
-
-    #[test]
-    fn blocked_user_sleep_gives_its_reason() {
-        assert_eq!(
-            confirm_sleep(Some(Blocker::Soak), false),
-            Some(Err(Blocker::Soak))
-        );
-        assert_eq!(confirm_sleep(None, false), Some(Ok(())));
     }
 
     fn version(minor: u16) -> Version {
