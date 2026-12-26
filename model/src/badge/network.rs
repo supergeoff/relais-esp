@@ -1355,4 +1355,136 @@ pub(super) mod tests {
         radio.saved.set(Some(network("maison", Auth::Wpa2)));
         assert_eq!(badge.network_view().wifi_row, "Enregistré : maison");
     }
+
+    #[test]
+    fn nothing_is_listed_before_the_first_scan_returns() {
+        let (mut badge, radio) = settings();
+        badge.open_wifi(10);
+        assert_eq!(badge.network_view().lines, []);
+        assert!(radio.calls().contains(&String::from("scan")));
+    }
+
+    #[test]
+    fn leaving_the_keyboard_forgets_the_password_and_the_attempt() {
+        let (mut badge, radio) = typed();
+        badge.connect(100);
+        badge.cancel(110);
+        radio.calls();
+        badge.pick(120, 1);
+        assert_eq!(radio.calls(), ["connect"]);
+        let (mut badge, _radio) = typed();
+        badge.cancel(100);
+        badge.pick(110, 0);
+        assert_eq!(badge.network_view().password, "");
+    }
+
+    #[test]
+    fn a_page_button_counts_only_on_its_page() {
+        let (mut badge, radio) = settings();
+        badge.rescan(10);
+        badge.forget_network(20);
+        badge.check_update(30);
+        badge.install(40);
+        assert_eq!(radio.calls(), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn keys_do_nothing_while_the_network_is_joined() {
+        let (mut badge, _radio) = typed();
+        badge.connect(100);
+        badge.key(110, "a");
+        badge.erase(120);
+        badge.erase(130);
+        assert_eq!(badge.network_view().password, "••••••••");
+    }
+
+    #[test]
+    fn a_short_password_is_not_sent() {
+        let (mut badge, radio) = listed();
+        badge.pick(30, 0);
+        // Nothing typed, which only an open network allows.
+        badge.connect(40);
+        badge.key(50, "a");
+        badge.connect(60);
+        assert_eq!(radio.calls(), [] as [&str; 0]);
+    }
+
+    /// The update page with a release offered.
+    fn offered() -> (Badge, Rc<Fake>) {
+        let (mut badge, radio) = settings();
+        radio.saved.set(Some(network("maison", Auth::Wpa2)));
+        radio.status.set(Status::Ready);
+        radio.update.set(UpdateStatus::Available(NEWER));
+        radio.available.set(Some(NEWER));
+        badge.open_update(10);
+        radio.calls();
+        (badge, radio)
+    }
+
+    #[test]
+    fn an_accepted_install_locks_the_page_before_the_download_starts() {
+        let (mut badge, _radio) = offered();
+        badge.install(20);
+        badge.tick(30);
+        assert!(badge.network_view().installing);
+    }
+
+    #[test]
+    fn a_refused_install_locks_nothing() {
+        let (mut badge, radio) = offered();
+        radio.accept.set(false);
+        badge.install(20);
+        badge.tick(30);
+        assert!(!badge.network_view().installing);
+    }
+
+    #[test]
+    fn leaving_an_offer_locks_nothing_on_the_way_back() {
+        let (mut badge, _radio) = offered();
+        badge.gesture(20, &Gesture::Left, BOTH);
+        assert_eq!(badge.screen(), Screen::Settings);
+        badge.open_update(30);
+        badge.tick(40);
+        assert!(!badge.network_view().installing);
+    }
+
+    #[test]
+    fn only_the_saved_network_is_marked() {
+        let lines = |status| {
+            let (badge, _radio) = listed_saved(status);
+            let lines = badge.network_view().lines;
+            lines
+                .iter()
+                .map(|line| (line.sub, line.joined))
+                .collect::<Vec<_>>()
+        };
+        let other = [("Ouvert", false), ("Non pris en charge", false)];
+        assert_eq!(
+            lines(Status::Unconfigured),
+            [("Enregistré", false), other[0], other[1]]
+        );
+        assert_eq!(
+            lines(Status::Ready),
+            [("Connecté", true), other[0], other[1]]
+        );
+    }
+
+    #[test]
+    fn the_update_page_offers_the_networks_without_a_link() {
+        let (badge, radio) = offered();
+        assert!(!badge.network_view().offers_networks);
+        radio.status.set(Status::Unconfigured);
+        assert!(badge.network_view().offers_networks);
+        let (badge, radio) = installing();
+        radio.status.set(Status::Unconfigured);
+        assert!(!badge.network_view().offers_networks);
+    }
+
+    #[test]
+    fn an_install_says_not_to_unplug_until_the_restart() {
+        let (badge, radio) = installing();
+        assert_eq!(badge.network_view().detail, "Ne débranche pas le badge.");
+        radio.update.set(UpdateStatus::Restarting);
+        assert_eq!(badge.network_view().detail, "Le badge redémarre.");
+    }
 }

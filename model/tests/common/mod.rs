@@ -60,6 +60,8 @@ pub struct FakeRadio {
     pub scan: RefCell<Option<Vec<Network>>>,
     /// The version that runs.
     pub version: Cell<Version>,
+    /// What was asked of it.
+    pub asked: RefCell<Vec<&'static str>>,
 }
 
 pub const OLD: Version = Version {
@@ -82,6 +84,7 @@ impl Default for FakeRadio {
             saved: Cell::new(None),
             scan: RefCell::new(None),
             version: Cell::new(OLD),
+            asked: RefCell::default(),
         }
     }
 }
@@ -89,8 +92,18 @@ impl Default for FakeRadio {
 impl Radio for FakeRadio {
     fn on(&self) {}
     fn off(&self) {}
-    fn cancel(&self) {}
-    fn request(&self, _: Command) -> bool {
+    fn cancel(&self) {
+        self.asked.borrow_mut().push("cancel");
+    }
+    fn request(&self, command: Command) -> bool {
+        self.asked.borrow_mut().push(match command {
+            Command::Scan => "scan",
+            Command::Connect(..) => "connect",
+            Command::Rejoin => "rejoin",
+            Command::Forget => "forget",
+            Command::CheckUpdate => "check",
+            Command::Install => "install",
+        });
         true
     }
     fn status(&self) -> Status {

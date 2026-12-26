@@ -381,3 +381,60 @@ fn the_settings_rows_open_the_pages_and_the_keyboard_types() {
         "Mot de passe refusé"
     );
 }
+
+/// Lets the app act on a button that a test invoked, as the release of a finger does.
+fn released(device: &mut Device) {
+    device.touch(touch::Event::Cancel);
+    device.wait(16);
+}
+
+/// What the radio is asked once `press` has run on the screen `name`.
+fn asked(name: &str, press: impl Fn(&Device)) -> Vec<&'static str> {
+    let mut device = show(name, &Texts::mockup());
+    device.radio.asked.borrow_mut().clear();
+    press(&device);
+    released(&mut device);
+    device.radio.asked.take()
+}
+
+#[test]
+fn the_buttons_of_the_pages_reach_the_radio() {
+    let rescan = asked("wifi-liste", |device| device.app.scene().invoke_rescan());
+    assert_eq!(rescan, ["scan"]);
+    let forget = asked("wifi-liste", |device| {
+        device.app.scene().invoke_forget_network();
+    });
+    assert_eq!(forget, ["forget"]);
+    let cancel = asked("clavier-connexion", |device| {
+        device.app.scene().invoke_cancel();
+    });
+    assert_eq!(cancel, ["cancel"]);
+    let check = asked("maj-a-jour", |device| {
+        device.app.scene().invoke_check_update();
+    });
+    assert_eq!(check, ["check"]);
+    // « Réessayer » is the same button as « Installer ».
+    for name in ["maj-disponible", "maj-echec"] {
+        let install = asked(name, |device| device.app.scene().invoke_install());
+        assert_eq!(install, ["install"], "{name}");
+    }
+}
+
+#[test]
+fn the_keys_of_the_keyboard_erase_and_show() {
+    let mut typed = show("clavier-saisie", &Texts::mockup());
+    typed.app.scene().invoke_erase();
+    released(&mut typed);
+    assert_eq!(typed.app.scene().get_password(), "•••••••");
+    typed.app.scene().invoke_toggle_shown();
+    released(&mut typed);
+    assert_eq!(typed.app.scene().get_password(), "azertyu");
+}
+
+#[test]
+fn the_wifi_row_opens_the_list() {
+    let mut device = show("reglages-eteint", &Texts::mockup());
+    device.app.scene().invoke_open_wifi();
+    released(&mut device);
+    assert_eq!(device.app.scene().get_page(), Page::Networks);
+}

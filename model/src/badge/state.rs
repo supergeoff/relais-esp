@@ -934,6 +934,46 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_bonded_phone_is_listened_to() {
+        let mut badge = Badge::new(0, &Memory::default());
+        badge.bonded(10);
+        badge.phone(
+            20,
+            FromPhone::Phone {
+                name: String::from("Poche"),
+                can_replay: false,
+            },
+        );
+        assert_eq!(badge.view(20).phone_name, "Poche");
+        assert_eq!(badge.screen(), Screen::Home);
+    }
+
+    #[test]
+    fn a_bond_leaves_another_screen_and_a_shown_code() {
+        let mut answer = answered();
+        answer.bonded(500);
+        assert_eq!(answer.screen(), Screen::Answer);
+        let mut pairing = linked();
+        pairing.phone(0, FromPhone::PairingCode(Some(482_915)));
+        pairing.bonded(10);
+        assert_eq!(pairing.screen(), Screen::Pairing);
+    }
+
+    #[test]
+    fn a_new_list_of_conversations_is_kept() {
+        let mut badge = linked();
+        badge.take_notes();
+        let conversation = Conversation {
+            id: String::from("c1"),
+            title: String::from("Courses"),
+            when: String::from("Hier"),
+        };
+        badge.phone(10, FromPhone::Conversations(std::vec![conversation]));
+        let titles = badge.take_notes().map(|notes| notes.titles);
+        assert_eq!(titles, Some(std::vec![String::from("Courses")]));
+    }
+
+    #[test]
     fn a_turn_that_speaks_twice_is_shown_and_cut_again() {
         let mut badge = answered();
         for on in [true, false, true] {

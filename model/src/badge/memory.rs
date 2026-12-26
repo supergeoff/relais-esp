@@ -190,4 +190,12 @@ mod tests {
         memory.notes.titles = vec!["🙂".repeat(200); 10];
         assert!(memory.encode().len() <= MAX_BYTES);
     }
+
+    #[test]
+    fn a_record_without_a_phone_nor_a_beep_comes_back() {
+        let mut memory = full();
+        memory.bond = None;
+        memory.notes.beep = false;
+        assert_eq!(Memory::decode(&memory.encode()), Some(memory));
+    }
 }

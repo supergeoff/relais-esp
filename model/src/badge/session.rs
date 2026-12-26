@@ -1062,4 +1062,19 @@ mod tests {
             assert!(session.reassembly.capacity() <= MAX_MESSAGE);
         }
     }
+
+    #[test]
+    fn an_end_of_take_half_sent_is_lost_with_the_link() {
+        let mut session = linked();
+        session.push(ToPhone::Start(1));
+        drain(&mut session);
+        session.subscribed(12);
+        drain(&mut session);
+        assert_eq!(hear(&mut session, PHONE_HELLO), []);
+        // The badge knows of this link: only the cut end tells the loss.
+        heard_link(&mut session);
+        session.push(ToPhone::Send(1));
+        session.next();
+        assert_eq!(session.closed(), Some(1));
+    }
 }
