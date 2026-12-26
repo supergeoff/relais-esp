@@ -270,6 +270,14 @@ mod tests {
     }
 
     #[test]
+    fn a_link_without_room_still_cuts_by_one_byte() {
+        for mtu in [0, OVERHEAD] {
+            let cut = fragments("ab", mtu);
+            assert_eq!(add_all(&mut Reassembly::default(), cut), ["ab"], "{mtu}");
+        }
+    }
+
+    #[test]
     fn a_lost_fragment_drops_only_its_message() {
         let first: Vec<Vec<u8>> = fragments("abcdefghijkl", 8).collect();
         for lost in 0..first.len() {
