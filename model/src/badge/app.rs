@@ -292,6 +292,11 @@ impl BadgeApp {
         self.sync(now_ms);
     }
 
+    /// No take nor call: the flash may be written.
+    pub fn quiet(&self) -> bool {
+        self.badge.quiet()
+    }
+
     /// What the flash must now keep, when it changed. Never during a call nor a take.
     pub fn take_notes(&mut self) -> Option<Notes> {
         self.badge.take_notes()

@@ -1,3 +1,4 @@
 # Keep user/runtime configuration values in this file.
 [env]
-ESP_LOG="info"
+# The Bluetooth host writes keys and addresses below `warn`, and its security manager at `warn`.
+ESP_LOG="info,trouble_host=warn,trouble_host::security_manager=error"

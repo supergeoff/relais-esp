@@ -97,6 +97,13 @@ pub fn parse(text: &str) -> Option<Incoming> {
         .or_else(|| wire::decode(text).map(Incoming::Message))
 }
 
+/// What the badge has to learn from the end of a link, in order: the take that `closed` gave as
+/// lost, then the link.
+pub fn closing(lost: Option<Turn>) -> impl Iterator<Item = FromPhone> {
+    let lost = lost.map(|turn| FromPhone::Failed(turn, Failure::LinkLost));
+    lost.into_iter().chain([FromPhone::Link(false)])
+}
+
 /// One conversation with the phone, over one link after the other.
 pub struct Session {
     hello: String,
@@ -124,6 +131,10 @@ pub struct Session {
     /// What the last message to leave is about: it may still be under way.
     under: About,
     battery: Option<u8>,
+    /// Counts the links, to drop a message read from an earlier one.
+    number: u32,
+    /// The phone was forgotten on this link: it is not listened to any more.
+    forgotten: bool,
 }
 
 impl Session {
@@ -145,11 +156,20 @@ impl Session {
             heard_link: false,
             under: About::Other,
             battery: None,
+            number: 0,
+            forgotten: false,
         }
+    }
+
+    /// The number of the current link, to give to `accept_from` with what `received` returned.
+    pub fn number(&self) -> u32 {
+        self.number
     }
 
     /// The phone listens: `hello` goes first.
     pub fn subscribed(&mut self, mtu: usize) {
+        self.number = self.number.wrapping_add(1);
+        self.forgotten = false;
         self.heard_link = false;
         self.mtu = Some(mtu);
         self.ready = false;
@@ -181,6 +201,7 @@ impl Session {
         if core::mem::take(&mut self.ready) {
             self.battery = None;
         }
+        self.number = self.number.wrapping_add(1);
         self.mtu = None;
         self.refused = None;
         self.fragments.clear();
@@ -193,9 +214,18 @@ impl Session {
         self.reassembly.add(fragment)
     }
 
+    /// `accept` for a message of the link `number`: nothing once that link has ended.
+    pub fn accept_from(&mut self, number: u32, incoming: Incoming) -> Vec<FromPhone> {
+        if number != self.number {
+            return Vec::new();
+        }
+        self.accept(incoming)
+    }
+
     /// Applies a message of the phone and gives what the badge has to learn from it.
     pub fn accept(&mut self, incoming: Incoming) -> Vec<FromPhone> {
         match incoming {
+            _ if self.forgotten => Vec::new(),
             // A hello left over from a closed link opens nothing.
             Incoming::Hello(_) if self.mtu.is_none() => Vec::new(),
             Incoming::Hello(wire::VERSION) => {
@@ -243,6 +273,8 @@ impl Session {
             ToPhone::ForgetPhone => {
                 self.queue.clear();
                 self.open = None;
+                self.started = None;
+                self.forgotten = true;
                 // The next phone does not know the charge.
                 self.battery = None;
                 if !self.ready {
@@ -335,6 +367,14 @@ impl Session {
         }
         self.queue.retain(|item| !item.is(About::Battery));
         self.enqueue(About::Battery, &ToPhone::Battery(percent));
+    }
+
+    /// Whether nothing more can leave on this link.
+    pub fn drained(&self) -> bool {
+        self.mtu.is_none()
+            || self.refused.is_none()
+                && self.fragments.is_empty()
+                && (!self.ready || self.queue.is_empty())
     }
 
     /// The next notification, if the link lets one leave.
@@ -828,6 +868,66 @@ mod tests {
                 text(ToPhone::NewConversation)
             ]
         );
+    }
+
+    #[test]
+    fn a_message_of_an_earlier_link_is_not_applied_to_the_new_one() {
+        let mut session = linked();
+        let old = session.number();
+        session.closed();
+        session.subscribed(247);
+        drain(&mut session);
+        session.push(ToPhone::NewConversation);
+        assert_eq!(session.accept_from(old, parse(PHONE_HELLO).unwrap()), []);
+        assert_eq!(drain(&mut session), []);
+        let new = session.number();
+        assert_ne!(old, new);
+        session.accept_from(new, parse(PHONE_HELLO).unwrap());
+        assert_eq!(drain(&mut session), [text(ToPhone::NewConversation)]);
+    }
+
+    #[test]
+    fn nothing_of_a_forgotten_phone_is_applied_and_nothing_of_its_take_is_kept() {
+        let mut session = linked();
+        session.push(ToPhone::Start(1));
+        session.next();
+        session.push(ToPhone::ForgetPhone);
+        assert_eq!(hear(&mut session, r#"{"type":"link","on":true}"#), []);
+        assert_eq!(drain(&mut session), [text(ToPhone::ForgetPhone)]);
+        assert_eq!(session.closed(), None);
+        link(&mut session);
+        assert_eq!(drain(&mut session), []);
+        heard_link(&mut session);
+    }
+
+    #[test]
+    fn the_session_is_drained_once_nothing_can_leave() {
+        let mut session = Session::new(String::from("abc"));
+        session.push(ToPhone::NewConversation);
+        assert!(session.drained());
+        session.subscribed(247);
+        assert!(!session.drained());
+        session.next();
+        assert!(session.drained());
+        session.accept(parse(PHONE_HELLO).unwrap());
+        assert!(!session.drained());
+        let out = session.next().unwrap();
+        session.unsent(out);
+        assert!(!session.drained());
+        drain(&mut session);
+        assert!(session.drained());
+    }
+
+    #[test]
+    fn a_lost_link_tells_the_badge_the_take_before_the_link() {
+        assert_eq!(
+            Vec::from_iter(closing(Some(3))),
+            [
+                FromPhone::Failed(3, Failure::LinkLost),
+                FromPhone::Link(false)
+            ]
+        );
+        assert_eq!(Vec::from_iter(closing(None)), [FromPhone::Link(false)]);
     }
 
     #[test]

@@ -195,11 +195,15 @@ impl Badge {
         }
     }
 
+    /// No take nor call: the flash may be written, which stops the processor for a moment.
+    pub fn quiet(&self) -> bool {
+        // The phone may close the call of a take while the microphone is still open.
+        !self.call_open && self.screen != Screen::Listening
+    }
+
     /// What to write to the flash, when it changed. Never during a call nor a take.
     pub fn take_notes(&mut self) -> Option<Notes> {
-        // The phone may close the call of a take while the microphone is still open.
-        let busy = self.call_open || self.screen == Screen::Listening;
-        if busy || !core::mem::take(&mut self.unsaved) {
+        if !self.quiet() || !core::mem::take(&mut self.unsaved) {
             return None;
         }
         let titles = self.conversations.iter().take(memory::TITLES);
@@ -686,6 +690,19 @@ pub(super) mod tests {
         assert!(badge.view(500).speaking);
         badge.phone(600, FromPhone::Speaking(99, true));
         assert!(badge.view(600).speaking);
+    }
+
+    #[test]
+    fn the_flash_may_be_written_outside_a_take_and_a_call() {
+        let mut badge = linked();
+        assert!(badge.quiet());
+        badge.button(0, Button::Pwr);
+        assert!(!badge.quiet());
+        // The phone closes the call while the microphone is still open.
+        badge.phone(10, FromPhone::CallClosed(1));
+        assert!(!badge.quiet());
+        badge.button(20, Button::Boot);
+        assert!(badge.quiet());
     }
 
     #[test]

@@ -55,8 +55,8 @@ use board_model::{
     badge::{
         app::BadgeApp,
         memory::{Memory, Notes},
-        messages::ToPhone,
-        session::Session,
+        messages::{FromPhone, ToPhone},
+        session::{self, Session},
         state::{Button as BadgeButton, Effect},
     },
     board::Key,
@@ -67,6 +67,8 @@ use board_model::{
 mod audio;
 #[path = "../axp2101.rs"]
 mod axp2101;
+#[path = "main/ble.rs"]
+mod ble;
 #[path = "main/board_bus.rs"]
 mod board_bus;
 #[path = "main/framebuffer.rs"]
@@ -232,8 +234,14 @@ async fn main(spawner: Spawner) -> ! {
                 Some(store) => store.load_memory().await,
                 None => Memory::default(),
             };
+            // The Bluetooth controller must exist before the Wi-Fi controller. The emulator has no
+            // radio.
+            if !cfg!(feature = "sim") {
+                ble::start(peripherals.BT, memory.bond);
+            }
+            ble::install(new_session());
             // The control task runs in this executor (priority 0), next to Slint. The Wi-Fi starts
-            // later: the Bluetooth controller must exist before the Wi-Fi controller.
+            // later.
             if let Some(store) = store {
                 net::start(spawner, peripherals.WIFI, store);
             }
@@ -267,6 +275,8 @@ async fn go_to_sleep(display: &mut Co5300<'_>, lpwr: LPWR<'static>) -> ! {
     if let Err(err) = display.sleep_in() {
         error!("CO5300: sleep in failed: {err:?}");
     }
+    // The phone learns at once that the badge is gone, and waits for its next wake.
+    ble::close().await;
     power::enter(lpwr).await
 }
 
@@ -475,7 +485,43 @@ fn new_session() -> Box<Session> {
     )))
 }
 
+/// Gives the badge what the link heard.
+fn hear(app: &mut BadgeApp, memory: &mut Memory, now_ms: u64, event: ble::Event) {
+    match event {
+        ble::Event::Code(code) => app.phone(now_ms, FromPhone::PairingCode(code)),
+        ble::Event::Bonded(bond) => {
+            memory.bond = Some(bond);
+            app.bonded(now_ms);
+        }
+        ble::Event::Text(number, text) => {
+            // Parsed outside the lock.
+            let Some(incoming) = session::parse(&text) else {
+                return;
+            };
+            let charge = power::sample().and_then(|(percent, _)| percent);
+            let messages = ble::session(|session| {
+                let messages = session.accept_from(number, incoming);
+                // A new link does not know the charge yet.
+                if let Some(percent) = charge {
+                    session.battery(percent);
+                }
+                messages
+            });
+            for message in messages.unwrap_or_default() {
+                app.phone(now_ms, message);
+            }
+        }
+        ble::Event::Closed(lost) => {
+            for message in session::closing(lost) {
+                app.phone(now_ms, message);
+            }
+        }
+    }
+}
+
 /// The screen loop: the inputs go to the badge, its effects to the session and to the flash.
+// The lint counts the future, which lives in the static storage of the main task.
+#[allow(clippy::large_stack_frames)]
 async fn run_badge(
     display: &mut Co5300<'_>,
     framebuffer: &mut [Rgb565Pixel],
@@ -489,11 +535,10 @@ async fn run_badge(
         u32::from(FRAME_WIDTH),
         u32::from(FRAME_HEIGHT),
     ));
-    // Nothing drains it until the Bluetooth link is back.
-    let mut session = new_session();
-
     let mut power_shown = None;
     let mut first_frame = true;
+    // What the flash does not hold yet. It waits for the end of a take or a call.
+    let mut unsaved = false;
     loop {
         let now_ms = Instant::now().as_millis();
         let sample = power::sample();
@@ -503,8 +548,13 @@ async fn run_badge(
             power_shown = sample;
             app.power(now_ms, percent, usb);
             if let Some(percent) = percent {
-                session.battery(percent);
+                ble::session(|session| session.battery(percent));
             }
+        }
+        while let Ok(event) = ble::EVENTS.try_receive() {
+            // A pairing is told to the badge before the hello that follows it.
+            unsaved |= matches!(event, ble::Event::Bonded(_));
+            hear(&mut app, &mut memory, now_ms, event);
         }
         while let Ok(event) = TOUCH_EVENTS.try_receive() {
             app.touch(now_ms, event);
@@ -519,15 +569,19 @@ async fn run_badge(
         while let Some(effect) = app.step(now_ms) {
             match effect {
                 Effect::Phone(message) => {
-                    if message == ToPhone::ForgetPhone {
+                    let forgetting = message == ToPhone::ForgetPhone;
+                    ble::session(|session| session.push(message));
+                    if forgetting {
+                        // The phone is told first, if it is there.
+                        ble::forget().await;
                         memory.bond = None;
                         memory.notes = Notes {
                             beep: memory.notes.beep,
                             ..Notes::default()
                         };
+                        unsaved = false;
                         net::erase_phone();
                     }
-                    session.push(message);
                 }
                 // The beep comes with the capture.
                 Effect::Beep => {}
@@ -535,7 +589,11 @@ async fn run_badge(
         }
         if let Some(notes) = app.take_notes() {
             memory.notes = notes;
+            unsaved = true;
+        }
+        if unsaved && app.quiet() {
             net::keep(memory.clone());
+            unsaved = false;
         }
         window.draw_if_needed(|renderer| {
             renderer.render(framebuffer, usize::from(FRAME_WIDTH));
@@ -558,6 +616,9 @@ async fn run_badge(
             }
         });
         if app.asleep() && !power::blocked() {
+            if unsaved {
+                net::keep(memory.clone());
+            }
             return Ok(());
         }
         Timer::after_ticks(1).await;

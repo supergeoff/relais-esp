@@ -70,9 +70,48 @@ impl BleStatus {
     }
 }
 
+/// Whether a phone may pair: any phone while none is bonded, afterwards the bonded one only,
+/// after a new install for instance.
+pub fn may_pair(bonded: bool, known_peer: bool) -> bool {
+    !bonded || known_peer
+}
+
+/// The time a link has to be encrypted and subscribed.
+pub const SETUP_LIMIT_MS: u64 = 30_000;
+/// The same while a pairing code shows, which someone has to type.
+pub const PAIRING_LIMIT_MS: u64 = 90_000;
+
+/// Whether a link of this age is to be closed, so that it does not keep the known phone out.
+/// `ready` means encrypted and subscribed.
+pub fn link_overdue(age_ms: u64, ready: bool, code_shown: bool) -> bool {
+    let limit = if code_shown {
+        PAIRING_LIMIT_MS
+    } else {
+        SETUP_LIMIT_MS
+    };
+    !ready && age_ms >= limit
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_phone_may_pair_when_none_is_bonded_or_when_it_is_the_bonded_one() {
+        assert!(may_pair(false, false));
+        assert!(may_pair(false, true));
+        assert!(may_pair(true, true));
+        assert!(!may_pair(true, false));
+    }
+
+    #[test]
+    fn a_link_that_never_gets_ready_is_closed_later_while_a_code_shows() {
+        assert!(!link_overdue(SETUP_LIMIT_MS - 1, false, false));
+        assert!(link_overdue(SETUP_LIMIT_MS, false, false));
+        assert!(!link_overdue(SETUP_LIMIT_MS, false, true));
+        assert!(link_overdue(PAIRING_LIMIT_MS, false, true));
+        assert!(!link_overdue(u64::MAX, true, false));
+    }
 
     #[test]
     fn parse_accepts_bounds() {
