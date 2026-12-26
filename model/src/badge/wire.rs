@@ -325,4 +325,151 @@ mod tests {
             assert_eq!(decode(bad), None, "{bad}");
         }
     }
+
+    #[test]
+    fn every_message_for_the_phone_is_written() {
+        let expected = [
+            (ToPhone::Start(1), r#"{"turn":1,"type":"start"}"#),
+            (ToPhone::Send(2), r#"{"turn":2,"type":"send"}"#),
+            (ToPhone::Discard(3), r#"{"turn":3,"type":"discard"}"#),
+            (ToPhone::Mute(4), r#"{"turn":4,"type":"mute"}"#),
+            (ToPhone::Replay, r#"{"type":"replay"}"#),
+            (
+                ToPhone::Select(String::from("c1")),
+                r#"{"id":"c1","type":"select"}"#,
+            ),
+            (ToPhone::NewConversation, r#"{"type":"new_conversation"}"#),
+            (ToPhone::AskMessages, r#"{"type":"ask_messages"}"#),
+            (ToPhone::ForgetPhone, r#"{"type":"forget_phone"}"#),
+        ];
+        for (message, text) in expected {
+            assert_eq!(encode(&message), text);
+        }
+    }
+
+    #[test]
+    fn every_message_of_the_phone_is_read() {
+        let text = String::from;
+        let expected = [
+            (r#"{"type":"link","on":true}"#, FromPhone::Link(true)),
+            (
+                r#"{"type":"phone","name":"Poco","can_replay":true}"#,
+                FromPhone::Phone {
+                    name: text("Poco"),
+                    can_replay: true,
+                },
+            ),
+            (
+                r#"{"type":"current","id":null,"title":"New"}"#,
+                FromPhone::Current {
+                    id: None,
+                    title: text("New"),
+                },
+            ),
+            (
+                r#"{"type":"current","id":"c1","title":"Tea"}"#,
+                FromPhone::Current {
+                    id: Some(text("c1")),
+                    title: text("Tea"),
+                },
+            ),
+            (
+                r#"{"type":"understood","turn":1,"text":"hi"}"#,
+                FromPhone::Understood(1, text("hi")),
+            ),
+            (
+                r#"{"type":"answer","turn":2,"text":"yes","cut":true}"#,
+                FromPhone::Answer {
+                    turn: 2,
+                    text: text("yes"),
+                    cut: true,
+                },
+            ),
+            (
+                r#"{"type":"speaking","turn":3,"on":false}"#,
+                FromPhone::Speaking(3, false),
+            ),
+            (r#"{"type":"approval","turn":4}"#, FromPhone::Approval(4)),
+            (
+                r#"{"type":"call_closed","turn":5}"#,
+                FromPhone::CallClosed(5),
+            ),
+            (
+                r#"{"type":"pairing_code","code":123456}"#,
+                FromPhone::PairingCode(Some(123_456)),
+            ),
+            (
+                r#"{"type":"pairing_code","code":null}"#,
+                FromPhone::PairingCode(None),
+            ),
+        ];
+        for (json, message) in expected {
+            assert_eq!(decode(json), Some(message), "{json}");
+        }
+    }
+
+    #[test]
+    fn every_failure_is_read() {
+        let expected = [
+            ("phone_missing", Failure::PhoneMissing),
+            ("no_network", Failure::NoNetwork),
+            ("link_lost", Failure::LinkLost),
+            ("voice_unavailable", Failure::VoiceUnavailable),
+            ("not_understood", Failure::NotUnderstood),
+            ("model_failed", Failure::ModelFailed),
+            ("session_expired", Failure::SessionExpired),
+        ];
+        for (name, failure) in expected {
+            let json = format!(r#"{{"type":"failed","turn":6,"failure":"{name}"}}"#);
+            assert_eq!(decode(&json), Some(FromPhone::Failed(6, failure)));
+        }
+    }
+
+    #[test]
+    fn the_lists_are_read_and_bounded() {
+        let conversations = r#"{"id":"c1","title":"Tea","when":"today"},"#.repeat(LISTED + 1);
+        let json = format!(
+            r#"{{"type":"conversations","items":[{}]}}"#,
+            conversations.trim_end_matches(',')
+        );
+        let one = Conversation {
+            id: String::from("c1"),
+            title: String::from("Tea"),
+            when: String::from("today"),
+        };
+        assert_eq!(
+            decode(&json),
+            Some(FromPhone::Conversations(std::vec![one; LISTED]))
+        );
+
+        let messages = r#"{"mine":true,"text":"hi"},"#.repeat(SHOWN_MESSAGES + 1);
+        let json = format!(
+            r#"{{"type":"messages","items":[{}]}}"#,
+            messages.trim_end_matches(',')
+        );
+        let one = Message {
+            mine: true,
+            text: String::from("hi"),
+        };
+        assert_eq!(
+            decode(&json),
+            Some(FromPhone::Messages(std::vec![one; SHOWN_MESSAGES]))
+        );
+    }
+
+    #[test]
+    fn a_malformed_message_is_not_read() {
+        for bad in [
+            r#"{"type":"unknown"}"#,
+            r#"{"turn":1}"#,
+            r#"{"type":"approval","turn":-1}"#,
+            r#"{"type":"approval","turn":4294967296}"#,
+            r#"{"type":"failed","turn":1,"failure":"other"}"#,
+            r#"{"type":"pairing_code","code":"123456"}"#,
+            r#"{"type":"messages","items":[{"mine":true}]}"#,
+            r#"{"type":"conversations","items":null}"#,
+        ] {
+            assert_eq!(decode(bad), None, "{bad}");
+        }
+    }
 }
