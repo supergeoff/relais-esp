@@ -54,15 +54,15 @@ const MCLK_RATIO: u32 = 256;
 const DMA_CHUNK: usize = 1024;
 /// 256 ms of stereo at 16 kHz.
 const STREAM_BYTES: usize = DMA_CHUNK * 16;
-/// Silence before the beep, 120 ms. The ES8311 gets its clock only with the take, and the
-/// NS4150B charges its 1 µF bypass capacitor when enabled (schematic): either may swallow the start
-/// of the sound. Their start-up times are not noted in the project, so this is a margin.
-const BEEP_LEAD: usize = tone::SAMPLE_RATE as usize * 120 / 1_000;
+/// Silence before the beep, 220 ms. Measured on the board with its own microphone: the speaker
+/// sounds only 180 to 185 ms after the amplifier is enabled, whatever the lead and the state of the
+/// clocks. The rest is a margin. Whether the amplifier or the codec takes that time is not known.
+const BEEP_LEAD: usize = tone::SAMPLE_RATE as usize * 220 / 1_000;
 /// Silence after it, 16 ms, so that it ends in silence.
 const BEEP_TAIL: usize = tone::SAMPLE_RATE as usize * 16 / 1_000;
 const BEEP_BYTES: usize = (BEEP_LEAD + tone::BEEP_FRAMES + BEEP_TAIL) * mic::FRAME_BYTES;
-/// Longest wait for the end of the beep and its silences, 196 ms long.
-const BEEP_LIMIT: Duration = Duration::from_millis(350);
+/// Longest wait for the end of the beep and its silences, 296 ms long.
+const BEEP_LIMIT: Duration = Duration::from_millis(450);
 /// Time for the speaker and the room to fall silent once the amplifier is off.
 const HUSH: Duration = Duration::from_millis(20);
 /// How often the thread looks at the DMA and at what it was asked.

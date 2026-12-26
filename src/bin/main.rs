@@ -108,7 +108,7 @@ static IO_EXECUTOR: StaticCell<Executor> = StaticCell::new();
 /// The I2C bus and the touch pins, given to the input thread once the codecs are set up.
 static IO_BUS: Signal<CriticalSectionRawMutex, IoBus> = Signal::new();
 /// Longest wait for the microphone of the wake take, beep included, before the radio starts.
-const OPEN_LIMIT: embassy_time::Duration = embassy_time::Duration::from_millis(500);
+const OPEN_LIMIT: embassy_time::Duration = embassy_time::Duration::from_millis(600);
 /// Longest way to the deep sleep, all its own limits together with a margin.
 const SLEEP_LIMIT: embassy_time::Duration = embassy_time::Duration::from_secs(40);
 

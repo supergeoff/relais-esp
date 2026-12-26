@@ -51,11 +51,11 @@ pub fn sample(frame: usize, level: u8) -> i16 {
 }
 
 /// The beep, silence past its end: 1 kHz, which a very small speaker gives better than the test
-/// tone, at the loudest level of that tone. It peaks at a quarter of full scale, which the +6 dB of
-/// the codec brings to half: 6 dB are left before clipping.
+/// tone, at the third of its four levels: twice as loud saturated the board's own microphone. It
+/// peaks at an eighth of full scale, which the +6 dB of the codec brings to a quarter.
 pub fn beep(frame: usize) -> i16 {
     if frame < BEEP_FRAMES {
-        wave(frame, BEEP_FRAMES, 1_000, 4_096)
+        wave(frame, BEEP_FRAMES, 1_000, 2_048)
     } else {
         0
     }
@@ -122,7 +122,7 @@ mod tests {
     }
 
     #[test]
-    fn the_beep_is_loud_at_1000_hz_and_ramps_at_its_edges() {
+    fn the_beep_is_at_1000_hz_and_ramps_at_its_edges() {
         assert_eq!(BEEP_MS, 60);
         assert_eq!(BEEP_FRAMES, 960);
         assert_eq!(beep(BEEP_FRAMES), 0);
@@ -133,10 +133,10 @@ mod tests {
         // The first climb from zero counts as one more.
         assert!((60..=61).contains(&cycles));
         let max = (0..BEEP_FRAMES).map(|i| beep(i).abs()).max().unwrap();
-        assert_eq!(max, 8_192);
+        assert_eq!(max, 4_096);
         // No click: the first and last samples climb from zero.
         for i in 0..36 {
-            let ramp = 8_192 * i as i32 / 36;
+            let ramp = 4_096 * i as i32 / 36;
             assert!(i32::from(beep(i)).abs() <= ramp);
             assert!(i32::from(beep(BEEP_FRAMES - 1 - i)).abs() <= ramp);
         }
