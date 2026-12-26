@@ -92,6 +92,8 @@ static SCAN: Mutex<CriticalSectionRawMutex, Cell<Option<ScanResult>>> = Mutex::n
 static SAVED: Mutex<CriticalSectionRawMutex, Cell<Option<Network>>> = Mutex::new(Cell::new(None));
 /// No take, call nor sound, as the screen loop last saw it: a flash write stops the processor.
 static QUIET: AtomicBool = AtomicBool::new(false);
+/// How often a held self-test verdict looks at `QUIET` again.
+const HELD_POLL: Duration = Duration::from_secs(1);
 /// How often a waiting write looks at `QUIET` again.
 const QUIET_POLL: Duration = Duration::from_millis(100);
 /// Whether a network page is open, as `on` and `off` last said.
@@ -114,6 +116,8 @@ static PENDING: Mutex<CriticalSectionRawMutex, RefCell<Pending>> =
     }));
 /// Raised when `PENDING` changed.
 static RECORDS: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// A record came since the last write. A failed write does not raise it again.
+static DUE: AtomicBool = AtomicBool::new(false);
 
 /// The writes that wait. An erase goes before a record kept after it.
 #[derive(Default)]
@@ -125,6 +129,7 @@ struct Pending {
 /// Gives the control task what the badge keeps, to write it. Only the latest record waits.
 pub fn keep(memory: Memory) {
     PENDING.lock(|pending| pending.borrow_mut().keep = Some(memory));
+    DUE.store(true, Ordering::Relaxed);
     RECORDS.signal(());
 }
 
@@ -136,12 +141,14 @@ pub fn erase_phone() {
             keep: None,
         };
     });
+    DUE.store(true, Ordering::Relaxed);
     RECORDS.signal(());
 }
 
 /// Writes what waits. A failed write stays pending, without raising `RECORDS`: it is tried again
 /// with the next record, or before a sleep or an update.
 async fn write_pending(store: &mut Store) {
+    DUE.store(false, Ordering::Relaxed);
     let mut pending = PENDING.lock(|pending| pending.take());
     if pending.erase {
         if store.erase_phone().await {
@@ -240,6 +247,15 @@ async fn wait_quiet() {
     while !QUIET.load(Ordering::Relaxed) {
         Timer::after(QUIET_POLL).await;
     }
+}
+
+/// Waits until a record is due and the flash may be written, outside a take and a call. It loses
+/// nothing when dropped, so that the commands and the timers go on meanwhile.
+async fn records_due() {
+    while !DUE.load(Ordering::Relaxed) {
+        RECORDS.wait().await;
+    }
+    wait_quiet().await;
 }
 
 /// Starts the radio, which then joins the saved network. Nothing happens when it already runs.
@@ -397,6 +413,8 @@ struct Kept {
     /// Deadline of the self-test, in the embassy clock that counts from the boot. Set only when the
     /// bootloader left this image waiting for it.
     verify_by: Option<Instant>,
+    /// When a verdict that waits for the end of a take or a call is looked at again.
+    held: Option<Instant>,
     /// The self-test verdict was `Valid` once; a failed confirmation is retried without judging again.
     passed: bool,
     /// When the next automatic update check may run, in seconds since the boot. `None` means that
@@ -471,7 +489,7 @@ async fn serve(
 /// Writes the records as they come, until a command or an opened page asks for the radio.
 async fn wait_for_wish(store: &mut Store) -> Option<Command> {
     loop {
-        match select3(RECORDS.wait(), COMMANDS.receive(), WISH.wait()).await {
+        match select3(records_due(), COMMANDS.receive(), WISH.wait()).await {
             Either3::First(()) => write_pending(store).await,
             Either3::Second(command) => {
                 // `WANTED` keeps the level: a stale wish would join a network the scan did not see.
@@ -643,7 +661,7 @@ impl Control<'_, '_> {
                 None => core::future::pending::<()>().await,
             }
         };
-        let asked = select(RECORDS.wait(), WISH.wait());
+        let asked = select(records_due(), WISH.wait());
         match select4(COMMANDS.receive(), lost, timer, asked).await {
             Either4::First(command) => Trigger::Command(command),
             Either4::Second(()) => Trigger::LinkLost,
@@ -672,6 +690,9 @@ impl Control<'_, '_> {
             check_at,
         )
         .map(Instant::from_micros)
+        .into_iter()
+        .chain(self.kept.held)
+        .min()
     }
 
     /// Runs an accepted command, then frees the place of the next one. A join of the saved network
@@ -722,14 +743,19 @@ impl Control<'_, '_> {
             Instant::now().as_secs(),
             self.kept.check_at,
         );
+        self.kept.held = None;
         if let Some(valid) = step.confirm {
-            let written = ota::confirm(self.store, valid);
-            if valid {
-                // Remember the verdict, so a retry after a failed write does not judge again.
-                self.kept.passed = true;
-                if written {
-                    self.kept.verify_by = None;
-                }
+            // Remember the verdict, so a retry after a wait or a failed write does not judge
+            // again.
+            self.kept.passed |= valid;
+            // The write waits for the end of a take or a call, but not beyond the deadline.
+            let now = Instant::now();
+            if !QUIET.load(Ordering::Relaxed) && self.kept.verify_by.is_some_and(|at| now < at) {
+                self.kept.held = Some(now + HELD_POLL);
+                return false;
+            }
+            if ota::confirm(self.store, valid) && valid {
+                self.kept.verify_by = None;
             }
         }
         step.check

@@ -430,8 +430,8 @@ async fn advertise<'values, 'server, C: Controller>(
     Ok(advertiser.accept().await?.with_attribute_server(server)?)
 }
 
-/// Asks for the fast link: 15 ms interval and 251 byte packets. The phone may refuse. The PHY stays
-/// at 1M, which hears a weaker signal than 2M and carries the voice with room to spare.
+/// Asks for the fast link: 15 ms interval and 251 byte packets. The phone may refuse. The badge does
+/// not ask for 2M; the phone may. 1M hears a weaker signal and carries the voice with room to spare.
 async fn tune(stack: &Host<'_>, connection: &Connection<'_, DefaultPacketPool>) {
     let params = RequestedConnParams {
         min_connection_interval: Duration::from_millis(15),
