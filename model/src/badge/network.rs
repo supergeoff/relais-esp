@@ -85,6 +85,8 @@ pub trait Radio {
     /// Starts the radio, if it is not running.
     fn on(&self);
     fn off(&self);
+    /// Stops the join that « Annuler » leaves.
+    fn cancel(&self);
     /// `false` means the command was refused and nothing changed.
     fn request(&self, command: Command) -> bool;
     fn status(&self) -> Status;
@@ -106,6 +108,7 @@ pub(super) struct NoRadio;
 impl Radio for NoRadio {
     fn on(&self) {}
     fn off(&self) {}
+    fn cancel(&self) {}
     fn request(&self, _: Command) -> bool {
         false
     }
@@ -461,6 +464,9 @@ impl Badge {
     /// « Annuler » on the keyboard.
     pub fn cancel(&mut self, now_ms: u64) {
         if self.on_page(now_ms, Screen::Password) {
+            if self.pages.attempt.is_some() {
+                self.pages.radio.cancel();
+            }
             self.pages.error = "";
             self.browse(Some(Screen::Networks));
         }
@@ -652,7 +658,7 @@ impl Badge {
         let state = state(update);
         view.action = if view.installing {
             Action::None
-        } else if ota_logic::installable(offered, state, pending) {
+        } else if joined(status) && ota_logic::installable(offered, state, pending) {
             if matches!(update, UpdateStatus::Failed(_)) {
                 Action::Retry
             } else {
@@ -794,6 +800,9 @@ pub(super) mod tests {
         }
         fn off(&self) {
             self.call("off");
+        }
+        fn cancel(&self) {
+            self.call("cancel");
         }
         fn request(&self, command: Command) -> bool {
             self.call(match command {
@@ -1201,5 +1210,30 @@ pub(super) mod tests {
         *radio.scan.borrow_mut() = Some(vec![]);
         badge.tick(20);
         assert_eq!(badge.network_view().note, "Wi-Fi indisponible");
+    }
+
+    #[test]
+    fn cancelling_stops_the_join() {
+        let (mut badge, radio) = typed();
+        badge.connect(100);
+        radio.calls();
+        badge.cancel(200);
+        assert_eq!(radio.calls(), ["cancel"]);
+        assert_eq!(badge.screen(), Screen::Networks);
+        // Without a join, there is nothing to stop.
+        badge.pick(300, 0);
+        badge.cancel(400);
+        assert_eq!(radio.calls(), [""; 0]);
+    }
+
+    #[test]
+    fn nothing_is_installed_without_a_link() {
+        let (mut badge, radio) = settings();
+        radio.saved.set(Some(network("maison", Auth::Wpa2)));
+        radio.update.set(UpdateStatus::Available(NEWER));
+        radio.available.set(Some(NEWER));
+        radio.status.set(Status::Connecting);
+        badge.open_update(10);
+        assert_eq!(badge.network_view().action, Action::None);
     }
 }

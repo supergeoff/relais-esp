@@ -89,6 +89,7 @@ impl Default for FakeRadio {
 impl Radio for FakeRadio {
     fn on(&self) {}
     fn off(&self) {}
+    fn cancel(&self) {}
     fn request(&self, _: Command) -> bool {
         true
     }

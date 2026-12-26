@@ -1,8 +1,9 @@
 //! The control task: it owns the flash store, writes the records, and runs the Wi-Fi radio.
 //!
 //! The radio is created when a network page opens (`on`), or at boot when the image waits for its
-//! self-test, which needs the network time. Without it the task still reports the boot, writes what
-//! the badge keeps and erases the phone. The tasks run in the main executor (priority 0), next to
+//! self-test, which needs the network time. It is dropped when the pages are left (`off`), or once
+//! the self-test has its verdict. Without it the task still writes what the badge keeps and erases
+//! the phone. The tasks run in the main executor (priority 0), next to
 //! Slint. The screen reads `status` and `take_scan` without waiting, and sends `request`. The
 //! transitions live in `net_state.rs`.
 //!
@@ -10,7 +11,7 @@
 
 pub use board_model::board::{Command, Work};
 use board_model::net_state as state;
-use board_model::rules::{command_accepted, update_offered, work_of};
+use board_model::rules::{command_accepted, judged_status, update_offered, work_of};
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
@@ -20,7 +21,7 @@ use core::{
 };
 
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either, Either4, select, select4};
+use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
 use embassy_net::{Config as NetConfig, DhcpConfig, Runner, Stack, StackResources};
 use embassy_sync::{
     blocking_mutex::{Mutex, raw::CriticalSectionRawMutex},
@@ -93,8 +94,14 @@ static SAVED: Mutex<CriticalSectionRawMutex, Cell<Option<Network>>> = Mutex::new
 static QUIET: AtomicBool = AtomicBool::new(false);
 /// How often a waiting write looks at `QUIET` again.
 const QUIET_POLL: Duration = Duration::from_millis(100);
-/// Raised by `on`.
-static ON: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// Whether a network page is open, as `on` and `off` last said.
+static WANTED: AtomicBool = AtomicBool::new(false);
+/// Raised when `WANTED` changed.
+static WISH: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// Raised by `cancel`.
+static CANCEL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// A join of the saved network runs, which a typed one may replace.
+static AUTO_JOIN: AtomicBool = AtomicBool::new(false);
 /// Version of the newest release, when it is newer than the running firmware.
 static AVAILABLE: Mutex<CriticalSectionRawMutex, Cell<Option<Version>>> =
     Mutex::new(Cell::new(None));
@@ -169,11 +176,15 @@ async fn write_pending(store: &mut Store) {
 /// time is known.
 pub fn request(command: Command) -> bool {
     let work = work_of(&command);
+    if matches!(command, Command::Connect(..)) {
+        CANCEL.reset();
+    }
+    let status = judged_status(status(), AUTO_JOIN.load(Ordering::Relaxed), &command);
     let accepted = BUSY.lock(|busy| {
         if !command_accepted(
             RUNNING.load(Ordering::Relaxed),
             busy.get(),
-            status(),
+            status,
             &command,
         ) {
             return false;
@@ -231,13 +242,23 @@ async fn wait_quiet() {
     }
 }
 
-/// Starts the radio, which then joins the saved network. Nothing happens when it already has.
+/// Starts the radio, which then joins the saved network. Nothing happens when it already runs.
 pub fn on() {
-    ON.signal(());
+    WANTED.store(true, Ordering::Relaxed);
+    WISH.signal(());
 }
 
-/// The radio stays on until the next sleep, whose wake is a full start.
-pub fn off() {}
+/// Stops the join and the retries, and drops the radio. An install goes on to its end, and a
+/// self-test keeps the radio until its verdict.
+pub fn off() {
+    WANTED.store(false, Ordering::Relaxed);
+    WISH.signal(());
+}
+
+/// Stops the typed join that runs.
+pub fn cancel() {
+    CANCEL.signal(());
+}
 
 /// The network kept in flash, read without waiting.
 pub fn saved() -> Option<Network> {
@@ -288,16 +309,9 @@ pub fn start(spawner: Spawner, wifi: WIFI<'static>, store: &'static mut Store) {
     }
 }
 
-/// What the radio gives once it runs.
-struct Radio {
-    controller: WifiController<'static>,
-    stack: Stack<'static>,
-    trng: Trng,
-}
-
-/// Creates the Wi-Fi controller and its network stack, and spawns the task that runs it. A failure
-/// is logged and gives `None`: the badge keeps running.
-fn create_radio(spawner: Spawner, wifi: WIFI<'static>) -> Option<Radio> {
+/// Creates the Wi-Fi controller and the random source that its radio feeds. A failure is logged
+/// and gives `None`: the badge keeps running.
+fn create_radio<'d>(wifi: WIFI<'d>) -> Option<(WifiController<'d>, Trng)> {
     // The controller starts the radio. The random source is only usable after that.
     let mut controller = match WifiController::new(wifi, ControllerConfig::default()) {
         Ok(controller) => controller,
@@ -311,22 +325,26 @@ fn create_radio(spawner: Spawner, wifi: WIFI<'static>) -> Option<Radio> {
     if let Err(err) = controller.set_power_saving(PowerSaveMode::Minimum) {
         warn!("Wi-Fi: power save mode not set: {err:?}");
     }
+    match Trng::try_new() {
+        Ok(trng) => Some((controller, trng)),
+        Err(err) => {
+            error!("Wi-Fi: random source unavailable: {err:?}");
+            None
+        }
+    }
+}
+
+/// Creates the network stack and spawns the task that runs it. Both stay for the whole boot: with
+/// no controller the link is down.
+fn create_stack(spawner: Spawner, seed: u64) -> Option<Stack<'static>> {
     let Some(interface) = Interface::try_station() else {
         error!("Wi-Fi: station interface already taken");
         return None;
-    };
-    let trng = match Trng::try_new() {
-        Ok(trng) => trng,
-        Err(err) => {
-            error!("Wi-Fi: random source unavailable: {err:?}");
-            return None;
-        }
     };
     let Some(resources) = RESOURCES.try_init(StackResources::new()) else {
         error!("Wi-Fi: network resources already taken");
         return None;
     };
-    let seed = (u64::from(trng.random()) << 32) | u64::from(trng.random());
     let (stack, runner) = embassy_net::new(
         interface,
         NetConfig::dhcpv4(DhcpConfig::default()),
@@ -340,11 +358,7 @@ fn create_radio(spawner: Spawner, wifi: WIFI<'static>) -> Option<Radio> {
             return None;
         }
     }
-    Some(Radio {
-        controller,
-        stack,
-        trng,
-    })
+    Some(stack)
 }
 
 fn set_status(status: Status) {
@@ -376,92 +390,9 @@ async fn control_task(spawner: Spawner, wifi: WIFI<'static>, store: &'static mut
     core::future::pending::<()>().await;
 }
 
-/// Writes the records until a page or a command asks for the radio, then creates it and serves it.
-async fn serve(
-    spawner: Spawner,
-    wifi: WIFI<'static>,
-    store: &mut Store,
-    verify_by: Option<Instant>,
-) -> Infallible {
-    let first = match verify_by {
-        // The self-test needs the network time.
-        Some(_) => None,
-        None => match select(wait_for_command(store), ON.wait()).await {
-            Either::First(command) => Some(command),
-            Either::Second(()) => None,
-        },
-    };
-    // Raised together with the first command, it would join before that command has run.
-    ON.reset();
-    let Some(radio) = create_radio(spawner, wifi) else {
-        set_status(Status::Failed(Failure::Radio));
-        // An empty result ends the search on the list, which then shows the failure.
-        publish_scan(&[]);
-        if first.is_some() {
-            end_busy();
-        }
-        loop {
-            wait_for_command(store).await;
-            publish_scan(&[]);
-            end_busy();
-        }
-    };
-    let mut control = Control {
-        controller: radio.controller,
-        stack: radio.stack,
-        store,
-        trng: radio.trng,
-        phase: Phase::Unconfigured,
-        link: false,
-        deadline: None,
-        pending: None,
-        saved: None,
-        heap_logged: false,
-        verify_by,
-        passed: false,
-        check_at: None,
-        available: None,
-    };
-    control.run(first).await
-}
-
-/// Writes the records as they come, until a command does.
-async fn wait_for_command(store: &mut Store) -> Command {
-    loop {
-        match select(RECORDS.wait(), COMMANDS.receive()).await {
-            Either::First(()) => write_pending(store).await,
-            Either::Second(command) => return command,
-        }
-    }
-}
-
-/// What wakes the control task while it waits.
-enum Trigger {
-    Command(Command),
-    LinkLost,
-    Timer,
-    /// Records to write.
-    Records,
-    /// A network page opened.
-    On,
-}
-
-/// State of the control task once the radio runs. Only that task touches the radio, the flash and
-/// the time.
-struct Control<'a> {
-    controller: WifiController<'static>,
-    stack: Stack<'static>,
-    store: &'a mut Store,
-    trng: Trng,
-    phase: Phase,
-    /// The radio is associated. Set by `join`, cleared when the link drops.
-    link: bool,
-    /// When the next timer event is due. Cleared each time the phase changes.
-    deadline: Option<Instant>,
-    /// Typed credentials: joined first, then written to the flash once the link has an address.
-    pending: Option<(Credentials, Auth)>,
-    /// The saved record, kept in RAM so that a retry needs no flash read.
-    saved: Option<Credentials>,
+/// What stays from one radio session to the next.
+#[derive(Default)]
+struct Kept {
     heap_logged: bool,
     /// Deadline of the self-test, in the embassy clock that counts from the boot. Set only when the
     /// bootloader left this image waiting for it.
@@ -476,10 +407,124 @@ struct Control<'a> {
     available: Option<Release>,
 }
 
-impl Control<'_> {
+/// Writes the records until a page or a command asks for the radio, then serves it until it is no
+/// longer wanted.
+async fn serve(
+    spawner: Spawner,
+    mut wifi: WIFI<'static>,
+    store: &mut Store,
+    verify_by: Option<Instant>,
+) -> Infallible {
+    let mut kept = Kept {
+        verify_by,
+        ..Kept::default()
+    };
+    // Made at the first session.
+    let mut stack = None;
+    loop {
+        // The self-test needs the network time, with or without a page.
+        let first = if kept.verify_by.is_some() {
+            COMMANDS.try_receive().ok()
+        } else {
+            wait_for_wish(store).await
+        };
+        let radio = create_radio(wifi.reborrow()).and_then(|(controller, trng)| {
+            if stack.is_none() {
+                let seed = (u64::from(trng.random()) << 32) | u64::from(trng.random());
+                stack = create_stack(spawner, seed);
+            }
+            Some((controller, trng, stack?))
+        });
+        let Some((controller, trng, stack)) = radio else {
+            set_status(Status::Failed(Failure::Radio));
+            // An empty result ends the search on the list, which then shows the failure.
+            publish_scan(&[]);
+            if first.is_some() {
+                end_busy();
+            }
+            // The next wish tries again. The self-test cannot pass without a radio: its watchdog
+            // then restarts the board.
+            kept.verify_by = None;
+            continue;
+        };
+        let mut control = Control {
+            controller,
+            stack,
+            store: &mut *store,
+            trng,
+            phase: Phase::Unconfigured,
+            link: false,
+            deadline: None,
+            pending: None,
+            saved: None,
+            stopping: false,
+            replaced: false,
+            kept,
+        };
+        control.run(first).await;
+        kept = control.close().await;
+    }
+}
+
+/// Writes the records as they come, until a command or an opened page asks for the radio.
+async fn wait_for_wish(store: &mut Store) -> Option<Command> {
+    loop {
+        match select3(RECORDS.wait(), COMMANDS.receive(), WISH.wait()).await {
+            Either3::First(()) => write_pending(store).await,
+            Either3::Second(command) => return Some(command),
+            // The command asked with the page goes first, so that the join does not run before it.
+            Either3::Third(()) if WANTED.load(Ordering::Relaxed) => {
+                return COMMANDS.try_receive().ok();
+            }
+            Either3::Third(()) => {}
+        }
+    }
+}
+
+/// What wakes the control task while it waits.
+enum Trigger {
+    Command(Command),
+    LinkLost,
+    Timer,
+    /// Records to write.
+    Records,
+    /// A network page opened or was left.
+    Wish,
+}
+
+/// Why a join was stopped before its end.
+enum Stop {
+    Cancel,
+    Off,
+    Replace(Credentials, Auth),
+}
+
+/// One radio session. Only the control task touches the radio, the flash and the time.
+struct Control<'a, 'd> {
+    controller: WifiController<'d>,
+    stack: Stack<'static>,
+    store: &'a mut Store,
+    trng: Trng,
+    phase: Phase,
+    /// The radio is associated. Set by `join`, cleared when the link drops.
+    link: bool,
+    /// When the next timer event is due. Cleared each time the phase changes.
+    deadline: Option<Instant>,
+    /// Typed credentials: joined first, then written to the flash once the link has an address.
+    pending: Option<(Credentials, Auth)>,
+    /// The saved record, kept in RAM so that a retry needs no flash read.
+    saved: Option<Credentials>,
+    /// A join was stopped because the pages were left: the session ends.
+    stopping: bool,
+    /// A typed command took the place of the automatic join, and holds `BUSY` until it is done.
+    replaced: bool,
+    kept: Kept,
+}
+
+impl Control<'_, '_> {
     /// Boot dispatch and the command that asked for the radio, then the loop of commands, link
     /// events, timers and records.
-    async fn run(&mut self, first: Option<Command>) -> Infallible {
+    async fn run(&mut self, first: Option<Command>) {
         self.saved = self.store.load().await;
         let saved = self.saved.is_some();
         info!(
@@ -495,19 +540,24 @@ impl Control<'_> {
                 let seen = self.saved_in_scan();
                 self.dispatch(Event::Boot { saved: seen }).await;
             }
-            first => {
-                self.dispatch(Event::Boot { saved }).await;
-                if let Some(command) = first {
-                    self.command(command).await;
-                    end_busy();
-                }
+            // A typed network takes the place of the automatic join.
+            Some(command) => {
+                self.command(command).await;
+                end_busy();
             }
+            None => self.dispatch(Event::Boot { saved }).await,
         }
         loop {
             // Before each wait, and so also after the boot dispatch, which reaches `Ready` on its
             // own: waiting first would delay the first update check until the next trigger.
-            if self.after_dispatch() {
+            // A check that failed is not tried again once no page wants the radio.
+            if self.after_dispatch()
+                && (WANTED.load(Ordering::Relaxed) || self.kept.check_at.is_none())
+            {
                 self.auto_check().await;
+            }
+            if self.stopping || (!WANTED.load(Ordering::Relaxed) && self.kept.verify_by.is_none()) {
+                return;
             }
             match self.wait().await {
                 Trigger::Command(command) => {
@@ -526,13 +576,36 @@ impl Control<'_> {
                 }
                 Trigger::Records => write_pending(self.store).await,
                 // The saved network that the first scan did not see.
-                Trigger::On => {
-                    if self.phase.joins_on_request() && self.saved.is_some() {
+                Trigger::Wish => {
+                    if WANTED.load(Ordering::Relaxed)
+                        && self.phase.joins_on_request()
+                        && self.saved.is_some()
+                    {
                         self.dispatch(Event::Boot { saved: true }).await;
                     }
                 }
             }
         }
+    }
+
+    /// Closes the connection, then the radio. The controller drop stops the driver and gives its
+    /// memory back.
+    async fn close(mut self) -> Kept {
+        self.drop_link().await;
+        let Control {
+            controller,
+            trng,
+            kept,
+            ..
+        } = self;
+        // The radio feeds the random source, which must go first.
+        drop(trng);
+        drop(controller);
+        AUTO_JOIN.store(false, Ordering::Relaxed);
+        SCAN.lock(|cell| cell.set(None));
+        set_status(Status::Unconfigured);
+        info!("Wi-Fi: off, {}", esp_alloc::HEAP.stats());
+        kept
     }
 
     /// Whether the last scan, not yet taken by the screen, holds the saved network.
@@ -571,13 +644,13 @@ impl Control<'_> {
                 None => core::future::pending::<()>().await,
             }
         };
-        let asked = select(RECORDS.wait(), ON.wait());
+        let asked = select(RECORDS.wait(), WISH.wait());
         match select4(COMMANDS.receive(), lost, timer, asked).await {
             Either4::First(command) => Trigger::Command(command),
             Either4::Second(()) => Trigger::LinkLost,
             Either4::Third(()) => Trigger::Timer,
             Either4::Fourth(Either::First(())) => Trigger::Records,
-            Either4::Fourth(Either::Second(())) => Trigger::On,
+            Either4::Fourth(Either::Second(())) => Trigger::Wish,
         }
     }
 
@@ -589,13 +662,14 @@ impl Control<'_> {
         // exactly 1_000_000 microseconds of this clock. `u64::MAX` marks a check that never
         // repeats: it wakes nothing, so it is left out.
         let check_at = self
+            .kept
             .check_at
             .filter(|&secs| secs != u64::MAX)
             .map(|secs| secs.saturating_mul(1_000_000));
         ota_logic::wake_at(
             Instant::now().as_micros(),
             self.deadline.map(|at| at.as_micros()),
-            self.verify_by.map(|at| at.as_micros()),
+            self.kept.verify_by.map(|at| at.as_micros()),
             check_at,
         )
         .map(Instant::from_micros)
@@ -627,21 +701,21 @@ impl Control<'_> {
     /// been reached. The caller runs that check, and `auto_check` then sets `check_at`.
     fn after_dispatch(&mut self) -> bool {
         let step = ota_logic::self_test_step(
-            self.verify_by.is_some(),
-            self.passed,
+            self.kept.verify_by.is_some(),
+            self.kept.passed,
             SCREEN_READY.load(Ordering::Relaxed),
             TOUCH_READY.load(Ordering::Relaxed),
             self.phase == Phase::Ready,
             Instant::now().as_secs(),
-            self.check_at,
+            self.kept.check_at,
         );
         if let Some(valid) = step.confirm {
             let written = ota::confirm(self.store, valid);
             if valid {
                 // Remember the verdict, so a retry after a failed write does not judge again.
-                self.passed = true;
+                self.kept.passed = true;
                 if written {
-                    self.verify_by = None;
+                    self.kept.verify_by = None;
                 }
             }
         }
@@ -667,7 +741,7 @@ impl Control<'_> {
         }
         let succeeded = self.check_update().await;
         end_busy();
-        self.check_at = Some(if succeeded {
+        self.kept.check_at = Some(if succeeded {
             u64::MAX
         } else {
             Instant::now().as_secs().saturating_add(CHECK_RETRY_SECS)
@@ -694,7 +768,7 @@ impl Control<'_> {
     /// Installs `available`. `ota::install` returns only when the update stopped, and the update
     /// screen shows why. The Wi-Fi state carries on as before.
     async fn install(&mut self) {
-        let Some(release) = self.available else {
+        let Some(release) = self.kept.available else {
             warn!("OTA: no newer release to install");
             return;
         };
@@ -710,7 +784,7 @@ impl Control<'_> {
     }
 
     fn set_available(&mut self, release: Option<Release>) {
-        self.available = release;
+        self.kept.available = release;
         AVAILABLE.lock(|cell| cell.set(release.map(|release| release.version)));
     }
 
@@ -721,12 +795,16 @@ impl Control<'_> {
             let (phase, effect) = self.phase.next(event);
             self.set_phase(phase);
             let Some(effect) = effect else {
-                return;
+                break;
             };
             match self.run_effect(effect).await {
                 Some(next) => event = next,
-                None => return,
+                None => break,
             }
+        }
+        // The command that replaced the automatic join is done.
+        if core::mem::take(&mut self.replaced) {
+            end_busy();
         }
     }
 
@@ -735,6 +813,7 @@ impl Control<'_> {
             self.deadline = None;
         }
         self.phase = phase;
+        AUTO_JOIN.store(phase.automatic_join(), Ordering::Relaxed);
         set_status(phase.status());
         debug!("Wi-Fi: phase {phase:?}");
     }
@@ -746,7 +825,7 @@ impl Control<'_> {
                 self.scan().await;
                 None
             }
-            Effect::Connect { screen } => Some(self.connect(screen).await),
+            Effect::Connect { screen } => self.join_until_stopped(screen).await,
             Effect::Save => {
                 self.save().await;
                 Some(Event::Saved)
@@ -768,6 +847,76 @@ impl Control<'_> {
             Effect::RetryIn(seconds) | Effect::RefreshIn(seconds) => {
                 self.deadline = Some(Instant::now() + Duration::from_secs(u64::from(seconds)));
                 None
+            }
+        }
+    }
+
+    /// Runs the join, and stops it when the pages are left, when « Annuler » leaves the typed one,
+    /// or when a typed network takes the place of the automatic one.
+    async fn join_until_stopped(&mut self, screen: bool) -> Option<Event> {
+        let self_test = self.kept.verify_by.is_some();
+        let stopped = async {
+            loop {
+                let cancel = async {
+                    if screen {
+                        CANCEL.wait().await;
+                    } else {
+                        core::future::pending::<()>().await;
+                    }
+                };
+                let typed = async {
+                    if screen {
+                        core::future::pending::<()>().await;
+                    }
+                    loop {
+                        match COMMANDS.receive().await {
+                            Command::Connect(credentials, auth) => return (credentials, auth),
+                            // Only a typed join is accepted here. Anything else is dropped.
+                            _ => end_busy(),
+                        }
+                    }
+                };
+                match select3(cancel, typed, WISH.wait()).await {
+                    Either3::First(()) => return Stop::Cancel,
+                    Either3::Second((credentials, auth)) => {
+                        return Stop::Replace(credentials, auth);
+                    }
+                    Either3::Third(()) if WANTED.load(Ordering::Relaxed) => {}
+                    // The self-test needs the saved network: only the typed one stops.
+                    Either3::Third(()) if !self_test => return Stop::Off,
+                    Either3::Third(()) if screen => return Stop::Cancel,
+                    Either3::Third(()) => {}
+                }
+            }
+        };
+        // The pages may have been left before this join started, during a scan.
+        let stop = if !WANTED.load(Ordering::Relaxed) && !self_test {
+            Stop::Off
+        } else {
+            match select(self.connect(screen), stopped).await {
+                Either::First(event) => return Some(event),
+                Either::Second(stop) => stop,
+            }
+        };
+        // The dropped join may have left the radio connecting or connected.
+        disconnect(&mut self.controller).await;
+        self.link = false;
+        match stop {
+            Stop::Off => {
+                self.pending = None;
+                self.stopping = true;
+                None
+            }
+            Stop::Cancel => {
+                self.pending = None;
+                // The automatic join that follows may be replaced in turn.
+                end_busy();
+                Some(Event::Cancelled)
+            }
+            Stop::Replace(credentials, auth) => {
+                self.pending = Some((credentials, auth));
+                self.replaced = true;
+                Some(Event::Command(Kind::Connect))
             }
         }
     }
@@ -805,8 +954,8 @@ impl Control<'_> {
             )
             .await
         };
-        if event == Event::IpUp && !self.heap_logged {
-            self.heap_logged = true;
+        if event == Event::IpUp && !self.kept.heap_logged {
+            self.kept.heap_logged = true;
             info!(
                 "Heap after the first connection: {}",
                 esp_alloc::HEAP.stats()
@@ -884,7 +1033,7 @@ impl Control<'_> {
 /// Associates with the network and waits for its address. Returns the event that tells the
 /// state machine how it went. The link flag follows the radio.
 async fn join(
-    controller: &mut WifiController<'static>,
+    controller: &mut WifiController<'_>,
     stack: Stack<'static>,
     link: &mut bool,
     credentials: &Credentials,
@@ -941,7 +1090,7 @@ async fn join(
 
 /// Drops the association. A disconnect that does not return within `RADIO_CALL_TIMEOUT` is only
 /// logged: the caller treats the link as dropped either way.
-async fn disconnect(controller: &mut WifiController<'static>) {
+async fn disconnect(controller: &mut WifiController<'_>) {
     match with_timeout(RADIO_CALL_TIMEOUT, controller.disconnect_async()).await {
         Ok(Ok(_)) => {}
         Ok(Err(err)) => debug!("Wi-Fi: disconnect: {err:?}"),

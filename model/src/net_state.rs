@@ -62,6 +62,8 @@ pub enum Event {
     TimeFailed,
     /// A retry or refresh timer ran out.
     Timer,
+    /// « Annuler » stopped the typed join.
+    Cancelled,
 }
 
 /// What the hardware layer does for a transition.
@@ -109,9 +111,11 @@ const REFRESH_SECS: u32 = 3_600;
 impl Phase {
     /// Moves to the next phase. The effect, if any, is run by the hardware layer.
     ///
-    /// While an attempt runs, a command is refused: the phase and the effect stay as they are.
+    /// While an attempt runs, a command is refused: the phase and the effect stay as they are. Only
+    /// a typed join goes through an automatic one, which it replaces.
     pub fn next(self, event: Event) -> (Phase, Option<Effect>) {
-        if self.busy() && matches!(event, Event::Command(_)) {
+        let replaces = self.automatic_join() && event == Event::Command(Kind::Connect);
+        if self.busy() && matches!(event, Event::Command(_)) && !replaces {
             return (self, None);
         }
         match event {
@@ -134,6 +138,17 @@ impl Phase {
                 Phase::Connecting { screen: false, .. } => {
                     (Phase::Fetching, Some(Effect::FetchTime))
                 }
+                _ => (self, None),
+            },
+            Event::Cancelled => match self {
+                Phase::Connecting {
+                    screen: true,
+                    saved: true,
+                } => (
+                    Phase::auto_attempt(),
+                    Some(Effect::Connect { screen: false }),
+                ),
+                Phase::Connecting { screen: true, .. } => (Phase::Unconfigured, None),
                 _ => (self, None),
             },
             Event::Saved => match self {
@@ -178,6 +193,11 @@ impl Phase {
                 _ => (self, None),
             },
         }
+    }
+
+    /// A join of the saved network that nobody asked for, which a typed one replaces.
+    pub fn automatic_join(self) -> bool {
+        matches!(self, Phase::Connecting { screen: false, .. })
     }
 
     /// Whether a page that opens may join the saved network, which nothing else would.
@@ -281,7 +301,8 @@ mod tests {
             screen: false,
             saved: true,
         };
-        for kind in [Kind::Scan, Kind::Connect, Kind::Forget] {
+        // A typed join replaces the automatic one: see `a_typed_join_replaces_the_automatic_one`.
+        for kind in [Kind::Scan, Kind::Forget] {
             assert_eq!(attempt.next(Event::Command(kind)), (attempt, None));
         }
         let typed = Phase::Connecting {
@@ -503,5 +524,46 @@ mod tests {
         assert!(failed(false).joins_on_request());
         assert!(!failed(true).joins_on_request());
         assert!(!Phase::Ready.joins_on_request());
+    }
+
+    #[test]
+    fn a_typed_join_replaces_the_automatic_one() {
+        let auto = Phase::Connecting {
+            screen: false,
+            saved: true,
+        };
+        assert!(auto.automatic_join());
+        let typed = Phase::Connecting {
+            screen: true,
+            saved: true,
+        };
+        assert!(!typed.automatic_join());
+        assert_eq!(
+            auto.next(Event::Command(Kind::Connect)),
+            (typed, Some(Effect::Connect { screen: true }))
+        );
+        assert_eq!(auto.next(Event::Command(Kind::Scan)), (auto, None));
+        assert_eq!(typed.next(Event::Command(Kind::Connect)), (typed, None));
+    }
+
+    #[test]
+    fn a_cancelled_join_goes_back_to_the_saved_network() {
+        let typed = |saved| Phase::Connecting {
+            screen: true,
+            saved,
+        };
+        let auto = Phase::Connecting {
+            screen: false,
+            saved: true,
+        };
+        assert_eq!(
+            typed(true).next(Event::Cancelled),
+            (auto, Some(Effect::Connect { screen: false }))
+        );
+        assert_eq!(
+            typed(false).next(Event::Cancelled),
+            (Phase::Unconfigured, None)
+        );
+        assert_eq!(Phase::Ready.next(Event::Cancelled), (Phase::Ready, None));
     }
 }

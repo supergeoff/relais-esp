@@ -51,6 +51,16 @@ pub fn command_accepted(running: bool, busy: bool, status: Status, command: &Com
         && time_ok_for(command, status)
 }
 
+/// The status that `command_accepted` judges by: an automatic join does not refuse a typed one,
+/// which replaces it.
+pub fn judged_status(status: Status, automatic_join: bool, command: &Command) -> Status {
+    if automatic_join && matches!(command, Command::Connect(..)) {
+        Status::Unconfigured
+    } else {
+        status
+    }
+}
+
 /// Why a tone does not play.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToneRefusal {
@@ -423,5 +433,16 @@ mod tests {
         assert!(!update_offered(version(7), running, Some(version(7))));
         assert!(!update_offered(version(6), running, None));
         assert!(!update_offered(version(5), running, None));
+    }
+
+    #[test]
+    fn an_automatic_join_lets_a_typed_one_through() {
+        let joins = |automatic, command: &Command| {
+            let status = judged_status(Status::Connecting, automatic, command);
+            command_accepted(true, false, status, command)
+        };
+        assert!(joins(true, &connect(Auth::Wpa2)));
+        assert!(!joins(false, &connect(Auth::Wpa2)));
+        assert!(!joins(true, &Command::Scan));
     }
 }

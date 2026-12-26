@@ -557,6 +557,10 @@ impl network::Radio for Wifi {
         net::off();
     }
 
+    fn cancel(&self) {
+        net::cancel();
+    }
+
     fn request(&self, command: network::Command) -> bool {
         net::request(command)
     }

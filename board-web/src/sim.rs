@@ -244,8 +244,11 @@ impl Sim {
     }
 
     fn request(&mut self, command: Command) -> bool {
-        let status = self.phase.status();
-        if !rules::command_accepted(true, self.busy(), status, &command) {
+        // A typed join takes the place of the automatic one, whose job it drops.
+        let automatic = self.phase.automatic_join();
+        let replaces = automatic && matches!(command, Command::Connect(..));
+        let status = rules::judged_status(self.phase.status(), automatic, &command);
+        if !rules::command_accepted(true, self.busy() && !replaces, status, &command) {
             return false;
         }
         match command {
@@ -269,6 +272,17 @@ impl Sim {
         self.joining = Some(String::from_utf8_lossy(&ssid).into_owned());
         self.typed = Some((ssid, credentials.password().to_vec()));
         self.fire(Event::Command(Kind::Connect), self.now_ms);
+    }
+
+    /// « Annuler »: the typed join stops, and the saved network is joined again.
+    fn cancel_join(&mut self) {
+        if let Some((_, Job::Connect { password, .. })) = &self.job
+            && password.is_some()
+        {
+            self.job = None;
+            self.joining = None;
+            self.fire(Event::Cancelled, self.now_ms);
+        }
     }
 
     fn start_install(&mut self) -> bool {
@@ -620,6 +634,10 @@ impl Radio for SimRadio {
     fn on(&self) {}
 
     fn off(&self) {}
+
+    fn cancel(&self) {
+        self.0.0.borrow_mut().cancel_join();
+    }
 
     fn request(&self, command: Command) -> bool {
         self.0.request(command)
@@ -1521,5 +1539,28 @@ mod tests {
         let board = listening();
         assert!(board.mic_press());
         assert!(!board.mic_press());
+    }
+
+    #[test]
+    fn a_typed_join_replaces_the_automatic_one() {
+        let saved = Saved {
+            network: Some(String::from("demo")),
+            ..Saved::default()
+        };
+        let board = SimBoard::new(saved, 0);
+        assert_eq!(board.network_status(), Status::Connecting);
+        assert!(connect(&board, b"Voisin", PASSWORD.as_bytes(), Auth::Wpa2));
+        board.advance(2_700, 1_000);
+        assert_eq!(board.saved().network.as_deref(), Some("Voisin"));
+    }
+
+    #[test]
+    fn a_cancelled_join_saves_nothing() {
+        let board = board();
+        assert!(connect(&board, b"demo", b"", Auth::Open));
+        SimRadio(board.clone()).cancel();
+        board.advance(2_700, 1_000);
+        assert_eq!(board.network_status(), Status::Unconfigured);
+        assert_eq!(board.saved().network, None);
     }
 }
