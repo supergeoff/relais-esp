@@ -55,7 +55,7 @@ use board_model::{
     badge::{
         app::BadgeApp,
         memory::{Memory, Notes},
-        messages::{FromPhone, ToPhone},
+        messages::{Failure, FromPhone, ToPhone},
         session::{self, Session},
         state::{Button as BadgeButton, Effect},
     },
@@ -135,7 +135,7 @@ async fn main(spawner: Spawner) -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
     // The amplifier stays off until the badge beeps.
-    let _amp = Output::new(peripherals.GPIO46, Level::Low, OutputConfig::default());
+    let amp = Output::new(peripherals.GPIO46, Level::Low, OutputConfig::default());
     info!("Waveshare Rust: starting PSRAM detection");
     // Finish cache/PSRAM setup before starting any worker or scheduler interrupts.
     let psram = Psram::new(
@@ -235,6 +235,16 @@ async fn main(spawner: Spawner) -> ! {
                 None => Memory::default(),
             };
             ble::install(new_session());
+            let wires = audio::Wires {
+                i2s: peripherals.I2S0,
+                dma: peripherals.DMA_CH1,
+                mclk: peripherals.GPIO16,
+                bclk: peripherals.GPIO9,
+                ws: peripherals.GPIO45,
+                din: peripherals.GPIO10,
+                dout: peripherals.GPIO8,
+            };
+            audio::start(wires, amp);
             // The Bluetooth controller must exist before the Wi-Fi controller. The emulator has no
             // radio.
             if !cfg!(feature = "sim") {
@@ -559,6 +569,13 @@ async fn run_badge(
         while let Ok(event) = TOUCH_EVENTS.try_receive() {
             app.touch(now_ms, event);
         }
+        // Before the buttons: what was said just before PWR counts for its take.
+        if let Some(level) = audio::take_level() {
+            app.level(now_ms, level);
+        }
+        if let Some(turn) = audio::take_fault() {
+            app.phone(now_ms, FromPhone::Failed(turn, Failure::VoiceUnavailable));
+        }
         while let Ok(key) = BUTTON_EVENTS.try_receive() {
             let button = match key {
                 Key::Boot => BadgeButton::Boot,
@@ -566,11 +583,27 @@ async fn run_badge(
             };
             app.button(now_ms, button);
         }
+        // The beep that was asked before the take that comes next.
+        let mut beep = false;
         while let Some(effect) = app.step(now_ms) {
             match effect {
                 Effect::Phone(message) => {
+                    match message {
+                        // The last blocks of the voice go before it.
+                        ToPhone::Send(turn) => audio::close(turn).await,
+                        ToPhone::Discard(turn) => audio::discard(turn),
+                        _ => {}
+                    }
                     let forgetting = message == ToPhone::ForgetPhone;
+                    let start = match message {
+                        ToPhone::Start(turn) => Some(turn),
+                        _ => None,
+                    };
                     ble::session(|session| session.push(message));
+                    // The session takes the voice of the take from here on.
+                    if let Some(turn) = start {
+                        audio::open(turn, core::mem::take(&mut beep));
+                    }
                     if forgetting {
                         // The phone is told first, if it is there.
                         ble::forget().await;
@@ -583,8 +616,7 @@ async fn run_badge(
                         net::erase_phone();
                     }
                 }
-                // The beep comes with the capture.
-                Effect::Beep => {}
+                Effect::Beep => beep = true,
             }
         }
         if let Some(notes) = app.take_notes() {

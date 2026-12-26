@@ -588,6 +588,29 @@ mod tests {
     }
 
     #[test]
+    fn the_blocks_of_a_closed_take_precede_its_send() {
+        use crate::badge::capture::Capture;
+        let mut session = linked();
+        let mut capture = Capture::new(1);
+        session.push(ToPhone::Start(1));
+        // One block and a half: the close of the microphone pads the second.
+        let stereo = vec![0; 480 * 4];
+        capture.add(&stereo, |block| assert!(session.voice(1, block)));
+        capture.finish(|block| assert!(session.voice(1, block)));
+        session.push(ToPhone::Send(1));
+        assert!(!session.voice(1, block(0)));
+        assert_eq!(
+            drain(&mut session),
+            [
+                text(ToPhone::Start(1)),
+                Sent::Voice(1, 0),
+                Sent::Voice(1, 1),
+                text(ToPhone::Send(1))
+            ]
+        );
+    }
+
+    #[test]
     fn voice_needs_an_open_turn() {
         let mut session = linked();
         assert!(!session.voice(1, block(0)));

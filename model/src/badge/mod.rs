@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod browse;
+pub mod capture;
 pub mod gesture;
 pub mod memory;
 pub mod messages;

@@ -1,6 +1,9 @@
 pub const INITIAL: u8 = 1;
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const FRAMES: usize = (SAMPLE_RATE * 204 / 1000) as usize;
+/// The beep that says the microphone opens.
+pub const BEEP_MS: u32 = 60;
+pub const BEEP_FRAMES: usize = (SAMPLE_RATE * BEEP_MS / 1000) as usize;
 
 pub struct PlaybackRequest {
     pub level: u8,
@@ -44,13 +47,26 @@ pub fn sample(frame: usize, level: u8) -> i16 {
     if level == 0 {
         return 0;
     }
-    let peak = 512 << (level.min(4) - 1);
+    wave(frame, FRAMES, 512 << (level.min(4) - 1))
+}
+
+/// The beep, at the discreet level of the first tone. Silence past its end.
+pub fn beep(frame: usize) -> i16 {
+    if frame < BEEP_FRAMES {
+        wave(frame, BEEP_FRAMES, 512)
+    } else {
+        0
+    }
+}
+
+/// A 441 Hz triangle of `frames` samples, with ramps at both ends.
+fn wave(frame: usize, frames: usize, peak: i32) -> i16 {
     let half = SAMPLE_RATE as i32 / 2;
     const RAMP: i32 = 36;
     let phase = ((frame as u32 * 441) % SAMPLE_RATE) as i32;
     let triangle = 2 * (phase - half).abs() - half;
     let envelope = frame
-        .min((FRAMES - 1).saturating_sub(frame))
+        .min((frames - 1).saturating_sub(frame))
         .min(RAMP as usize) as i32;
     // Scale after division to keep the intermediate product in i32.
     let sample = peak * triangle * envelope / (half * RAMP);
@@ -101,6 +117,18 @@ mod tests {
     fn failed_dma_start_keeps_amplifier_off_even_before_deadline() {
         let click = PlaybackRequest::new(2, 1_000_000);
         assert!(!click.allows_amp(1_020_000, false));
+    }
+
+    #[test]
+    fn the_beep_is_short_discreet_and_silent_at_its_edges() {
+        assert_eq!(BEEP_MS, 60);
+        assert_eq!(BEEP_FRAMES, 960);
+        assert_eq!(beep(0), 0);
+        assert_eq!(beep(BEEP_FRAMES - 1), 0);
+        assert_eq!(beep(BEEP_FRAMES), 0);
+        assert_eq!(beep(usize::MAX), 0);
+        let max = (0..BEEP_FRAMES).map(|i| beep(i).abs()).max().unwrap();
+        assert!((1_020..=1_024).contains(&max));
     }
 
     #[test]
