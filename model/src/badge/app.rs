@@ -285,13 +285,13 @@ impl BadgeApp {
         self.sync(now_ms);
     }
 
-    /// A pairing with a phone succeeded. The first link says it too.
+    /// A pairing with a phone succeeded. Without this call, the badge stays unpaired.
     pub fn bonded(&mut self, now_ms: u64) {
         self.badge.bonded(now_ms);
         self.sync(now_ms);
     }
 
-    /// What the flash must now keep, when it changed. Never during a take.
+    /// What the flash must now keep, when it changed. Never during a call nor a take.
     pub fn take_notes(&mut self) -> Option<Notes> {
         self.badge.take_notes()
     }

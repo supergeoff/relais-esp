@@ -480,6 +480,8 @@ mod tests {
         badge.phone(1_500, FromPhone::PairingCode(None));
         assert_eq!(badge.screen(), Screen::Pairing);
         badge.phone(1_600, FromPhone::Link(true));
+        assert_eq!(badge.screen(), Screen::Pairing);
+        badge.bonded(1_700);
         assert_eq!(badge.screen(), Screen::Home);
     }
 

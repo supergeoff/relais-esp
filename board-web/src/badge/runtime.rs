@@ -115,7 +115,12 @@ impl Runtime {
             let Some(message) = self.phone.poll(now) else {
                 return;
             };
+            // Here the end of a pairing is always a success.
+            let paired = message == FromPhone::PairingCode(None);
             self.app.phone(now, message);
+            if paired {
+                self.app.bonded(now);
+            }
         }
     }
 

@@ -184,7 +184,8 @@ impl Badge {
         }
     }
 
-    /// A phone is associated: said by the firmware once a pairing succeeded. A link says it too.
+    /// A phone is associated: said by the firmware once a pairing succeeded. Nothing else says
+    /// it, since a message of a forgotten phone may arrive late.
     pub fn bonded(&mut self, now_ms: u64) {
         self.tick(now_ms);
         self.paired = true;
@@ -194,9 +195,11 @@ impl Badge {
         }
     }
 
-    /// What to write to the flash, when it changed. Never during a call, so never during a take.
+    /// What to write to the flash, when it changed. Never during a call nor a take.
     pub fn take_notes(&mut self) -> Option<Notes> {
-        if self.call_open || !core::mem::take(&mut self.unsaved) {
+        // The phone may close the call of a take while the microphone is still open.
+        let busy = self.call_open || self.screen == Screen::Listening;
+        if busy || !core::mem::take(&mut self.unsaved) {
             return None;
         }
         let titles = self.conversations.iter().take(memory::TITLES);
@@ -244,7 +247,13 @@ impl Badge {
         match message {
             FromPhone::Link(linked) => self.link(now_ms, linked),
             FromPhone::PairingCode(code) => self.pairing(now_ms, code),
-            FromPhone::Incompatible(failure) => self.incompatible(now_ms, failure),
+            FromPhone::Incompatible(failure) if self.paired => self.incompatible(now_ms, failure),
+            // Still in flight when « Oublier » was confirmed: nothing of it is learned.
+            FromPhone::Phone { .. }
+            | FromPhone::Conversations(_)
+            | FromPhone::Current { .. }
+            | FromPhone::Messages(_)
+                if !self.paired => {}
             FromPhone::Speaking(turn, on) => self.speaking(now_ms, turn, on),
             FromPhone::CallClosed(turn) if turn == self.last_turn => self.call_closed(now_ms),
             of_turn @ (FromPhone::Understood(..)
@@ -528,7 +537,6 @@ impl Badge {
 
     /// No phrase can leave until one side is updated, not even one that waits for the link.
     fn incompatible(&mut self, now_ms: u64, failure: Failure) {
-        self.bonded(now_ms);
         self.outdated = Some(failure);
         if self.screen == Screen::Working {
             self.discard();
@@ -559,7 +567,6 @@ impl Badge {
         self.linked = linked;
         if linked {
             self.outdated = None;
-            self.bonded(now_ms);
         }
         if !lost {
             return;
@@ -567,6 +574,13 @@ impl Badge {
         self.end_call(now_ms);
         if core::mem::take(&mut self.saying) {
             self.active_ms = now_ms;
+        }
+        // A phrase announced as lost never leaves later. Its voice may still be cut, in case
+        // the phone had it all.
+        if self.screen == Screen::Working
+            && let Some(turn) = self.turn
+        {
+            self.send(ToPhone::Discard(turn));
         }
         match self.screen {
             Screen::Listening | Screen::Working | Screen::Approval => {
@@ -1230,6 +1244,58 @@ pub(super) mod tests {
         // The same list again changes nothing.
         listed(&mut badge, &"é".repeat(70));
         assert_eq!(badge.take_notes(), None);
+    }
+
+    #[test]
+    fn notes_wait_for_the_microphone_even_once_the_call_closed() {
+        let mut badge = linked();
+        badge.button(0, Button::Pwr);
+        badge.phone(10, FromPhone::Settings { beep: false });
+        badge.phone(20, FromPhone::CallClosed(1));
+        assert_eq!(badge.take_notes(), None);
+        badge.button(30, Button::Boot);
+        assert!(badge.take_notes().is_some());
+    }
+
+    #[test]
+    fn an_unpaired_badge_learns_nothing_and_only_a_pairing_opens_it() {
+        let mut badge = Badge::new(0, &Memory::default());
+        let phone = FromPhone::Phone {
+            name: String::from("Poco"),
+            can_replay: true,
+        };
+        badge.phone(10, phone);
+        listed(&mut badge, "Thé");
+        badge.phone(20, current(Some("c1")));
+        let text = String::from("Bonjour");
+        let said = Message { mine: true, text };
+        badge.phone(20, FromPhone::Messages(std::vec![said]));
+        let view = badge.view(20);
+        assert_eq!(
+            (view.phone_name, view.current, view.can_replay),
+            ("", None, false)
+        );
+        assert_eq!(view.title, NEW_CONVERSATION);
+        assert!(view.conversations.is_empty() && view.messages.is_empty());
+        assert_eq!(badge.take_notes(), None);
+        badge.phone(30, FromPhone::Link(true));
+        badge.phone(40, FromPhone::Incompatible(Failure::BadgeOutdated));
+        assert_eq!(badge.screen(), Screen::Pairing);
+        badge.button(50, Button::Pwr);
+        assert_eq!(badge.screen(), Screen::Pairing);
+        assert_eq!(drain(&mut badge), []);
+    }
+
+    #[test]
+    fn a_phrase_not_sent_when_the_link_drops_never_leaves() {
+        let mut badge = working();
+        badge.phone(300, FromPhone::Link(false));
+        assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Discard(1))]);
+        // Its voice may still start if the phone had it all.
+        badge.phone(400, FromPhone::Link(true));
+        badge.phone(500, FromPhone::Speaking(1, true));
+        badge.button(600, Button::Boot);
+        assert_eq!(drain(&mut badge), [mute()]);
     }
 
     #[test]
