@@ -213,20 +213,10 @@ const ES7210: (u8, [[u8; 2]; 5]) = (
         [0x01, 0x7f],
     ],
 );
-/// ES8311 address, and the writes that switch it off: volumes, analog part and DAC, as in the
-/// suspend sequence of Espressif's driver. Its configuration at the next start sets them again.
-const ES8311: (u8, [[u8; 2]; 7]) = (
-    0x18,
-    [
-        [0x32, 0x00],
-        [0x17, 0x00],
-        [0x0e, 0xff],
-        [0x12, 0x02],
-        [0x14, 0x00],
-        [0x0d, 0xfa],
-        [0x15, 0x00],
-    ],
-);
+/// ES8311 address, and the writes of `Es8311::standby`, which takes a blocking bus: digital
+/// reset with the state machine off, then every analog block down. `Es8311::init` sets both
+/// registers again at the next start.
+const ES8311: (u8, [[u8; 2]; 2]) = (0x18, [[0x00, 0x1f], [0x0d, 0xff]]);
 
 /// Writes a codec to rest. A failure is logged and ends the writes of that codec.
 async fn rest_codec(device: &mut Device, name: &str, (address, writes): (u8, &[[u8; 2]])) {

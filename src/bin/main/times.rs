@@ -5,10 +5,10 @@
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
-use embassy_time::{Instant, with_deadline};
+use embassy_time::{Instant, Timer, with_deadline};
 use log::info;
 
-use crate::stack;
+use crate::{power, stack};
 
 /// A step, the first time it is reached.
 #[derive(Clone, Copy)]
@@ -31,6 +31,10 @@ static HEAP_MIN: AtomicUsize = AtomicUsize::new(usize::MAX);
 static BLOCK: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// The line is written at this time at the latest.
 const REPORT_AFTER_MS: u64 = 10_000;
+/// The line is written again this long after USB appears, once a computer can listen.
+const USB_SETTLE_MS: u64 = 5_000;
+/// How often the USB is looked for.
+const USB_LOOK_MS: u64 = 500;
 
 pub fn mark(mark: Mark) {
     let now = u32::try_from(Instant::now().as_millis()).unwrap_or(u32::MAX);
@@ -54,11 +58,28 @@ pub fn memory() -> (usize, usize) {
     (HEAP_MIN.load(Ordering::Relaxed), stack::MAIN.left())
 }
 
-/// Writes the one line of the times: once the first block has left, or 10 s after the start.
-/// `wake` is 1 for PWR, 2 for touch, 3 for BOOT, 0 otherwise; a time of -1 was not reached.
+/// Writes the line of the times: once the first block has left, or 10 s after the start, then
+/// after each arrival of USB, since a wake on battery has nobody to read it.
 #[embassy_executor::task]
 pub async fn report(wake: u8) {
     let _ = with_deadline(Instant::from_millis(REPORT_AFTER_MS), BLOCK.wait()).await;
+    write(wake);
+    // A USB that is there already counts as an arrival.
+    let mut was_usb = false;
+    loop {
+        let usb = power::sample().is_some_and(|(_, usb)| usb);
+        if usb && !was_usb {
+            Timer::after_millis(USB_SETTLE_MS).await;
+            write(wake);
+        }
+        was_usb = usb;
+        Timer::after_millis(USB_LOOK_MS).await;
+    }
+}
+
+/// One line, numbers only. `wake` is 1 for PWR, 2 for touch, 3 for BOOT, 0 otherwise; a time of
+/// -1 was not reached.
+fn write(wake: u8) {
     let [beep, microphone, frame, advertising, connection, block] =
         core::array::from_fn(|i| match TIMES[i].load(Ordering::Relaxed) {
             0 => -1,

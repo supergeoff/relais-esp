@@ -120,6 +120,8 @@ struct IoBus {
 
 /// The flash store. The control task holds it, so that its frame stays small.
 static STORE: StaticCell<Store> = StaticCell::new();
+/// Tries of the set-up of the touch chip.
+const TOUCH_TRIES: u32 = 5;
 const TOUCH_QUEUE_DEPTH: usize = 8;
 static TOUCH_EVENTS: Channel<CriticalSectionRawMutex, touch::Event, TOUCH_QUEUE_DEPTH> =
     Channel::new();
@@ -280,6 +282,11 @@ async fn main(spawner: Spawner) -> ! {
                 Ok(()) => go_to_sleep(&mut display, peripherals.LPWR).await,
                 Err(err) => error!("Slint: startup failed: {err}"),
             }
+        }
+        // Without a screen, nothing would ever end the wake take and close the microphone.
+        if early.is_some() {
+            audio::discard(WAKE_TURN);
+            ble::session(|session| session.push(ToPhone::Discard(WAKE_TURN)));
         }
     } else {
         error!("CO5300: unusable PSRAM framebuffer and Slint heap ({bytes} bytes)");
@@ -465,9 +472,16 @@ async fn read_touch(device: Device, reset: Output<'static>, mut irq: Input<'stat
     let mut driver = CST92xx::new(transport, Delay)
         .with_reset(reset)
         .with_config(config);
-    if let Err(err) = driver.init().await {
-        error!("CST92xx: initialization failed: {err:?}");
-        return;
+    // The Bluetooth thread, which starts meanwhile, can hold the processor past the time limit of
+    // a transaction: one failure must not leave the badge without touch.
+    let mut tries = 1;
+    while let Err(err) = driver.init().await {
+        if tries == TOUCH_TRIES {
+            error!("CST92xx: initialization failed: {err:?}");
+            return;
+        }
+        tries += 1;
+        Timer::after_millis(100).await;
     }
     let chip = driver.chip_info();
     info!("CST92xx: {} {chip:?}", driver.model_name());
