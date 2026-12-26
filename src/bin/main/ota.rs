@@ -33,7 +33,7 @@ pub use board_model::badge::network::{BootInfo, UpdateStatus};
 
 use crate::{
     http,
-    https::{self, Anchor, HttpsError, Sink},
+    https::{self, Anchor, HttpsError, Roots, Sink},
     https_time,
     ota_logic::{self, BootReport, SlotState, UpdateFailure, VERIFY_SECS, WriteError, Writer},
     release::{self, Release, Version},
@@ -74,32 +74,37 @@ const CURRENT: Version = match release::parse_const(env!("CARGO_PKG_VERSION")) {
     None => panic!("Cargo.toml holds a version that the updater cannot read"),
 };
 
-/// Roots of `api.github.com` and `github.com`. Their chain ends with Sectigo E46, which USERTrust
-/// ECC cross-signs. embedded-tls checks the anchor against the last certificate that the server
-/// sends, so USERTrust comes first, and Sectigo E46 is the fallback.
-const GITHUB_ANCHORS: [Anchor; 2] = [
+/// Roots for the GitHub hosts, which change certificate authority on their own: each host may end
+/// its chain under Let's Encrypt or under Sectigo. embedded-tls checks a root against the last
+/// certificate that the server sends, so ISRG Root X1 and USERTrust ECC, which cross-sign those
+/// last certificates, come before the roots for shorter chains.
+const GITHUB_ROOTS: [Anchor; 5] = [
+    (
+        "ISRG Root X1",
+        include_bytes!("../../../certs/isrg-root-x1.der"),
+    ),
     (
         "USERTrust ECC",
         include_bytes!("../../../certs/usertrust-ecc.der"),
     ),
     (
+        "ISRG Root X2",
+        include_bytes!("../../../certs/isrg-root-x2.der"),
+    ),
+    (
         "Sectigo E46",
         include_bytes!("../../../certs/sectigo-e46.der"),
-    ),
-];
-
-/// Roots of the release assets. Their chain ends with ISRG Root YR, which ISRG Root X1
-/// cross-signs. The order follows the same rule as `GITHUB_ANCHORS`.
-const ASSET_ANCHORS: [Anchor; 2] = [
-    (
-        "ISRG Root X1",
-        include_bytes!("../../../certs/isrg-root-x1.der"),
     ),
     (
         "ISRG Root YR",
         include_bytes!("../../../certs/isrg-root-yr.der"),
     ),
 ];
+
+/// Each host starts with the root of the chain seen on 2026-12-26.
+static API_ROOTS: Roots = Roots::new(&GITHUB_ROOTS, 0);
+static WEB_ROOTS: Roots = Roots::new(&GITHUB_ROOTS, 1);
+static ASSET_ROOTS: Roots = Roots::new(&GITHUB_ROOTS, 0);
 
 /// Set by the screen once a frame has been sent. The self-test reads it.
 pub static SCREEN_READY: AtomicBool = AtomicBool::new(false);
@@ -452,7 +457,7 @@ async fn download_image(
 ) -> Result<(), UpdateFailure> {
     let started = Instant::now();
     let mut download = Download::new(region, release.size);
-    match https::get(stack, rng, host, path, ANY, &ASSET_ANCHORS, &mut download).await {
+    match https::get(stack, rng, host, path, ANY, &ASSET_ROOTS, &mut download).await {
         Ok(()) => {}
         Err(HttpsError::Sink) => return Err(download.failure.unwrap_or(UpdateFailure::Http)),
         Err(err) => return Err(failure(err)),
@@ -516,7 +521,7 @@ async fn fetch_latest(
         API_HOST,
         API_PATH,
         JSON,
-        &GITHUB_ANCHORS,
+        &API_ROOTS,
         &mut response,
     );
     match with_timeout(REQUEST_TIMEOUT, request).await {
@@ -595,15 +600,7 @@ async fn redirect(
 ) -> Result<Vec<u8>, UpdateFailure> {
     let path = download_path(version);
     let mut answer = Redirect::default();
-    let request = https::get(
-        stack,
-        rng,
-        WEB_HOST,
-        &path,
-        ANY,
-        &GITHUB_ANCHORS,
-        &mut answer,
-    );
+    let request = https::get(stack, rng, WEB_HOST, &path, ANY, &WEB_ROOTS, &mut answer);
     match with_timeout(REQUEST_TIMEOUT, request).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => return Err(failure(err)),

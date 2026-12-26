@@ -12,7 +12,7 @@ use log::{info, warn};
 
 use crate::{
     clock::trace_ts,
-    https::{self, Anchor, HttpsError, Sink},
+    https::{self, Anchor, HttpsError, Roots, Sink},
 };
 
 const HOST: &str = "www.cloudflare.com";
@@ -31,6 +31,8 @@ const ANCHORS: [Anchor; 2] = [
         include_bytes!("../../../certs/gts-root-r4.der"),
     ),
 ];
+
+static ROOTS: Roots = Roots::new(&ANCHORS, 0);
 
 /// Why the time could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,7 +81,7 @@ pub async fn fetch_unix(
     rng: &mut impl CryptoRngCore,
 ) -> Result<u64, TimeError> {
     let mut trace = Trace::default();
-    https::get(stack, rng, HOST, PATH, "*/*", &ANCHORS, &mut trace)
+    https::get(stack, rng, HOST, PATH, "*/*", &ROOTS, &mut trace)
         .await
         .map_err(|err| match err {
             HttpsError::Dns => TimeError::Dns,

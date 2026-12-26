@@ -4,6 +4,7 @@
 //! Each pinned root gets its own connection. Only a certificate error lets the next root run.
 
 use alloc::{boxed::Box, vec::Vec};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use embassy_net::{IpAddress, IpEndpoint, Stack, dns::DnsQueryType, tcp::TcpSocket};
 use embassy_time::{Duration, Instant, with_timeout};
 use embedded_tls::{
@@ -17,6 +18,22 @@ use crate::{http, https_time::NetClock};
 /// Name of a pinned root for the logs, and the DER bytes of its certificate.
 pub type Anchor = (&'static str, &'static [u8]);
 
+/// The roots that a host is checked against, and the index of the one tried first: the last one
+/// that worked, since each try is a full handshake.
+pub struct Roots {
+    anchors: &'static [Anchor],
+    first: AtomicUsize,
+}
+
+impl Roots {
+    pub const fn new(anchors: &'static [Anchor], first: usize) -> Self {
+        Self {
+            anchors,
+            first: AtomicUsize::new(first),
+        }
+    }
+}
+
 const HTTPS_PORT: u16 = 443;
 /// Connect timeout, and the longest silence tolerated on the socket.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -26,8 +43,8 @@ const TLS_READ_BUFFER_BYTES: usize = 16_640;
 const TLS_WRITE_BUFFER_BYTES: usize = 16_384;
 const TCP_BUFFER_BYTES: usize = 4096;
 /// Room for the certificate list of the server, which embedded-tls copies whole and refuses with
-/// `OutOfMemory` when it is longer. On 2026-12-20 `openssl s_client -msg` showed a Certificate
-/// message of 2748 bytes for api.github.com and github.com, and of 4142 bytes for
+/// `OutOfMemory` when it is longer. On 2026-12-26 `openssl s_client -msg` showed a Certificate
+/// message of 3434 bytes for api.github.com, of 2748 bytes for github.com, and of 4142 bytes for
 /// release-assets.githubusercontent.com. The margin covers renewals.
 const CERTIFICATE_BYTES: usize = 8192;
 /// Longest response head that `get` collects before it gives up.
@@ -64,8 +81,9 @@ pub trait Sink {
 
 /// Sends `GET path` to `host` over TLS 1.3 and gives the response to `sink`.
 ///
-/// `accept` is the value of the `Accept` header. `anchors` are tried in order, and each one gets a
-/// new connection. The first anchor whose certificate verifies carries the request. The per-read
+/// `accept` is the value of the `Accept` header. The anchors of `roots` are tried in order from the
+/// first one, and each one gets a new connection. The first anchor whose certificate verifies
+/// carries the request, and `roots` starts with it from then on. The per-read
 /// timeout is `TIMEOUT`, and the transfer has no total deadline.
 pub async fn get(
     stack: Stack<'static>,
@@ -73,13 +91,19 @@ pub async fn get(
     host: &str,
     path: &[u8],
     accept: &str,
-    anchors: &[Anchor],
+    roots: &Roots,
     sink: &mut impl Sink,
 ) -> Result<(), HttpsError> {
     let request = request(host, path, accept)?;
-    for &(name, anchor) in anchors {
+    let anchors = roots.anchors;
+    let start = roots.first.load(Ordering::Relaxed);
+    for index in (start..anchors.len()).chain(0..start) {
+        let (name, anchor) = anchors[index];
         match attempt(stack, &mut *rng, host, name, anchor, &request, &mut *sink).await {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                roots.first.store(index, Ordering::Relaxed);
+                return Ok(());
+            }
             Err(Attempt::Certificate) => warn!("HTTPS: {name} rejected the certificate"),
             Err(Attempt::Failed(err)) => return Err(err),
         }
