@@ -487,7 +487,6 @@ async fn open_chime(
         }
     };
     let (end, _) = play(tx, amp, buffers, Speech::new(), pull, || asked(turn)).await;
-    log_stack();
     match end {
         Some(end) => Some(end),
         None => wait(turn, Instant::now() + HUSH).await,
@@ -639,6 +638,8 @@ async fn take(
         thousandths(echo),
         capture.loud()
     );
+    // Here, since a log before the microphone would delay it by a few milliseconds.
+    log_stack();
     end
 }
 

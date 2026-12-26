@@ -259,7 +259,7 @@ type Ble = ExternalController<BleConnector<'static>, 4>;
 type Host<'a> = trouble_host::Stack<'a, Ble, DefaultPacketPool>;
 type Connected<'a, 'b> = GattConnection<'a, 'b, DefaultPacketPool>;
 
-static BLE_STACK: ConstStaticCell<Stack<16384>> = ConstStaticCell::new(Stack::new());
+static BLE_STACK: ConstStaticCell<Stack<20480>> = ConstStaticCell::new(Stack::new());
 static BLE_PAINT: Painted = Painted::new();
 static BLE_EXECUTOR: StaticCell<Executor> = StaticCell::new();
 const BLE_PRIORITY: usize = 2;
