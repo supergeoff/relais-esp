@@ -31,7 +31,7 @@ const FAIL_AT_MS: u64 = DOWNLOAD_MS / 2;
 const START: Version = Version {
     major: 1,
     minor: 0,
-    patch: 0,
+    patch: 1,
 };
 const NEXT: Version = Version {
     major: 1,
