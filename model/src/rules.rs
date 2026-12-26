@@ -13,7 +13,7 @@ use crate::{
 pub fn work_of(command: &Command) -> Option<Work> {
     match command {
         // « Oublier » counts as a join: a sleep that dropped it would leave the network saved.
-        Command::Connect(..) | Command::Forget => Some(Work::Join),
+        Command::Connect(..) | Command::Rejoin | Command::Forget => Some(Work::Join),
         Command::CheckUpdate | Command::Install => Some(Work::Update),
         Command::Scan => None,
     }
@@ -23,7 +23,11 @@ pub fn work_of(command: &Command) -> Option<Work> {
 fn joinable(command: &Command) -> bool {
     match command {
         Command::Connect(_, auth) => !matches!(auth, Auth::Wpa3 | Auth::Unsupported),
-        Command::Scan | Command::Forget | Command::CheckUpdate | Command::Install => true,
+        Command::Scan
+        | Command::Rejoin
+        | Command::Forget
+        | Command::CheckUpdate
+        | Command::Install => true,
     }
 }
 
@@ -32,7 +36,7 @@ fn joinable(command: &Command) -> bool {
 fn time_ok_for(command: &Command, status: Status) -> bool {
     match command {
         Command::CheckUpdate | Command::Install => status == Status::Ready,
-        Command::Scan | Command::Connect(_, _) | Command::Forget => true,
+        Command::Scan | Command::Connect(_, _) | Command::Rejoin | Command::Forget => true,
     }
 }
 

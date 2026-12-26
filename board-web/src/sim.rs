@@ -206,6 +206,7 @@ impl Sim {
         match command {
             Command::Scan => self.fire(Event::Command(Kind::Scan), self.now_ms),
             Command::Connect(credentials, _) => self.start_join(&credentials),
+            Command::Rejoin => self.fire(Event::Command(Kind::Rejoin), self.now_ms),
             Command::Forget => {
                 self.fire(Event::Command(Kind::Forget), self.now_ms);
             }

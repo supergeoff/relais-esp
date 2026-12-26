@@ -548,10 +548,7 @@ impl Control<'_, '_> {
                 self.dispatch(Event::Boot { saved: seen }).await;
             }
             // A typed network takes the place of the automatic join.
-            Some(command) => {
-                self.command(command).await;
-                end_busy();
-            }
+            Some(command) => self.serve_command(command).await,
             None => self.dispatch(Event::Boot { saved }).await,
         }
         loop {
@@ -565,10 +562,7 @@ impl Control<'_, '_> {
                 return;
             }
             match self.wait().await {
-                Trigger::Command(command) => {
-                    self.command(command).await;
-                    end_busy();
-                }
+                Trigger::Command(command) => self.serve_command(command).await,
                 Trigger::LinkLost => {
                     self.link = false;
                     self.dispatch(Event::Lost).await;
@@ -680,9 +674,22 @@ impl Control<'_, '_> {
         .map(Instant::from_micros)
     }
 
+    /// Runs an accepted command, then frees the place of the next one. A join of the saved network
+    /// frees it first, as the automatic one does, so that a typed network can take its place.
+    async fn serve_command(&mut self, command: Command) {
+        if matches!(command, Command::Rejoin) {
+            end_busy();
+            self.command(command).await;
+        } else {
+            self.command(command).await;
+            end_busy();
+        }
+    }
+
     async fn command(&mut self, command: Command) {
         match command {
             Command::Scan => self.dispatch(Event::Command(Kind::Scan)).await,
+            Command::Rejoin => self.dispatch(Event::Command(Kind::Rejoin)).await,
             Command::Forget => self.dispatch(Event::Command(Kind::Forget)).await,
             Command::Connect(credentials, auth) => {
                 self.pending = Some((credentials, auth));

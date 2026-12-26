@@ -27,6 +27,8 @@ const CONNECTING: &str = "Connexion…";
 pub enum Command {
     Scan,
     Connect(Credentials, Auth),
+    /// Joins the saved network with the saved password.
+    Rejoin,
     Forget,
     CheckUpdate,
     Install,
@@ -149,6 +151,8 @@ struct Attempt {
     started_ms: u64,
     /// `Connecting` has been read, so the statuses after it are this attempt's.
     connecting: bool,
+    /// Of the saved network, with its saved password. A typed join may take its place.
+    rejoin: bool,
 }
 
 /// What the pages keep.
@@ -380,16 +384,34 @@ impl Badge {
         self.follow_radio(self.active_ms);
     }
 
-    /// A line of the list. An open network connects at once, a protected one asks its password.
+    /// A line of the list. The saved network is joined with its saved password, unless it is
+    /// connected already. Else an open one connects at once, and a protected one asks its password.
     pub fn pick(&mut self, now_ms: u64, index: usize) {
         if !self.on_page(now_ms, Screen::Networks)
-            || self.pages.attempt.is_some()
+            || self
+                .pages
+                .attempt
+                .as_ref()
+                .is_some_and(|attempt| !attempt.rejoin)
             || index >= self.pages.count
         {
             return;
         }
         let network = self.pages.scanned[index];
         self.pages.error = "";
+        let radio = &self.pages.radio;
+        let known = radio
+            .saved()
+            .is_some_and(|saved| saved.ssid() == network.ssid());
+        if known && matches!(network.auth, Auth::Open | Auth::Wpa2 | Auth::Wpa2Wpa3) {
+            let status = radio.status();
+            if !joined(status) {
+                self.rejoin(now_ms, network, status);
+            }
+            return;
+        }
+        // The join of the saved network gives way to the picked one.
+        self.pages.attempt = None;
         match network.auth {
             Auth::Open => {
                 if let Some(credentials) = Credentials::new(network.ssid(), b"") {
@@ -404,12 +426,29 @@ impl Badge {
         }
     }
 
+    /// Follows a join of the saved network, asked for unless one is under way.
+    fn rejoin(&mut self, now_ms: u64, network: Network, status: Status) {
+        let under_way = status == Status::Connecting;
+        if under_way || self.pages.radio.request(Command::Rejoin) {
+            // The keyboard is for this network, if its password is refused.
+            self.pages.chosen = Some(network);
+            self.pages.attempt = Some(Attempt {
+                started_ms: now_ms,
+                connecting: under_way,
+                rejoin: true,
+            });
+        } else {
+            self.pages.error = BUSY_TEXT;
+        }
+    }
+
     fn join(&mut self, now_ms: u64, credentials: Credentials, auth: Auth) {
         let command = Command::Connect(credentials, auth);
         if self.pages.radio.request(command) {
             self.pages.attempt = Some(Attempt {
                 started_ms: now_ms,
                 connecting: false,
+                rejoin: false,
             });
             self.pages.error = "";
         } else {
@@ -556,6 +595,9 @@ impl Badge {
                 }
             }
             Status::Failed(failure) if settled && failure != Failure::Time => {
+                if failure == Failure::Auth && attempt.rejoin {
+                    self.browse(Some(Screen::Password));
+                }
                 self.pages.attempt = None;
                 self.pages.error = failure_line(failure);
             }
@@ -734,7 +776,7 @@ fn wifi_row(status: Status, saved: Option<Network>) -> String {
         (Status::Failed(failure), _) if failure != Failure::Time => {
             String::from(failure_line(failure))
         }
-        (_, Some(ssid)) => format!("Éteint, réseau {ssid}"),
+        (_, Some(ssid)) => format!("Enregistré : {ssid}"),
         (_, None) => String::from("Aucun réseau enregistré"),
     }
 }
@@ -807,6 +849,7 @@ pub(super) mod tests {
             self.call(match command {
                 Command::Scan => "scan",
                 Command::Connect(..) => "connect",
+                Command::Rejoin => "rejoin",
                 Command::Forget => "forget",
                 Command::CheckUpdate => "check",
                 Command::Install => "install",
@@ -1233,5 +1276,83 @@ pub(super) mod tests {
         radio.status.set(Status::Connecting);
         badge.open_update(10);
         assert_eq!(badge.network_view().action, Action::None);
+    }
+
+    /// The list, with « maison » saved and the radio as `status`.
+    fn listed_saved(status: Status) -> (Badge, Rc<Fake>) {
+        let (badge, radio) = listed();
+        radio.saved.set(Some(network("maison", Auth::Wpa2)));
+        radio.status.set(status);
+        (badge, radio)
+    }
+
+    #[test]
+    fn the_connected_network_ignores_a_tap() {
+        let (mut badge, radio) = listed_saved(Status::Ready);
+        badge.pick(30, 0);
+        assert_eq!(badge.screen(), Screen::Networks);
+        assert_eq!(radio.calls(), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn the_saved_network_is_joined_without_the_keyboard() {
+        let (mut badge, radio) = listed_saved(Status::Unconfigured);
+        badge.pick(30, 0);
+        assert_eq!(badge.screen(), Screen::Networks);
+        assert_eq!(radio.calls(), ["rejoin"]);
+        assert_eq!(badge.network_view().note, "Connexion…");
+        radio.status.set(Status::Connecting);
+        badge.tick(100);
+        radio.status.set(Status::Ready);
+        badge.tick(200);
+        assert_eq!(badge.screen(), Screen::Networks);
+        assert_eq!(badge.network_view().note, "");
+    }
+
+    #[test]
+    fn a_refused_saved_password_opens_the_keyboard() {
+        let (mut badge, radio) = listed_saved(Status::Unconfigured);
+        badge.pick(30, 0);
+        radio.status.set(Status::Connecting);
+        badge.tick(100);
+        radio.status.set(Status::Failed(Failure::Auth));
+        badge.tick(200);
+        assert_eq!(badge.screen(), Screen::Password);
+        let view = badge.network_view();
+        assert_eq!(
+            (view.ssid.as_str(), view.password_note),
+            ("maison", "Mot de passe refusé")
+        );
+        badge.key(300, "a");
+        assert_eq!(badge.network_view().password, "•");
+    }
+
+    #[test]
+    fn a_tap_waits_for_the_join_under_way() {
+        let (mut badge, radio) = listed_saved(Status::Connecting);
+        badge.pick(30, 0);
+        assert_eq!(badge.screen(), Screen::Networks);
+        assert_eq!(radio.calls(), [] as [&str; 0]);
+        radio.status.set(Status::Failed(Failure::Auth));
+        badge.tick(200);
+        assert_eq!(badge.screen(), Screen::Password);
+    }
+
+    #[test]
+    fn another_network_is_picked_while_the_saved_one_is_joined() {
+        let (mut badge, radio) = listed_saved(Status::Unconfigured);
+        badge.pick(30, 0);
+        radio.status.set(Status::Connecting);
+        badge.tick(100);
+        radio.calls();
+        badge.pick(200, 1);
+        assert_eq!(radio.calls(), ["connect"]);
+    }
+
+    #[test]
+    fn the_settings_name_the_saved_network_while_the_radio_is_off() {
+        let (badge, radio) = settings();
+        radio.saved.set(Some(network("maison", Auth::Wpa2)));
+        assert_eq!(badge.network_view().wifi_row, "Enregistré : maison");
     }
 }

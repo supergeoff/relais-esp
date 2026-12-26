@@ -32,6 +32,8 @@ pub enum Status {
 pub enum Kind {
     Scan,
     Connect,
+    /// Join the saved network.
+    Rejoin,
     Forget,
 }
 
@@ -132,6 +134,11 @@ impl Phase {
                 },
                 Some(Effect::Connect { screen: true }),
             ),
+            Event::Command(Kind::Rejoin) if self.saved() => (
+                Phase::auto_attempt(),
+                Some(Effect::Connect { screen: false }),
+            ),
+            Event::Command(Kind::Rejoin) => (self, None),
             Event::Command(Kind::Forget) => (Phase::Unconfigured, Some(Effect::Erase)),
             Event::IpUp => match self {
                 Phase::Connecting { screen: true, .. } => (Phase::Fetching, Some(Effect::Save)),
@@ -565,5 +572,18 @@ mod tests {
             (Phase::Unconfigured, None)
         );
         assert_eq!(Phase::Ready.next(Event::Cancelled), (Phase::Ready, None));
+    }
+
+    #[test]
+    fn a_rejoin_joins_the_saved_network_again() {
+        let failed = Phase::Failed {
+            failure: Failure::Auth,
+            saved: true,
+        };
+        let (phase, effect) = failed.next(Event::Command(Kind::Rejoin));
+        assert!(phase.automatic_join());
+        assert_eq!(effect, Some(Effect::Connect { screen: false }));
+        let none = Phase::Unconfigured;
+        assert_eq!(none.next(Event::Command(Kind::Rejoin)), (none, None));
     }
 }
