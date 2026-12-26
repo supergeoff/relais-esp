@@ -14,6 +14,9 @@ const START: usize = 10;
 const SILENT_MS: u64 = 200;
 /// The longest silence that stands for lost frames, in blocks.
 const MAX_GAP: u16 = 10;
+/// A stream whose first frame comes this soon after a local stop was on its way at that stop, and
+/// is stopped too: the phone has not yet heard that it must be silent.
+const STOP_HOLD_MS: u64 = 1_000;
 
 /// One block of sound, still encoded.
 #[derive(Debug)]
@@ -65,6 +68,12 @@ pub struct Playback {
     stopped: bool,
     started: bool,
     starved: bool,
+    /// The stream was given up as over.
+    ended: bool,
+    /// Until then, a stream that begins is stopped.
+    held_until_ms: u64,
+    /// Nothing is taken until the link is gone.
+    closed: bool,
     last_ms: u64,
     counters: Counters,
 }
@@ -78,6 +87,9 @@ impl Playback {
             stopped: false,
             started: false,
             starved: false,
+            ended: false,
+            held_until_ms: 0,
+            closed: false,
             last_ms: 0,
             counters: Counters {
                 received: 0,
@@ -98,16 +110,20 @@ impl Playback {
         let Some(frame) = wire::speaker_frame(frame) else {
             return;
         };
+        if self.closed {
+            return;
+        }
         let current = self.stream == Some(frame.stream);
         let Some((state, data)) = frame.sound else {
             if current {
-                self.stop();
+                self.silence();
             }
             return;
         };
         self.counters.received += 1;
         if !current {
-            self.clear();
+            self.reset();
+            self.stopped = now_ms < self.held_until_ms;
             // Without the room, every frame of the stream counts as dropped.
             let _ = self.blocks.try_reserve_exact(CAPACITY);
             self.stream = Some(frame.stream);
@@ -121,7 +137,8 @@ impl Playback {
         self.next_seq = frame.seq.wrapping_add(1);
         self.last_ms = now_ms;
         self.counters.lost += u32::from(gap);
-        if core::mem::take(&mut self.starved) {
+        // Both are a hole in what is heard.
+        if core::mem::take(&mut self.starved) | core::mem::take(&mut self.ended) {
             self.counters.underruns += 1;
         }
         for _ in 0..gap.min(MAX_GAP) {
@@ -155,6 +172,7 @@ impl Playback {
                 // What may still come gathers a reserve again.
                 self.started = false;
                 self.starved = false;
+                self.ended = true;
                 Pull::Over
             }
             None => {
@@ -164,19 +182,39 @@ impl Playback {
         }
     }
 
-    /// Silences the current stream for good, as a button does.
-    pub fn stop(&mut self) {
+    /// Silences for good the current stream, and one that was on its way, as a button does.
+    pub fn stop(&mut self, now_ms: u64) {
+        self.held_until_ms = now_ms.saturating_add(STOP_HOLD_MS);
+        self.silence();
+    }
+
+    /// Silences the current stream for good.
+    fn silence(&mut self) {
         self.blocks.clear();
         self.stopped = true;
         self.started = false;
         self.starved = false;
+        self.ended = false;
+    }
+
+    /// Takes nothing more until `clear`: the link is being dropped, with frames still on the air.
+    pub fn close(&mut self) {
+        self.silence();
+        self.closed = true;
+    }
+
+    /// Nothing of a stream is left.
+    fn reset(&mut self) {
+        self.silence();
+        self.stream = None;
+        self.stopped = false;
     }
 
     /// Forgets the stream, when its link ends: any stream may follow.
     pub fn clear(&mut self) {
-        self.stop();
-        self.stream = None;
-        self.stopped = false;
+        self.reset();
+        self.closed = false;
+        self.held_until_ms = 0;
     }
 }
 
@@ -276,6 +314,8 @@ mod tests {
         assert!(matches!(playback.pull(500), Pull::Over));
         push(&mut playback, 1, [10], 600);
         assert!(matches!(playback.pull(600), Pull::Wait));
+        // The 200 ms that ran dry are heard as a hole.
+        assert_eq!(playback.counters().underruns, 1);
     }
 
     #[test]
@@ -348,17 +388,51 @@ mod tests {
     #[test]
     fn a_stream_stopped_here_stays_silent_until_a_new_one() {
         let mut playback = playing();
-        playback.stop();
+        playback.stop(0);
         push(&mut playback, 1, 10..30, 0);
         assert!(matches!(playback.pull(0), Pull::Over));
+        push(&mut playback, 2, 0..10, STOP_HOLD_MS);
+        assert_eq!(sound(&mut playback, STOP_HOLD_MS), 1000);
+    }
+
+    #[test]
+    fn a_stream_that_was_on_its_way_at_a_local_stop_stays_silent() {
+        let mut playback = Playback::new();
+        playback.stop(100);
+        push(&mut playback, 1, 0..10, 99 + STOP_HOLD_MS);
+        assert!(matches!(playback.pull(99 + STOP_HOLD_MS), Pull::Over));
+        // For good, unlike the next one.
+        push(&mut playback, 1, 10..20, 100 + STOP_HOLD_MS);
+        assert!(matches!(playback.pull(100 + STOP_HOLD_MS), Pull::Over));
+        push(&mut playback, 2, 0..10, 100 + STOP_HOLD_MS);
+        assert_eq!(sound(&mut playback, 100 + STOP_HOLD_MS), 1000);
+    }
+
+    #[test]
+    fn a_stop_of_the_phone_holds_no_other_stream() {
+        let mut playback = playing();
+        playback.push(&frame(1, 10)[..HEADER_BYTES], 0);
         push(&mut playback, 2, 0..10, 0);
         assert_eq!(sound(&mut playback, 0), 1000);
     }
 
     #[test]
+    fn a_closed_reserve_takes_nothing_until_the_link_is_gone() {
+        for mut playback in [playing(), Playback::new()] {
+            playback.close();
+            push(&mut playback, 1, 10..30, 2 * STOP_HOLD_MS);
+            push(&mut playback, 2, 0..10, 2 * STOP_HOLD_MS);
+            assert!(matches!(playback.pull(3 * STOP_HOLD_MS), Pull::Over));
+            playback.clear();
+            push(&mut playback, 2, 0..10, 3 * STOP_HOLD_MS);
+            assert_eq!(sound(&mut playback, 3 * STOP_HOLD_MS), 1000);
+        }
+    }
+
+    #[test]
     fn a_cut_link_leaves_nothing_and_any_stream_may_follow() {
         let mut playback = playing();
-        playback.stop();
+        playback.stop(0);
         playback.clear();
         assert!(matches!(playback.pull(1000), Pull::Over));
         push(&mut playback, 1, 0..10, 0);

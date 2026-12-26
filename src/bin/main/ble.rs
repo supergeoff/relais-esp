@@ -135,7 +135,8 @@ pub fn next_voice(pcm: &mut [i16; BLOCK_SAMPLES]) -> Voice {
 /// ignored; the next answer is heard.
 #[expect(dead_code, reason = "the player of the next task calls it")]
 pub fn stop_voice() {
-    PLAYBACK.lock(|cell| cell.borrow_mut().stop());
+    let now_ms = Instant::now().as_millis();
+    PLAYBACK.lock(|cell| cell.borrow_mut().stop(now_ms));
     VOICE.signal(());
 }
 
@@ -148,6 +149,19 @@ pub fn voice_counters() -> Counters {
 /// Empties the reserve of the voice.
 fn clear_voice() {
     PLAYBACK.lock(|cell| cell.borrow_mut().clear());
+    VOICE.signal(());
+}
+
+/// Empties the reserve and refuses the frames that the link still brings while it drains.
+fn close_voice() {
+    PLAYBACK.lock(|cell| {
+        let mut playback = cell.borrow_mut();
+        playback.close();
+        // Without a link, no end of link would open it again.
+        if !CONNECTED.load(Ordering::Relaxed) {
+            playback.clear();
+        }
+    });
     VOICE.signal(());
 }
 
@@ -172,7 +186,7 @@ fn locked<R>(f: impl FnOnce(&mut Session) -> R) -> Option<R> {
 pub async fn close() {
     STOPPED.store(true, Ordering::Relaxed);
     CHANGED.signal(());
-    clear_voice();
+    close_voice();
     drop_link().await;
 }
 
@@ -182,7 +196,7 @@ pub async fn forget() {
     // The stack keeps it until the link is gone.
     BOND.lock(|cell| cell.set(None));
     CHANGED.signal(());
-    clear_voice();
+    close_voice();
     drop_link().await;
 }
 
