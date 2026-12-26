@@ -86,10 +86,13 @@ pub struct Capture {
     /// The loudest block since the last reading, and of the whole take.
     peak: f32,
     loudest: f32,
+    /// The loudest block of what `echo` kept out of the level.
+    echoed: f32,
     /// The quietest block with nothing silenced nor missing.
     floor: Option<f32>,
-    /// Of the block being filled.
+    /// Of the block being filled: what counts for its level, and the echo of the beep.
     sound: Sound,
+    ring: Sound,
     /// A left sample that is not zero came since the last `heard`.
     alive: bool,
 }
@@ -109,8 +112,10 @@ impl Capture {
             echo: 0,
             peak: 0.0,
             loudest: 0.0,
+            echoed: 0.0,
             floor: None,
             sound: Sound::default(),
+            ring: Sound::default(),
             alive: false,
         }
     }
@@ -154,8 +159,12 @@ impl Capture {
             self.pcm[self.filled] = if popped { 0 } else { left };
             let echo = self.echo > 0;
             self.echo = self.echo.saturating_sub(1);
-            if !popped && !echo {
-                self.sound.add(left);
+            if !popped {
+                if echo {
+                    self.ring.add(left);
+                } else {
+                    self.sound.add(left);
+                }
             }
             self.filled += 1;
             if self.filled == BLOCK_SAMPLES {
@@ -177,15 +186,17 @@ impl Capture {
         core::mem::take(&mut self.peak)
     }
 
-    /// The loudest level of the take and its noise floor, to set `MIC_GAIN`.
-    pub fn summary(&self) -> (f32, f32) {
-        (self.loudest, self.floor.unwrap_or(0.0))
+    /// The loudest level of the take, its noise floor, to set `MIC_GAIN`, and the loudest level
+    /// right after the beep, which counts for neither.
+    pub fn summary(&self) -> (f32, f32, f32) {
+        (self.loudest, self.floor.unwrap_or(0.0), self.echoed)
     }
 
     /// The samples gathered so far, as a block.
     fn block(&mut self) -> VoiceBlock {
         let sound = core::mem::take(&mut self.sound);
         let level = sound.level();
+        self.echoed = self.echoed.max(core::mem::take(&mut self.ring).level());
         self.peak = self.peak.max(level);
         self.loudest = self.loudest.max(level);
         if sound.count == BLOCK_SAMPLES as i64 {
@@ -357,7 +368,8 @@ mod tests {
         blocks(&mut capture, &stereo(0, BLOCK_SAMPLES * 100));
         assert!(capture.peak() > SPEECH_LEVEL);
         assert_eq!(capture.peak(), 0.0);
-        let (peak, floor) = capture.summary();
+        let (peak, floor, echo) = capture.summary();
+        assert_eq!(echo, 0.0);
         assert!(peak > SPEECH_LEVEL);
         assert_eq!(floor, 0.0);
     }
@@ -398,10 +410,17 @@ mod tests {
         let got = blocks(&mut capture, &stereo(20_000, ECHO_SAMPLES));
         assert!(samples(&got[2]).iter().any(|s| s.unsigned_abs() > 10_000));
         assert_eq!(capture.peak(), 0.0);
-        assert_eq!(capture.summary(), (0.0, 0.0));
-        // What comes after is heard.
+        let (peak, floor, echo) = capture.summary();
+        assert_eq!((peak, floor), (0.0, 0.0));
+        // Kept apart, to see on the board what the beep leaves.
+        assert_eq!(echo, 1.0);
+        // What comes after is heard, and is no echo.
+        blocks(&mut capture, &stereo(0, BLOCK_SAMPLES * 2));
         blocks(&mut capture, &stereo(400, BLOCK_SAMPLES));
         assert!(capture.peak() > SPEECH_LEVEL);
+        let (peak, _, after) = capture.summary();
+        assert!(peak > SPEECH_LEVEL && peak < echo);
+        assert_eq!(after, echo);
     }
 
     #[test]
