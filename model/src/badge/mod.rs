@@ -3,7 +3,9 @@
 pub mod app;
 pub mod browse;
 pub mod gesture;
+pub mod memory;
 pub mod messages;
+pub mod session;
 pub mod state;
 pub mod text;
 pub mod wire;

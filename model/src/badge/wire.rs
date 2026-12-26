@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 use super::messages::{Conversation, Failure, FromPhone, Message, ToPhone};
 use crate::adpcm::{Adpcm, BLOCK_BYTES};
 
+/// Version of the format, told in `hello`.
+pub const VERSION: u32 = 1;
+
 /// A longer message is dropped.
 pub const MAX_MESSAGE: usize = 32 * 1024;
 
@@ -64,9 +67,16 @@ impl Reassembly {
             self.message.clear();
             self.next = Some(number);
         }
-        if self.next != Some(number) || self.message.len() + payload.len() > MAX_MESSAGE {
-            self.next = None;
+        let length = self.message.len() + payload.len();
+        if self.next != Some(number) || length > MAX_MESSAGE {
+            // The board has little memory: a dropped message gives its own back.
+            *self = Reassembly::default();
             return None;
+        }
+        if length > self.message.capacity() {
+            // Doubles as a vector does, without going past the largest message.
+            let room = length.max(2 * self.message.capacity()).min(MAX_MESSAGE);
+            self.message.reserve_exact(room - self.message.len());
         }
         self.message.extend_from_slice(payload);
         if header & LAST == 0 {
@@ -75,6 +85,11 @@ impl Reassembly {
         }
         self.next = None;
         String::from_utf8(core::mem::take(&mut self.message)).ok()
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        self.message.capacity()
     }
 }
 
@@ -92,6 +107,21 @@ pub fn voice_frame(
     frame[8] = state.index;
     frame[HEADER_BYTES..].copy_from_slice(data);
     frame
+}
+
+/// What the badge says first on a link. `session` changes at each start of the badge.
+// The same estimate as for `encode`.
+#[allow(clippy::large_stack_frames)]
+pub fn encode_hello(session: &str) -> String {
+    json!({"type": "hello", "version": VERSION, "session": session}).to_string()
+}
+
+/// The version of the phone, when `text` is its `hello`.
+// The same estimate as for `decode`.
+#[allow(clippy::large_stack_frames)]
+pub fn decode_hello(text: &str) -> Option<u32> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    (value["type"] == "hello").then(|| number(&value["version"]))?
 }
 
 // The lint measures the temporaries of `json!` and `Value`: trees on the heap, no large buffer.
@@ -331,6 +361,18 @@ mod tests {
             "{",
         ] {
             assert_eq!(decode(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_hellos_are_written_and_read() {
+        assert_eq!(
+            encode_hello("a1"),
+            r#"{"session":"a1","type":"hello","version":1}"#
+        );
+        assert_eq!(decode_hello(r#"{"type":"hello","version":2}"#), Some(2));
+        for other in [r#"{"type":"link","version":1}"#, r#"{"type":"hello"}"#, "{"] {
+            assert_eq!(decode_hello(other), None, "{other}");
         }
     }
 

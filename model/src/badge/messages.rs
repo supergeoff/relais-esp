@@ -58,6 +58,8 @@ pub enum FromPhone {
     Settings {
         beep: bool,
     },
+    /// The hello of the phone has another version. `Session` makes it: it is never on the wire.
+    Incompatible(Failure),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,4 +84,8 @@ pub enum Failure {
     NotUnderstood,
     ModelFailed,
     SessionExpired,
+    /// The phone speaks a newer version of the format.
+    BadgeOutdated,
+    /// The phone speaks an older one.
+    PhoneOutdated,
 }

@@ -4,6 +4,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::memory::{self, Memory, Notes};
 use super::messages::{Conversation, Failure, FromPhone, Message, ToPhone, Turn};
 
 /// The microphone closes after this long without speech.
@@ -118,12 +119,33 @@ pub struct Badge {
     pub(super) can_replay: bool,
     pub(super) conversations: Vec<Conversation>,
     pub(super) messages: Vec<Message>,
+    /// A phone is associated: without one, nothing can receive the voice.
+    pub(super) paired: bool,
+    /// Which side to update, until a phone links again.
+    pub(super) outdated: Option<Failure>,
+    /// The notes as last given to the flash, and whether they may differ from them since.
+    saved: Notes,
+    pub(super) unsaved: bool,
 }
 
 impl Badge {
-    pub fn new(now_ms: u64) -> Badge {
+    /// `memory` is what the flash kept.
+    // The lint measures the whole state, returned by value.
+    #[allow(clippy::large_stack_frames)]
+    pub fn new(now_ms: u64, memory: &Memory) -> Badge {
+        let paired = memory.bond.is_some();
+        // The list to read without the phone: a title alone cannot be chosen.
+        let listed = memory.notes.titles.iter().map(|title| Conversation {
+            id: String::new(),
+            title: title.clone(),
+            when: String::new(),
+        });
         Badge {
-            screen: Screen::Home,
+            screen: if paired {
+                Screen::Home
+            } else {
+                Screen::Pairing
+            },
             effects: VecDeque::new(),
             last_turn: 0,
             turn: None,
@@ -137,7 +159,7 @@ impl Badge {
             level: 0.0,
             cancelled_until_ms: 0,
             muted: false,
-            beep: true,
+            beep: memory.notes.beep,
             title: String::from(NEW_CONVERSATION),
             current: None,
             heard: String::new(),
@@ -151,11 +173,45 @@ impl Badge {
             usb: false,
             call_open: false,
             active_ms: now_ms,
-            phone_name: String::new(),
+            phone_name: memory.notes.phone_name.clone(),
             can_replay: false,
-            conversations: Vec::new(),
+            conversations: listed.collect(),
             messages: Vec::new(),
+            paired,
+            outdated: None,
+            saved: memory.notes.clone(),
+            unsaved: false,
         }
+    }
+
+    /// A phone is associated: said by the firmware once a pairing succeeded. A link says it too.
+    pub fn bonded(&mut self, now_ms: u64) {
+        self.tick(now_ms);
+        self.paired = true;
+        if self.screen == Screen::Pairing && self.pairing_code.is_none() {
+            self.active_ms = now_ms;
+            self.screen = Screen::Home;
+        }
+    }
+
+    /// What to write to the flash, when it changed. Never during a call, so never during a take.
+    pub fn take_notes(&mut self) -> Option<Notes> {
+        if self.call_open || !core::mem::take(&mut self.unsaved) {
+            return None;
+        }
+        let titles = self.conversations.iter().take(memory::TITLES);
+        let notes = Notes {
+            phone_name: String::from(memory::cut(&self.phone_name)),
+            beep: self.beep,
+            titles: titles
+                .map(|c| String::from(memory::cut(&c.title)))
+                .collect(),
+        };
+        if notes == self.saved {
+            return None;
+        }
+        self.saved = notes.clone();
+        Some(notes)
     }
 
     pub fn button(&mut self, now_ms: u64, button: Button) {
@@ -171,8 +227,14 @@ impl Badge {
             Button::Pwr if self.screen == Screen::Listening => self.close_mic(),
             // This press was meant to close the microphone, which `tick` has just done.
             Button::Pwr if was_listening => {}
-            Button::Pwr if self.screen == Screen::Pairing => self.cut_voice(),
-            Button::Pwr => self.open_mic(now_ms),
+            Button::Pwr if self.screen == Screen::Pairing => {
+                self.wake(now_ms);
+                self.cut_voice();
+            }
+            Button::Pwr => match self.outdated {
+                Some(failure) => self.refuse(now_ms, failure),
+                None => self.open_mic(now_ms),
+            },
             Button::Boot => self.boot(now_ms),
         }
     }
@@ -182,6 +244,7 @@ impl Badge {
         match message {
             FromPhone::Link(linked) => self.link(now_ms, linked),
             FromPhone::PairingCode(code) => self.pairing(now_ms, code),
+            FromPhone::Incompatible(failure) => self.incompatible(now_ms, failure),
             FromPhone::Speaking(turn, on) => self.speaking(now_ms, turn, on),
             FromPhone::CallClosed(turn) if turn == self.last_turn => self.call_closed(now_ms),
             of_turn @ (FromPhone::Understood(..)
@@ -198,11 +261,18 @@ impl Badge {
             FromPhone::Phone { name, can_replay } => {
                 self.phone_name = name;
                 self.can_replay = can_replay;
+                self.unsaved = true;
             }
-            FromPhone::Conversations(list) => self.conversations = list,
+            FromPhone::Conversations(list) => {
+                self.conversations = list;
+                self.unsaved = true;
+            }
             FromPhone::Messages(list) => self.messages = list,
             FromPhone::Current { id, title } => self.follow_conversation(id, title),
-            FromPhone::Settings { beep } => self.beep = beep,
+            FromPhone::Settings { beep } => {
+                self.beep = beep;
+                self.unsaved = true;
+            }
             _ => {}
         }
     }
@@ -456,6 +526,25 @@ impl Badge {
         self.screen = Screen::Failure(failure);
     }
 
+    /// No phrase can leave until one side is updated, not even one that waits for the link.
+    fn incompatible(&mut self, now_ms: u64, failure: Failure) {
+        self.bonded(now_ms);
+        self.outdated = Some(failure);
+        if self.screen == Screen::Working {
+            self.discard();
+        }
+        self.leave_browsing();
+        self.failed(now_ms, failure);
+    }
+
+    /// PWR says again which side to update, instead of opening the microphone.
+    fn refuse(&mut self, now_ms: u64, failure: Failure) {
+        self.cut_voice();
+        self.asleep = false;
+        self.leave_browsing();
+        self.fail(now_ms, failure);
+    }
+
     /// The phone gave up. An open microphone closes first.
     fn failed(&mut self, now_ms: u64, failure: Failure) {
         if self.screen == Screen::Listening {
@@ -468,6 +557,10 @@ impl Badge {
     fn link(&mut self, now_ms: u64, linked: bool) {
         let lost = self.linked && !linked;
         self.linked = linked;
+        if linked {
+            self.outdated = None;
+            self.bonded(now_ms);
+        }
         if !lost {
             return;
         }
@@ -496,7 +589,9 @@ impl Badge {
             self.screen = Screen::Pairing;
         } else if self.screen == Screen::Pairing {
             self.active_ms = now_ms;
-            self.screen = Screen::Home;
+            if self.paired {
+                self.screen = Screen::Home;
+            }
         }
     }
 }
@@ -504,14 +599,23 @@ impl Badge {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::badge::browse::{SLEEP_MS, ScrollEdge, UNPAIRED_SLEEP_MS};
+    use crate::badge::gesture::Gesture;
     use alloc::vec::Vec;
 
     pub(crate) fn drain(badge: &mut Badge) -> Vec<Effect> {
         core::iter::from_fn(|| badge.take_effect()).collect()
     }
 
+    pub(crate) fn bonded() -> Memory {
+        Memory {
+            bond: Some([0; 40]),
+            ..Memory::default()
+        }
+    }
+
     pub(crate) fn linked() -> Badge {
-        let mut badge = Badge::new(0);
+        let mut badge = Badge::new(0, &bonded());
         badge.phone(0, FromPhone::Link(true));
         badge
     }
@@ -547,7 +651,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_new_badge_shows_nothing_left_over() {
-        let badge = Badge::new(0);
+        let badge = Badge::new(0, &bonded());
         let view = badge.view(0);
         assert!(!view.cancelled && !view.muted && !view.cut && !view.confirm_forget);
         assert_eq!(view.listening_ms, 0);
@@ -813,7 +917,7 @@ pub(super) mod tests {
     #[test]
     fn a_button_applies_the_deadlines_that_passed_first() {
         // The phone is missing: PWR on that very frame does not send the phrase.
-        let mut listening = Badge::new(0);
+        let mut listening = Badge::new(0, &bonded());
         listening.button(0, Button::Pwr);
         listening.level(100, 0.5);
         drain(&mut listening);
@@ -822,7 +926,7 @@ pub(super) mod tests {
         assert_eq!(listening.screen(), Screen::Failure(Failure::PhoneMissing));
 
         // BOOT then starts over from the failure instead of muting the request.
-        let mut waiting = Badge::new(0);
+        let mut waiting = Badge::new(0, &bonded());
         waiting.button(0, Button::Pwr);
         waiting.level(100, 0.5);
         waiting.button(200, Button::Pwr);
@@ -839,7 +943,7 @@ pub(super) mod tests {
 
     #[test]
     fn missing_phone_drops_the_phrase() {
-        let mut badge = Badge::new(0);
+        let mut badge = Badge::new(0, &bonded());
         badge.button(1_000, Button::Pwr);
         badge.level(2_000, 0.5);
         badge.button(3_000, Button::Pwr);
@@ -854,7 +958,7 @@ pub(super) mod tests {
         assert_eq!(drain(&mut badge), []);
         assert_eq!(badge.screen(), Screen::Failure(Failure::PhoneMissing));
 
-        let mut listening = Badge::new(0);
+        let mut listening = Badge::new(0, &bonded());
         listening.button(0, Button::Pwr);
         drain(&mut listening);
         listening.tick(PHONE_TIMEOUT_MS);
@@ -864,7 +968,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_link_in_time_keeps_the_phrase() {
-        let mut badge = Badge::new(0);
+        let mut badge = Badge::new(0, &bonded());
         badge.button(0, Button::Pwr);
         badge.phone(PHONE_TIMEOUT_MS - 1, FromPhone::Link(true));
         badge.tick(PHONE_TIMEOUT_MS);
@@ -1003,6 +1107,146 @@ pub(super) mod tests {
         badge.button(500, Button::Boot);
         let view = badge.view(500);
         assert_eq!((view.heard, view.text, view.cut), ("", "", false));
+    }
+
+    const EDGES: ScrollEdge = ScrollEdge {
+        top: true,
+        bottom: true,
+    };
+
+    fn listed(badge: &mut Badge, title: &str) {
+        let conversation = Conversation {
+            id: String::from("c1"),
+            title: String::from(title),
+            when: String::from("Hier"),
+        };
+        badge.phone(10, FromPhone::Conversations(std::vec![conversation]));
+    }
+
+    #[test]
+    fn without_a_bond_pwr_opens_nothing_and_sleep_waits_two_minutes() {
+        let mut badge = Badge::new(0, &Memory::default());
+        assert_eq!(badge.screen(), Screen::Pairing);
+        badge.button(100, Button::Pwr);
+        assert_eq!(badge.screen(), Screen::Pairing);
+        assert_eq!(drain(&mut badge), []);
+        badge.tick(100 + UNPAIRED_SLEEP_MS - 1);
+        assert_eq!(badge.screen(), Screen::Pairing);
+        badge.tick(100 + UNPAIRED_SLEEP_MS);
+        assert_eq!(badge.screen(), Screen::Asleep);
+        // PWR wakes it, still without a microphone.
+        badge.button(200_000, Button::Pwr);
+        assert_eq!(badge.screen(), Screen::Pairing);
+        assert_eq!(drain(&mut badge), []);
+    }
+
+    #[test]
+    fn a_completed_pairing_opens_the_badge() {
+        let mut badge = Badge::new(0, &Memory::default());
+        badge.phone(10, FromPhone::PairingCode(Some(482_915)));
+        badge.tick(UNPAIRED_SLEEP_MS * 2);
+        assert_eq!(badge.screen(), Screen::Pairing);
+        // A failed pairing leaves the badge without a phone.
+        badge.phone(300_000, FromPhone::PairingCode(None));
+        assert_eq!(badge.screen(), Screen::Pairing);
+        badge.bonded(300_100);
+        assert_eq!(badge.screen(), Screen::Home);
+        badge.tick(300_100 + SLEEP_MS);
+        assert_eq!(badge.screen(), Screen::Asleep);
+    }
+
+    #[test]
+    fn with_a_bond_sleep_comes_after_15_seconds() {
+        let mut badge = Badge::new(0, &bonded());
+        badge.tick(SLEEP_MS);
+        assert_eq!(badge.screen(), Screen::Asleep);
+    }
+
+    #[test]
+    fn reloaded_titles_are_offline_and_cannot_be_chosen() {
+        let mut memory = bonded();
+        memory.notes.titles = std::vec![String::from("Thé")];
+        memory.notes.phone_name = String::from("Poco");
+        let mut badge = Badge::new(0, &memory);
+        badge.gesture(10, &Gesture::Left, EDGES);
+        let view = badge.view(10);
+        assert!(view.offline);
+        assert_eq!(view.phone_name, "Poco");
+        assert_eq!(view.conversations[0].title, "Thé");
+        badge.phone(20, FromPhone::Link(true));
+        badge.choose(30, 1);
+        assert_eq!(badge.screen(), Screen::Conversations);
+        assert_eq!(drain(&mut badge), []);
+    }
+
+    #[test]
+    fn an_outdated_side_is_shown_at_once_and_again_on_pwr() {
+        let mut badge = Badge::new(0, &bonded());
+        badge.button(0, Button::Pwr);
+        badge.level(100, 0.5);
+        drain(&mut badge);
+        let failure = Screen::Failure(Failure::BadgeOutdated);
+        badge.phone(200, FromPhone::Incompatible(Failure::BadgeOutdated));
+        assert_eq!(badge.screen(), failure);
+        assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Discard(1))]);
+        badge.button(300, Button::Boot);
+        drain(&mut badge);
+        badge.tick(300 + SLEEP_MS);
+        assert_eq!(badge.screen(), Screen::Asleep);
+        badge.button(100_000, Button::Pwr);
+        assert_eq!(badge.screen(), failure);
+        assert_eq!(drain(&mut badge), []);
+        // An updated phone links.
+        badge.phone(100_100, FromPhone::Link(true));
+        badge.button(100_200, Button::Pwr);
+        assert_eq!(badge.screen(), Screen::Listening);
+    }
+
+    #[test]
+    fn a_phrase_waiting_for_the_phone_is_dropped_by_an_outdated_side() {
+        let mut badge = Badge::new(0, &bonded());
+        badge.button(0, Button::Pwr);
+        badge.level(100, 0.5);
+        badge.button(200, Button::Pwr);
+        drain(&mut badge);
+        badge.phone(300, FromPhone::Incompatible(Failure::PhoneOutdated));
+        assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Discard(1))]);
+    }
+
+    #[test]
+    fn notes_are_given_once_changed_and_never_during_a_call() {
+        let mut badge = linked();
+        assert_eq!(badge.take_notes(), None);
+        listed(&mut badge, &"é".repeat(70));
+        badge.phone(10, FromPhone::Settings { beep: false });
+        badge.button(20, Button::Pwr);
+        assert_eq!(badge.take_notes(), None);
+        badge.button(30, Button::Boot);
+        badge.phone(40, FromPhone::CallClosed(1));
+        let notes = badge.take_notes().unwrap();
+        assert!(!notes.beep);
+        assert_eq!(notes.titles, ["é".repeat(60)]);
+        assert_eq!(badge.take_notes(), None);
+        // The same list again changes nothing.
+        listed(&mut badge, &"é".repeat(70));
+        assert_eq!(badge.take_notes(), None);
+    }
+
+    #[test]
+    fn forgetting_empties_the_notes() {
+        let mut badge = linked();
+        listed(&mut badge, "Thé");
+        let phone = FromPhone::Phone {
+            name: String::from("Poco"),
+            can_replay: false,
+        };
+        badge.phone(10, phone);
+        assert!(badge.take_notes().is_some());
+        badge.gesture(20, &Gesture::Down, EDGES);
+        badge.ask_forget(30);
+        badge.answer_forget(40, true);
+        let notes = badge.take_notes().unwrap();
+        assert_eq!((notes.phone_name.as_str(), notes.titles.len()), ("", 0));
     }
 
     #[test]

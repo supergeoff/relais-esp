@@ -4,7 +4,7 @@ import "stack-ui/Figtree-Variable.ttf";
 import { Stack } from "stack_tokens.slint";
 
 export enum Page { home, listening, working, answer, failure, approval, pairing, conversations, messages, settings, asleep }
-export enum Fault { phone-missing, no-network, link-lost, voice-unavailable, not-understood, model-failed, session-expired }
+export enum Fault { phone-missing, no-network, link-lost, voice-unavailable, not-understood, model-failed, session-expired, badge-outdated, phone-outdated }
 
 export struct ConversationRow { title: string, sub: string, selected: bool }
 export struct MessageRow { mine: bool, text: string }
@@ -277,14 +277,18 @@ component AnswerText inherits VerticalLayout {
 component Failure inherits Rectangle {
     in property <Fault> fault;
     property <bool> session: root.fault == Fault.session-expired;
-    property <bool> retries: root.session || root.fault == Fault.voice-unavailable
+    property <bool> outdated: root.fault == Fault.badge-outdated || root.fault == Fault.phone-outdated;
+    // Something to do on one side, rather than a breakdown.
+    property <bool> todo: root.session || root.outdated;
+    // PWR does not simply speak again.
+    property <bool> retries: root.todo || root.fault == Fault.voice-unavailable
         || root.fault == Fault.not-understood;
 
     Center {
         Pill {
-            text: root.session ? "À faire" : "Panne";
-            ink: root.session ? Stack.warning : Stack.destructive;
-            surface: root.session ? Stack.warning-surface : Stack.destructive-surface;
+            text: root.todo ? "À faire" : "Panne";
+            ink: root.todo ? Stack.warning : Stack.destructive;
+            surface: root.todo ? Stack.warning-surface : Stack.destructive-surface;
             dot: true;
         }
         ModalTitle {
@@ -294,6 +298,8 @@ component Failure inherits Rectangle {
                 : root.fault == Fault.voice-unavailable ? "Service vocal indisponible"
                 : root.fault == Fault.not-understood ? "Je n'ai pas compris"
                 : root.fault == Fault.model-failed ? "Échec"
+                : root.fault == Fault.badge-outdated ? "Mets à jour le badge"
+                : root.fault == Fault.phone-outdated ? "Mets à jour RELAIS"
                 : "Reconnecte-toi sur le téléphone";
         }
         Caption {
@@ -303,6 +309,8 @@ component Failure inherits Rectangle {
                 : root.fault == Fault.voice-unavailable ? "Appuie sur PWR pour réessayer."
                 : root.fault == Fault.not-understood ? "Appuie sur PWR pour recommencer."
                 : root.fault == Fault.model-failed ? "La réponse du modèle n'a pas abouti."
+                : root.fault == Fault.badge-outdated ? "RELAIS est plus récent que lui."
+                : root.fault == Fault.phone-outdated ? "Elle est plus ancienne que le badge."
                 : "Ta session a expiré.";
         }
     }
@@ -327,8 +335,10 @@ component Approval inherits Center {
 component Pairing inherits Center {
     in property <string> code;
 
-    Caption { text: "Code d'association"; }
-    Text {
+    // Without a code, no phone is associated yet.
+    if root.code == "": ModalTitle { text: "Ouvre RELAIS et touche Associer"; }
+    if root.code != "": Caption { text: "Code d'association"; }
+    if root.code != "": Text {
         text: root.code;
         color: Stack.foreground;
         font-size: Stack.title-page-size;
@@ -337,7 +347,7 @@ component Pairing inherits Center {
         line-height-factor: 0.918;
         horizontal-alignment: center;
     }
-    Text {
+    if root.code != "": Text {
         text: "Saisis ce code sur ton téléphone.";
         color: Stack.foreground;
         font-size: Stack.body-sm-size;

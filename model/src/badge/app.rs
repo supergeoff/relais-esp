@@ -14,6 +14,7 @@ use slint::{
 
 use super::browse::ScrollEdge;
 use super::gesture::{Gesture, Recognizer, STILL_PX};
+use super::memory::{Memory, Notes};
 use super::messages::{Conversation, Failure, FromPhone, Message};
 use super::state::{Badge, Button, Effect, NEW_CONVERSATION, Screen, View};
 use super::text::{printable, title};
@@ -147,7 +148,7 @@ impl BadgeApp {
     /// Builds and shows the scene. The caller installs the Slint platform first.
     // Called once at start-up; the large frame is the generated scene's.
     #[allow(clippy::large_stack_frames)]
-    pub fn new(now_ms: u64) -> Result<BadgeApp, PlatformError> {
+    pub fn new(now_ms: u64, memory: &Memory) -> Result<BadgeApp, PlatformError> {
         let ui = BadgeScene::new()?;
         let actions = Rc::new(RefCell::new(VecDeque::new()));
         wire(&ui, &actions);
@@ -155,7 +156,7 @@ impl BadgeApp {
         ui.show()?;
         let mut app = BadgeApp {
             ui,
-            badge: Badge::new(now_ms),
+            badge: Badge::new(now_ms, memory),
             recognizer: Recognizer::default(),
             actions,
             press: None,
@@ -282,6 +283,17 @@ impl BadgeApp {
     pub fn phone(&mut self, now_ms: u64, message: FromPhone) {
         self.badge.phone(now_ms, cleaned(message));
         self.sync(now_ms);
+    }
+
+    /// A pairing with a phone succeeded. The first link says it too.
+    pub fn bonded(&mut self, now_ms: u64) {
+        self.badge.bonded(now_ms);
+        self.sync(now_ms);
+    }
+
+    /// What the flash must now keep, when it changed. Never during a take.
+    pub fn take_notes(&mut self) -> Option<Notes> {
+        self.badge.take_notes()
     }
 
     pub fn level(&mut self, now_ms: u64, level: f32) {
@@ -541,6 +553,8 @@ fn fault(failure: Failure) -> Fault {
         Failure::NotUnderstood => Fault::NotUnderstood,
         Failure::ModelFailed => Fault::ModelFailed,
         Failure::SessionExpired => Fault::SessionExpired,
+        Failure::BadgeOutdated => Fault::BadgeOutdated,
+        Failure::PhoneOutdated => Fault::PhoneOutdated,
     }
 }
 

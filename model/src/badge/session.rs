@@ -1,0 +1,650 @@
+//! The badge side of the Bluetooth conversation: the hello, the order of what leaves, and the
+//! reserve of voice that waits for the phone. No hardware.
+
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use super::messages::{Failure, FromPhone, ToPhone, Turn};
+use super::wire::{self, Reassembly};
+use crate::adpcm::{Adpcm, BLOCK_BYTES};
+
+/// Voice blocks of 20 ms that wait for the link: 12 s.
+pub const RESERVE: usize = 600;
+/// Room in the queue for the messages around the reserve.
+const MESSAGES: usize = 16;
+const FRAME_BYTES: usize = 9 + BLOCK_BYTES;
+
+/// A block of the microphone, with the codec state from before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoiceBlock {
+    pub predictor: i16,
+    pub index: u8,
+    pub data: [u8; BLOCK_BYTES],
+}
+
+/// One notification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Out {
+    /// A fragment of a message.
+    Message(Vec<u8>),
+    Voice([u8; FRAME_BYTES]),
+}
+
+/// What a waiting message is about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum About {
+    Start(Turn),
+    /// `Send`, `Discard` or `Mute`.
+    Take(Turn),
+    Battery,
+    Other,
+}
+
+// A block is kept in place: the reserve is allocated once.
+#[allow(clippy::large_enum_variant)]
+enum Item {
+    Message {
+        about: About,
+        text: String,
+    },
+    Voice {
+        turn: Turn,
+        seq: u16,
+        block: VoiceBlock,
+    },
+}
+
+impl Item {
+    fn turn(&self) -> Option<Turn> {
+        match self {
+            Item::Voice { turn, .. } => Some(*turn),
+            Item::Message {
+                about: About::Start(turn) | About::Take(turn),
+                ..
+            } => Some(*turn),
+            Item::Message { .. } => None,
+        }
+    }
+
+    fn is(&self, wanted: About) -> bool {
+        matches!(self, Item::Message { about, .. } if *about == wanted)
+    }
+}
+
+/// One conversation with the phone, over one link after the other.
+pub struct Session {
+    hello: String,
+    /// Set from the subscription of the phone to the end of the link.
+    mtu: Option<usize>,
+    /// The hello of the phone was accepted on this link.
+    ready: bool,
+    reassembly: Reassembly,
+    /// What waits to leave, in order.
+    queue: VecDeque<Item>,
+    /// The rest of the message under way.
+    fragments: VecDeque<Vec<u8>>,
+    /// What the Bluetooth stack had no room for.
+    refused: Option<Out>,
+    /// The take that accepts voice, and the number of its next block.
+    open: Option<Turn>,
+    seq: u16,
+    /// The last take whose `Start` left on this link.
+    started: Option<Turn>,
+    battery: Option<u8>,
+}
+
+impl Session {
+    /// `id` is drawn at random at each start of the badge.
+    pub fn new(id: String) -> Session {
+        Session {
+            hello: wire::encode_hello(&id),
+            mtu: None,
+            ready: false,
+            reassembly: Reassembly::default(),
+            queue: VecDeque::with_capacity(RESERVE + MESSAGES),
+            fragments: VecDeque::new(),
+            refused: None,
+            open: None,
+            seq: 0,
+            started: None,
+            battery: None,
+        }
+    }
+
+    /// The phone listens: `hello` goes first.
+    pub fn subscribed(&mut self, mtu: usize) {
+        self.mtu = Some(mtu);
+        self.ready = false;
+        self.refused = None;
+        self.fragments = wire::fragments(&self.hello, mtu).collect();
+    }
+
+    /// The link ended. A take that the phone has begun to receive is lost with it; one whose
+    /// `Start` has not left waits for the next link.
+    pub fn closed(&mut self) {
+        if let Some(turn) = self.started.take() {
+            self.close(turn);
+            self.queue.retain(|item| item.turn() != Some(turn));
+        }
+        if core::mem::take(&mut self.ready) {
+            self.battery = None;
+        }
+        self.mtu = None;
+        self.refused = None;
+        self.fragments.clear();
+        self.reassembly = Reassembly::default();
+    }
+
+    /// The message of the phone that this fragment completes, to give to `accept`.
+    pub fn received(&mut self, fragment: &[u8]) -> Option<String> {
+        self.reassembly.add(fragment)
+    }
+
+    /// Reads a message of the phone and gives what the badge has to learn from it.
+    pub fn accept(&mut self, text: &str) -> Vec<FromPhone> {
+        match wire::decode_hello(text) {
+            // A hello left over from a closed link opens nothing.
+            Some(_) if self.mtu.is_none() => Vec::new(),
+            Some(wire::VERSION) => {
+                self.ready = true;
+                Vec::new()
+            }
+            Some(version) => {
+                let outdated = if version > wire::VERSION {
+                    Failure::BadgeOutdated
+                } else {
+                    Failure::PhoneOutdated
+                };
+                alloc::vec![FromPhone::Incompatible(outdated)]
+            }
+            None if self.ready => wire::decode(text).into_iter().collect(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, message: ToPhone) {
+        let about = match message {
+            ToPhone::Start(turn) => {
+                self.open = Some(turn);
+                self.seq = 0;
+                About::Start(turn)
+            }
+            ToPhone::Send(turn) => {
+                // A take lost with its link has nothing left to send.
+                if !self.close(turn) {
+                    return;
+                }
+                About::Take(turn)
+            }
+            ToPhone::Discard(turn) => {
+                if !self.drop_take(turn) {
+                    return;
+                }
+                About::Take(turn)
+            }
+            ToPhone::Mute(turn) => About::Take(turn),
+            // Nothing that waited is for another phone, and an offline one is not told later.
+            ToPhone::ForgetPhone => {
+                self.queue.clear();
+                self.open = None;
+                if !self.ready {
+                    return;
+                }
+                About::Other
+            }
+            _ => About::Other,
+        };
+        self.enqueue(about, &message);
+    }
+
+    fn enqueue(&mut self, about: About, message: &ToPhone) {
+        let text = wire::encode(message);
+        self.queue.push_back(Item::Message { about, text });
+    }
+
+    /// Ends the voice of a take. Tells whether it was open.
+    fn close(&mut self, turn: Turn) -> bool {
+        self.open.take_if(|open| *open == turn).is_some()
+    }
+
+    /// Drops what waits of a take. Tells whether the phone has heard of it, and so must be told.
+    fn drop_take(&mut self, turn: Turn) -> bool {
+        self.close(turn);
+        let unheard = self.queue.iter().any(|item| item.is(About::Start(turn)));
+        self.queue.retain(|item| item.turn() != Some(turn));
+        !unheard && self.started == Some(turn)
+    }
+
+    /// Keeps a block of the take `turn`. Refused when that take is not open.
+    pub fn voice(&mut self, turn: Turn, block: VoiceBlock) -> bool {
+        if self.open != Some(turn) {
+            return false;
+        }
+        if self.queue.len() >= RESERVE {
+            self.make_room();
+        }
+        let seq = self.seq;
+        self.seq = seq.wrapping_add(1);
+        self.queue.push_back(Item::Voice { turn, seq, block });
+        true
+    }
+
+    /// Drops the oldest block of a full reserve. The numbers show the phone the gap.
+    fn make_room(&mut self) {
+        let voice = |item: &Item| matches!(item, Item::Voice { .. });
+        if self.queue.iter().filter(|item| voice(item)).count() < RESERVE {
+            return;
+        }
+        if let Some(oldest) = self.queue.iter().position(voice) {
+            self.queue.remove(oldest);
+        }
+    }
+
+    /// Tells the phone the charge when it changed. Only the latest value waits.
+    pub fn battery(&mut self, percent: u8) {
+        if self.battery.replace(percent) == Some(percent) {
+            return;
+        }
+        self.queue.retain(|item| !item.is(About::Battery));
+        self.enqueue(About::Battery, &ToPhone::Battery(percent));
+    }
+
+    /// The next notification, if the link lets one leave.
+    // The lint measures the frame of a voice block, returned by value. This is no iterator: it
+    // gives again after `None`.
+    #[allow(clippy::large_stack_frames, clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Option<Out> {
+        let mtu = self.mtu?;
+        if let Some(out) = self.refused.take() {
+            return Some(out);
+        }
+        if let Some(fragment) = self.fragments.pop_front() {
+            return Some(Out::Message(fragment));
+        }
+        if !self.ready {
+            return None;
+        }
+        match self.queue.pop_front()? {
+            Item::Message { about, text } => {
+                if let About::Start(turn) = about {
+                    self.started = Some(turn);
+                }
+                self.fragments = wire::fragments(&text, mtu).collect();
+                self.fragments.pop_front().map(Out::Message)
+            }
+            Item::Voice { turn, seq, block } => {
+                let state = Adpcm {
+                    predictor: block.predictor,
+                    index: block.index,
+                };
+                Some(Out::Voice(wire::voice_frame(turn, seq, state, &block.data)))
+            }
+        }
+    }
+
+    /// Takes back what could not be sent: it leaves first.
+    pub fn unsent(&mut self, out: Out) {
+        if self.mtu.is_some() {
+            self.refused = Some(out);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::large_stack_frames)]
+
+    use super::*;
+    use crate::badge::wire::MAX_MESSAGE;
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    /// What left, put back together.
+    #[derive(Debug, PartialEq)]
+    enum Sent {
+        Text(String),
+        /// Turn and number.
+        Voice(u32, u16),
+    }
+
+    fn text(message: ToPhone) -> Sent {
+        Sent::Text(wire::encode(&message))
+    }
+
+    fn drain(session: &mut Session) -> Vec<Sent> {
+        let mut reassembly = Reassembly::default();
+        let mut sent = Vec::new();
+        while let Some(out) = session.next() {
+            match out {
+                Out::Message(fragment) => {
+                    sent.extend(reassembly.add(&fragment).map(Sent::Text));
+                }
+                Out::Voice(frame) => sent.push(Sent::Voice(
+                    u32::from_le_bytes(frame[..4].try_into().unwrap()),
+                    u16::from_le_bytes(frame[4..6].try_into().unwrap()),
+                )),
+            }
+        }
+        sent
+    }
+
+    fn hello() -> Sent {
+        Sent::Text(wire::encode_hello("abc"))
+    }
+
+    const PHONE_HELLO: &str = r#"{"type":"hello","version":1}"#;
+
+    fn linked() -> Session {
+        let mut session = Session::new(String::from("abc"));
+        link(&mut session);
+        session
+    }
+
+    fn link(session: &mut Session) {
+        session.subscribed(247);
+        assert_eq!(drain(session), [hello()]);
+        assert_eq!(session.accept(PHONE_HELLO), []);
+    }
+
+    fn block(n: u8) -> VoiceBlock {
+        VoiceBlock {
+            predictor: -2,
+            index: 3,
+            data: [n; BLOCK_BYTES],
+        }
+    }
+
+    fn speak(session: &mut Session, turn: u32, blocks: usize) {
+        for _ in 0..blocks {
+            assert!(session.voice(turn, block(0)));
+        }
+    }
+
+    #[test]
+    fn nothing_leaves_before_the_hello_of_the_phone() {
+        let mut session = Session::new(String::from("abc"));
+        session.push(ToPhone::Start(1));
+        speak(&mut session, 1, 2);
+        assert_eq!(session.next(), None);
+        session.subscribed(247);
+        assert_eq!(drain(&mut session), [hello()]);
+        assert_eq!(session.accept(r#"{"type":"link","on":true}"#), []);
+        assert_eq!(drain(&mut session), []);
+        assert_eq!(session.accept(PHONE_HELLO), []);
+        assert_eq!(
+            drain(&mut session),
+            [
+                text(ToPhone::Start(1)),
+                Sent::Voice(1, 0),
+                Sent::Voice(1, 1)
+            ]
+        );
+        assert_eq!(
+            session.accept(r#"{"type":"link","on":true}"#),
+            [FromPhone::Link(true)]
+        );
+    }
+
+    #[test]
+    fn a_message_is_cut_for_the_link_and_read_back() {
+        let mut session = Session::new(String::from("abc"));
+        session.subscribed(23);
+        let mut fragments = 0;
+        let mut reassembly = Reassembly::default();
+        let mut read = None;
+        while let Some(Out::Message(fragment)) = session.next() {
+            assert!(fragment.len() <= 23 - 3);
+            fragments += 1;
+            read = reassembly.add(&fragment);
+        }
+        assert!(fragments > 1);
+        assert_eq!(read, Some(wire::encode_hello("abc")));
+        let mut got = None;
+        for fragment in wire::fragments(PHONE_HELLO, 23) {
+            got = session.received(&fragment);
+        }
+        assert_eq!(got.as_deref(), Some(PHONE_HELLO));
+    }
+
+    #[test]
+    fn voice_of_a_take_leaves_between_its_start_and_its_send() {
+        let mut session = linked();
+        session.push(ToPhone::Start(1));
+        speak(&mut session, 1, 300);
+        session.push(ToPhone::Send(1));
+        assert!(!session.voice(1, block(0)));
+        let mut expected = vec![text(ToPhone::Start(1))];
+        expected.extend((0..300).map(|n| Sent::Voice(1, n)));
+        expected.push(text(ToPhone::Send(1)));
+        assert_eq!(drain(&mut session), expected);
+    }
+
+    #[test]
+    fn the_frame_carries_the_state_and_the_data() {
+        let mut session = linked();
+        session.push(ToPhone::Start(7));
+        drain(&mut session);
+        assert!(session.voice(7, block(9)));
+        let state = Adpcm {
+            predictor: -2,
+            index: 3,
+        };
+        let frame = wire::voice_frame(7, 0, state, &[9; BLOCK_BYTES]);
+        assert_eq!(session.next(), Some(Out::Voice(frame)));
+    }
+
+    #[test]
+    fn voice_needs_an_open_turn() {
+        let mut session = linked();
+        assert!(!session.voice(1, block(0)));
+        session.push(ToPhone::Start(1));
+        assert!(!session.voice(2, block(0)));
+        session.push(ToPhone::Discard(1));
+        assert!(!session.voice(1, block(0)));
+    }
+
+    #[test]
+    fn a_take_given_up_before_the_link_sends_nothing() {
+        let mut session = Session::new(String::from("abc"));
+        session.push(ToPhone::Start(1));
+        speak(&mut session, 1, 200);
+        session.push(ToPhone::Mute(1));
+        session.push(ToPhone::Discard(1));
+        link(&mut session);
+        assert_eq!(drain(&mut session), []);
+        // Nor when it was already sent, as when the phone is found missing while waiting.
+        session.closed();
+        session.push(ToPhone::Start(2));
+        speak(&mut session, 2, 1);
+        session.push(ToPhone::Send(2));
+        session.push(ToPhone::Discard(2));
+        link(&mut session);
+        assert_eq!(drain(&mut session), []);
+    }
+
+    #[test]
+    fn a_discard_after_its_start_drops_the_waiting_voice_and_is_sent() {
+        let mut session = linked();
+        session.push(ToPhone::Start(1));
+        speak(&mut session, 1, 2);
+        assert!(matches!(session.next(), Some(Out::Message(_))));
+        session.push(ToPhone::Discard(1));
+        assert_eq!(drain(&mut session), [text(ToPhone::Discard(1))]);
+    }
+
+    #[test]
+    fn a_new_conversation_asked_offline_leaves_before_the_next_start() {
+        let mut session = Session::new(String::from("abc"));
+        session.push(ToPhone::NewConversation);
+        session.push(ToPhone::Start(1));
+        link(&mut session);
+        assert_eq!(
+            drain(&mut session),
+            [text(ToPhone::NewConversation), text(ToPhone::Start(1))]
+        );
+    }
+
+    #[test]
+    fn a_lost_link_drops_the_take_and_starts_again_with_hello() {
+        let mut session = linked();
+        session.push(ToPhone::Start(1));
+        speak(&mut session, 1, 3);
+        session.next();
+        let refused = session.next().unwrap();
+        session.unsent(refused);
+        session.push(ToPhone::Send(1));
+        session.closed();
+        assert_eq!(session.next(), None);
+        assert!(!session.voice(1, block(0)));
+        // The badge learns of the loss after the session did.
+        session.push(ToPhone::Discard(1));
+        session.push(ToPhone::Send(1));
+        session.push(ToPhone::NewConversation);
+        link(&mut session);
+        assert_eq!(drain(&mut session), [text(ToPhone::NewConversation)]);
+    }
+
+    #[test]
+    fn a_link_dropped_before_the_hellos_keeps_the_take() {
+        let mut session = Session::new(String::from("abc"));
+        session.push(ToPhone::Start(1));
+        session.subscribed(247);
+        session.next();
+        session.closed();
+        link(&mut session);
+        assert_eq!(drain(&mut session), [text(ToPhone::Start(1))]);
+        // A hello left over from a closed link opens nothing.
+        session.closed();
+        assert_eq!(session.accept(PHONE_HELLO), []);
+        session.push(ToPhone::NewConversation);
+        assert_eq!(session.next(), None);
+    }
+
+    #[test]
+    fn a_take_whose_start_has_not_left_survives_the_link() {
+        let mut session = linked();
+        session.push(ToPhone::Start(1));
+        speak(&mut session, 1, 1);
+        session.closed();
+        speak(&mut session, 1, 1);
+        session.push(ToPhone::Send(1));
+        link(&mut session);
+        assert_eq!(
+            drain(&mut session),
+            [
+                text(ToPhone::Start(1)),
+                Sent::Voice(1, 0),
+                Sent::Voice(1, 1),
+                text(ToPhone::Send(1))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_phone_forgotten_offline_is_not_told_to_the_next_one() {
+        let mut session = Session::new(String::from("abc"));
+        session.push(ToPhone::NewConversation);
+        session.push(ToPhone::ForgetPhone);
+        link(&mut session);
+        assert_eq!(drain(&mut session), []);
+        session.push(ToPhone::ForgetPhone);
+        assert_eq!(drain(&mut session), [text(ToPhone::ForgetPhone)]);
+    }
+
+    #[test]
+    fn the_sequence_restarts_at_each_take_and_wraps() {
+        let mut session = linked();
+        session.push(ToPhone::Start(1));
+        drain(&mut session);
+        for n in 0..=u32::from(u16::MAX) + 1 {
+            speak(&mut session, 1, 1);
+            assert_eq!(drain(&mut session), [Sent::Voice(1, n as u16)]);
+        }
+        session.push(ToPhone::Send(1));
+        session.push(ToPhone::Start(2));
+        drain(&mut session);
+        speak(&mut session, 2, 1);
+        assert_eq!(drain(&mut session), [Sent::Voice(2, 0)]);
+    }
+
+    #[test]
+    fn a_full_reserve_drops_the_oldest_block_and_keeps_the_numbers() {
+        let mut session = Session::new(String::from("abc"));
+        session.push(ToPhone::Start(1));
+        speak(&mut session, 1, RESERVE + 2);
+        session.push(ToPhone::Send(1));
+        link(&mut session);
+        let sent = drain(&mut session);
+        assert_eq!(sent.len(), RESERVE + 2);
+        assert_eq!(sent[0], text(ToPhone::Start(1)));
+        assert_eq!(sent[1], Sent::Voice(1, 2));
+        assert_eq!(sent[RESERVE], Sent::Voice(1, RESERVE as u16 + 1));
+        assert_eq!(sent[RESERVE + 1], text(ToPhone::Send(1)));
+    }
+
+    #[test]
+    fn another_version_gives_the_side_to_update_and_passes_nothing() {
+        for (version, failure) in [(2, Failure::BadgeOutdated), (0, Failure::PhoneOutdated)] {
+            let mut session = Session::new(String::from("abc"));
+            session.push(ToPhone::NewConversation);
+            session.subscribed(247);
+            drain(&mut session);
+            let hello = format!(r#"{{"type":"hello","version":{version}}}"#);
+            assert_eq!(session.accept(&hello), [FromPhone::Incompatible(failure)]);
+            assert_eq!(session.accept(r#"{"type":"link","on":true}"#), []);
+            assert_eq!(drain(&mut session), []);
+        }
+    }
+
+    #[test]
+    fn a_refused_notification_is_sent_again_first() {
+        let mut session = linked();
+        session.push(ToPhone::Start(1));
+        speak(&mut session, 1, 2);
+        let refused = session.next().unwrap();
+        session.unsent(refused.clone());
+        assert_eq!(session.next(), Some(refused));
+    }
+
+    #[test]
+    fn the_battery_is_sent_once_per_value() {
+        let mut session = linked();
+        for (percent, told) in [(82, true), (82, false), (81, true), (81, false)] {
+            session.battery(percent);
+            let expected = told.then(|| text(ToPhone::Battery(percent)));
+            assert_eq!(drain(&mut session), Vec::from_iter(expected), "{percent}");
+        }
+        session.battery(80);
+        session.battery(79);
+        session.battery(79);
+        // Only the latest value waits.
+        assert_eq!(drain(&mut session), [text(ToPhone::Battery(79))]);
+        session.battery(79);
+        assert_eq!(drain(&mut session), []);
+        // The next link is told again.
+        session.closed();
+        link(&mut session);
+        session.battery(79);
+        assert_eq!(drain(&mut session), [text(ToPhone::Battery(79))]);
+    }
+
+    #[test]
+    fn a_dropped_message_gives_its_memory_back() {
+        let mut session = linked();
+        let long = "a".repeat(MAX_MESSAGE + 1);
+        for fragment in wire::fragments(&long, 247) {
+            assert_eq!(session.received(&fragment), None);
+        }
+        assert_eq!(session.reassembly.capacity(), 0);
+        let largest = "a".repeat(MAX_MESSAGE);
+        let mut cut: Vec<_> = wire::fragments(&largest, 247).collect();
+        cut.pop();
+        for fragment in cut {
+            session.received(&fragment);
+            assert!(session.reassembly.capacity() <= MAX_MESSAGE);
+        }
+    }
+}

@@ -6,6 +6,7 @@ use std::rc::Rc;
 use board_model::{
     badge::{
         app::{BadgeApp, Fault, Page},
+        memory::Memory,
         messages::{FromPhone, ToPhone, Turn},
         state::{Button, Effect},
     },
@@ -68,7 +69,12 @@ impl Runtime {
     pub fn new(now_ms: u64) -> Result<Runtime, PlatformError> {
         CLOCK_MS.set(now_ms);
         let window = new_window();
-        let mut app = BadgeApp::new(now_ms)?;
+        // The page starts with its phone already associated.
+        let memory = Memory {
+            bond: Some([0; 40]),
+            ..Memory::default()
+        };
+        let mut app = BadgeApp::new(now_ms, &memory)?;
         app.power(now_ms, BATTERY_PERCENT, false);
         Ok(Runtime {
             app,
@@ -253,6 +259,8 @@ fn fault_name(fault: Fault) -> &'static str {
         Fault::NotUnderstood => "Non compris",
         Fault::ModelFailed => "Échec du modèle",
         Fault::SessionExpired => "Session expirée",
+        Fault::BadgeOutdated => "Badge à mettre à jour",
+        Fault::PhoneOutdated => "RELAIS à mettre à jour",
     }
 }
 

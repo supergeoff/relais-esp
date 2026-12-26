@@ -8,6 +8,8 @@ use super::state::{Badge, NEW_CONVERSATION, Screen};
 
 /// The badge sleeps this long after the last gesture, button or call.
 pub const SLEEP_MS: u64 = 15_000;
+/// A badge without a phone leaves the time to associate one.
+pub const UNPAIRED_SLEEP_MS: u64 = 120_000;
 
 /// Whether the content under the finger is scrolled to each end. Both for fixed content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +102,9 @@ impl Badge {
             self.cut_voice();
             return self.new_conversation();
         };
-        let Some(chosen) = self.conversations.get(index) else {
+        // A title kept in flash has no identifier: the phone has not listed it on this start.
+        let listed = self.conversations.get(index).filter(|c| !c.id.is_empty());
+        let Some(chosen) = listed else {
             return;
         };
         let (id, title) = (chosen.id.clone(), chosen.title.clone());
@@ -141,6 +145,9 @@ impl Badge {
         self.can_replay = false;
         self.call_open = false;
         self.pairing_code = None;
+        self.paired = false;
+        self.outdated = None;
+        self.unsaved = true;
         self.screen = Screen::Pairing;
     }
 
@@ -156,7 +163,11 @@ impl Badge {
         self.clear_exchange();
         self.messages.clear();
         self.leave_browsing();
-        self.screen = Screen::Home;
+        self.screen = if self.paired {
+            Screen::Home
+        } else {
+            Screen::Pairing
+        };
     }
 
     pub fn set_usb(&mut self, now_ms: u64, usb: bool) {
@@ -176,15 +187,16 @@ impl Badge {
     }
 
     pub(super) fn sleep_when_due(&mut self, now_ms: u64) {
+        // The pairing screen without a code only waits for an association.
+        let pairing = self.screen == Screen::Pairing;
+        let delay = if pairing { UNPAIRED_SLEEP_MS } else { SLEEP_MS };
         let busy = self.usb
             || self.call_open
             // A replay is said outside any call.
             || self.saying
-            || matches!(
-                self.screen,
-                Screen::Listening | Screen::Working | Screen::Pairing
-            );
-        if !busy && now_ms.saturating_sub(self.active_ms) >= SLEEP_MS {
+            || self.pairing_code.is_some() && pairing
+            || matches!(self.screen, Screen::Listening | Screen::Working);
+        if !busy && now_ms.saturating_sub(self.active_ms) >= delay {
             self.asleep = true;
         }
     }
@@ -196,7 +208,7 @@ mod tests {
     use crate::badge::messages::{Conversation, Failure, FromPhone, Message};
     use crate::badge::state::Button;
     use crate::badge::state::Effect;
-    use crate::badge::state::tests::{answer, answered, drain, linked, speak, working};
+    use crate::badge::state::tests::{answer, answered, bonded, drain, linked, speak, working};
     use alloc::string::String;
     use alloc::vec;
 
@@ -443,7 +455,7 @@ mod tests {
         badge.answer_forget(1_100, true);
         badge.phone(1_200, FromPhone::PairingCode(None));
         assert!(!badge.view(1_200).can_replay);
-        badge.tick(1_200 + SLEEP_MS);
+        badge.tick(1_200 + UNPAIRED_SLEEP_MS);
         assert_eq!(badge.screen(), Screen::Asleep);
     }
 
@@ -466,6 +478,8 @@ mod tests {
         assert_eq!(badge.view(1_400).pairing_code, None);
         assert!(badge.view(1_400).conversations.is_empty());
         badge.phone(1_500, FromPhone::PairingCode(None));
+        assert_eq!(badge.screen(), Screen::Pairing);
+        badge.phone(1_600, FromPhone::Link(true));
         assert_eq!(badge.screen(), Screen::Home);
     }
 
@@ -543,7 +557,7 @@ mod tests {
 
     #[test]
     fn a_take_dropped_without_a_phone_opens_no_call() {
-        let mut badge = Badge::new(0);
+        let mut badge = Badge::new(0, &bonded());
         badge.button(0, Button::Pwr);
         badge.button(100, Button::Pwr);
         badge.tick(100 + SLEEP_MS);
@@ -696,7 +710,7 @@ mod tests {
 
     #[test]
     fn a_link_that_was_never_there_does_not_close_the_call() {
-        let mut badge = Badge::new(0);
+        let mut badge = Badge::new(0, &bonded());
         badge.button(0, Button::Pwr);
         badge.level(50, 0.5);
         badge.button(100, Button::Pwr);

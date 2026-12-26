@@ -11,6 +11,7 @@ use std::{
 use board_model::{
     badge::{
         app::BadgeApp,
+        memory::Memory,
         messages::{Conversation, Failure, FromPhone, Message},
         state::{Button, Effect},
     },
@@ -32,9 +33,9 @@ thread_local! {
     static INSTALLED: Cell<bool> = const { Cell::new(false) };
 }
 
-struct Memory;
+struct InMemory;
 
-impl Platform for Memory {
+impl Platform for InMemory {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         WINDOW.with(|last| *last.borrow_mut() = Some(window.clone()));
@@ -56,11 +57,15 @@ pub struct Device {
 impl Device {
     pub fn new() -> Device {
         if !INSTALLED.replace(true) {
-            slint::platform::set_platform(Box::new(Memory)).expect("platform");
+            slint::platform::set_platform(Box::new(InMemory)).expect("platform");
         }
         // Slint's clock never goes back on a thread.
         let now_ms = CLOCK_MS.get();
-        let app = BadgeApp::new(now_ms).expect("scene");
+        let memory = Memory {
+            bond: Some([0; 40]),
+            ..Memory::default()
+        };
+        let app = BadgeApp::new(now_ms, &memory).expect("scene");
         let window = WINDOW
             .with(|last| last.borrow_mut().take())
             .expect("a window");
