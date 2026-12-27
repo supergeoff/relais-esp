@@ -55,7 +55,7 @@ scripts/web.sh
 
 Le script compile la page puis la sert sur `http://127.0.0.1:8765/`. Les écrans, la navigation et la logique sont ceux du firmware. Le téléphone, le Wi-Fi et les mises à jour sont simulés par la page, et le micro vient de celui du navigateur.
 
-La page est le simulateur du badge, avec un téléphone fictif ou le relais du Mac (dépôt `application relais`). Les réseaux sont fictifs : `demo` (ouvert), `Voisin` (protégé, mot de passe `demo1234`) et `Bureau` (non pris en charge).
+La page est le simulateur du badge, avec un téléphone fictif ou le relais du Mac (dépôt `application relais`). Avec le téléphone fictif, des boutons font arriver les alertes d'Open WebUI sur le badge. Les réseaux sont fictifs : `demo` (ouvert), `Voisin` (protégé, mot de passe `demo1234`) et `Bureau` (non pris en charge).
 
 ## Lancer le firmware dans esp32sim
 

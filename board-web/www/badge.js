@@ -257,6 +257,7 @@ function choosePhone(toRelay) {
     button.setAttribute("aria-pressed", String((button.dataset.phone === "relay") === toRelay));
   });
   byId("failure-field").hidden = toRelay;
+  byId("alerts-field").hidden = toRelay;
   byId("relay-notice").hidden = true;
   byId("mic-note").textContent = offNote();
   for (const id of ["mic", "mic-note", "privacy"]) byId(id).hidden = toRelay && !reachable;
@@ -386,6 +387,10 @@ function wireControls() {
     });
 
   failure.addEventListener("change", applyFault);
+  document.querySelectorAll("[data-alert]").forEach((button) => {
+    ignoreRepeats(button);
+    button.addEventListener("click", () => board.badge_alert(Number(button.dataset.alert)));
+  });
   battery.addEventListener("input", applyPower);
   toggle(usb, applyPower);
   toggle(ear, applyOutput);

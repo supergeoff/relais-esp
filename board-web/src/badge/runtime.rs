@@ -209,6 +209,13 @@ impl Runtime {
         }
     }
 
+    /// A button of the alerts, which the relay ignores. See `FakePhone::alert`.
+    pub fn alert(&mut self, kind: u8) {
+        if let Handset::Fake(phone) = &mut self.phone {
+            phone.alert(self.now_ms, kind);
+        }
+    }
+
     pub fn output(&mut self, ear: bool, speaker: bool) {
         self.output = (ear, speaker);
         match &mut self.phone {

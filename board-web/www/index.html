@@ -68,6 +68,17 @@
               <option value="8">Approbation demandée</option>
             </select>
           </div>
+          <div class="field" id="alerts-field">
+            <span id="lbl-alerts">Alerte à simuler</span>
+            <div class="actions" id="alerts" role="group" aria-labelledby="lbl-alerts">
+              <button type="button" class="button" data-alert="0">Question</button>
+              <button type="button" class="button" data-alert="1">Autorisation</button>
+              <button type="button" class="button" data-alert="2">Réponse finie</button>
+              <button type="button" class="button" data-alert="3">Trois questions</button>
+              <button type="button" class="button" data-alert="4">Autorisation coupée</button>
+              <button type="button" class="button" data-alert="5">Traitée ailleurs</button>
+            </div>
+          </div>
           <div class="switch-row"><span id="lbl-ear">Écouteurs connectés</span><button type="button" class="switch" role="switch" id="ear" aria-checked="true" aria-labelledby="lbl-ear"></button></div>
           <div class="segmented" role="group" aria-label="Sortie sans écouteurs" id="output" hidden>
             <button type="button" class="segmented-option" data-out="quiet" aria-pressed="true">Discret</button>

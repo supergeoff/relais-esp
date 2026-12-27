@@ -611,7 +611,7 @@ fn a_network_joined_from_the_settings_brings_an_update_that_installs() {
     assert_eq!(sim.status(), "Mise à jour");
     assert_eq!(
         sim.runtime.scene().get_headline(),
-        "Version 1.1.0 disponible"
+        "Version 1.2.0 disponible"
     );
     // « Installer ».
     tap(&mut sim, 320.0);
@@ -628,6 +628,38 @@ fn a_network_joined_from_the_settings_brings_an_update_that_installs() {
         sim.runtime
             .scene()
             .get_update_row()
-            .starts_with("Version 1.1.0")
+            .starts_with("Version 1.2.0")
     );
+}
+
+/// A tap once the screen has settled.
+fn settled_tap(sim: &mut Sim, x: f32, y: f32) {
+    sim.run(600);
+    sim.swipe((x, y), (x, y));
+}
+
+#[test]
+fn an_injected_question_is_opened_and_answered() {
+    let mut sim = Sim::new();
+    sim.runtime.alert(0);
+    sim.run(200);
+    assert_eq!(sim.status(), "Alerte");
+    settled_tap(&mut sim, 233.0, 233.0);
+    assert_eq!(sim.status(), "Question");
+    settled_tap(&mut sim, 233.0, 330.0);
+    sim.run(1_200);
+    assert_eq!(sim.runtime.scene().get_done_title(), "Réponse envoyée");
+}
+
+#[test]
+fn a_dictated_answer_opens_the_microphone_and_is_sent() {
+    let mut sim = Sim::new();
+    sim.runtime.alert(0);
+    sim.run(800);
+    sim.speak();
+    assert_eq!(sim.status(), "Écoute");
+    assert!(sim.runtime.take_beep());
+    sim.runtime.press(false);
+    sim.run(1_200);
+    assert_eq!(sim.runtime.scene().get_done_title(), "Réponse envoyée");
 }

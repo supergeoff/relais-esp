@@ -32,13 +32,13 @@ pub struct RelayPhone {
     held: VecDeque<ToPhone>,
     /// Earphones and loudspeaker, said again each time the link comes up.
     output: Option<(bool, bool)>,
-    /// Number of the last `Start` of the badge.
+    /// Number of the last take of the badge.
     turn: Turn,
 }
 
 impl Phone for RelayPhone {
     fn send(&mut self, _now_ms: u64, message: ToPhone) {
-        if let ToPhone::Start(turn) = message {
+        if let ToPhone::Start(turn) | ToPhone::Dictate { turn, .. } = message {
             self.turn = turn;
         }
         if self.linked {
@@ -133,6 +133,8 @@ impl RelayPhone {
     /// Keeps a message for later. A discarded phrase never leaves.
     fn hold(&mut self, message: ToPhone) {
         match message {
+            // An answer to an alert leaves at once or not at all.
+            ToPhone::Choose { .. } | ToPhone::Decide { .. } | ToPhone::Dictate { .. } => return,
             // A new phrase replaces the one that waits.
             ToPhone::Start(_) => self
                 .held

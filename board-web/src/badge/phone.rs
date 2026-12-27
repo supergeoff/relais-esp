@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 
 use board_model::badge::messages::{Conversation, Failure, FromPhone, Message, ToPhone, Turn};
 
+mod alerts;
+
 /// What stands for the phone on the other side of the link. The relay will implement it too.
 pub trait Phone {
     fn send(&mut self, now_ms: u64, message: ToPhone);
@@ -126,6 +128,7 @@ pub struct FakePhone {
     listening: bool,
     active_ms: u64,
     pairing_until: Option<u64>,
+    alerts: alerts::Alerts,
 }
 
 impl Phone for FakePhone {
@@ -180,6 +183,7 @@ impl FakePhone {
             listening: false,
             active_ms: now_ms,
             pairing_until: None,
+            alerts: Default::default(),
         }
     }
 
@@ -279,6 +283,7 @@ impl FakePhone {
         // Before the held phrase leaves, which must not reach an old conversation.
         self.leave_if_old(now_ms);
         self.send_data();
+        self.send_alerts();
         while let Some(message) = self.held.pop_front() {
             self.handle(now_ms, message);
         }
@@ -308,11 +313,14 @@ impl FakePhone {
         self.note = "";
         self.call = false;
         self.listening = false;
+        self.lose_answers();
     }
 
     /// Keeps a message for later. A discarded phrase never leaves.
     fn hold(&mut self, message: ToPhone) {
         match message {
+            // An answer to an alert leaves at once or not at all.
+            ToPhone::Choose { .. } | ToPhone::Decide { .. } | ToPhone::Dictate { .. } => return,
             // A new phrase replaces the one that waits.
             ToPhone::Start(_) => self
                 .held
@@ -330,7 +338,11 @@ impl FakePhone {
     fn handle(&mut self, now_ms: u64, message: ToPhone) {
         match message {
             ToPhone::Start(turn) => self.start(now_ms, turn),
-            ToPhone::Send(turn) => self.request(now_ms, turn),
+            ToPhone::Send(turn) => {
+                if !self.send_dictation(now_ms, turn) {
+                    self.request(now_ms, turn);
+                }
+            }
             ToPhone::Discard(turn) => self.discard(turn),
             ToPhone::Mute(turn) => self.mute(now_ms, turn),
             ToPhone::Replay => self.replay(now_ms),
@@ -345,13 +357,12 @@ impl FakePhone {
             ToPhone::ForgetPhone => self.forget(now_ms),
             // The simulator has no battery to report.
             ToPhone::Battery(_) => {}
-            // The simulated phone has no alerts yet.
-            ToPhone::AlertReceived(_)
-            | ToPhone::OpenAlert(_)
+            of_alert @ (ToPhone::OpenAlert(_)
             | ToPhone::Choose { .. }
             | ToPhone::Decide { .. }
-            | ToPhone::Dictate { .. }
-            | ToPhone::Awake(_) => {}
+            | ToPhone::Dictate { .. }) => self.handle_alert(now_ms, of_alert),
+            // Nothing to do: the list keeps what the badge has not handled.
+            ToPhone::AlertReceived(_) | ToPhone::Awake(_) => {}
         }
     }
 
@@ -393,6 +404,7 @@ impl FakePhone {
     }
 
     fn discard(&mut self, turn: Turn) {
+        self.discard_dictation(turn);
         if self.job.as_ref().is_some_and(|job| job.turn == turn) {
             self.job = None;
         }
@@ -436,6 +448,7 @@ impl FakePhone {
         self.leave();
         self.current = Some(id);
         self.used_ms = Some(now_ms);
+        self.read_chat(self.current.clone().as_deref().unwrap_or_default());
         let data = [self.current_message(), self.messages()];
         self.outbox.extend(data);
         self.close_call();
@@ -456,6 +469,7 @@ impl FakePhone {
         self.end_pairing_when_due(now_ms);
         self.end_voice(now_ms);
         self.work_when_due(now_ms);
+        self.answers_when_due(now_ms);
         self.rest_when_idle(now_ms);
     }
 
@@ -661,6 +675,9 @@ fn history(n: u32) -> Vec<Message> {
             message(false, first),
         ];
     }
+    if n == 7 {
+        return alerts::message_history();
+    }
     vec![
         message(true, "Peux-tu m'aider sur ce sujet ?"),
         message(false, "Oui, dis-moi par quoi tu veux commencer."),
@@ -680,13 +697,13 @@ fn shorten(text: &str, max: usize) -> (String, bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use board_model::badge::messages::{Failure, FromPhone, ToPhone};
 
     use super::*;
 
     /// Everything the phone says up to `until`, one poll every 100 ms.
-    fn hear(phone: &mut FakePhone, from: u64, until: u64) -> Vec<FromPhone> {
+    pub(super) fn hear(phone: &mut FakePhone, from: u64, until: u64) -> Vec<FromPhone> {
         let mut heard = Vec::new();
         for now in (from..=until).step_by(100) {
             heard.extend(std::iter::from_fn(|| phone.poll(now)));
@@ -694,7 +711,7 @@ mod tests {
         heard
     }
 
-    fn linked() -> FakePhone {
+    pub(super) fn linked() -> FakePhone {
         let mut phone = FakePhone::new(0);
         hear(&mut phone, 0, 300);
         phone

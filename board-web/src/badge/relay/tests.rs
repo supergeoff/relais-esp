@@ -306,3 +306,39 @@ fn the_relay_saying_it_lost_the_phone_holds_what_was_not_taken() {
     assert!(phone.receive(r#"{"type":"link","on":true}"#));
     assert_eq!(taken(&mut phone), [json!({"type": "replay"})]);
 }
+
+#[test]
+fn a_dictated_take_numbers_its_voice() {
+    let mut phone = linked();
+    send(&mut phone, &[dictate(4)]);
+    assert_eq!(phone.turn(), 4);
+}
+
+#[test]
+fn an_answer_to_an_alert_never_waits_for_the_link() {
+    let mut phone = linked();
+    let decide = ToPhone::Decide {
+        id: "a1".into(),
+        allow: true,
+    };
+    // Not taken by the page yet, then asked while the link is down.
+    send(&mut phone, std::slice::from_ref(&decide));
+    phone.link(false);
+    let choose = ToPhone::Choose {
+        id: "a1".into(),
+        question: 0,
+        choice: 0,
+    };
+    send(&mut phone, &[decide, choose, dictate(5), ToPhone::Send(5)]);
+    ready(&mut phone);
+    assert_eq!(taken(&mut phone), Vec::<serde_json::Value>::new());
+}
+
+fn dictate(turn: u32) -> ToPhone {
+    let id = "a1".into();
+    ToPhone::Dictate {
+        turn,
+        id,
+        question: 0,
+    }
+}

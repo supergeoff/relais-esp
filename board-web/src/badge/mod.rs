@@ -69,6 +69,13 @@ mod browser {
         with(|runtime| runtime.fault(code));
     }
 
+    /// A request of the fictitious phone: 0 question, 1 permission, 2 finished answer, 3 three
+    /// questions, 4 cut permission, 5 the latest request is handled elsewhere.
+    #[wasm_bindgen]
+    pub fn badge_alert(kind: u8) {
+        with(|runtime| runtime.alert(kind));
+    }
+
     /// Earphones, or else whether the loudspeaker may say the answer.
     #[wasm_bindgen]
     pub fn badge_output(ear: bool, speaker: bool) {
