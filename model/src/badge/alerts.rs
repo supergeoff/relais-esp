@@ -44,6 +44,8 @@ struct Held {
     rung: bool,
     /// The permission was scrolled to its end.
     read: bool,
+    /// A wait for this content ended without a result, which may still come.
+    unanswered: bool,
     /// Handled elsewhere while it was being answered.
     gone: bool,
     note: &'static str,
@@ -120,6 +122,7 @@ impl Held {
             since: None,
             rung: false,
             read: false,
+            unanswered: false,
             gone: false,
             note: "",
             chosen: String::new(),
@@ -137,6 +140,7 @@ impl Held {
         self.drawable = new.drawable;
         self.since = None;
         self.read = false;
+        self.unanswered = false;
         self.gone = false;
         self.note = "";
         // A take under way goes on.
@@ -320,7 +324,7 @@ impl Badge {
         // A success that comes after the wait still counts; a late failure says nothing more.
         let expected = match held.answer {
             Answer::Waiting { .. } => true,
-            Answer::Idle => closes,
+            Answer::Idle => closes && held.unanswered,
             _ => false,
         };
         if held.alert.id != id || !expected {
@@ -357,6 +361,7 @@ impl Badge {
     /// The answer came to nothing: the question comes back, unless it was handled elsewhere.
     fn give_back(&mut self, note: &'static str) {
         if let Some(held) = self.alerts.shown.as_mut() {
+            held.unanswered |= matches!(held.answer, Answer::Waiting { .. });
             if held.gone {
                 self.alerts.shown = None;
             } else {
@@ -1557,6 +1562,23 @@ mod tests {
         badge.tick(3_000 + CHOICE_WAIT_MS);
         badge.phone(17_000, result("a", Outcome::NoNetwork));
         assert_eq!(note(&badge), "L'envoi a échoué");
+        assert!(!badge.view(0).alert_locked);
+    }
+
+    #[test]
+    fn a_late_result_counts_only_for_the_content_that_waited() {
+        // The next question came after the wait of the first was lost with the link.
+        let mut badge = dictated_and_sent();
+        badge.phone(4_000, FromPhone::Link(false));
+        badge.phone(5_000, FromPhone::Link(true));
+        badge.phone(6_000, alert("a", question(1)));
+        badge.phone(7_000, result("a", Outcome::AlreadyHandled));
+        assert_eq!((badge.screen(), note(&badge)), (Screen::Question, ""));
+        assert!(!badge.view(0).alert_locked);
+        // A content that never waited takes no result, even after a dropped take.
+        let mut badge = dictating(opened(question(0)));
+        badge.button(3_100, Button::Boot);
+        badge.phone(4_000, result("a", Outcome::Sent));
         assert!(!badge.view(0).alert_locked);
     }
 
