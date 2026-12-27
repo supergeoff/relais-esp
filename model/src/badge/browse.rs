@@ -2,6 +2,7 @@
 
 use alloc::string::String;
 
+use super::alerts::ALERT_SLEEP_MS;
 use super::gesture::Gesture;
 use super::messages::ToPhone;
 use super::state::{Badge, NEW_CONVERSATION, PLAYING_LIMIT_MS, Screen};
@@ -33,6 +34,9 @@ impl Badge {
             Gesture::Down => !scroll.top,
             _ => false,
         };
+        if self.alert_screen().is_some() {
+            return self.alert_gesture(now_ms, gesture);
+        }
         if scrolls || self.forgetting || self.installing() {
             return;
         }
@@ -128,6 +132,7 @@ impl Badge {
         self.cut_voice();
         self.start_over(title);
         self.current = Some(id.clone());
+        self.close_message(&id);
         self.send(ToPhone::Select(id));
     }
 
@@ -155,6 +160,7 @@ impl Badge {
     /// Back to pairing, with nothing left of the forgotten phone.
     fn forget(&mut self) {
         self.cut_voice();
+        self.forget_alerts();
         self.send(ToPhone::ForgetPhone);
         self.start_over(String::from(NEW_CONVERSATION));
         self.conversations.clear();
@@ -172,7 +178,7 @@ impl Badge {
     /// its `Recognizer`, so that the same finger makes no gesture.
     pub fn wake(&mut self, now_ms: u64) {
         self.active_ms = now_ms;
-        if !core::mem::take(&mut self.asleep) {
+        if !self.rouse() {
             return;
         }
         self.sent = None;
@@ -185,6 +191,15 @@ impl Badge {
         } else {
             Screen::Pairing
         };
+    }
+
+    /// Leaves the rest, telling the phone. Tells whether the badge was asleep.
+    pub(super) fn rouse(&mut self) -> bool {
+        let slept = core::mem::take(&mut self.asleep);
+        if slept && self.linked {
+            self.send(ToPhone::Awake(true));
+        }
+        slept
     }
 
     pub fn set_usb(&mut self, now_ms: u64, usb: bool) {
@@ -211,6 +226,7 @@ impl Badge {
         // The pairing screen without a code only waits for an association.
         let pairing = self.screen == Screen::Pairing;
         let delay = match self.browsing {
+            _ if self.alert_screen().is_some() => ALERT_SLEEP_MS,
             Some(Screen::Networks | Screen::Password | Screen::Update) => NETWORK_SLEEP_MS,
             _ if pairing => UNPAIRED_SLEEP_MS,
             _ => SLEEP_MS,
@@ -223,11 +239,16 @@ impl Badge {
                 .playing
                 .is_some_and(|since| now_ms.saturating_sub(since) < PLAYING_LIMIT_MS)
             || self.pairing_code.is_some() && pairing
+            || self.awaits_result()
             || matches!(self.screen, Screen::Listening | Screen::Working);
-        if !busy && now_ms.saturating_sub(self.active_ms) >= delay {
+        if !busy && !self.asleep && now_ms.saturating_sub(self.active_ms) >= delay {
+            self.drop_shown_alert();
             // The radio goes off with the page.
             self.leave_browsing();
             self.asleep = true;
+            if self.linked {
+                self.send(ToPhone::Awake(false));
+            }
         }
     }
 }
@@ -634,7 +655,7 @@ mod tests {
             let mut badge = asleep();
             wake(&mut badge);
             assert_eq!(badge.screen(), Screen::Home);
-            assert_eq!(drain(&mut badge), []);
+            assert_eq!(drain(&mut badge), [phone(ToPhone::Awake(true))]);
             let view = badge.view(100_000);
             assert_eq!((view.heard, view.text), ("", ""));
             assert!(view.messages.is_empty());
@@ -720,7 +741,15 @@ mod tests {
         // BOOT can still cut a voice that may go on.
         badge.button(20_000, Button::Boot);
         badge.button(20_100, Button::Boot);
-        assert_eq!(drain(&mut badge), [Effect::Hush, phone(ToPhone::Mute(1))]);
+        assert_eq!(
+            drain(&mut badge),
+            [
+                phone(ToPhone::Awake(false)),
+                phone(ToPhone::Awake(true)),
+                Effect::Hush,
+                phone(ToPhone::Mute(1))
+            ]
+        );
     }
 
     #[test]
@@ -728,7 +757,7 @@ mod tests {
         let mut badge = confirming();
         badge.phone(1_000, FromPhone::CallClosed(1));
         badge.answer_forget(1_050 + SLEEP_MS, true);
-        assert_eq!(drain(&mut badge), []);
+        assert_eq!(drain(&mut badge), [phone(ToPhone::Awake(false))]);
         assert_eq!(badge.screen(), Screen::Asleep);
     }
 

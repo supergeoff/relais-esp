@@ -4,8 +4,9 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::alerts::Alerts;
 use super::memory::{self, Memory, Notes};
-use super::messages::{Conversation, Failure, FromPhone, Message, ToPhone, Turn};
+use super::messages::{Alert, Conversation, Failure, FromPhone, Message, ToPhone, Turn, Waiting};
 use super::network::Pages;
 use super::speaker::Chime;
 
@@ -62,10 +63,16 @@ pub enum Screen {
     Networks,
     Password,
     Update,
+    /// An alert not yet touched.
+    Alert,
+    Question,
+    Permission,
     Asleep,
 }
 
 /// What the scene draws.
+// The alert fields are for the scene of the alerts, which is not drawn yet.
+#[allow(dead_code)]
 pub(crate) struct View<'a> {
     /// The screen of the exchange, which goes on under a consulted one.
     pub main: Screen,
@@ -94,12 +101,26 @@ pub(crate) struct View<'a> {
     pub offline: bool,
     /// "Oublier le téléphone ?".
     pub confirm_forget: bool,
+    /// The alert on screen.
+    pub alert: Option<&'a Alert>,
+    /// What became of its answer, or "".
+    pub alert_note: &'static str,
+    /// An answer has left and its result is awaited.
+    pub alert_locked: bool,
+    /// The requests that wait, blocks first.
+    pub waiting: &'a [Waiting],
+    pub waiting_count: u16,
+    /// Whether "Autoriser" is offered.
+    pub can_allow: bool,
 }
 
 pub struct Badge {
     pub(super) screen: Screen,
     effects: VecDeque<Effect>,
     last_turn: Turn,
+    /// The take of the call under way.
+    call_turn: Turn,
+    pub(super) alerts: Alerts,
     /// The turn whose messages still count.
     pub(super) turn: Option<Turn>,
     /// The last turn sent, whose voice may still start, even after a failure.
@@ -176,6 +197,8 @@ impl Badge {
             },
             effects: VecDeque::new(),
             last_turn: 0,
+            call_turn: 0,
+            alerts: Alerts::default(),
             turn: None,
             sent: None,
             voice: None,
@@ -299,10 +322,12 @@ impl Badge {
         }
         match button {
             Button::Boot if self.asleep => self.wake(now_ms),
+            Button::Boot if self.alert_screen().is_some() => self.ignore_alert(now_ms),
             Button::Boot if self.forgetting => {}
-            Button::Pwr if self.screen == Screen::Listening => self.close_mic(),
+            Button::Pwr if self.screen == Screen::Listening => self.close_mic(now_ms),
             // This press was meant to close the microphone, which `tick` has just done.
             Button::Pwr if was_listening => {}
+            Button::Pwr if self.alert_screen().is_some() => self.alert_pwr(now_ms),
             Button::Pwr if self.screen == Screen::Pairing => {
                 self.wake(now_ms);
                 self.cut_voice();
@@ -313,10 +338,17 @@ impl Badge {
             },
             Button::Boot => self.boot(now_ms),
         }
+        // A dictated take that ends gives the question back at once.
+        self.present_alert(now_ms);
     }
 
     pub fn phone(&mut self, now_ms: u64, message: FromPhone) {
         self.tick(now_ms);
+        self.hear(now_ms, message);
+        self.present_alert(now_ms);
+    }
+
+    fn hear(&mut self, now_ms: u64, message: FromPhone) {
         match message {
             FromPhone::Link(linked) => self.link(now_ms, linked),
             FromPhone::PairingCode(code) => self.pairing(now_ms, code),
@@ -326,9 +358,16 @@ impl Badge {
             | FromPhone::Conversations(_)
             | FromPhone::Current { .. }
             | FromPhone::Messages(_)
+            | FromPhone::Alert(_)
+            | FromPhone::AlertGone(_)
+            | FromPhone::Waiting { .. }
+            | FromPhone::AlertResult(..)
                 if !self.paired => {}
+            of_alert @ (FromPhone::Alert(_)
+            | FromPhone::AlertGone(_)
+            | FromPhone::AlertResult(..)) => self.alert_message(now_ms, of_alert),
             FromPhone::Speaking(turn, on) => self.speaking(now_ms, turn, on),
-            FromPhone::CallClosed(turn) if turn == self.last_turn => self.call_closed(now_ms),
+            FromPhone::CallClosed(turn) if turn >= self.call_turn => self.call_closed(now_ms),
             of_turn @ (FromPhone::Understood(..)
             | FromPhone::Answer { .. }
             | FromPhone::Approval(_)
@@ -355,6 +394,10 @@ impl Badge {
                 self.beep = beep;
                 self.unsaved = true;
             }
+            FromPhone::Waiting { items, count } => {
+                self.alerts.waiting = items;
+                self.alerts.count = count;
+            }
             _ => {}
         }
     }
@@ -370,6 +413,9 @@ impl Badge {
             FromPhone::Approval(turn) if self.awaits(turn) => {
                 self.active_ms = now_ms;
                 self.screen = Screen::Approval;
+            }
+            FromPhone::Failed(turn, failure) if self.dictation_failed(turn, failure) => {
+                self.active_ms = now_ms;
             }
             FromPhone::Failed(turn, failure) if self.turn == Some(turn) => {
                 self.failed(now_ms, failure)
@@ -428,9 +474,11 @@ impl Badge {
         } else if self.screen == Screen::Listening
             && now_ms.saturating_sub(self.speech_ms) >= SILENCE_MS
         {
-            self.close_mic();
+            self.close_mic(now_ms);
         }
         self.follow_radio(now_ms);
+        self.alert_tick(now_ms);
+        self.present_alert(now_ms);
         self.sleep_when_due(now_ms);
     }
 
@@ -443,13 +491,21 @@ impl Badge {
         if self.asleep {
             Screen::Asleep
         } else {
-            self.browsing.unwrap_or(self.screen)
+            self.alert_screen()
+                .unwrap_or(self.browsing.unwrap_or(self.screen))
         }
     }
 
     pub(crate) fn view(&self, now_ms: u64) -> View<'_> {
         let listening = self.screen == Screen::Listening;
+        let (alert, alert_note, alert_locked) = self.alert_view();
         View {
+            alert,
+            alert_note,
+            alert_locked,
+            waiting: &self.alerts.waiting,
+            waiting_count: self.alerts.count,
+            can_allow: self.can_allow(),
             main: self.screen,
             current: self.current.as_deref(),
             can_replay: self.can_replay,
@@ -491,32 +547,42 @@ impl Badge {
         self.cancelled_until_ms = 0;
     }
 
-    fn open_mic(&mut self, now_ms: u64) {
+    pub(super) fn open_mic(&mut self, now_ms: u64) {
         self.cut_voice();
         self.sent = None;
         self.end_turn();
-        self.asleep = false;
+        self.rouse();
         self.leave_browsing();
         self.call_open = true;
+        self.clear_exchange();
+        let turn = self.start_take(now_ms);
+        self.call_turn = turn;
+        self.send(ToPhone::Start(turn));
+    }
+
+    /// Opens the microphone on a new turn; the caller says to the phone what it is for.
+    pub(super) fn start_take(&mut self, now_ms: u64) -> Turn {
         self.last_turn += 1;
         self.turn = Some(self.last_turn);
         self.opened_ms = now_ms;
         self.speech_ms = now_ms;
         self.spoken = false;
         self.level = 0.0;
-        self.clear_exchange();
         self.screen = Screen::Listening;
         self.chime(Chime::Open);
-        self.send(ToPhone::Start(self.last_turn));
+        self.last_turn
     }
 
-    fn chime(&mut self, chime: Chime) {
+    pub(super) fn chime(&mut self, chime: Chime) {
         if self.beep {
             self.effects.push_back(Effect::Chime(chime));
         }
     }
 
-    fn close_mic(&mut self) {
+    fn close_mic(&mut self, now_ms: u64) {
+        if self.close_dictation(now_ms, self.spoken) {
+            return;
+        }
         match self.turn {
             Some(turn) if self.spoken => {
                 self.send(ToPhone::Send(turn));
@@ -546,10 +612,12 @@ impl Badge {
         match self.screen {
             Screen::Pairing => self.cut_voice(),
             Screen::Listening => {
-                self.discard();
+                if !self.cancel_dictation() {
+                    self.discard();
+                    self.cancelled_until_ms = now_ms.saturating_add(CANCELLED_NOTE_MS);
+                    self.screen = Screen::Home;
+                }
                 self.chime(Chime::Cancelled);
-                self.cancelled_until_ms = now_ms.saturating_add(CANCELLED_NOTE_MS);
-                self.screen = Screen::Home;
             }
             _ if self.speaks() => self.mute(),
             Screen::Working if self.muted => {}
@@ -624,6 +692,7 @@ impl Badge {
     /// No phrase can leave until one side is updated, not even one that waits for the link.
     fn incompatible(&mut self, now_ms: u64, failure: Failure) {
         self.outdated = Some(failure);
+        self.cancel_dictation();
         if self.screen == Screen::Working {
             self.discard();
         }
@@ -634,7 +703,7 @@ impl Badge {
     /// PWR says again which side to update, instead of opening the microphone.
     fn refuse(&mut self, now_ms: u64, failure: Failure) {
         self.cut_voice();
-        self.asleep = false;
+        self.rouse();
         self.leave_browsing();
         self.fail(now_ms, failure);
     }
@@ -657,6 +726,7 @@ impl Badge {
         if !lost {
             return;
         }
+        self.alert_link_lost();
         self.end_call(now_ms);
         if core::mem::take(&mut self.saying) {
             self.active_ms = now_ms;
@@ -679,12 +749,13 @@ impl Badge {
     fn pairing(&mut self, now_ms: u64, code: Option<u32>) {
         self.pairing_code = code;
         if code.is_some() {
+            self.cancel_dictation();
             if self.screen == Screen::Listening {
                 self.discard();
             }
             self.end_turn();
             self.end_call(now_ms);
-            self.asleep = false;
+            self.rouse();
             self.leave_browsing();
             self.screen = Screen::Pairing;
         } else if self.screen == Screen::Pairing {

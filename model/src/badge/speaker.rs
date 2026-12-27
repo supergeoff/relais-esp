@@ -12,7 +12,7 @@ const LEAD_BLOCKS: usize = 11;
 /// left it when the amplifier goes off.
 const TAIL_BLOCKS: usize = 5;
 
-/// The three chimes, a drop of water in a glass, made by `scripts/chimes.mjs`: 16 bit mono at
+/// The chimes, a drop of water in a glass, made by `scripts/chimes.mjs`: 16 bit mono at
 /// 16 kHz, whole blocks, already at the level of the voice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chime {
@@ -22,6 +22,8 @@ pub enum Chime {
     Sent,
     /// The take is dropped.
     Cancelled,
+    /// A request or an answer has arrived.
+    Alert,
 }
 
 impl Chime {
@@ -31,6 +33,8 @@ impl Chime {
             Chime::Open => include_bytes!("../../sounds/open.pcm"),
             Chime::Sent => include_bytes!("../../sounds/sent.pcm"),
             Chime::Cancelled => include_bytes!("../../sounds/cancelled.pcm"),
+            // Placeholder until Task 8 makes the sound of the alert.
+            Chime::Alert => include_bytes!("../../sounds/sent.pcm"),
         };
         let (blocks, _) = bytes.as_chunks::<{ 2 * BLOCK_SAMPLES }>();
         let Some(block) = blocks.get(index) else {

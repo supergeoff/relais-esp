@@ -17,7 +17,7 @@ use slint::{
 use super::browse::ScrollEdge;
 use super::gesture::{Gesture, Recognizer, STILL_PX};
 use super::memory::{Memory, Notes};
-use super::messages::{Conversation, Failure, FromPhone, Message};
+use super::messages::{Alert, Ask, Conversation, Failure, FromPhone, Message, Waiting};
 use super::network::{Action as UpdateAction, Line, NetworkView, Radio};
 use super::state::{Badge, Button, Effect, NEW_CONVERSATION, Screen, View};
 use super::text::{printable, title};
@@ -315,6 +315,36 @@ impl BadgeApp {
             top: scrolled <= EDGE_PX,
             bottom: scrolled >= self.ui.get_scroll_max() - EDGE_PX,
         }
+    }
+
+    /// See `Badge::open_alert`.
+    pub fn open_alert(&mut self, now_ms: u64) {
+        self.badge.open_alert(now_ms);
+        self.sync(now_ms);
+    }
+
+    /// See `Badge::pick_choice`.
+    pub fn pick_choice(&mut self, now_ms: u64, choice: usize) {
+        self.badge.pick_choice(now_ms, choice);
+        self.sync(now_ms);
+    }
+
+    /// See `Badge::decide`.
+    pub fn decide(&mut self, now_ms: u64, allow: bool) {
+        self.badge.decide(now_ms, allow);
+        self.sync(now_ms);
+    }
+
+    /// See `Badge::open_waiting`.
+    pub fn open_waiting(&mut self, now_ms: u64, row: usize) {
+        self.badge.open_waiting(now_ms, row);
+        self.sync(now_ms);
+    }
+
+    /// See `Badge::read_to_end`.
+    pub fn read_to_end(&mut self, now_ms: u64) {
+        self.badge.read_to_end(now_ms);
+        self.sync(now_ms);
     }
 
     pub fn button(&mut self, now_ms: u64, button: Button) {
@@ -635,8 +665,35 @@ fn cleaned(message: FromPhone) -> FromPhone {
             text: printable(&text),
             cut,
         },
+        FromPhone::Alert(alert) => FromPhone::Alert(cleaned_alert(alert)),
+        FromPhone::Waiting { mut items, count } => {
+            items.iter_mut().for_each(clean_line);
+            FromPhone::Waiting { items, count }
+        }
         other => other,
     }
+}
+
+fn clean_line(line: &mut Waiting) {
+    line.title = title(&line.title);
+    line.text = printable(&line.text);
+}
+
+/// A permission is left as it is: the badge shows it exactly, and must see what it cannot.
+fn cleaned_alert(mut alert: Alert) -> Alert {
+    alert.title = title(&alert.title);
+    match &mut alert.ask {
+        Ask::Question { text, choices, .. } => {
+            *text = printable(text);
+            for choice in choices {
+                choice.label = printable(&choice.label);
+                choice.detail = printable(&choice.detail);
+            }
+        }
+        Ask::Message { text, .. } => *text = printable(text),
+        Ask::Permission { .. } => {}
+    }
+    alert
 }
 
 fn page(screen: Screen) -> Page {
@@ -654,6 +711,8 @@ fn page(screen: Screen) -> Page {
         Screen::Networks => Page::Networks,
         Screen::Password => Page::Password,
         Screen::Update => Page::Update,
+        // Their own pages come with the scene.
+        Screen::Alert | Screen::Question | Screen::Permission => Page::Approval,
         Screen::Asleep => Page::Asleep,
     }
 }

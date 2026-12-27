@@ -38,6 +38,25 @@ pub fn printable(text: &str) -> String {
     out
 }
 
+/// Every character and line break as received, for what must not be altered before it is
+/// allowed: a tab is four spaces, and what the font lacks is `?`. `false` in that last case.
+pub fn exact(text: &str) -> (String, bool) {
+    let mut out = String::new();
+    let mut whole = true;
+    for c in text.replace("\r\n", "\n").chars() {
+        match c {
+            '\t' => out.push_str("    "),
+            '\n' => out.push(c),
+            c if CHARSET.contains(c) => out.push(c),
+            _ => {
+                whole = false;
+                out.push('?');
+            }
+        }
+    }
+    (out, whole)
+}
+
 /// A title on one line, never empty.
 pub fn title(text: &str) -> String {
     let title = printable(text).replace('\n', " ");
@@ -184,6 +203,14 @@ mod tests {
     fn lines_stay_and_blanks_shrink() {
         assert_eq!(printable("- un\n- deux"), "- un\n- deux");
         assert_eq!(printable("* un\r\n\n\n\n  deux  \n"), "- un\n\ndeux");
+    }
+
+    #[test]
+    fn exact_text_keeps_everything_or_says_so() {
+        let kept = "# a **b**\n\n\n  c  ";
+        assert_eq!(exact(kept), (String::from(kept), true));
+        assert_eq!(exact("a\r\n\tb"), (String::from("a\n    b"), true));
+        assert_eq!(exact("a\rb 🙂"), (String::from("a?b ?"), false));
     }
 
     #[test]
