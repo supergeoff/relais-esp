@@ -501,6 +501,7 @@ fn a_question_goes_through_the_relay() {
         sim.runtime.relay_take().as_deref(),
         Some(r#"{"ear":true,"speaker":false,"type":"output"}"#)
     );
+    assert!(sim.runtime.relay_take().unwrap().contains("awake"));
     sim.ask();
     assert_eq!(sim.runtime.relay_turn(), 1);
     let start = sim.runtime.relay_take().unwrap();
@@ -558,9 +559,9 @@ fn a_take_survives_a_socket_lost_before_the_relay_is_linked() {
     sim.runtime.relay_receive(r#"{"type":"link","on":true}"#);
     sim.run(100);
     let sent: Vec<String> = std::iter::from_fn(|| sim.runtime.relay_take()).collect();
-    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(sent.len(), 4, "{sent:?}");
     assert!(
-        sent[1].contains("start") && sent[2].contains("send"),
+        sent[1].contains("start") && sent[2].contains("send") && sent[3].contains("awake"),
         "{sent:?}"
     );
 }

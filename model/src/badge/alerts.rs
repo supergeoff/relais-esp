@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use super::gesture::Gesture;
 use super::messages::{Alert, Ask, Failure, FromPhone, Kind, Outcome, ToPhone, Turn, Waiting};
 use super::speaker::Chime;
-use super::state::{Badge, Screen};
+use super::state::{Badge, Button, PLAYING_LIMIT_MS, Screen};
 use super::text::exact;
 
 /// Touches are ignored this long after what is under the finger changed.
@@ -56,7 +56,7 @@ enum Answer {
     /// The microphone is open; `back` is the exchange under it.
     Dictating {
         turn: Turn,
-        back: (Screen, Option<Turn>),
+        back: Back,
     },
     /// The answer has left. `turn` is the one of a dictated answer.
     Waiting {
@@ -66,6 +66,14 @@ enum Answer {
     Done {
         until: u64,
     },
+}
+
+/// The exchange that a dictated take covers for a while.
+#[derive(Clone, Copy)]
+struct Back {
+    screen: Screen,
+    turn: Option<Turn>,
+    sent: Option<Turn>,
 }
 
 const NO_PHONE: &str = "Téléphone introuvable";
@@ -138,6 +146,13 @@ impl Held {
         !matches!(self.alert.ask, Ask::Message { .. })
     }
 
+    /// The question is given back to be answered: its buttons are new on screen.
+    fn bring_back(&mut self, note: &'static str) {
+        self.answer = Answer::Idle;
+        self.note = note;
+        self.since = None;
+    }
+
     /// A message never hides a question or a permission.
     fn may_replace(&self, old: Option<&Held>) -> bool {
         self.blocks() || !old.is_some_and(Held::blocks)
@@ -151,7 +166,7 @@ impl Badge {
             self.screen,
             Screen::Listening | Screen::Working | Screen::Pairing
         ) || self.saying
-            || self.playing.is_some()
+            || self.speaker_busy
             || self.installing()
             || matches!(
                 self.browsing,
@@ -246,12 +261,15 @@ impl Badge {
             alerts.next = None;
         }
         let replaces = alerts.shown.as_ref().is_none_or(|shown| {
-            let dictating = matches!(shown.answer, Answer::Dictating { .. });
-            !dictating && (asked || !shown.opened && new.may_replace(Some(shown)))
+            if shown.opened {
+                asked && matches!(shown.answer, Answer::Idle)
+            } else {
+                asked || new.may_replace(Some(shown))
+            }
         });
         if replaces {
             alerts.shown = Some(new);
-        } else if new.may_replace(alerts.next.as_deref()) {
+        } else if asked || new.may_replace(alerts.next.as_deref()) {
             alerts.next = Some(new);
         }
     }
@@ -282,35 +300,45 @@ impl Badge {
             return;
         }
         self.active_ms = now_ms;
-        held.note = outcome_note(outcome);
+        let note = outcome_note(outcome);
         let closes = matches!(
             outcome,
             Outcome::Sent | Outcome::Allowed | Outcome::Refused | Outcome::AlreadyHandled
         );
-        held.answer = if closes || held.gone {
-            Answer::Done {
+        if closes || held.gone {
+            held.note = note;
+            held.answer = Answer::Done {
                 until: now_ms.saturating_add(RESULT_MS),
-            }
+            };
         } else {
-            Answer::Idle
-        };
+            held.bring_back(note);
+        }
     }
 
     /// Ends the waits that are over.
     pub(super) fn alert_tick(&mut self, now_ms: u64) {
-        let Some(held) = self.alerts.shown.as_mut() else {
+        let Some(held) = self.alerts.shown.as_ref() else {
             return;
         };
         match held.answer {
             Answer::Waiting { until, .. } if now_ms >= until => {
-                held.note = outcome_note(Outcome::Failed);
-                held.answer = Answer::Idle;
-                if held.gone {
-                    self.alerts.shown = None;
-                }
+                // The note has its time on screen before sleep.
+                self.active_ms = now_ms;
+                self.give_back(outcome_note(Outcome::Failed));
             }
             Answer::Done { until } if now_ms >= until => self.alerts.shown = None,
             _ => {}
+        }
+    }
+
+    /// The answer came to nothing: the question comes back, unless it was handled elsewhere.
+    fn give_back(&mut self, note: &'static str) {
+        if let Some(held) = self.alerts.shown.as_mut() {
+            if held.gone {
+                self.alerts.shown = None;
+            } else {
+                held.bring_back(note);
+            }
         }
     }
 
@@ -320,17 +348,23 @@ impl Badge {
     }
 
     /// The badge falls asleep: a request it has shown stays in the list only. One that never
-    /// reached the screen will wake it.
+    /// reached the screen, held or waiting, will wake it.
     pub(super) fn drop_shown_alert(&mut self) {
         if self.alerts.shown.as_ref().is_some_and(|held| held.rung) {
             self.alerts.shown = None;
-            self.alerts.next = None;
         }
     }
 
     pub(super) fn forget_alerts(&mut self) {
-        self.cancel_dictation();
+        self.cancel_dictation("");
         self.alerts = Alerts::default();
+    }
+
+    /// The speaker plays, and has not been stuck for too long, as for sleep.
+    pub(super) fn hear_speaker(&mut self, now_ms: u64) {
+        self.speaker_busy = self
+            .playing
+            .is_some_and(|since| now_ms.saturating_sub(since) < PLAYING_LIMIT_MS);
     }
 
     /// The visible alert, once it has been there long enough for a touch to mean it.
@@ -408,8 +442,19 @@ impl Badge {
         }
     }
 
+    /// A button over an alert: like a touch, ignored just after what it acts on has changed.
+    pub(super) fn alert_button(&mut self, now_ms: u64, button: Button) {
+        if self.touched_alert(now_ms).is_none() {
+            return;
+        }
+        match button {
+            Button::Pwr => self.alert_pwr(now_ms),
+            Button::Boot => self.ignore_alert(now_ms),
+        }
+    }
+
     /// PWR over an alert. It never allows anything.
-    pub(super) fn alert_pwr(&mut self, now_ms: u64) {
+    fn alert_pwr(&mut self, now_ms: u64) {
         let linked = self.linked;
         let Some(held) = self.alerts.shown.as_mut() else {
             return;
@@ -438,8 +483,13 @@ impl Badge {
     }
 
     fn dictate(&mut self, now_ms: u64, id: String, question: u8) {
-        self.sent = None;
-        let back = (self.screen, self.turn);
+        let back = Back {
+            screen: self.screen,
+            turn: self.turn,
+            sent: self.sent.take(),
+        };
+        // The page or the confirmation under the alert would hide the microphone.
+        self.leave_browsing();
         let turn = self.start_take(now_ms);
         if let Some(held) = self.alerts.shown.as_mut() {
             held.answer = Answer::Dictating { turn, back };
@@ -447,83 +497,122 @@ impl Badge {
         self.send(ToPhone::Dictate { turn, id, question });
     }
 
-    /// Gives the screen back to the exchange under a dictated take, and leaves `answer`.
-    fn end_dictation(&mut self, answer: Answer, note: &'static str) -> bool {
+    /// Gives the screen back to the exchange under a dictated take. The caller then says what
+    /// becomes of the answer.
+    fn end_dictation(&mut self) {
         let Some(held) = self.alerts.shown.as_mut() else {
-            return false;
+            return;
         };
         let Answer::Dictating { back, .. } = held.answer else {
-            return false;
+            return;
         };
-        held.answer = answer;
-        held.note = note;
         held.since = None;
-        (self.screen, self.turn) = back;
-        true
+        self.screen = back.screen;
+        self.turn = back.turn;
+        self.sent = back.sent;
+    }
+
+    fn dictated_turn(&self) -> Option<Turn> {
+        match self.alerts.shown.as_ref()?.answer {
+            Answer::Dictating { turn, .. } => Some(turn),
+            _ => None,
+        }
     }
 
     /// The end of a dictated take: sent if something was said, dropped otherwise. `false` when
     /// the take is not a dictated one.
     pub(super) fn close_dictation(&mut self, now_ms: u64, spoken: bool) -> bool {
-        let Some(Answer::Dictating { turn, .. }) = self.alerts.shown.as_ref().map(|h| h.answer)
-        else {
+        let Some(turn) = self.dictated_turn() else {
             return false;
         };
         if !spoken {
-            self.cancel_dictation();
+            self.cancel_dictation("");
             self.chime(Chime::Cancelled);
         } else {
-            let until = now_ms.saturating_add(DICTATED_WAIT_MS);
             self.send(ToPhone::Send(turn));
-            let turn = Some(turn);
-            self.end_dictation(Answer::Waiting { turn, until }, "");
+            self.end_dictation();
+            if let Some(held) = self.alerts.shown.as_mut() {
+                held.note = "";
+                held.answer = Answer::Waiting {
+                    turn: Some(turn),
+                    until: now_ms.saturating_add(DICTATED_WAIT_MS),
+                };
+            }
             self.chime(Chime::Sent);
         }
         self.present_alert(now_ms);
         true
     }
 
-    pub(super) fn cancel_dictation(&mut self) -> bool {
-        let Some(Answer::Dictating { turn, .. }) = self.alerts.shown.as_ref().map(|h| h.answer)
-        else {
+    pub(super) fn cancel_dictation(&mut self, note: &'static str) -> bool {
+        let Some(turn) = self.dictated_turn() else {
             return false;
         };
         self.send(ToPhone::Discard(turn));
-        self.end_dictation(Answer::Idle, "")
+        self.end_dictation();
+        self.give_back(note);
+        true
     }
 
     /// The phone gave up on a dictated take. `false` when `turn` is not one.
     pub(super) fn dictation_failed(&mut self, turn: Turn, failure: Failure) -> bool {
-        let Some(held) = self.alerts.shown.as_mut() else {
+        if self.dictated_turn() == Some(turn) {
+            return self.cancel_dictation(failure_note(failure));
+        }
+        let awaited = self.alerts.shown.as_ref().is_some_and(
+            |held| matches!(held.answer, Answer::Waiting { turn: Some(t), .. } if t == turn),
+        );
+        if awaited {
+            self.give_back(failure_note(failure));
+        }
+        awaited
+    }
+
+    /// What the exchange under a dictation learns meanwhile goes to what the take gives back.
+    /// `false` when the message is not about that exchange.
+    pub(super) fn under_dictation(&mut self, now_ms: u64, message: &FromPhone) -> bool {
+        let Some(Answer::Dictating { mut back, turn }) =
+            self.alerts.shown.as_ref().map(|held| held.answer)
+        else {
             return false;
         };
-        let note = failure_note(failure);
-        match held.answer {
-            Answer::Dictating { turn: t, .. } if t == turn => {
-                self.send(ToPhone::Discard(turn));
-                self.end_dictation(Answer::Idle, note)
+        match *message {
+            FromPhone::Understood(t, ref heard) if back.turn == Some(t) => {
+                self.heard.clone_from(heard);
             }
-            Answer::Waiting { turn: Some(t), .. } if t == turn => {
-                held.answer = Answer::Idle;
-                held.note = note;
-                true
+            FromPhone::Answer {
+                turn: t,
+                ref text,
+                cut,
+            } if back.turn == Some(t) => {
+                self.text.clone_from(text);
+                self.cut = cut;
+                back.screen = Screen::Answer;
+                self.active_ms = now_ms;
             }
-            _ => false,
+            FromPhone::Approval(t) if back.turn == Some(t) => {
+                back.screen = Screen::Approval;
+                self.active_ms = now_ms;
+            }
+            FromPhone::Failed(t, failure) if back.turn == Some(t) => {
+                back.screen = Screen::Failure(failure);
+                back.turn = None;
+                self.call_open = false;
+                self.active_ms = now_ms;
+            }
+            _ => return false,
         }
+        if let Some(held) = self.alerts.shown.as_mut() {
+            held.answer = Answer::Dictating { turn, back };
+        }
+        true
     }
 
     /// An answer under way is lost with the link.
     pub(super) fn alert_link_lost(&mut self) {
         self.alerts.requested = None;
-        if self.cancel_dictation() || self.awaits_result() {
-            self.say_no_phone();
-        }
-    }
-
-    fn say_no_phone(&mut self) {
-        if let Some(held) = self.alerts.shown.as_mut() {
-            held.answer = Answer::Idle;
-            held.note = NO_PHONE;
+        if !self.cancel_dictation(NO_PHONE) && self.awaits_result() {
+            self.give_back(NO_PHONE);
         }
     }
 
@@ -601,7 +690,8 @@ impl Badge {
     /// A permission that is whole, drawable and read to its end.
     pub(super) fn can_allow(&self) -> bool {
         self.visible_alert().is_some_and(|held| {
-            matches!(held.alert.ask, Ask::Permission { cut: false, .. })
+            matches!(held.answer, Answer::Idle)
+                && matches!(held.alert.ask, Ask::Permission { cut: false, .. })
                 && held.drawable
                 && held.read
         })
@@ -624,7 +714,11 @@ impl Badge {
     }
 
     /// BOOT over an alert closes it; the request stays in the list.
-    pub(super) fn ignore_alert(&mut self, now_ms: u64) {
+    fn ignore_alert(&mut self, now_ms: u64) {
+        // The result of an answer in flight is still to be shown; the wait is bounded.
+        if self.awaits_result() {
+            return;
+        }
         self.alerts.shown = None;
         // The one behind it is new on screen.
         self.present_alert(now_ms);
@@ -635,7 +729,7 @@ impl Badge {
             Some(held) => (
                 Some(&held.alert),
                 held.note,
-                matches!(held.answer, Answer::Waiting { .. }),
+                matches!(held.answer, Answer::Waiting { .. } | Answer::Done { .. }),
             ),
             None => (None, "", false),
         }
@@ -647,8 +741,8 @@ mod tests {
     use super::*;
     use crate::badge::browse::{SLEEP_MS, ScrollEdge};
     use crate::badge::messages::{Choice, FromPhone};
-    use crate::badge::state::tests::{answered, drain, linked, speak, working};
-    use crate::badge::state::{Button, Effect, SILENCE_MS};
+    use crate::badge::state::tests::{answer, answered, drain, linked, speak, working};
+    use crate::badge::state::{Effect, SILENCE_MS};
     use alloc::vec;
 
     const EDGE: ScrollEdge = ScrollEdge {
@@ -803,15 +897,15 @@ mod tests {
         badge.phone(1_200, alert("p", permission("x", false)));
         assert_eq!(id(&badge), "p");
         // The message waits behind the newer block.
-        badge.button(1_300, Button::Boot);
-        badge.tick(1_400);
+        badge.button(1_800, Button::Boot);
+        badge.tick(1_900);
         assert_eq!(id(&badge), "m");
         // Waiting, a message does not replace a block either.
         let mut badge = opened(question(0));
         badge.phone(2_100, alert("p", permission("x", false)));
         badge.phone(2_200, alert("m", message()));
-        badge.button(2_300, Button::Boot);
-        badge.tick(2_400);
+        badge.button(2_500, Button::Boot);
+        badge.tick(2_600);
         assert_eq!(id(&badge), "p");
     }
 
@@ -948,6 +1042,14 @@ mod tests {
         badge.phone(7_000, FromPhone::CallClosed(2));
         badge.tick(7_000 + SLEEP_MS);
         assert_eq!(badge.screen(), Screen::Asleep);
+
+        // The voice of an answer whose take was dictated over still plays.
+        let mut badge = answered();
+        badge.phone(500, alert("a", question(0)));
+        badge.button(3_000, Button::Pwr);
+        badge.button(3_200, Button::Boot);
+        speak(&mut badge);
+        assert!(badge.view(3_200).speaking);
     }
 
     #[test]
@@ -994,17 +1096,17 @@ mod tests {
                 count: 3,
             },
         );
-        badge.button(1_200, Button::Boot);
+        badge.button(1_500, Button::Boot);
         assert_eq!(badge.screen(), Screen::Home);
         assert_eq!(drain(&mut badge), []);
         assert_eq!(badge.view(0).waiting.len(), 1);
         assert_eq!(badge.view(0).waiting_count, 3);
-        badge.open_waiting(1_300, 0);
+        badge.open_waiting(1_600, 0);
         assert_eq!(
             drain(&mut badge),
             [sent(ToPhone::OpenAlert(String::from("a")))]
         );
-        badge.phone(1_400, alert("a", question(0)));
+        badge.phone(1_700, alert("a", question(0)));
         assert_eq!(badge.screen(), Screen::Question);
     }
 
@@ -1182,17 +1284,225 @@ mod tests {
         assert_eq!(badge.view(0).waiting_count, 0);
     }
 
+    /// A question dictated from 3,000 and sent at 3,200.
+    fn dictated_and_sent() -> Badge {
+        let mut badge = dictating(opened(question(0)));
+        badge.level(3_100, 0.5);
+        badge.button(3_200, Button::Pwr);
+        drain(&mut badge);
+        badge
+    }
+
+    #[test]
+    fn dictating_leaves_the_consulted_page() {
+        for (page, forgetting) in [
+            (Screen::Conversations, false),
+            (Screen::Messages, false),
+            (Screen::Settings, false),
+            (Screen::Settings, true),
+        ] {
+            let mut badge = linked();
+            badge.browsing = Some(page);
+            badge.forgetting = forgetting;
+            badge.phone(1_000, alert("a", question(0)));
+            badge.button(2_000, Button::Pwr);
+            assert_eq!(badge.screen(), Screen::Listening);
+            assert!(!badge.view(2_000).confirm_forget);
+        }
+    }
+
+    #[test]
+    fn a_button_meant_for_the_last_screen_does_nothing() {
+        for button in [Button::Pwr, Button::Boot] {
+            let mut badge = alerted(question(0));
+            badge.button(1_000 + TOUCH_GUARD_MS - 1, button);
+            assert_eq!((badge.screen(), id(&badge)), (Screen::Alert, "a"));
+            assert_eq!(drain(&mut badge), []);
+            // The next question, then a failure that brings it back.
+            let mut badge = opened(question(0));
+            badge.phone(3_000, alert("a", question(1)));
+            drain(&mut badge);
+            badge.button(3_100, button);
+            assert_eq!(
+                (badge.screen(), drain(&mut badge)),
+                (Screen::Question, vec![])
+            );
+            badge.pick_choice(4_000, 0);
+            badge.phone(5_000, result("a", Outcome::NoNetwork));
+            drain(&mut badge);
+            badge.button(5_100, button);
+            assert_eq!(
+                (badge.screen(), drain(&mut badge)),
+                (Screen::Question, vec![])
+            );
+        }
+    }
+
+    #[test]
+    fn the_note_of_an_expired_wait_is_seen() {
+        let mut badge = dictated_and_sent();
+        let expired = 3_200 + DICTATED_WAIT_MS;
+        badge.tick(expired);
+        assert_eq!(
+            (badge.screen(), note(&badge)),
+            (Screen::Question, "L'envoi a échoué")
+        );
+        badge.tick(expired + ALERT_SLEEP_MS - 1);
+        assert_eq!(badge.screen(), Screen::Question);
+    }
+
+    #[test]
+    fn an_alert_never_seen_wakes_the_badge_after_the_one_shown() {
+        let mut badge = opened(question(0));
+        badge.phone(2_100, alert("b", question(0)));
+        drain(&mut badge);
+        badge.tick(2_100 + ALERT_SLEEP_MS);
+        assert_eq!(badge.screen(), Screen::Asleep);
+        badge.tick(2_101 + ALERT_SLEEP_MS);
+        assert_eq!((badge.screen(), id(&badge)), (Screen::Alert, "b"));
+        assert_eq!(
+            drain(&mut badge),
+            [
+                sent(ToPhone::Awake(false)),
+                sent(ToPhone::Awake(true)),
+                Effect::Chime(Chime::Alert)
+            ]
+        );
+    }
+
+    #[test]
+    fn what_comes_under_a_dictation_is_kept() {
+        for (message, screen) in [
+            (answer(1), Screen::Answer),
+            (FromPhone::Approval(1), Screen::Approval),
+            (
+                FromPhone::Failed(1, Failure::NoNetwork),
+                Screen::Failure(Failure::NoNetwork),
+            ),
+        ] {
+            let mut badge = working_approval();
+            badge.phone(500, alert("a", question(0)));
+            badge.button(3_000, Button::Pwr);
+            badge.phone(3_100, message);
+            assert_eq!(badge.screen(), Screen::Listening);
+            badge.button(3_200, Button::Boot);
+            badge.phone(3_300, FromPhone::AlertGone(String::from("a")));
+            badge.tick(4_000);
+            assert_eq!(badge.view(0).main, screen);
+        }
+    }
+
+    #[test]
+    fn a_request_handled_elsewhere_closes_however_its_answer_ends() {
+        let gone = FromPhone::AlertGone(String::from("a"));
+        let mut cancelled = dictating(opened(question(0)));
+        cancelled.phone(3_050, gone.clone());
+        cancelled.button(3_100, Button::Boot);
+        let mut failed = dictated_and_sent();
+        failed.phone(3_300, gone.clone());
+        failed.phone(3_400, FromPhone::Failed(1, Failure::NotUnderstood));
+        let mut lost = dictated_and_sent();
+        lost.phone(3_300, gone);
+        lost.phone(3_400, FromPhone::Link(false));
+        for badge in [cancelled, failed, lost] {
+            assert_eq!(badge.screen(), Screen::Home);
+        }
+    }
+
+    #[test]
+    fn a_line_opened_late_does_not_replace_an_answer_in_flight() {
+        for answering in [true, false] {
+            let mut badge = linked();
+            let items = vec![line("b", Kind::Question)];
+            badge.phone(0, FromPhone::Waiting { items, count: 1 });
+            badge.open_waiting(100, 0);
+            badge.phone(1_000, alert("a", question(0)));
+            tap(&mut badge, 2_000);
+            if answering {
+                badge.pick_choice(3_000, 0);
+            }
+            badge.phone(3_100, alert("b", question(0)));
+            assert_eq!(id(&badge), if answering { "a" } else { "b" });
+            // It is not lost: it comes once the answer is over.
+            if answering {
+                badge.phone(3_200, result("a", Outcome::Sent));
+                badge.tick(3_200 + RESULT_MS);
+                assert_eq!(id(&badge), "b");
+            }
+        }
+    }
+
+    #[test]
+    fn boot_leaves_an_answer_in_flight() {
+        let mut badge = opened(question(0));
+        badge.pick_choice(3_000, 0);
+        drain(&mut badge);
+        badge.button(4_000, Button::Boot);
+        assert_eq!(
+            (badge.screen(), drain(&mut badge)),
+            (Screen::Question, vec![])
+        );
+        assert!(badge.view(0).alert_locked);
+    }
+
+    #[test]
+    fn an_answered_request_offers_nothing() {
+        let mut badge = opened(permission("x", false));
+        badge.read_to_end(3_000);
+        badge.decide(3_000, false);
+        badge.phone(3_100, result("a", Outcome::Refused));
+        assert!(!badge.view(0).can_allow);
+        assert!(badge.view(0).alert_locked);
+    }
+
+    #[test]
+    fn a_new_link_learns_whether_the_badge_rests() {
+        let mut badge = linked();
+        badge.phone(100, FromPhone::Link(false));
+        badge.phone(200, FromPhone::Link(true));
+        assert_eq!(drain(&mut badge), [sent(ToPhone::Awake(true))]);
+        badge.phone(300, FromPhone::Link(false));
+        badge.tick(300 + SLEEP_MS);
+        badge.phone(100_000, FromPhone::Link(true));
+        assert_eq!(drain(&mut badge), [sent(ToPhone::Awake(false))]);
+    }
+
+    #[test]
+    fn a_stuck_speaker_does_not_hold_an_alert_back() {
+        let mut badge = linked();
+        badge.playing(0, true);
+        badge.phone(1_000, alert("a", question(0)));
+        assert_eq!(badge.screen(), Screen::Home);
+        badge.tick(PLAYING_LIMIT_MS);
+        assert_eq!(badge.screen(), Screen::Alert);
+    }
+
+    #[test]
+    fn the_next_question_ends_the_wait() {
+        let mut chosen = opened(question(0));
+        chosen.pick_choice(3_000, 0);
+        for mut badge in [chosen, dictated_and_sent()] {
+            badge.phone(3_300, alert("a", question(1)));
+            assert_eq!(badge.screen(), Screen::Question);
+            assert!(!badge.view(0).alert_locked);
+            assert_eq!(note(&badge), "");
+            drain(&mut badge);
+            badge.pick_choice(4_000, 0);
+            assert_eq!(drain(&mut badge).len(), 1);
+        }
+    }
+
     #[test]
     fn forgetting_the_phone_forgets_its_alerts() {
         let mut badge = opened(question(0));
         badge.phone(2_100, alert("b", question(0)));
-        badge.button(2_200, Button::Boot);
-        badge.tick(2_300);
-        badge.button(2_400, Button::Boot);
+        badge.button(2_500, Button::Boot);
+        badge.tick(2_600);
+        badge.button(3_100, Button::Boot);
         listed(&mut badge, Kind::Question);
         badge.browsing = Some(Screen::Settings);
-        badge.ask_forget(2_500);
-        badge.answer_forget(2_600, true);
+        badge.ask_forget(3_200);
+        badge.answer_forget(3_300, true);
         assert!(badge.view(0).alert.is_none());
         assert_eq!(badge.view(0).waiting_count, 0);
     }

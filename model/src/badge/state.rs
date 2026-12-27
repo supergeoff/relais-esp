@@ -133,6 +133,8 @@ pub struct Badge {
     /// The badge's own speaker plays, since this time. It may go on after `voice` has ended: the
     /// badge still has a reserve to play.
     pub(super) playing: Option<u64>,
+    /// `playing` within its limit, for what has no clock.
+    pub(super) speaker_busy: bool,
     /// Since when the speaker is on, chimes included, and whether that still holds the flash.
     sounding_since: Option<u64>,
     sounding: bool,
@@ -147,9 +149,9 @@ pub struct Badge {
     beep: bool,
     title: String,
     pub(super) current: Option<String>,
-    heard: String,
-    text: String,
-    cut: bool,
+    pub(super) heard: String,
+    pub(super) text: String,
+    pub(super) cut: bool,
     pub(super) pairing_code: Option<u32>,
     /// The consulted screen, drawn over `screen`, which keeps going underneath.
     pub(super) browsing: Option<Screen>,
@@ -204,6 +206,7 @@ impl Badge {
             voice: None,
             saying: false,
             playing: None,
+            speaker_busy: false,
             sounding_since: None,
             sounding: false,
             linked: false,
@@ -268,6 +271,7 @@ impl Badge {
         } else if self.playing.take().is_some() {
             self.active_ms = now_ms;
         }
+        self.hear_speaker(now_ms);
     }
 
     /// The speaker is on or off, chimes included, as the firmware sees it at each turn.
@@ -322,12 +326,13 @@ impl Badge {
         }
         match button {
             Button::Boot if self.asleep => self.wake(now_ms),
-            Button::Boot if self.alert_screen().is_some() => self.ignore_alert(now_ms),
+            _ if !was_listening && self.alert_screen().is_some() => {
+                self.alert_button(now_ms, button)
+            }
             Button::Boot if self.forgetting => {}
             Button::Pwr if self.screen == Screen::Listening => self.close_mic(now_ms),
             // This press was meant to close the microphone, which `tick` has just done.
             Button::Pwr if was_listening => {}
-            Button::Pwr if self.alert_screen().is_some() => self.alert_pwr(now_ms),
             Button::Pwr if self.screen == Screen::Pairing => {
                 self.wake(now_ms);
                 self.cut_voice();
@@ -404,6 +409,9 @@ impl Badge {
 
     /// How the request of a turn goes. A message of an old turn is ignored.
     fn progress(&mut self, now_ms: u64, message: FromPhone) {
+        if self.under_dictation(now_ms, &message) {
+            return;
+        }
         match message {
             FromPhone::Understood(turn, heard) if self.awaits(turn) => self.heard = heard,
             FromPhone::Answer { turn, text, cut } if self.awaits(turn) => {
@@ -477,6 +485,7 @@ impl Badge {
             self.close_mic(now_ms);
         }
         self.follow_radio(now_ms);
+        self.hear_speaker(now_ms);
         self.alert_tick(now_ms);
         self.present_alert(now_ms);
         self.sleep_when_due(now_ms);
@@ -612,7 +621,7 @@ impl Badge {
         match self.screen {
             Screen::Pairing => self.cut_voice(),
             Screen::Listening => {
-                if !self.cancel_dictation() {
+                if !self.cancel_dictation("") {
                     self.discard();
                     self.cancelled_until_ms = now_ms.saturating_add(CANCELLED_NOTE_MS);
                     self.screen = Screen::Home;
@@ -692,7 +701,7 @@ impl Badge {
     /// No phrase can leave until one side is updated, not even one that waits for the link.
     fn incompatible(&mut self, now_ms: u64, failure: Failure) {
         self.outdated = Some(failure);
-        self.cancel_dictation();
+        self.cancel_dictation("");
         if self.screen == Screen::Working {
             self.discard();
         }
@@ -719,7 +728,12 @@ impl Badge {
     /// Losing the link ends the call. A link that was never there waits for the timeout in `tick`.
     fn link(&mut self, now_ms: u64, linked: bool) {
         let lost = self.linked && !linked;
+        let found = !self.linked && linked;
         self.linked = linked;
+        if found {
+            // The phone may have missed a change while the link was down.
+            self.send(ToPhone::Awake(!self.asleep));
+        }
         if linked {
             self.outdated = None;
         }
@@ -749,7 +763,7 @@ impl Badge {
     fn pairing(&mut self, now_ms: u64, code: Option<u32>) {
         self.pairing_code = code;
         if code.is_some() {
-            self.cancel_dictation();
+            self.cancel_dictation("");
             if self.screen == Screen::Listening {
                 self.discard();
             }
@@ -790,6 +804,7 @@ pub(super) mod tests {
     pub(crate) fn linked() -> Badge {
         let mut badge = Badge::new(0, &bonded());
         badge.phone(0, FromPhone::Link(true));
+        drain(&mut badge);
         badge
     }
 
@@ -1226,7 +1241,7 @@ pub(super) mod tests {
         assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Discard(1))]);
         badge.phone(20_000, FromPhone::Link(true));
         badge.tick(25_000);
-        assert_eq!(drain(&mut badge), []);
+        assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Awake(true))]);
         assert_eq!(badge.screen(), Screen::Failure(Failure::PhoneMissing));
 
         let mut listening = Badge::new(0, &bonded());
@@ -1332,7 +1347,10 @@ pub(super) mod tests {
         badge.phone(400, FromPhone::Link(false));
         badge.phone(500, FromPhone::Link(true));
         badge.button(600, Button::Boot);
-        assert_eq!(drain(&mut badge), [Effect::Hush, mute()]);
+        assert_eq!(
+            drain(&mut badge),
+            [Effect::Phone(ToPhone::Awake(true)), Effect::Hush, mute()]
+        );
     }
 
     #[test]
@@ -1450,7 +1468,7 @@ pub(super) mod tests {
         badge.phone(20, FromPhone::Link(true));
         badge.choose(30, 1);
         assert_eq!(badge.screen(), Screen::Conversations);
-        assert_eq!(drain(&mut badge), []);
+        assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Awake(true))]);
     }
 
     #[test]
@@ -1543,7 +1561,7 @@ pub(super) mod tests {
         assert_eq!(badge.screen(), Screen::Pairing);
         badge.button(50, Button::Pwr);
         assert_eq!(badge.screen(), Screen::Pairing);
-        assert_eq!(drain(&mut badge), []);
+        assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Awake(true))]);
     }
 
     #[test]
@@ -1555,7 +1573,10 @@ pub(super) mod tests {
         badge.phone(400, FromPhone::Link(true));
         badge.phone(500, FromPhone::Speaking(1, true));
         badge.button(600, Button::Boot);
-        assert_eq!(drain(&mut badge), [Effect::Hush, mute()]);
+        assert_eq!(
+            drain(&mut badge),
+            [Effect::Phone(ToPhone::Awake(true)), Effect::Hush, mute()]
+        );
     }
 
     #[test]
