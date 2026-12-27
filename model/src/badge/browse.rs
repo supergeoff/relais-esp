@@ -49,6 +49,15 @@ impl Badge {
         }
     }
 
+    /// The requests that wait, from the home screen.
+    pub fn open_list(&mut self, now_ms: u64) {
+        self.tick(now_ms);
+        self.active_ms = now_ms;
+        if self.screen() == Screen::Home {
+            self.browse(Some(Screen::Conversations));
+        }
+    }
+
     fn open(&mut self, gesture: &Gesture) {
         let page = match gesture {
             Gesture::Left | Gesture::Right => Some(Screen::Conversations),

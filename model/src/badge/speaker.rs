@@ -33,8 +33,7 @@ impl Chime {
             Chime::Open => include_bytes!("../../sounds/open.pcm"),
             Chime::Sent => include_bytes!("../../sounds/sent.pcm"),
             Chime::Cancelled => include_bytes!("../../sounds/cancelled.pcm"),
-            // Placeholder until Task 8 makes the sound of the alert.
-            Chime::Alert => include_bytes!("../../sounds/sent.pcm"),
+            Chime::Alert => include_bytes!("../../sounds/alert.pcm"),
         };
         let (blocks, _) = bytes.as_chunks::<{ 2 * BLOCK_SAMPLES }>();
         let Some(block) = blocks.get(index) else {
@@ -226,6 +225,22 @@ mod tests {
                 Next::Ready
             }),
             Some(i16::MAX)
+        );
+    }
+
+    #[test]
+    fn the_alert_chime_is_whole_blocks() {
+        let mut pcm = [0; BLOCK_SAMPLES];
+        let (mut index, mut peak) = (0, 0);
+        while Chime::Alert.block(index, &mut pcm) {
+            index += 1;
+            peak = pcm.iter().fold(peak, |most, s| s.unsigned_abs().max(most));
+        }
+        // Under a second, at the level of the others, and its own sound.
+        assert_eq!((index, peak), (40, 4_096));
+        assert_ne!(
+            include_bytes!("../../sounds/alert.pcm").as_slice(),
+            include_bytes!("../../sounds/sent.pcm")
         );
     }
 }

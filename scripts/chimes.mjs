@@ -1,4 +1,4 @@
-// Makes the three chimes of the badge and of the phone: a drop of water in a glass.
+// Makes the chimes of the badge and of the phone: a drop of water in a glass.
 // Usage: node chimes.mjs <folder>. Raw PCM, 16 bit little-endian mono at 16 kHz, whole 20 ms blocks.
 import { writeFileSync } from "node:fs";
 
@@ -14,6 +14,7 @@ const CHIMES = {
   open: { blocks: 10, decay: 0.075, fade: 0.05, notes: [[1175, 0], [1760, 0.075]] },
   sent: { blocks: 30, decay: 0.105, fade: 0.12, notes: [[1175, 0], [1480, 0.085], [1976, 0.17]] },
   cancelled: { blocks: 28, decay: 0.105, fade: 0.12, notes: [[1568, 0], [1047, 0.11]] },
+  alert: { blocks: 40, decay: 0.13, fade: 0.12, notes: [[1319, 0], [1976, 0.22]] },
 };
 
 for (const [name, { blocks, decay, fade, notes }] of Object.entries(CHIMES)) {

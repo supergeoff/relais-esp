@@ -71,8 +71,6 @@ pub enum Screen {
 }
 
 /// What the scene draws.
-// The alert fields are for the scene of the alerts, which is not drawn yet.
-#[allow(dead_code)]
 pub(crate) struct View<'a> {
     /// The screen of the exchange, which goes on under a consulted one.
     pub main: Screen,
@@ -112,6 +110,10 @@ pub(crate) struct View<'a> {
     pub waiting_count: u16,
     /// Whether "Autoriser" is offered.
     pub can_allow: bool,
+    /// The permission on screen is whole and drawable.
+    pub allowable: bool,
+    /// The answer is over: the label of the choice sent, or "".
+    pub answered: Option<&'a str>,
 }
 
 pub struct Badge {
@@ -515,6 +517,8 @@ impl Badge {
             waiting: &self.alerts.waiting,
             waiting_count: self.alerts.count,
             can_allow: self.can_allow(),
+            allowable: self.allowable(),
+            answered: self.answered_with(),
             main: self.screen,
             current: self.current.as_deref(),
             can_replay: self.can_replay,

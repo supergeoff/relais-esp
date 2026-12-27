@@ -3,11 +3,12 @@
 import "stack-ui/Figtree-Variable.ttf";
 import { Stack } from "stack_tokens.slint";
 
-export enum Page { home, listening, working, answer, failure, approval, pairing, conversations, messages, settings, networks, password, update, asleep }
+export enum Page { home, listening, working, answer, failure, approval, alert, question, permission, pairing, conversations, messages, settings, networks, password, update, asleep }
 export enum Fault { phone-missing, no-network, link-lost, voice-unavailable, not-understood, model-failed, session-expired, badge-outdated, phone-outdated }
 
 export struct ConversationRow { title: string, sub: string, selected: bool }
 export struct MessageRow { mine: bool, text: string }
+export enum Request { question, permission, message }
 
 // A line-height factor is Stack UI's line height over Figtree's own, a whole number of pixels
 // close to 1.2 times the size: 28 px at 24 px.
@@ -133,6 +134,8 @@ component Home inherits Rectangle {
     in property <bool> offline;
     in property <string> battery;
     in property <bool> cancelled;
+    in property <string> awaited;
+    callback open-waiting();
 
     HorizontalLayout {
         y: 54px;
@@ -153,6 +156,20 @@ component Home inherits Rectangle {
             max-lines: 3;
             overflow: elide;
         }
+        if root.awaited != "": Pill {
+            text: root.awaited;
+            ink: Stack.warning;
+            surface: Stack.warning-surface;
+            dot: true;
+        }
+    }
+
+    if root.awaited != "": TouchArea {
+        x: 80px;
+        y: 150px;
+        width: 306px;
+        height: 180px;
+        clicked => { root.open-waiting(); }
     }
 
     Hint {
@@ -413,6 +430,9 @@ component Row inherits Rectangle {
     in property <bool> selected;
     in property <bool> first;
     in property <bool> last;
+    // A title that is a choice to read whole.
+    in property <bool> wraps;
+    in property <bool> inactive;
     callback clicked();
 
     height: max(90px, column.preferred-height);
@@ -431,7 +451,8 @@ component Row inherits Rectangle {
 
         Text {
             text: root.title;
-            color: Stack.foreground;
+            color: root.inactive ? Stack.muted-foreground : Stack.foreground;
+            wrap: root.wraps ? word-wrap : no-wrap;
             font-size: Stack.body-size;
             font-weight: Stack.caption-weight;
             line-height-factor: 1.107;
@@ -461,13 +482,25 @@ component Row inherits Rectangle {
 component Conversations inherits List {
     in property <[ConversationRow]> rows;
     in property <bool> offline;
+    in property <[ConversationRow]> waiting;
     callback chosen(int);
+    callback waiting-chosen(int);
 
     if !root.offline: Caption { text: "Conversations"; }
     if root.offline: Pill {
         text: "Hors ligne";
         ink: Stack.warning;
         surface: Stack.warning-surface;
+    }
+    if root.waiting.length > 0: Group {
+        for row[i] in root.waiting: Row {
+            title: row.title;
+            sub: row.sub;
+            separator: i > 0;
+            first: i == 0;
+            last: i == root.waiting.length - 1;
+            clicked => { root.waiting-chosen(i); }
+        }
     }
     Group {
         for row[i] in root.rows: Row {
@@ -593,6 +626,218 @@ component Networks inherits List {
         ink: Stack.button-danger-text;
         surface: Stack.button-danger-bg;
         clicked => { root.forget(); }
+    }
+}
+
+component RequestPill inherits Pill {
+    in property <Request> kind;
+    text: root.kind == Request.question ? "Question"
+        : root.kind == Request.permission ? "À autoriser" : "Nouveau message";
+    ink: root.kind == Request.message ? Stack.foreground : Stack.warning;
+    surface: root.kind == Request.message ? Stack.muted : Stack.warning-surface;
+    dot: true;
+}
+
+component Warning inherits Caption {
+    color: Stack.warning;
+}
+
+// A request before the touch that opens it.
+component Alerted inherits Rectangle {
+    in property <Request> kind;
+    in property <string> title;
+    in property <string> text;
+    in property <string> note;
+
+    Center {
+        height: 406px;
+        RequestPill { kind: root.kind; }
+        ModalTitle {
+            text: root.title;
+            max-lines: 2;
+            overflow: elide;
+        }
+        // A preview; a permission is only ever shown whole, once opened.
+        Caption {
+            text: root.kind == Request.permission ? "Un outil demande ton accord." : root.text;
+            max-lines: 3;
+            overflow: elide;
+        }
+        if root.note != "": Warning { text: root.note; }
+    }
+
+    Hint {
+        y: 364px;
+        text: root.kind == Request.question ? "Toucher pour voir les choix\nPWR pour répondre"
+            : root.kind == Request.message ? "Toucher pour lire\nPWR pour répondre"
+            : "Toucher pour voir";
+    }
+}
+
+component Question inherits List {
+    in property <string> title;
+    in property <string> progress;
+    in property <string> text;
+    in property <[ConversationRow]> choices;
+    in property <string> note;
+    in property <bool> locked;
+    callback picked(int);
+
+    if root.note != "": Warning { text: root.note; }
+    Caption {
+        text: root.title;
+        wrap: no-wrap;
+        overflow: elide;
+        min-width: 0px;
+    }
+    if root.progress != "": Caption { text: root.progress; }
+    Body { text: root.text; }
+    Group {
+        for choice[i] in root.choices: Row {
+            title: choice.title;
+            sub: choice.sub;
+            wraps: true;
+            inactive: root.locked;
+            separator: i > 0;
+            first: i == 0;
+            last: i == root.choices.length - 1;
+            clicked => { root.picked(i); }
+        }
+    }
+    Caption { text: "PWR pour répondre à la voix"; }
+}
+
+component Decision inherits HorizontalLayout {
+    in property <bool> allowable;
+    in property <bool> can-allow;
+    in property <bool> locked;
+    callback decided(bool);
+
+    alignment: center;
+    spacing: 16px;
+
+    Button {
+        text: "Refuser";
+        ink: root.locked ? Stack.muted-foreground : Stack.foreground;
+        surface: root.locked ? Stack.muted : Stack.button-secondary-bg;
+        clicked => { root.decided(false); }
+    }
+    if root.allowable: Button {
+        text: "Autoriser";
+        ink: root.can-allow ? Stack.background : Stack.muted-foreground;
+        surface: root.can-allow ? Stack.foreground : Stack.muted;
+        clicked => {
+            if root.can-allow { root.decided(true); }
+        }
+    }
+}
+
+component TooLong inherits Warning {
+    text: "Trop long pour le badge, valide dans Open WebUI";
+}
+
+// A permission on one screen. A text that does not fit is read by touching it.
+component Permission inherits Rectangle {
+    in property <string> tool;
+    in property <string> text;
+    in property <string> note;
+    in property <bool> allowable;
+    in property <bool> can-allow;
+    in property <bool> locked;
+    in property <bool> fits;
+    callback decided(bool);
+    callback read-all();
+
+    RequestPill {
+        y: 80px;
+        width: 466px;
+        height: 42px;
+        kind: Request.permission;
+    }
+
+    preview := Rectangle {
+        x: 61px;
+        y: 134px;
+        width: 344px;
+        // One that does not fit ends on a whole line, under a title of one line.
+        height: root.fits ? 120px : 110px;
+        clip: true;
+
+        column := VerticalLayout {
+            y: root.fits ? (preview.height - self.preferred-height) / 2 : 0px;
+            width: preview.width;
+            height: self.preferred-height;
+            spacing: 16px;
+            ItemTitle { text: root.tool; }
+            Caption { text: root.text; }
+        }
+
+        if !root.fits: TouchArea { clicked => { root.read-all(); } }
+    }
+
+    Decision {
+        y: 263px;
+        width: 466px;
+        height: 77px;
+        allowable: root.allowable;
+        can-allow: root.can-allow;
+        locked: root.locked;
+        decided(allow) => { root.decided(allow); }
+    }
+
+    if root.note != "": Warning {
+        x: 89px;
+        y: 355px;
+        width: 288px;
+        text: root.note;
+    }
+    if root.note == "" && !root.fits: Hint {
+        y: 355px;
+        text: "Toucher le texte pour tout lire";
+    }
+    if root.note == "" && root.fits && !root.allowable: TooLong {
+        x: 89px;
+        y: 355px;
+        width: 288px;
+    }
+}
+
+// The whole text, then the buttons.
+component Reading inherits List {
+    in property <string> tool;
+    in property <string> text;
+    in property <string> note;
+    in property <bool> allowable;
+    in property <bool> can-allow;
+    in property <bool> locked;
+    callback decided(bool);
+
+    if root.note != "": Warning { text: root.note; }
+    RequestPill { kind: Request.permission; }
+    ItemTitle { text: root.tool; }
+    // On the left, so that the indented lines keep their shape.
+    Caption {
+        text: root.text;
+        horizontal-alignment: left;
+    }
+    if !root.allowable: TooLong {}
+    Decision {
+        allowable: root.allowable;
+        can-allow: root.can-allow;
+        locked: root.locked;
+        decided(allow) => { root.decided(allow); }
+    }
+}
+
+component Done inherits Center {
+    in property <string> title;
+    in property <string> text;
+
+    ModalTitle { text: root.title; }
+    if root.text != "": Caption {
+        text: root.text;
+        max-lines: 4;
+        overflow: elide;
     }
 }
 
@@ -882,6 +1127,26 @@ export component BadgeScene inherits Window {
     in property <int> percent: -1;
     in property <int> action;
     in property <bool> offers-networks;
+    // « 1 demande en attente », or nothing.
+    in property <string> awaited;
+    in property <[ConversationRow]> waiting;
+    // The alert on screen.
+    in property <Request> request;
+    in property <string> request-title;
+    in property <string> request-text;
+    in property <string> progress;
+    in property <[ConversationRow]> choices;
+    in property <string> request-note;
+    in property <bool> locked;
+    in property <bool> allowable;
+    in property <bool> can-allow;
+    // The permission is read in a scrolled page.
+    in property <bool> reading;
+    // What became of the answer: it takes the whole screen.
+    in property <string> done-title;
+    in property <string> done-text;
+    // Measured apart, so that it always answers for the text now held.
+    out property <bool> permission-fits: measure.preferred-height <= 120px;
     // « Réponse prête » or « Sans la voix », over a consulted screen.
     in property <string> notice;
 
@@ -904,9 +1169,17 @@ export component BadgeScene inherits Window {
     callback cancel();
     callback check-update();
     callback install();
+    callback open-waiting();
+    callback waiting-chosen(int);
+    callback picked-choice(int);
+    callback decided(bool);
+    callback read-all();
 
+    property <bool> pending: root.done-title == "";
     property <bool> listing: root.page == Page.conversations || root.page == Page.messages
-        || root.page == Page.networks || (root.page == Page.settings && !root.confirm);
+        || root.page == Page.networks || (root.page == Page.settings && !root.confirm)
+        || (root.pending && (root.page == Page.question
+            || (root.page == Page.permission && root.reading)));
     property <bool> answering: root.page == Page.answer;
 
     width: 466px;
@@ -914,11 +1187,45 @@ export component BadgeScene inherits Window {
     default-font-family: "Figtree";
     background: root.page == Page.asleep ? #000000 : Stack.background;
 
+    measure := VerticalLayout {
+        x: 61px;
+        y: 134px;
+        width: 344px;
+        height: self.preferred-height;
+        spacing: 16px;
+        visible: false;
+        ItemTitle { text: root.request-title; }
+        Caption { text: root.request-text; }
+    }
+
     if root.page == Page.home: Home {
         title: root.heading;
         offline: root.offline;
         battery: root.battery;
         cancelled: root.cancelled;
+        awaited: root.awaited;
+        open-waiting => { root.open-waiting(); }
+    }
+    if root.page == Page.alert: Alerted {
+        kind: root.request;
+        title: root.request-title;
+        text: root.request-text;
+        note: root.request-note;
+    }
+    if root.page == Page.permission && root.pending && !root.reading: Permission {
+        tool: root.request-title;
+        text: root.request-text;
+        note: root.request-note;
+        allowable: root.allowable;
+        can-allow: root.can-allow;
+        locked: root.locked;
+        decided(allow) => { root.decided(allow); }
+        read-all => { root.read-all(); }
+        fits: root.permission-fits;
+    }
+    if !root.pending && (root.page == Page.question || root.page == Page.permission): Done {
+        title: root.done-title;
+        text: root.done-text;
     }
     if root.page == Page.listening: Listening {
         level: root.level;
@@ -992,7 +1299,27 @@ export component BadgeScene inherits Window {
                 ready: root.notice != "";
                 rows: root.conversations;
                 offline: root.offline;
+                waiting: root.waiting;
                 chosen(row) => { root.chosen(row); }
+                waiting-chosen(row) => { root.waiting-chosen(row); }
+            }
+            if root.page == Page.question && root.pending: Question {
+                title: root.request-title;
+                progress: root.progress;
+                text: root.request-text;
+                choices: root.choices;
+                note: root.request-note;
+                locked: root.locked;
+                picked(row) => { root.picked-choice(row); }
+            }
+            if root.page == Page.permission && root.pending && root.reading: Reading {
+                tool: root.request-title;
+                text: root.request-text;
+                note: root.request-note;
+                allowable: root.allowable;
+                can-allow: root.can-allow;
+                locked: root.locked;
+                decided(allow) => { root.decided(allow); }
             }
             if root.page == Page.messages: Messages {
                 ready: root.notice != "";

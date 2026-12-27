@@ -12,7 +12,9 @@ use board_model::{
     badge::{
         app::BadgeApp,
         memory::Memory,
-        messages::{Conversation, Failure, FromPhone, Message},
+        messages::{
+            Alert, Ask, Choice, Conversation, Failure, FromPhone, Kind, Message, Outcome, Waiting,
+        },
         network::{
             Auth, BootInfo, Command, Failure as NetworkFailure, MAX_NETWORKS, Network, Radio,
             Status, UpdateFailure, UpdateStatus, Version,
@@ -306,7 +308,21 @@ const CONVERSATIONS: [(&str, &str); 10] = [
 ];
 
 /// Every screen and every failure, named as in the mockup where it has them.
-pub const SCREENS: [&str; 55] = [
+pub const SCREENS: [&str; 69] = [
+    "alerte-question",
+    "question",
+    "question-bas",
+    "alerte-autorisation",
+    "autorisation",
+    "autorisation-longue",
+    "autorisation-lecture",
+    "autorisation-coupee",
+    "alerte-message",
+    "accueil-attente",
+    "attente",
+    "envoyee",
+    "autorisee",
+    "deja-traite",
     "accueil",
     "accueil-annulee",
     "accueil-hors-ligne",
@@ -431,6 +447,7 @@ pub fn show(name: &str, texts: &Texts) -> Device {
     device.wait(16);
     match name {
         "accueil" => {}
+        _ if ALERT_SCREENS.contains(&name) => alert_pages(&mut device, name),
         "accueil-annulee" => {
             device.press(Button::Pwr);
             device.press(Button::Boot);
@@ -679,5 +696,156 @@ fn update_pages(device: &mut Device, name: &str) {
             .update
             .set(UpdateStatus::Failed(UpdateFailure::Network)),
         _ => {}
+    }
+}
+
+const ALERT_SCREENS: [&str; 14] = [
+    "alerte-question",
+    "question",
+    "question-bas",
+    "alerte-autorisation",
+    "autorisation",
+    "autorisation-longue",
+    "autorisation-lecture",
+    "autorisation-coupee",
+    "alerte-message",
+    "accueil-attente",
+    "attente",
+    "envoyee",
+    "autorisee",
+    "deja-traite",
+];
+
+pub fn question(index: u8, count: u8) -> Ask {
+    let choice = |label: &str, detail: &str| Choice {
+        label: label.into(),
+        detail: detail.into(),
+    };
+    Ask::Question {
+        index,
+        count,
+        text: "Quel train veux-tu que je réserve pour samedi ?".into(),
+        choices: vec![
+            choice("Départ 8 h 12", "Direct, 3 h 40, 59 €"),
+            choice("Départ 10 h 46", "Un changement, 4 h 20, 38 €"),
+            choice(
+                "Aucun, on y va en voiture",
+                "J'annule la recherche de train",
+            ),
+        ],
+        other: true,
+    }
+}
+
+pub fn permission(text: &str, cut: bool) -> Ask {
+    Ask::Permission {
+        tool: "Envoyer un e-mail".into(),
+        text: text.into(),
+        cut,
+    }
+}
+
+pub const SHORT: &str = "À : camille@exemple.fr\nObjet : Horaires de samedi";
+
+pub fn long() -> String {
+    format!(
+        "{SHORT}\nTexte : Salut Camille,\n    le train part à 10 h 46.\n{}\nJeton : {}",
+        "On se retrouve devant la gare un quart d'heure avant. ".repeat(4),
+        "abcdef0123456789".repeat(5),
+    )
+}
+
+pub fn alert(id: &str, title: &str, ask: Ask) -> FromPhone {
+    FromPhone::Alert(Alert {
+        id: id.into(),
+        title: title.into(),
+        sound: true,
+        ask,
+    })
+}
+
+pub fn waiting(count: usize) -> FromPhone {
+    let lines = [
+        (Kind::Question, "Week-end à Annecy"),
+        (Kind::Permission, "Mail à Camille"),
+        (Kind::Message, "Semis de printemps"),
+    ];
+    let items = lines.iter().take(count).enumerate();
+    FromPhone::Waiting {
+        items: items
+            .map(|(i, &(kind, title))| Waiting {
+                id: format!("w{i}"),
+                kind,
+                title: title.into(),
+                text: String::new(),
+            })
+            .collect(),
+        count: count as u16,
+    }
+}
+
+/// An alert on screen for long enough to take a touch.
+pub fn alerted(device: &mut Device, title: &str, ask: Ask) {
+    device.phone(alert("a", title, ask));
+    device.wait(600);
+}
+
+/// The same, opened by a first touch.
+pub fn opened(device: &mut Device, title: &str, ask: Ask) {
+    alerted(device, title, ask);
+    device.tap(233, 233);
+    device.wait(600);
+}
+
+fn alert_pages(device: &mut Device, name: &str) {
+    let trip = "Week-end à Annecy";
+    let mail = "Mail à Camille";
+    match name {
+        "alerte-question" => alerted(device, trip, question(0, 1)),
+        "question" => opened(device, trip, question(0, 1)),
+        "question-bas" => {
+            opened(device, trip, question(0, 3));
+            device.drag((233, 420), (233, 60));
+            device.wait(2_000);
+        }
+        "alerte-autorisation" => alerted(device, mail, permission(SHORT, false)),
+        "autorisation" => opened(device, mail, permission(SHORT, false)),
+        "autorisation-longue" => opened(device, mail, permission(&long(), false)),
+        "autorisation-lecture" => {
+            opened(device, mail, permission(&long(), false));
+            device.tap(233, 190);
+            device.wait(600);
+        }
+        "autorisation-coupee" => opened(device, mail, permission(SHORT, true)),
+        "alerte-message" => alerted(
+            device,
+            "Semis de printemps",
+            Ask::Message {
+                chat: "c".into(),
+                text: "Tu peux semer les tomates dès la mi-février, à l'intérieur et près d'une fenêtre."
+                    .into(),
+            },
+        ),
+        "accueil-attente" => device.phone(waiting(2)),
+        "attente" => {
+            device.phone(waiting(3));
+            device.drag((330, 233), (110, 233));
+        }
+        "envoyee" => {
+            opened(device, trip, question(0, 1));
+            device.app.pick_choice(device.now_ms, 1);
+            device.phone(FromPhone::AlertResult("a".into(), Outcome::Sent));
+        }
+        "autorisee" => {
+            opened(device, mail, permission(SHORT, false));
+            device.app.decide(device.now_ms, true);
+            device.phone(FromPhone::AlertResult("a".into(), Outcome::Allowed));
+        }
+        "deja-traite" => {
+            opened(device, mail, permission(SHORT, false));
+            device.app.decide(device.now_ms, false);
+            device.phone(FromPhone::AlertResult("a".into(), Outcome::AlreadyHandled));
+        }
+        _ => panic!("unknown screen {name}"),
     }
 }

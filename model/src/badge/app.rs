@@ -9,15 +9,15 @@ use core::cell::RefCell;
 
 use log::error;
 use slint::{
-    ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, PlatformError, SharedString, VecModel,
-    Window,
+    ComponentHandle, LogicalPosition, Model, ModelRc, PhysicalSize, PlatformError, SharedString,
+    VecModel, Window,
     platform::{PointerEventButton, WindowEvent},
 };
 
 use super::browse::ScrollEdge;
 use super::gesture::{Gesture, Recognizer, STILL_PX};
 use super::memory::{Memory, Notes};
-use super::messages::{Alert, Ask, Conversation, Failure, FromPhone, Message, Waiting};
+use super::messages::{Alert, Ask, Conversation, Failure, FromPhone, Kind, Message, Waiting};
 use super::network::{Action as UpdateAction, Line, NetworkView, Radio};
 use super::state::{Badge, Button, Effect, NEW_CONVERSATION, Screen, View};
 use super::text::{printable, title};
@@ -26,7 +26,7 @@ use crate::touch;
 mod ui {
     include!(concat!(env!("OUT_DIR"), "/badge.rs"));
 }
-pub use ui::{BadgeScene, ConversationRow, Fault, MessageRow, Page};
+pub use ui::{BadgeScene, ConversationRow, Fault, MessageRow, Page, Request};
 
 /// Side of the round screen, in pixels.
 const SIZE: u32 = 466;
@@ -53,6 +53,11 @@ enum Action {
     Cancel,
     CheckUpdate,
     Install,
+    OpenList,
+    OpenWaiting(usize),
+    PickChoice(usize),
+    Decide(bool),
+    ReadAll,
 }
 
 /// What the finger touches, from its press to its release.
@@ -126,6 +131,15 @@ impl Motion {
     }
 }
 
+/// What a turn changed in the alert.
+#[derive(Default)]
+struct RequestChange {
+    /// It is read from the top again.
+    renewed: bool,
+    /// What is under the finger changed.
+    changed: bool,
+}
+
 /// What the scene draws now, to redraw and to scroll back only when it changes.
 #[derive(Default)]
 struct Shown {
@@ -135,6 +149,19 @@ struct Shown {
     conversations: Vec<Conversation>,
     messages: Vec<Message>,
     networks: Vec<Line>,
+    waiting: Vec<Waiting>,
+    request: RequestShown,
+    /// Counts the new contents, so that the end of one is never read on another.
+    content: u32,
+}
+
+/// What the scene shows of the alert.
+#[derive(Default)]
+struct RequestShown {
+    alert: Option<(String, Ask)>,
+    note: &'static str,
+    locked: bool,
+    done: bool,
 }
 
 /// What a turn changed in the lists.
@@ -159,6 +186,10 @@ pub struct BadgeApp {
     battery: Option<u8>,
     usb: bool,
     shown: Shown,
+    /// The permission is read in its scrolled page.
+    reading: bool,
+    /// The content already laid out at the previous turn.
+    laid_out: u32,
 }
 
 impl BadgeApp {
@@ -188,6 +219,8 @@ impl BadgeApp {
             battery: None,
             usb: false,
             shown: Shown::default(),
+            reading: false,
+            laid_out: 0,
         };
         app.sync(now_ms);
         Ok(app)
@@ -304,6 +337,12 @@ impl BadgeApp {
                 Some(Action::Cancel) => self.badge.cancel(now_ms),
                 Some(Action::CheckUpdate) => self.badge.check_update(now_ms),
                 Some(Action::Install) => self.badge.install(now_ms),
+                Some(Action::OpenList) => self.badge.open_list(now_ms),
+                Some(Action::OpenWaiting(row)) => self.badge.open_waiting(now_ms, row),
+                Some(Action::PickChoice(row)) => self.badge.pick_choice(now_ms, row),
+                Some(Action::Decide(allow)) => self.badge.decide(now_ms, allow),
+                // The next `sync` shows the page.
+                Some(Action::ReadAll) => self.reading = true,
                 None => break,
             }
         }
@@ -404,6 +443,7 @@ impl BadgeApp {
         self.badge.tick(now_ms);
         self.hold(now_ms);
         self.sync(now_ms);
+        self.watch_end(now_ms);
         self.badge.take_effect()
     }
 
@@ -419,6 +459,26 @@ impl BadgeApp {
         self.apply(now_ms, gesture);
     }
 
+    /// Tells the badge once the end of a permission is on screen. A content counts from the turn
+    /// after the one that gave it to the scene, when it has been laid out.
+    fn watch_end(&mut self, now_ms: u64) {
+        if core::mem::replace(&mut self.laid_out, self.shown.content) != self.shown.content
+            || self.ui.get_page() != Page::Permission
+            || self.ui.get_can_allow()
+        {
+            return;
+        }
+        let end = if self.reading {
+            self.scroll_edge().bottom
+        } else {
+            self.ui.get_permission_fits()
+        };
+        if end {
+            self.badge.read_to_end(now_ms);
+            self.sync(now_ms);
+        }
+    }
+
     pub fn asleep(&self) -> bool {
         self.badge.screen() == Screen::Asleep
     }
@@ -429,25 +489,37 @@ impl BadgeApp {
         let ready = self.badge.answer_ready();
         let view = self.badge.view(now_ms);
         let ui = &self.ui;
+        let asked = self.shown.request(&view);
+        self.reading &= !asked.renewed && screen == Screen::Permission;
+        // Another page of the same request starts at its top too.
+        let turned = ui.get_reading() != self.reading;
         let lists = self.shown.lists(ui, &view);
         let answered = self.shown.answer(ui, view.text);
         let opened = self.shown.opens((screen, view.confirm_forget));
-        let renewed = lists.renewed || answered || opened;
+        let renewed = lists.renewed || answered || opened || asked.renewed || turned;
         let notice = notice(screen, &view, ready);
         let network = self.badge.network_view();
         let relisted = screen == Screen::Networks && self.shown.networks(ui, &network.lines);
         if let Some(press) = self.press.as_mut() {
-            press.stale |= opened || lists.rebuilt || relisted || ui.get_notice() != notice;
+            press.stale |=
+                renewed || asked.changed || lists.rebuilt || relisted || ui.get_notice() != notice;
         }
         show_state(ui, screen, &view);
         show_texts(ui, &view);
         show_network(ui, network);
+        show_request(ui, &view);
+        ui.set_reading(self.reading);
         ui.set_battery(self.battery_text());
         ui.set_notice(notice.into());
         if renewed {
-            ui.set_scroll(0.0);
-            self.motion.scroll = 0.0;
+            self.scroll_to_top();
         }
+    }
+
+    fn scroll_to_top(&mut self) {
+        self.shown.content = self.shown.content.wrapping_add(1);
+        self.ui.set_scroll(0.0);
+        self.motion.scroll = 0.0;
     }
 
     fn battery_text(&self) -> SharedString {
@@ -478,6 +550,27 @@ impl Shown {
         true
     }
 
+    /// What changed of the alert. A new content and a new note are read from the top.
+    fn request(&mut self, view: &View<'_>) -> RequestChange {
+        let shown = &mut self.request;
+        let alert = view.alert.map(|alert| (alert.id.as_str(), &alert.ask));
+        let content = shown.alert.as_ref().map(|(id, ask)| (id.as_str(), ask));
+        let mut change = RequestChange::default();
+        if alert != content {
+            change.renewed = true;
+            shown.alert = alert.map(|(id, ask)| (String::from(id), ask.clone()));
+        }
+        change.renewed |= view.alert_note != shown.note && !view.alert_note.is_empty();
+        let done = view.answered.is_some();
+        change.renewed |= done != shown.done;
+        change.changed =
+            view.alert_note != shown.note || view.alert_locked != shown.locked || change.renewed;
+        shown.note = view.alert_note;
+        shown.locked = view.alert_locked;
+        shown.done = done;
+        change
+    }
+
     /// Gives the scene new lists when they changed.
     fn lists(&mut self, ui: &BadgeScene, view: &View<'_>) -> Lists {
         let first = self.screen.is_none();
@@ -497,6 +590,12 @@ impl Shown {
             lists.rebuilt = true;
             self.messages = view.messages.to_vec();
             ui.set_messages(bubbles(&self.messages));
+        }
+        if first || self.waiting != view.waiting {
+            lists.renewed |= ui.get_page() == Page::Conversations;
+            lists.rebuilt = true;
+            self.waiting = view.waiting.to_vec();
+            ui.set_waiting(waiting_rows(&self.waiting));
         }
         lists
     }
@@ -576,6 +675,108 @@ fn show_network(ui: &BadgeScene, view: NetworkView) {
         UpdateAction::Retry => 3,
     });
     ui.set_offers_networks(view.offers_networks);
+}
+
+fn show_request(ui: &BadgeScene, view: &View<'_>) {
+    ui.set_awaited(awaited(view.waiting_count).into());
+    ui.set_locked(view.alert_locked);
+    ui.set_allowable(view.allowable);
+    ui.set_can_allow(view.can_allow);
+    let (done, detail) = view.answered.map_or(("", ""), |chosen| done(view, chosen));
+    ui.set_done_title(done.into());
+    ui.set_done_text(detail.into());
+    // Its place is in the page, not over it.
+    ui.set_request_note(view.alert_note.into());
+    if let Some(alert) = view.alert {
+        show_ask(ui, alert);
+    }
+}
+
+/// What the request says, on the page that shows it.
+fn show_ask(ui: &BadgeScene, alert: &Alert) {
+    let (request, title, text) = match &alert.ask {
+        Ask::Question { text, .. } => (Request::Question, &alert.title, text),
+        // Once opened, the tool is what the decision is about.
+        Ask::Permission { tool, text, .. } if ui.get_page() == Page::Permission => {
+            (Request::Permission, tool, text)
+        }
+        Ask::Permission { text, .. } => (Request::Permission, &alert.title, text),
+        Ask::Message { text, .. } => (Request::Message, &alert.title, text),
+    };
+    ui.set_request(request);
+    ui.set_request_title(title.as_str().into());
+    ui.set_request_text(text.as_str().into());
+    show_choices(ui, &alert.ask);
+}
+
+fn show_choices(ui: &BadgeScene, ask: &Ask) {
+    let Ask::Question {
+        index,
+        count,
+        choices,
+        ..
+    } = ask
+    else {
+        return;
+    };
+    let progress = if *count > 1 {
+        format!("Question {} sur {count}", u16::from(*index) + 1)
+    } else {
+        String::new()
+    };
+    ui.set_progress(progress.into());
+    let rows: Vec<_> = choices
+        .iter()
+        .map(|choice| ConversationRow {
+            title: choice.label.as_str().into(),
+            sub: choice.detail.as_str().into(),
+            selected: false,
+        })
+        .collect();
+    // A new model builds the rows again: only for other choices.
+    if !ui.get_choices().iter().eq(rows.iter().cloned()) {
+        ui.set_choices(ModelRc::new(VecModel::from(rows)));
+    }
+}
+
+/// The title and the detail of the screen that closes a request.
+fn done<'a>(view: &View<'a>, chosen: &'a str) -> (&'a str, &'a str) {
+    let tool = match view.alert.map(|alert| &alert.ask) {
+        Some(Ask::Permission { tool, .. }) => tool.as_str(),
+        _ => "",
+    };
+    match view.alert_note {
+        "Autorisé" => ("Action autorisée", tool),
+        "Refusé" => ("Action refusée", tool),
+        "Déjà traité" => ("Déjà traité", "Tu as répondu depuis Open WebUI."),
+        "Réponse envoyée" => ("Réponse envoyée", chosen),
+        failure => (failure, ""),
+    }
+}
+
+fn awaited(count: u16) -> String {
+    match count {
+        0 => String::new(),
+        1 => String::from("1 demande en attente"),
+        count => format!("{count} demandes en attente"),
+    }
+}
+
+fn waiting_rows(waiting: &[Waiting]) -> ModelRc<ConversationRow> {
+    let rows: Vec<_> = waiting
+        .iter()
+        .map(|line| ConversationRow {
+            title: line.title.as_str().into(),
+            sub: match line.kind {
+                Kind::Question => "Question",
+                Kind::Permission => "Autorisation",
+                Kind::Message => "Réponse",
+            }
+            .into(),
+            selected: false,
+        })
+        .collect();
+    ModelRc::new(VecModel::from(rows))
 }
 
 /// The pill over a consulted screen.
@@ -711,8 +912,9 @@ fn page(screen: Screen) -> Page {
         Screen::Networks => Page::Networks,
         Screen::Password => Page::Password,
         Screen::Update => Page::Update,
-        // Their own pages come with the scene.
-        Screen::Alert | Screen::Question | Screen::Permission => Page::Approval,
+        Screen::Alert => Page::Alert,
+        Screen::Question => Page::Question,
+        Screen::Permission => Page::Permission,
         Screen::Asleep => Page::Asleep,
     }
 }
@@ -766,6 +968,24 @@ fn wire(ui: &BadgeScene, actions: &Rc<RefCell<VecDeque<Action>>>) {
     ui.on_picked(move |row| queue.borrow_mut().push_back(Action::Pick(row as usize)));
     let queue = actions.clone();
     ui.on_key(move |text| queue.borrow_mut().push_back(Action::Key(text)));
+    let queue = actions.clone();
+    ui.on_open_waiting(move || queue.borrow_mut().push_back(Action::OpenList));
+    let queue = actions.clone();
+    ui.on_waiting_chosen(move |row| {
+        queue
+            .borrow_mut()
+            .push_back(Action::OpenWaiting(row as usize));
+    });
+    let queue = actions.clone();
+    ui.on_picked_choice(move |row| {
+        queue
+            .borrow_mut()
+            .push_back(Action::PickChoice(row as usize));
+    });
+    let queue = actions.clone();
+    ui.on_decided(move |allow| queue.borrow_mut().push_back(Action::Decide(allow)));
+    let queue = actions.clone();
+    ui.on_read_all(move || queue.borrow_mut().push_back(Action::ReadAll));
 }
 
 fn dispatch_touch(window: &Window, event: touch::Event) -> Result<(), PlatformError> {

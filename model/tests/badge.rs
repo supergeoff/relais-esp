@@ -12,7 +12,9 @@ use board_model::{
     },
     touch,
 };
-use common::{Device, SCREENS, SIZE, Texts, show};
+use common::{
+    Device, SCREENS, SHORT, SIZE, Texts, alert, long, opened, permission, question, show, waiting,
+};
 
 const BACKGROUND: [u8; 3] = [8, 8, 8];
 const BLACK: [u8; 3] = [0, 0, 0];
@@ -45,6 +47,9 @@ fn every_screen_draws_inside_the_circle() {
             "reglages-pretes",
             "reglages",
             "wifi",
+            "question",
+            "autorisation-lecture",
+            "attente",
         ]
         .iter()
         .any(|list| name.starts_with(list) && name != "reglages-oublier");
@@ -437,4 +442,227 @@ fn the_wifi_row_opens_the_list() {
     device.app.scene().invoke_open_wifi();
     released(&mut device);
     assert_eq!(device.app.scene().get_page(), Page::Networks);
+}
+
+const REFUSE: (u16, u16) = (145, 301);
+const ALLOW: (u16, u16) = (312, 301);
+
+fn page_of(device: &Device) -> Page {
+    device.app.scene().get_page()
+}
+
+fn sent(effects: Vec<Effect>) -> Vec<ToPhone> {
+    effects
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Phone(message) => Some(message),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A tap, and what left the badge because of it.
+fn tapped(device: &mut Device, (x, y): (u16, u16)) -> Vec<ToPhone> {
+    drain(device);
+    let mut effects = device.turn(16, [touch::Event::Press(x, y)]);
+    effects.extend(device.turn(120, [touch::Event::Release(x, y)]));
+    sent(effects)
+}
+
+fn decide(allow: bool) -> ToPhone {
+    ToPhone::Decide {
+        id: "a".into(),
+        allow,
+    }
+}
+
+#[test]
+fn each_alert_page_matches_its_screen() {
+    let page = |name| page_of(&show(name, &Texts::mockup()));
+    assert_eq!(page("alerte-question"), Page::Alert);
+    assert_eq!(page("alerte-autorisation"), Page::Alert);
+    assert_eq!(page("alerte-message"), Page::Alert);
+    assert_eq!(page("question"), Page::Question);
+    assert_eq!(page("autorisation"), Page::Permission);
+    let done = |name| {
+        let device = show(name, &Texts::mockup());
+        let scene = device.app.scene();
+        (scene.get_done_title(), scene.get_done_text())
+    };
+    assert_eq!(
+        done("envoyee"),
+        ("Réponse envoyée".into(), "Départ 10 h 46".into())
+    );
+    assert_eq!(
+        done("autorisee"),
+        ("Action autorisée".into(), "Envoyer un e-mail".into())
+    );
+    assert_eq!(
+        done("deja-traite"),
+        (
+            "Déjà traité".into(),
+            "Tu as répondu depuis Open WebUI.".into()
+        )
+    );
+}
+
+#[test]
+fn a_short_permission_can_be_allowed_at_once() {
+    let mut device = show("autorisation", &Texts::mockup());
+    assert!(device.app.scene().get_can_allow());
+    assert_eq!(tapped(&mut device, ALLOW), [decide(true)]);
+    // Locked until the result.
+    assert!(device.app.scene().get_locked());
+    assert!(!device.app.scene().get_can_allow());
+    assert_eq!(tapped(&mut device, REFUSE), []);
+}
+
+#[test]
+fn allow_appears_at_the_end_of_the_text() {
+    let mut device = show("autorisation-longue", &Texts::mockup());
+    assert!(!device.app.scene().get_can_allow());
+    assert_eq!(tapped(&mut device, ALLOW), []);
+    device.wait(600);
+    device.tap(233, 190);
+    device.wait(600);
+    assert!(device.app.scene().get_reading());
+    assert!(!device.app.scene().get_can_allow());
+    for _ in 0..4 {
+        device.drag((233, 400), (233, 60));
+        device.wait(2_000);
+    }
+    assert!(device.app.scene().get_can_allow());
+}
+
+#[test]
+fn a_permission_that_is_cut_is_only_refused() {
+    let mut device = show("autorisation-coupee", &Texts::mockup());
+    assert!(!device.app.scene().get_allowable());
+    assert!(!device.app.scene().get_can_allow());
+    assert_eq!(tapped(&mut device, ALLOW), []);
+    device.wait(600);
+    // Alone, "Refuser" is in the middle.
+    assert_eq!(tapped(&mut device, (233, REFUSE.1)), [decide(false)]);
+}
+
+#[test]
+fn a_new_content_is_read_again_from_the_top() {
+    let mut device = show("autorisation-lecture", &Texts::mockup());
+    for _ in 0..4 {
+        device.drag((233, 400), (233, 60));
+        device.wait(2_000);
+    }
+    assert!(device.app.scene().get_can_allow());
+    let longer = format!("{}\nEncore : oui", long());
+    device.phone(alert("a", "Mail à Camille", permission(&longer, false)));
+    device.wait(16);
+    device.wait(600);
+    assert_eq!(device.app.scene().get_scroll(), 0.0);
+    assert!(!device.app.scene().get_reading());
+    assert!(!device.app.scene().get_can_allow());
+    // A short one after it counts at once.
+    device.phone(alert("a", "Mail à Camille", permission(SHORT, false)));
+    device.wait(16);
+    device.wait(16);
+    assert!(device.app.scene().get_can_allow());
+}
+
+#[test]
+fn a_press_begun_before_a_new_content_does_nothing() {
+    let mut device = show("autorisation", &Texts::mockup());
+    drain(&mut device);
+    device.touch(touch::Event::Press(ALLOW.0, ALLOW.1));
+    device.phone(alert("a", "Mail à Camille", permission("Autre", false)));
+    device.wait(600);
+    let effects = device.turn(16, [touch::Event::Release(ALLOW.0, ALLOW.1)]);
+    assert_eq!(sent(effects), []);
+    assert!(!device.app.scene().get_locked());
+}
+
+#[test]
+fn a_choice_row_sends_its_index_after_scrolling() {
+    let mut device = show("question-bas", &Texts::mockup());
+    assert!(device.app.scene().get_scroll() < 0.0);
+    // The last row, over « PWR pour répondre à la voix ».
+    let mut chosen = Vec::new();
+    for y in (150..340).rev().step_by(20) {
+        chosen = tapped(&mut device, (233, y));
+        if !chosen.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        chosen,
+        [ToPhone::Choose {
+            id: "a".into(),
+            question: 0,
+            choice: 2
+        }]
+    );
+}
+
+#[test]
+fn the_next_question_starts_at_the_top() {
+    let mut device = show("question-bas", &Texts::mockup());
+    device.phone(alert("a", "Week-end à Annecy", question(1, 3)));
+    assert_eq!(device.app.scene().get_scroll(), 0.0);
+    assert_eq!(device.app.scene().get_progress(), "Question 2 sur 3");
+}
+
+#[test]
+fn waiting_rows_come_first() {
+    let mut device = show("attente", &Texts::mockup());
+    let rows = device.app.scene().get_waiting();
+    let shown: Vec<_> = slint::Model::iter(&rows)
+        .map(|row| (row.title.to_string(), row.sub.to_string()))
+        .collect();
+    assert_eq!(shown[0], ("Week-end à Annecy".into(), "Question".into()));
+    assert_eq!(shown[1], ("Mail à Camille".into(), "Autorisation".into()));
+    assert_eq!(shown[2], ("Semis de printemps".into(), "Réponse".into()));
+    device.wait(600);
+    assert_eq!(
+        tapped(&mut device, (233, 150)),
+        [ToPhone::OpenAlert("w0".into())]
+    );
+    // The conversations keep their own ranks under them.
+    device.wait(600);
+    device.drag((233, 420), (233, 100));
+    device.wait(2_000);
+    let mut chosen = Vec::new();
+    for y in (100..440).step_by(20) {
+        chosen = tapped(&mut device, (233, y));
+        if chosen.iter().any(|m| matches!(m, ToPhone::NewConversation)) {
+            break;
+        }
+        if !chosen.is_empty() && !matches!(chosen[0], ToPhone::OpenAlert(_)) {
+            break;
+        }
+        device.wait(100);
+    }
+    assert_eq!(chosen, [ToPhone::NewConversation]);
+}
+
+#[test]
+fn home_tells_how_many_wait() {
+    let mut device = Device::new();
+    device.phone(FromPhone::Link(true));
+    let said = |device: &mut Device, count| {
+        device.phone(waiting(count));
+        device.wait(16);
+        device.app.scene().get_awaited().to_string()
+    };
+    assert_eq!(said(&mut device, 0), "");
+    assert_eq!(said(&mut device, 1), "1 demande en attente");
+    assert_eq!(said(&mut device, 2), "2 demandes en attente");
+    device.tap(233, 270);
+    assert_eq!(page_of(&device), Page::Conversations);
+}
+
+#[test]
+fn a_tap_opens_an_alert_and_chooses_nothing() {
+    let mut device = show("alerte-question", &Texts::mockup());
+    assert_eq!(tapped(&mut device, (233, 233)), []);
+    assert_eq!(page_of(&device), Page::Question);
+    opened(&mut device, "Week-end à Annecy", question(1, 2));
+    assert_eq!(page_of(&device), Page::Question);
 }

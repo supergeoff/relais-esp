@@ -47,6 +47,8 @@ struct Held {
     /// Handled elsewhere while it was being answered.
     gone: bool,
     note: &'static str,
+    /// The label of the choice that was sent.
+    chosen: String,
     answer: Answer,
 }
 
@@ -120,6 +122,7 @@ impl Held {
             read: false,
             gone: false,
             note: "",
+            chosen: String::new(),
             answer: Answer::Idle,
         })
     }
@@ -533,6 +536,7 @@ impl Badge {
             self.end_dictation();
             if let Some(held) = self.alerts.shown.as_mut() {
                 held.note = "";
+                held.chosen.clear();
                 held.answer = Answer::Waiting {
                     turn: Some(turn),
                     until: now_ms.saturating_add(DICTATED_WAIT_MS),
@@ -657,12 +661,16 @@ impl Badge {
             return;
         };
         let id = held.alert.id.clone();
+        let label = choices[usize::from(rank)].label.clone();
         let message = ToPhone::Choose {
             id,
             question: index,
             choice: rank,
         };
         self.answer_alert(now_ms, message);
+        if let Some(held) = self.alerts.shown.as_mut() {
+            held.chosen = label;
+        }
     }
 
     pub fn decide(&mut self, now_ms: u64, allow: bool) {
@@ -722,6 +730,19 @@ impl Badge {
         self.alerts.shown = None;
         // The one behind it is new on screen.
         self.present_alert(now_ms);
+    }
+
+    /// Whether "Autoriser" may ever be offered for the permission on screen.
+    pub(super) fn allowable(&self) -> bool {
+        self.visible_alert().is_some_and(|held| {
+            matches!(held.alert.ask, Ask::Permission { cut: false, .. }) && held.drawable
+        })
+    }
+
+    /// Once the request is answered for good: the label of the choice sent, or "".
+    pub(super) fn answered_with(&self) -> Option<&str> {
+        let held = self.visible_alert()?;
+        matches!(held.answer, Answer::Done { .. }).then_some(held.chosen.as_str())
     }
 
     pub(super) fn alert_view(&self) -> (Option<&Alert>, &'static str, bool) {
