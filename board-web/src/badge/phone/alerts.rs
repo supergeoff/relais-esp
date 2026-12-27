@@ -104,12 +104,7 @@ impl Request {
             What::Permission { cut, long } => {
                 let ask = Ask::Permission {
                     tool: "Envoyer un e-mail".into(),
-                    text: if cut || long {
-                        LONG_PERMISSION
-                    } else {
-                        PERMISSION
-                    }
-                    .into(),
+                    text: if long { LONG_PERMISSION } else { PERMISSION }.into(),
                     cut,
                 };
                 ("Mail à Camille", ask)
@@ -178,7 +173,7 @@ impl FakePhone {
             3 => What::Question { count: 3 },
             4 => What::Permission {
                 cut: true,
-                long: false,
+                long: true,
             },
             5 => return self.handled_elsewhere(),
             6 => What::Permission {
@@ -476,7 +471,10 @@ mod tests {
             assert_eq!((&line.id, line.kind), (&alert.id, listed));
             let shaped = match &alert.ask {
                 Ask::Question { count, .. } => *count == if kind == 3 { 3 } else { 1 },
-                Ask::Permission { cut, .. } => *cut == (kind == 4),
+                // Only the plain permission fits on the screen.
+                Ask::Permission { cut, text, .. } => {
+                    *cut == (kind == 4) && (text.len() < 100) == (kind == 1)
+                }
                 Ask::Message { chat, .. } => chat == "c7",
             };
             assert!(shaped, "{kind}: {:?}", alert.ask);
@@ -597,11 +595,19 @@ mod tests {
         let heard = hear(&mut phone, 600, 2_000);
         let rang: Vec<&str> = alerts(&heard).iter().map(|a| a.title.as_str()).collect();
         assert_eq!(rang, ["Mail à Camille"]);
+        assert!(alerts(&heard)[0].sound);
         let at = |found: fn(&FromPhone) -> bool| heard.iter().position(found);
         assert!(
             at(|m| matches!(m, FromPhone::Waiting { .. }))
                 < at(|m| matches!(m, FromPhone::Alert(_)))
         );
+        // What was announced once does not ring again at the next return of the link.
+        phone.fault(3_000, 1);
+        hear(&mut phone, 3_000, 3_000);
+        phone.fault(3_100, 0);
+        let heard = hear(&mut phone, 3_100, 4_000);
+        assert!(alerts(&heard).is_empty());
+        assert_eq!(waiting(&heard).map(Vec::len), Some(3));
     }
 
     #[test]
@@ -629,6 +635,38 @@ mod tests {
         let heard = after(&mut phone, 700, ToPhone::OpenAlert(alert.id.clone()));
         assert_eq!(results(&heard), []);
         assert_eq!(alerts(&heard)[0].id, alert.id);
+    }
+
+    #[test]
+    fn discarding_another_take_keeps_the_dictated_answer() {
+        let (mut phone, alert) = alerted(0);
+        dictate(&mut phone, 500, 1, &alert.id, 0);
+        phone.send(600, ToPhone::Discard(2));
+        let heard = after(&mut phone, 700, ToPhone::Send(1));
+        assert_eq!(results(&heard), [Outcome::Sent]);
+    }
+
+    #[test]
+    fn the_call_of_a_dictated_answer_closes_when_idle() {
+        let (mut phone, alert) = alerted(0);
+        dictate(&mut phone, 500, 1, &alert.id, 0);
+        phone.send(600, ToPhone::Send(1));
+        let heard = hear(&mut phone, 600, 30_000);
+        assert!(heard.contains(&FromPhone::CallClosed(1)));
+    }
+
+    #[test]
+    fn an_answer_takes_a_second_to_reach_the_server() {
+        let (mut phone, alert) = alerted(1);
+        phone.send(500, decide(&alert.id, true));
+        assert_eq!(results(&hear(&mut phone, 500, 1_400)), []);
+        assert_eq!(results(&hear(&mut phone, 1_500, 1_500)), [Outcome::Allowed]);
+    }
+
+    #[test]
+    fn the_history_of_the_message_chat_is_a_question_and_its_answer() {
+        let mine: Vec<bool> = message_history().iter().map(|m| m.mine).collect();
+        assert_eq!(mine, [true, false]);
     }
 
     #[test]
