@@ -401,10 +401,7 @@ impl Badge {
                 self.beep = beep;
                 self.unsaved = true;
             }
-            FromPhone::Waiting { items, count } => {
-                self.alerts.waiting = items;
-                self.alerts.count = count;
-            }
+            FromPhone::Waiting { items, count } => self.list_waiting(items, count),
             _ => {}
         }
     }

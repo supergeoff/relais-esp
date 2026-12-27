@@ -345,8 +345,10 @@ impl FakePhone {
         }
         let request = &mut self.alerts.requests[at];
         let outcome = match (request.what, reply) {
+            // A choice for another question: the current one is shown again, without sound.
             (What::Question { .. }, Reply::Choice { question }) if question != request.index => {
-                return;
+                let again = request.alert(false);
+                return self.outbox.push_back(again);
             }
             (
                 What::Question { count },
@@ -554,11 +556,14 @@ mod tests {
     }
 
     #[test]
-    fn a_choice_for_another_question_says_nothing() {
+    fn a_choice_for_another_question_sends_the_current_one_again() {
         let (mut phone, alert) = alerted(3);
         let heard = after(&mut phone, 500, choose(&alert.id, 2));
         assert_eq!(results(&heard), []);
-        assert!(alerts(&heard).is_empty());
+        let [again] = alerts(&heard)[..] else {
+            panic!("no question again");
+        };
+        assert_eq!((&again.ask, again.sound), (&alert.ask, false));
     }
 
     #[test]

@@ -295,19 +295,39 @@ impl Badge {
         }
     }
 
+    /// A list that holds everything that waits drops the alerts it no longer holds.
+    pub(super) fn list_waiting(&mut self, items: Vec<Waiting>, count: u16) {
+        if usize::from(count) == items.len() {
+            let unlisted = |held: &Held| items.iter().all(|line| line.id != held.alert.id);
+            self.alerts.next.take_if(|held| unlisted(held));
+            let shown = self.alerts.shown.as_ref().filter(|held| unlisted(held));
+            if let Some(id) = shown.map(|held| held.alert.id.clone()) {
+                self.alert_gone(&id);
+            }
+        }
+        self.alerts.waiting = items;
+        self.alerts.count = count;
+    }
+
     fn alert_result(&mut self, now_ms: u64, id: &str, outcome: Outcome) {
         let Some(held) = self.alerts.shown.as_mut() else {
             return;
         };
-        if held.alert.id != id || !matches!(held.answer, Answer::Waiting { .. }) {
-            return;
-        }
-        self.active_ms = now_ms;
-        let note = outcome_note(outcome);
         let closes = matches!(
             outcome,
             Outcome::Sent | Outcome::Allowed | Outcome::Refused | Outcome::AlreadyHandled
         );
+        // A success that comes after the wait still counts; a late failure says nothing more.
+        let expected = match held.answer {
+            Answer::Waiting { .. } => true,
+            Answer::Idle => closes,
+            _ => false,
+        };
+        if held.alert.id != id || !expected {
+            return;
+        }
+        self.active_ms = now_ms;
+        let note = outcome_note(outcome);
         if closes || held.gone {
             held.note = note;
             held.answer = Answer::Done {
@@ -1511,6 +1531,77 @@ mod tests {
             badge.pick_choice(4_000, 0);
             assert_eq!(drain(&mut badge).len(), 1);
         }
+    }
+
+    #[test]
+    fn a_success_that_comes_after_the_wait_is_shown() {
+        for outcome in [
+            Outcome::Sent,
+            Outcome::Allowed,
+            Outcome::Refused,
+            Outcome::AlreadyHandled,
+        ] {
+            let mut badge = opened(permission("x", false));
+            badge.read_to_end(3_000);
+            badge.decide(3_000, true);
+            badge.tick(3_000 + CHOICE_WAIT_MS);
+            badge.phone(17_000, result("a", outcome));
+            assert_eq!(note(&badge), outcome_note(outcome));
+            assert!(badge.view(0).alert_locked && !badge.view(0).can_allow);
+            badge.tick(17_000 + RESULT_MS);
+            assert_eq!(badge.screen(), Screen::Home);
+        }
+        // A late failure says nothing more.
+        let mut badge = opened(question(0));
+        badge.pick_choice(3_000, 0);
+        badge.tick(3_000 + CHOICE_WAIT_MS);
+        badge.phone(17_000, result("a", Outcome::NoNetwork));
+        assert_eq!(note(&badge), "L'envoi a échoué");
+        assert!(!badge.view(0).alert_locked);
+    }
+
+    fn list(badge: &mut Badge, now: u64, ids: &[&str], count: u16) {
+        let items = ids.iter().map(|id| line(id, Kind::Question)).collect();
+        badge.phone(now, FromPhone::Waiting { items, count });
+    }
+
+    #[test]
+    fn a_complete_list_drops_what_it_no_longer_holds() {
+        for mut badge in [alerted(question(0)), opened(question(0))] {
+            // Ten lines of more say nothing of the rest.
+            list(&mut badge, 3_000, &["z"], 2);
+            assert_eq!(id(&badge), "a");
+            list(&mut badge, 3_100, &["a"], 1);
+            assert_eq!(id(&badge), "a");
+            list(&mut badge, 3_200, &[], 0);
+            assert_eq!(badge.screen(), Screen::Home);
+        }
+
+        // The one that waits goes too, without ringing.
+        let mut badge = opened(question(0));
+        badge.phone(2_100, alert("b", question(0)));
+        drain(&mut badge);
+        list(&mut badge, 3_000, &[], 0);
+        badge.tick(4_000);
+        assert_eq!(badge.screen(), Screen::Home);
+        assert_eq!(drain(&mut badge), []);
+
+        // An answer under way ends first.
+        for mut badge in [dictating(opened(question(0))), dictated_and_sent()] {
+            list(&mut badge, 3_250, &[], 0);
+            assert_ne!(badge.screen(), Screen::Home);
+            badge.phone(3_300, FromPhone::Failed(1, Failure::NoNetwork));
+            assert_eq!(badge.screen(), Screen::Home);
+        }
+    }
+
+    #[test]
+    fn a_question_sent_again_ends_the_wait() {
+        let mut badge = opened(question(1));
+        badge.pick_choice(3_000, 0);
+        badge.phone(3_100, alert("a", question(0)));
+        assert_eq!(badge.screen(), Screen::Question);
+        assert!(!badge.view(0).alert_locked);
     }
 
     #[test]
