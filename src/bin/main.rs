@@ -21,12 +21,12 @@ use esp_hal::{
     Blocking,
     clock::CpuClock,
     dma_rx_buffer, dma_tx_buffer,
-    gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
+    gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull, WakeupConfig},
     i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout},
     peripherals::{GPIO0, GPIO1, GPIO2, GPIO3, GPIO11, GPIO14, GPIO15, I2C1, LPWR},
     psram::{Psram, PsramConfig, PsramMode, SpiRamFreq},
     rng::Rng,
-    rtc_cntl::Rtc,
+    rtc_cntl::{Rtc, WakeLock},
     spi::{
         Mode,
         master::{Config as SpiConfig, Spi, SpiDma},
@@ -38,6 +38,7 @@ use esp_hal::{
 use esp_hal_co5300::{Co5300, Config};
 use esp_rtos::{
     embassy::Executor,
+    sleep,
     thread::{Stack, ThreadSpawner},
 };
 use log::{error, info, warn};
@@ -57,6 +58,7 @@ use board_model::{
         memory::{Memory, Notes},
         messages::{Failure, FromPhone, ToPhone},
         network,
+        rest::{self, Rest},
         session::{self, Session},
         speaker::Chime,
         state::{Button as BadgeButton, Effect, WAKE_TURN, wake_take},
@@ -81,6 +83,8 @@ mod http;
 mod https;
 #[path = "main/https_time.rs"]
 mod https_time;
+#[path = "main/rest.rs"]
+mod light_sleep;
 #[path = "main/net.rs"]
 mod net;
 #[path = "main/ota.rs"]
@@ -173,7 +177,13 @@ async fn main(spawner: Spawner) -> ! {
     let (pointer, bytes) = psram.raw_parts();
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
-    esp_rtos::start(timg0.timer0);
+    // The chip light-sleeps when every task waits and no wake lock is held. This one is released
+    // only while the panel of a resting badge is off.
+    WakeLock::acquire();
+    esp_rtos::start_with_idle_hook(
+        timg0.timer0,
+        sleep::configure(peripherals.LPWR).light_sleep_hook,
+    );
     // The buttons are watched from here on: a press during the boot waits for the screen.
     start_io_tasks(peripherals.GPIO0, peripherals.GPIO3);
 
@@ -281,7 +291,9 @@ async fn main(spawner: Spawner) -> ! {
             };
             // `run_badge` returns `Ok` only for a sleep.
             match run_badge(&mut display, framebuffer, memory, early).await {
-                Ok(()) => go_to_sleep(&mut display, peripherals.LPWR).await,
+                // SAFETY: the light sleep hook takes the same peripheral, but only while every
+                // task waits with no wake lock, and one is held for good from here.
+                Ok(()) => go_to_sleep(&mut display, unsafe { LPWR::steal() }).await,
                 Err(err) => error!("Slint: startup failed: {err}"),
             }
         }
@@ -401,6 +413,7 @@ async fn read_buttons(boot: Input<'static>, pwr: Input<'static>) {
 }
 
 async fn watch_button(mut pin: Input<'static>, key: Key) {
+    wake_on_level(&mut pin);
     let initial_high = pin.is_high();
     // BOOT idles high and PWR idles low. A button held at boot starts from its level, so its
     // release is not mistaken for a press, and the PWR that woke the board counts only once.
@@ -426,6 +439,14 @@ async fn watch_button(mut pin: Input<'static>, key: Key) {
     }
 }
 
+/// Lets the level that the pin waits for end a light sleep.
+fn wake_on_level(pin: &mut Input<'_>) {
+    let config = WakeupConfig::default().with_low_power_path(true);
+    if let Err(err) = pin.apply_wakeup_config(&config) {
+        error!("Rest: wake pin configuration failed: {err}");
+    }
+}
+
 #[embassy_executor::task]
 async fn poll_axp2101(mut i2c: Device) {
     let mut transport = async |addr: u8, write: &[u8], read: &mut [u8]| {
@@ -438,6 +459,9 @@ async fn poll_axp2101(mut i2c: Device) {
     };
     // A failed probe is tried again: without a reading, the sleep cannot tell about the USB.
     let mut probed = false;
+    let Some(mut pace) = power::REST.receiver() else {
+        return;
+    };
     loop {
         if !probed {
             match axp2101::probe(&mut transport).await {
@@ -457,7 +481,7 @@ async fn poll_axp2101(mut i2c: Device) {
                 Err(err) => error!("AXP2101: sample failed: {err:?}"),
             }
         }
-        Timer::after_secs(5).await;
+        power::nap(&mut pace, embassy_time::Duration::from_secs(5)).await;
     }
 }
 
@@ -497,13 +521,13 @@ async fn read_touch(device: Device, reset: Output<'static>, mut irq: Input<'stat
     // Coalesce pending IRQs, not decoded pointer transitions. Keep listening
     // while I2C is busy or the display has not yet drained the event queue.
     let pending = Signal::<CriticalSectionRawMutex, ()>::new();
-    if irq.is_low() {
-        pending.signal(());
-    }
+    // A level, not an edge: an edge that ends a light sleep may be gone before the chip sees it.
+    wake_on_level(&mut irq);
     let watch_irq = async {
         loop {
-            irq.wait_for_falling_edge().await;
+            irq.wait_for_low().await;
             pending.signal(());
+            irq.wait_for_high().await;
         }
     };
     let read_reports = async {
@@ -669,6 +693,11 @@ async fn run_badge(
     let mut first_frame = true;
     // What the flash does not hold yet. It waits for the end of a take or a call.
     let mut unsaved = false;
+    let mut link = rest::LinkClock::default();
+    // Resting: the radio is slow and the codecs are parked. Dark: the panel is off. The wake
+    // lock is released while both hold.
+    let mut resting = false;
+    let mut dark = false;
     loop {
         let now_ms = Instant::now().as_millis();
         let sample = power::sample();
@@ -705,6 +734,11 @@ async fn run_badge(
             };
             app.button(now_ms, button);
         }
+        // The codecs come back before the effects, which may play or listen.
+        if resting && !app.asleep() {
+            light_sleep::resume().await;
+            resting = false;
+        }
         // Before the effects, which may open the microphone.
         net::set_quiet(app.quiet());
         // The beep that was asked before the take that comes next.
@@ -721,7 +755,7 @@ async fn run_badge(
                     }
                     let forgetting = message == ToPhone::ForgetPhone;
                     let start = match message {
-                        ToPhone::Start(turn) => Some(turn),
+                        ToPhone::Start(turn) | ToPhone::Dictate { turn, .. } => Some(turn),
                         _ => None,
                     };
                     ble::session(|session| session.push(message));
@@ -757,34 +791,58 @@ async fn run_badge(
             net::keep(memory.clone());
             unsaved = false;
         }
-        window.draw_if_needed(|renderer| {
-            renderer.render(framebuffer, usize::from(FRAME_WIDTH));
-            let result = display.write_pixels(
-                0,
-                0,
-                FRAME_WIDTH,
-                FRAME_HEIGHT,
-                framebuffer.iter().map(|pixel| pixel.0),
-            );
-            if let Err(err) = result {
-                error!("CO5300: frame transfer failed: {err:?}");
-                return;
+        // A resting panel is left alone. Woken, it gets the whole frame before it lights.
+        if !resting {
+            if dark {
+                light_sleep::sleep_out(display);
+                window.request_redraw();
             }
-            display.wait();
-            if core::mem::take(&mut first_frame) {
-                info!("CO5300: first Slint frame sent ({FRAME_WIDTH}x{FRAME_HEIGHT})");
-                ota::SCREEN_READY.store(true, Ordering::Relaxed);
-                times::mark(times::Mark::Frame);
+            window.draw_if_needed(|renderer| {
+                renderer.render(framebuffer, usize::from(FRAME_WIDTH));
+                let result = display.write_pixels(
+                    0,
+                    0,
+                    FRAME_WIDTH,
+                    FRAME_HEIGHT,
+                    framebuffer.iter().map(|pixel| pixel.0),
+                );
+                if let Err(err) = result {
+                    error!("CO5300: frame transfer failed: {err:?}");
+                    return;
+                }
+                display.wait();
+                if core::mem::take(&mut first_frame) {
+                    info!("CO5300: first Slint frame sent ({FRAME_WIDTH}x{FRAME_HEIGHT})");
+                    ota::SCREEN_READY.store(true, Ordering::Relaxed);
+                    times::mark(times::Mark::Frame);
+                }
+            });
+            app.drawn();
+            if core::mem::take(&mut dark) {
+                light_sleep::display_on(display);
             }
-        });
-        app.drawn();
+        }
+        let unlinked_ms = link.observe(ble::linked(), now_ms);
+        times::sample_heap();
         if app.asleep() && !power::blocked() {
             if unsaved {
                 net::keep(memory.clone());
+                unsaved = false;
             }
-            return Ok(());
+            let bonded = memory.bond.is_some();
+            if rest::mode(bonded, unlinked_ms) == Rest::Deep {
+                if bonded {
+                    light_sleep::leave_for_deep_sleep(resting).await;
+                }
+                return Ok(());
+            }
+            if !resting {
+                light_sleep::enter(display).await;
+                (resting, dark) = (true, true);
+            }
+            light_sleep::wait(link.deadline_ms()).await;
+            continue;
         }
-        times::sample_heap();
         Timer::after_ticks(1).await;
     }
 }

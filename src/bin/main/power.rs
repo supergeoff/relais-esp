@@ -9,9 +9,11 @@ use core::{
 };
 
 use embassy_embedded_hal::shared_bus::I2cDeviceError;
+use embassy_futures::select::{Either, select};
 use embassy_sync::{
     blocking_mutex::{Mutex, raw::CriticalSectionRawMutex},
     signal::Signal,
+    watch::{Receiver, Watch},
 };
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_hal::{
@@ -73,6 +75,37 @@ type Reading = (Option<u8>, bool);
 /// The last reading of the gauge, `None` before the first good one.
 static SAMPLE: Mutex<CriticalSectionRawMutex, Cell<Option<Reading>>> = Mutex::new(Cell::new(None));
 
+/// Whether the badge rests in light sleep, for the tasks that must slow down.
+pub static REST: Watch<CriticalSectionRawMutex, bool, 4> = Watch::new();
+/// Raised at each reading of the gauge.
+pub static SAMPLED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// Asks `bus_task` to put the codecs and the IMU at rest (`true`) or back.
+static CODECS: Signal<CriticalSectionRawMutex, bool> = Signal::new();
+/// Raised by `bus_task` once it has done what `CODECS` asked.
+static CODECS_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// Period of the polling tasks while the badge rests.
+const REST_PERIOD: Duration = Duration::from_secs(60);
+/// Longest wait for the codecs.
+const CODECS_WAIT: Duration = Duration::from_millis(500);
+
+pub type Pace = Receiver<'static, CriticalSectionRawMutex, bool, 4>;
+
+/// Waits `awake`, or 60 s while the badge rests. A change between the two ends the wait.
+pub async fn nap(pace: &mut Pace, awake: Duration) {
+    let rest = pace.try_get().unwrap_or(false);
+    let period = if rest { REST_PERIOD } else { awake };
+    select(Timer::after(period), pace.changed()).await;
+}
+
+/// Parks the codecs for the rest, or brings them back, and waits until it is done.
+pub async fn codecs(rest: bool) {
+    CODECS_DONE.reset();
+    CODECS.signal(rest);
+    if with_timeout(CODECS_WAIT, CODECS_DONE.wait()).await.is_err() {
+        error!("Rest: the codecs did not answer in time");
+    }
+}
+
 /// Records a good gauge reading. A failed read is not published, so the last reading stays, and
 /// so does the last charge read while no battery is connected.
 pub fn publish(sample: &axp2101::Telemetry) {
@@ -80,6 +113,7 @@ pub fn publish(sample: &axp2101::Telemetry) {
         let last = cell.get().and_then(|(percent, _)| percent);
         cell.set(Some((sample.battery_percent.or(last), sample.usb_present)));
     });
+    SAMPLED.signal(());
 }
 
 /// The charge in percent, if ever read, and whether USB is present. `None` until the first good
@@ -235,14 +269,64 @@ async fn rest_codec(device: &mut Device, name: &str, (address, writes): (u8, &[[
     }
 }
 
+/// Reads the registers that the writes of `codec` will change, then writes it to rest. `None`
+/// when a read failed, and nothing was written then.
+async fn park_codec<const N: usize>(
+    device: &mut Device,
+    name: &str,
+    codec: (u8, [[u8; 2]; N]),
+) -> Option<[[u8; 2]; N]> {
+    let mut saved = codec.1;
+    for pair in &mut saved {
+        let register = pair[0];
+        if let Err(err) = transact(device, codec.0, &[register], &mut pair[1..]).await {
+            error!("Rest: {name} not read: {err:?}");
+            return None;
+        }
+    }
+    rest_codec(device, name, (codec.0, &codec.1)).await;
+    Some(saved)
+}
+
+/// Writes back what `park_codec` read, last register first.
+async fn unpark_codec<const N: usize>(
+    device: &mut Device,
+    name: &str,
+    address: u8,
+    saved: Option<[[u8; 2]; N]>,
+) {
+    for pair in saved.iter().flatten().rev() {
+        if let Err(err) = transact(device, address, pair, &mut []).await {
+            error!("Rest: {name} not restored: {err:?}");
+        }
+    }
+}
+
 /// Puts the IMU and the two codecs at rest when `enter` asks, then tells that it is done. It runs
 /// in the input thread, where the I2C bus tasks live.
 ///
 /// ALDO1, which powers the codecs, stays on: the board trial found both I2C lines held low after
 /// the first sleep with ALDO1 off, and nothing but a power cycle is known to free them.
+// The lint counts the future, which lives in the static storage of the task.
+#[allow(clippy::large_stack_frames)]
 #[embassy_executor::task]
 pub async fn bus_task(mut device: Device, bus: &'static BusMutex) {
-    STOP_BUS.wait().await;
+    // The codecs also rest and come back with a badge that rests in light sleep.
+    let mut mics = None;
+    let mut speaker = None;
+    while let Either::Second(rest) = select(STOP_BUS.wait(), CODECS.wait()).await {
+        if !rest {
+            unpark_codec(&mut device, "ES8311", ES8311.0, speaker.take()).await;
+            unpark_codec(&mut device, "ES7210", ES7210.0, mics.take()).await;
+        } else if mics.is_none() && speaker.is_none() {
+            if let Err(err) = imu_stop(&mut device).await {
+                error!("Rest: IMU power-down failed: {err:?}");
+            }
+            mics = park_codec(&mut device, "ES7210", ES7210).await;
+            speaker = park_codec(&mut device, "ES8311", ES8311).await;
+        }
+        CODECS_DONE.signal(());
+    }
     match imu_stop(&mut device).await {
         Ok(true) => info!("Sleep: IMU in power-down"),
         Ok(false) => error!("Sleep: no IMU found at 0x6B or 0x6A"),

@@ -39,6 +39,7 @@ use esp_hal::{
     i2c::master::I2c,
     i2s::master::{I2s, I2sRx, I2sRxDmaTransfer, I2sTx, I2sTxDmaTransfer, TdmConfig},
     peripherals::{DMA, DMA_CH1, GPIO8, GPIO9, GPIO10, GPIO16, GPIO45, I2S0},
+    rtc_cntl::WakeLock,
     system::Cpu,
     time::Rate,
 };
@@ -597,6 +598,8 @@ async fn take(
     turn: Turn,
     mut chiming: bool,
 ) -> End {
+    // The I2S and its DMA lose their clocks in a light sleep.
+    let _awake = WakeLock::new();
     let mut capture = Capture::new(turn);
     let mut watch = None;
     let end = loop {
@@ -698,6 +701,8 @@ async fn sound(
     if chime.is_none() && !ble::voice_pending() {
         return None;
     }
+    // As in `take`.
+    let _awake = WakeLock::new();
     // Since when the answer is heard.
     let mut voice = chime.is_none().then(Instant::now);
     SPEAKING.store(voice.is_some(), Ordering::Relaxed);

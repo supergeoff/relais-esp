@@ -5,13 +5,13 @@
 use alloc::{boxed::Box, string::String};
 use core::{
     cell::{Cell, RefCell},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use embassy_executor::Spawner;
 use embassy_futures::{
     join::{join, join3},
-    select::{Either, select},
+    select::{Either3, select, select3},
 };
 use embassy_sync::{
     blocking_mutex::{Mutex, raw::CriticalSectionRawMutex},
@@ -33,12 +33,14 @@ use board_model::{
     adpcm::BLOCK_SAMPLES,
     badge::{
         playback::{Counters, Playback, Pull},
+        rest::{REST_INTERVAL_MS, is_slow},
         session::{Out, Session},
     },
     ble_logic::{link_overdue, may_pair, static_address},
 };
 
 use crate::{
+    power::{self, Pace},
     stack::Painted,
     times::{self, Mark},
 };
@@ -64,6 +66,8 @@ const REFUSED_STAY: Duration = Duration::from_secs(3);
 /// Wait before a notification that found no memory is tried again.
 const NOTIFY_RETRY: Duration = Duration::from_millis(5);
 pub type Bond = [u8; BOND_LEN];
+/// Connection interval in milliseconds, as the phone last set it, 0 without a link.
+static INTERVAL_MS: AtomicU32 = AtomicU32::new(0);
 
 /// What the screen thread learns from the link, in order.
 pub enum Event {
@@ -186,6 +190,25 @@ pub fn session<R>(f: impl FnOnce(&mut Session) -> R) -> Option<R> {
 
 fn locked<R>(f: impl FnOnce(&mut Session) -> R) -> Option<R> {
     SESSION.lock(|cell| cell.borrow_mut().as_mut().map(|session| f(session)))
+}
+
+/// Whether a phone that may pair is connected.
+pub fn linked() -> bool {
+    CONNECTED.load(Ordering::Relaxed)
+}
+
+/// Waits until what was said has left for the phone, 2 s at most.
+pub async fn flush() {
+    if !linked() {
+        return;
+    }
+    let drained = async {
+        while locked(|session| !session.drained()) == Some(true) {
+            Timer::after_millis(10).await;
+        }
+        Timer::after(FLUSH).await;
+    };
+    let _ = with_timeout(DRAIN_LIMIT, drained).await;
 }
 
 /// Sends what remains, 2 s at most, drops the link and stops advertising, for the sleep. It
@@ -375,6 +398,9 @@ async fn ble_task(bt: BT<'static>) {
             error!("BLE: the host stopped");
         }
     };
+    let Some(mut pace) = power::REST.receiver() else {
+        return error!("BLE: no receiver for the rest");
+    };
     join(run_host, async {
         loop {
             CHANGED.reset();
@@ -382,13 +408,23 @@ async fn ble_task(bt: BT<'static>) {
             if STOPPED.load(Ordering::Relaxed) {
                 core::future::pending::<()>().await;
             }
-            match select(advertise(&mut peripheral, &server), CHANGED.wait()).await {
-                Either::First(Ok(connection)) => serve(&stack, &server, &connection).await,
-                Either::First(Err(_)) => {
+            let rest = pace.try_get().unwrap_or(false);
+            // A change of pace starts the advertising again, with the other interval.
+            match select3(
+                advertise(&mut peripheral, &server, rest),
+                CHANGED.wait(),
+                pace.changed(),
+            )
+            .await
+            {
+                Either3::First(Ok(connection)) => {
+                    serve(&stack, &server, &connection, &mut pace).await;
+                }
+                Either3::First(Err(_)) => {
                     warn!("BLE: advertising failed");
                     Timer::after_secs(1).await;
                 }
-                Either::Second(()) => {}
+                Either3::Second(()) | Either3::Third(_) => {}
             }
         }
     })
@@ -398,6 +434,7 @@ async fn ble_task(bt: BT<'static>) {
 async fn advertise<'values, 'server, C: Controller>(
     peripheral: &mut Peripheral<'values, C, DefaultPacketPool>,
     server: &'server Server<'values>,
+    rest: bool,
 ) -> Result<Connected<'values, 'server>, BleHostError<C::Error>> {
     let mut adv_data = [0; 31];
     let adv_len = AdStructure::encode_slice(
@@ -413,8 +450,8 @@ async fn advertise<'values, 'server, C: Controller>(
         &mut scan_data[..],
     )?;
     let params = AdvertisementParameters {
-        interval_min: Duration::from_millis(20),
-        interval_max: Duration::from_millis(30),
+        interval_min: Duration::from_millis(if rest { 1_000 } else { 20 }),
+        interval_max: Duration::from_millis(if rest { 1_000 } else { 30 }),
         ..Default::default()
     };
     let advertiser = peripheral
@@ -430,12 +467,18 @@ async fn advertise<'values, 'server, C: Controller>(
     Ok(advertiser.accept().await?.with_attribute_server(server)?)
 }
 
-/// Asks for the fast link: 15 ms interval and 251 byte packets. The phone may refuse. The badge does
-/// not ask for 2M; the phone may. 1M hears a weaker signal and carries the voice with room to spare.
-async fn tune(stack: &Host<'_>, connection: &Connection<'_, DefaultPacketPool>) {
+/// Interval of the link while the badge is awake, in milliseconds.
+const FAST_INTERVAL_MS: u32 = 15;
+/// Time a new link stays fast before a resting badge slows it, for the discovery and the
+/// encryption of the phone.
+const SETTLE: Duration = Duration::from_secs(5);
+
+/// Asks the phone for this connection interval. It may refuse, or change it again later.
+async fn ask_interval(stack: &Host<'_>, connection: &Connection<'_, DefaultPacketPool>, ms: u32) {
+    let interval = Duration::from_millis(u64::from(ms));
     let params = RequestedConnParams {
-        min_connection_interval: Duration::from_millis(15),
-        max_connection_interval: Duration::from_millis(15),
+        min_connection_interval: interval,
+        max_connection_interval: interval,
         max_latency: 0,
         min_event_length: Duration::from_millis(0),
         max_event_length: Duration::from_millis(0),
@@ -448,12 +491,47 @@ async fn tune(stack: &Host<'_>, connection: &Connection<'_, DefaultPacketPool>) 
     {
         warn!("BLE: interval refused");
     }
+}
+
+/// Asks for the fast link: 15 ms interval and 251 byte packets. The phone may refuse. The badge does
+/// not ask for 2M; the phone may. 1M hears a weaker signal and carries the voice with room to spare.
+async fn tune(stack: &Host<'_>, connection: &Connection<'_, DefaultPacketPool>) {
+    ask_interval(stack, connection, FAST_INTERVAL_MS).await;
     if connection
         .update_data_length(stack, 251, 2120)
         .await
         .is_err()
     {
         warn!("BLE: data length refused");
+    }
+}
+
+/// Slows the link while the badge rests, and asks for the fast one again when it resumes. `tune`
+/// has asked for it first.
+async fn follow_pace(
+    stack: &Host<'_>,
+    connection: &Connection<'_, DefaultPacketPool>,
+    pace: &mut Pace,
+) {
+    let start = Instant::now();
+    let mut slow = false;
+    loop {
+        let rest = pace.try_get().unwrap_or(false);
+        if rest != slow {
+            if rest && start.elapsed() < SETTLE {
+                // A wake in the meantime ends the wait.
+                select(Timer::at(start + SETTLE), pace.changed()).await;
+                continue;
+            }
+            slow = rest;
+            let ms = if rest {
+                REST_INTERVAL_MS
+            } else {
+                FAST_INTERVAL_MS
+            };
+            ask_interval(stack, connection, ms).await;
+        }
+        pace.changed().await;
     }
 }
 
@@ -476,13 +554,25 @@ struct Link {
 /// Time between two reads of the signal.
 const RSSI_PERIOD: Duration = Duration::from_secs(5);
 
-/// Keeps the last signal of the phone, for the line that tells the end of the link.
+/// Keeps the last signal of the phone, for the line that tells the end of the link. While the badge
+/// rests, its wake every 60 s also asks again for the slow interval that the link has left: RELAIS
+/// asks Android for a fast one at each connection.
 async fn signal(stack: &Host<'_>, connection: &Connection<'_, DefaultPacketPool>, link: &Link) {
+    let Some(mut pace) = power::REST.receiver() else {
+        return;
+    };
+    // Whether the last turn was already at rest: `follow_pace` asks at the start of it.
+    let mut rested = false;
     loop {
+        let rest = pace.try_get().unwrap_or(false);
+        if rest && rested && !is_slow(INTERVAL_MS.load(Ordering::Relaxed)) {
+            ask_interval(stack, connection, REST_INTERVAL_MS).await;
+        }
+        rested = rest;
         if let Ok(rssi) = connection.rssi(stack).await {
             link.rssi.set(Some(rssi));
         }
-        Timer::after(RSSI_PERIOD).await;
+        power::nap(&mut pace, RSSI_PERIOD).await;
     }
 }
 
@@ -501,7 +591,12 @@ async fn ended(connection: &Connected<'_, '_>) -> Reason {
 /// Serves one connection until it ends.
 // As for `events`.
 #[allow(clippy::large_stack_frames)]
-async fn serve(stack: &Host<'_>, server: &Server<'_>, connection: &Connected<'_, '_>) {
+async fn serve(
+    stack: &Host<'_>,
+    server: &Server<'_>,
+    connection: &Connected<'_, '_>,
+    pace: &mut Pace,
+) {
     let peer = connection.raw().peer_address();
     let bond = BOND.lock(Cell::get).map(|bond| decode_bond(&bond));
     // A private address resolves with the key of the pairing. A controller that has resolved it
@@ -545,7 +640,10 @@ async fn serve(stack: &Host<'_>, server: &Server<'_>, connection: &Connected<'_,
     }
 
     let background = join3(
-        tune(stack, connection.raw()),
+        async {
+            tune(stack, connection.raw()).await;
+            follow_pace(stack, connection.raw(), pace).await;
+        },
         sender(server, connection, &link),
         signal(stack, connection.raw(), &link),
     );
@@ -568,6 +666,7 @@ async fn serve(stack: &Host<'_>, server: &Server<'_>, connection: &Connected<'_,
     // After the link: frames may still arrive while it drains.
     clear_voice();
     CONNECTED.store(false, Ordering::Relaxed);
+    INTERVAL_MS.store(0, Ordering::Relaxed);
     DROPPED.signal(());
     let lost = locked(Session::closed).flatten();
     if link.code_shown.get() {
@@ -622,6 +721,10 @@ async fn overdue(link: &Link) {
         }
         if link_overdue(start.elapsed().as_millis(), link.ready.get(), code_shown) {
             break;
+        }
+        // A ready link stays ready: nothing left to watch, and no timer to wake the chip.
+        if link.ready.get() {
+            core::future::pending::<()>().await;
         }
         Timer::after_secs(1).await;
     }
@@ -700,6 +803,10 @@ async fn events(server: &Server<'_>, connection: &Connected<'_, '_>, link: &Link
                 let name = reason.to_result().map_err(Error::Hci).err();
                 link.reason.set(Some((reason.into_inner(), name)));
                 return;
+            }
+            GattConnectionEvent::ConnectionParamsUpdated { conn_interval, .. } => {
+                let ms = u32::try_from(conn_interval.as_millis()).unwrap_or(u32::MAX);
+                INTERVAL_MS.store(ms, Ordering::Relaxed);
             }
             // Only the phone can ask for another one.
             GattConnectionEvent::PhyUpdated { tx_phy, rx_phy } => {

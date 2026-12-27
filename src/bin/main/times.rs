@@ -5,7 +5,7 @@
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
-use embassy_time::{Instant, Timer, with_deadline};
+use embassy_time::{Duration, Instant, Timer, with_deadline};
 use log::info;
 
 use crate::{power, stack};
@@ -66,6 +66,9 @@ pub async fn report(wake: u8) {
     write(wake);
     // A USB that is there already counts as an arrival.
     let mut was_usb = false;
+    let Some(mut pace) = power::REST.receiver() else {
+        return;
+    };
     loop {
         let usb = power::sample().is_some_and(|(_, usb)| usb);
         if usb && !was_usb {
@@ -73,7 +76,7 @@ pub async fn report(wake: u8) {
             write(wake);
         }
         was_usb = usb;
-        Timer::after_millis(USB_LOOK_MS).await;
+        power::nap(&mut pace, Duration::from_millis(USB_LOOK_MS)).await;
     }
 }
 

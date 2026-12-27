@@ -33,7 +33,7 @@ Ce dépôt contient le firmware Rust d'un badge vocal sur la carte Waveshare ESP
 
 **Wi-Fi et mise à jour.** La voix passe par le Bluetooth. Le Wi-Fi ne sert qu'à la mise à jour : il s'allume sur les pages « Wi-Fi » et « Mise à jour » des réglages, et se coupe quand on les quitte. Il s'allume aussi au premier démarrage d'une version installée à distance, pour l'autotest. Le réseau et son mot de passe se saisissent sur le badge.
 
-**Veille.** Le badge s'endort après 15 secondes sans activité, ou 2 minutes sur les pages Wi-Fi et mise à jour et tant qu'aucun téléphone n'est associé. Il ne dort pas quand il est branché en USB. PWR le réveille et ouvre le micro, BOOT et le toucher le réveillent seulement.
+**Veille.** Le badge s'endort après 15 secondes sans activité, ou 2 minutes sur les pages Wi-Fi et mise à jour et tant qu'aucun téléphone n'est associé. Il ne dort pas quand il est branché en USB. PWR le réveille et ouvre le micro, BOOT et le toucher le réveillent seulement. Associé à un téléphone, il dort en veille légère et reste joignable : une alerte rallume l'écran. Après 10 minutes sans liaison, ou sans téléphone associé, il passe en veille profonde.
 
 ## Compiler et flasher
 
