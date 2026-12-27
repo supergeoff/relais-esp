@@ -446,9 +446,9 @@ impl FakePhone {
 
     fn select(&mut self, now_ms: u64, id: String) {
         self.leave();
+        self.read_chat(&id);
         self.current = Some(id);
         self.used_ms = Some(now_ms);
-        self.read_chat(self.current.clone().as_deref().unwrap_or_default());
         let data = [self.current_message(), self.messages()];
         self.outbox.extend(data);
         self.close_call();

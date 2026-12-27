@@ -54,13 +54,13 @@ const QUESTIONS: [(&str, &[Listed]); 3] = [
 
 /// The whole content, which fits on the screen.
 const PERMISSION: &str = "À : camille@exemple.fr\nObjet : Horaires de samedi";
-/// The beginning of a content too long to be sent whole.
-const CUT_PERMISSION: &str = "À : camille@exemple.fr\nObjet : Horaires de samedi\nMessage : Salut Camille, notre train arrive samedi à 11 h 52. Peux-tu venir nous chercher à la gare ?";
+/// A content that has to be scrolled. The cut permission shows it as the beginning of a longer one.
+const LONG_PERMISSION: &str = "À : camille@exemple.fr\nObjet : Horaires de samedi\nMessage : Salut Camille, notre train arrive samedi à 11 h 52. Peux-tu venir nous chercher à la gare ?\nS'il pleut, prends le grand parapluie et attends-nous sous l'horloge, près de la sortie principale.\nÀ samedi !";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum What {
     Question { count: u8 },
-    Permission { cut: bool },
+    Permission { cut: bool, long: bool },
     Message,
 }
 
@@ -101,10 +101,15 @@ impl Request {
                 };
                 ("Week-end à Annecy", ask)
             }
-            What::Permission { cut } => {
+            What::Permission { cut, long } => {
                 let ask = Ask::Permission {
                     tool: "Envoyer un e-mail".into(),
-                    text: if cut { CUT_PERMISSION } else { PERMISSION }.into(),
+                    text: if cut || long {
+                        LONG_PERMISSION
+                    } else {
+                        PERMISSION
+                    }
+                    .into(),
                     cut,
                 };
                 ("Mail à Camille", ask)
@@ -161,15 +166,25 @@ pub(super) struct Alerts {
 
 impl FakePhone {
     /// A button of the page: 0 question, 1 permission, 2 finished answer, 3 three questions,
-    /// 4 cut permission, 5 the latest request is handled elsewhere.
+    /// 4 cut permission, 5 the latest request is handled elsewhere, 6 long permission.
     pub fn alert(&mut self, now_ms: u64, kind: u8) {
         let what = match kind {
             0 => What::Question { count: 1 },
-            1 => What::Permission { cut: false },
+            1 => What::Permission {
+                cut: false,
+                long: false,
+            },
             2 => What::Message,
             3 => What::Question { count: 3 },
-            4 => What::Permission { cut: true },
+            4 => What::Permission {
+                cut: true,
+                long: false,
+            },
             5 => return self.handled_elsewhere(),
+            6 => What::Permission {
+                cut: false,
+                long: true,
+            },
             _ => return,
         };
         self.active_ms = now_ms;
@@ -225,17 +240,19 @@ impl FakePhone {
         self.outbox.push_back(FromPhone::Waiting { items, count });
     }
 
-    /// The link is back: what arrived meanwhile reaches the badge.
+    /// The link is back: the list, then one alert for what arrived meanwhile, a request before
+    /// a message and the newest first.
     pub(super) fn send_alerts(&mut self) {
         if self.alerts.made == 0 {
             return;
         }
-        for request in &mut self.alerts.requests {
-            if !std::mem::replace(&mut request.delivered, true) {
-                self.outbox.push_back(request.alert(true));
-            }
-        }
         self.send_waiting();
+        let missed = self.alerts.requests.iter().filter(|r| !r.delivered);
+        let first = missed.max_by_key(|r| r.what != What::Message);
+        self.outbox.extend(first.map(|r| r.alert(true)));
+        for request in &mut self.alerts.requests {
+            request.delivered = true;
+        }
     }
 
     /// The answers on their way, and the take that records one, are lost.
@@ -273,6 +290,11 @@ impl FakePhone {
 
     fn answer_later(&mut self, now_ms: u64, id: String, reply: Reply) {
         self.active_ms = now_ms;
+        // As the real phone: a second touch on a request being resolved says nothing.
+        let resolving = self.alerts.due.iter().any(|due| due.1 == id);
+        if resolving && !matches!(reply, Reply::Dictated { .. }) {
+            return;
+        }
         let due = (now_ms + RESOLVE_MS, id, reply);
         self.alerts.due.push_back(due);
     }
@@ -320,6 +342,7 @@ impl FakePhone {
             (code::NO_NETWORK, _) => Some(Outcome::NoNetwork),
             (code::SESSION, _) => Some(Outcome::SessionExpired),
             (code::NOT_UNDERSTOOD, Reply::Dictated { .. }) => Some(Outcome::NotUnderstood),
+            (code::REFUSED, Reply::Dictated { .. }) => Some(Outcome::Failed),
             _ => None,
         };
         if let Some(outcome) = failed {
@@ -327,6 +350,9 @@ impl FakePhone {
         }
         let request = &mut self.alerts.requests[at];
         let outcome = match (request.what, reply) {
+            (What::Question { .. }, Reply::Choice { question }) if question != request.index => {
+                return;
+            }
             (
                 What::Question { count },
                 Reply::Choice { question } | Reply::Dictated { question },
@@ -342,7 +368,9 @@ impl FakePhone {
                     Outcome::Sent
                 }
             }
-            (What::Permission { cut: true }, Reply::Decision { allow: true }) => Outcome::Failed,
+            (What::Permission { cut: true, .. }, Reply::Decision { allow: true }) => {
+                Outcome::Failed
+            }
             (What::Permission { .. }, Reply::Decision { allow }) => {
                 if allow {
                     Outcome::Allowed
@@ -437,6 +465,7 @@ mod tests {
             (2, "Semis de printemps", Kind::Message),
             (3, "Week-end à Annecy", Kind::Question),
             (4, "Mail à Camille", Kind::Permission),
+            (6, "Mail à Camille", Kind::Permission),
         ] {
             let mut phone = linked();
             phone.alert(400, kind);
@@ -516,6 +545,63 @@ mod tests {
         let (mut phone, alert) = alerted(4);
         let heard = after(&mut phone, 500, decide(&alert.id, true));
         assert_eq!(results(&heard), [Outcome::Failed]);
+    }
+
+    #[test]
+    fn a_long_permission_can_be_allowed() {
+        let (mut phone, alert) = alerted(6);
+        assert!(matches!(&alert.ask, Ask::Permission { text, .. } if text.len() > 200));
+        let heard = after(&mut phone, 500, decide(&alert.id, true));
+        assert_eq!(results(&heard), [Outcome::Allowed]);
+    }
+
+    #[test]
+    fn a_choice_for_another_question_says_nothing() {
+        let (mut phone, alert) = alerted(3);
+        let heard = after(&mut phone, 500, choose(&alert.id, 2));
+        assert_eq!(results(&heard), []);
+        assert!(alerts(&heard).is_empty());
+    }
+
+    #[test]
+    fn a_second_answer_on_its_way_says_nothing() {
+        for (kind, first, outcome) in [
+            (0, choose("a1", 0), Outcome::Sent),
+            (1, decide("a1", true), Outcome::Allowed),
+        ] {
+            let (mut phone, _) = alerted(kind);
+            phone.send(500, first.clone());
+            let heard = after(&mut phone, 600, first);
+            assert_eq!(results(&heard), [outcome]);
+        }
+    }
+
+    #[test]
+    fn a_dictated_answer_to_a_past_question_is_already_handled() {
+        let (mut phone, alert) = alerted(3);
+        after(&mut phone, 500, choose(&alert.id, 0));
+        dictate(&mut phone, 3_000, 1, &alert.id, 0);
+        let heard = after(&mut phone, 3_100, ToPhone::Send(1));
+        assert_eq!(results(&heard), [Outcome::AlreadyHandled]);
+    }
+
+    #[test]
+    fn the_link_returns_with_the_list_then_one_alert() {
+        let mut phone = linked();
+        phone.fault(400, 1);
+        for kind in [0, 1, 2] {
+            phone.alert(500, kind);
+        }
+        hear(&mut phone, 500, 500);
+        phone.fault(600, 0);
+        let heard = hear(&mut phone, 600, 2_000);
+        let rang: Vec<&str> = alerts(&heard).iter().map(|a| a.title.as_str()).collect();
+        assert_eq!(rang, ["Mail à Camille"]);
+        let at = |found: fn(&FromPhone) -> bool| heard.iter().position(found);
+        assert!(
+            at(|m| matches!(m, FromPhone::Waiting { .. }))
+                < at(|m| matches!(m, FromPhone::Alert(_)))
+        );
     }
 
     #[test]
@@ -599,10 +685,12 @@ mod tests {
             let heard = after(&mut phone, 500, decide(&alert.id, true));
             assert_eq!(results(&heard), [outcome]);
         }
-        let (mut phone, alert) = alerted(0);
-        phone.fault(500, 5);
-        dictate(&mut phone, 500, 1, &alert.id, 0);
-        let heard = after(&mut phone, 600, ToPhone::Send(1));
-        assert_eq!(results(&heard), [Outcome::NotUnderstood]);
+        for (fault, outcome) in [(5, Outcome::NotUnderstood), (4, Outcome::Failed)] {
+            let (mut phone, alert) = alerted(0);
+            phone.fault(500, fault);
+            dictate(&mut phone, 500, 1, &alert.id, 0);
+            let heard = after(&mut phone, 600, ToPhone::Send(1));
+            assert_eq!(results(&heard), [outcome]);
+        }
     }
 }

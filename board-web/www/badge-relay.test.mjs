@@ -92,6 +92,32 @@ test("send waits for the last block of the voice", () => {
   assert.deepEqual(s.wire().slice(3), ["voice 1 2", "send", "mute"]);
 });
 
+test("the voice of a dictated answer leaves between dictate and send", () => {
+  const s = setup();
+  s.relay.start();
+  s.socket().onopen();
+  s.relay.begin(1);
+  s.say("dictate", 1);
+  s.relay.pump();
+  s.relay.voice(1, block());
+  s.say("send", 1);
+  s.relay.pump();
+  s.relay.end(1);
+  assert.deepEqual(s.wire(), ["hello", "dictate", "voice 1 4", "send"]);
+});
+
+test("voice is kept until dictate leaves", () => {
+  const s = setup();
+  s.relay.start();
+  s.socket().onopen();
+  s.relay.begin(1);
+  s.relay.voice(1, block());
+  assert.deepEqual(s.wire(), ["hello"]);
+  s.say("dictate", 1);
+  s.relay.pump();
+  assert.deepEqual(s.wire(), ["hello", "dictate", "voice 1 4"]);
+});
+
 test("kept voice leaves between start and send when the link returns", () => {
   const s = setup();
   s.relay.start();

@@ -1,6 +1,6 @@
 // The link to the relay of the Mac. The badge in Rust keeps its messages and their order; this
 // side carries them over the WebSocket, and holds the voice so that it leaves in its place:
-// after the `start` of its turn and before its `send`, and never after its `discard`. Nothing here is stored or logged.
+// after the `start` or `dictate` of its turn and before its `send`, and never after its `discard`. Nothing here is stored or logged.
 
 export const URL = "ws://127.0.0.1:8766/badge";
 /** The only page that the relay accepts. */
@@ -33,9 +33,9 @@ export function createRelay({ board, session, WebSocket, setTimeout, clearTimeou
   let timer = null;
   // Texts taken from the badge that have not left yet.
   let queue = [];
-  // The turn whose `start` has left: its voice goes straight out.
+  // The turn whose `start` or `dictate` has left: its voice goes straight out.
   let sentTurn = null;
-  // The voice of the latest turn, until its `start` leaves. An older turn is abandoned.
+  // The voice of the latest turn, until that message leaves. An older turn is abandoned.
   let kept = null;
   // Turns whose microphone has not handed over its last block.
   const recording = new Set();
@@ -49,7 +49,7 @@ export function createRelay({ board, session, WebSocket, setTimeout, clearTimeou
       const { type, turn } = JSON.parse(queue[0]);
       if (type === "send" && recording.has(turn)) return;
       socket.send(queue.shift());
-      if (type === "start") {
+      if (type === "start" || type === "dictate") {
         sentTurn = turn;
         if (kept?.turn === turn) {
           kept.blocks.forEach((samples) => socket.send(voiceFrame(turn, samples)));

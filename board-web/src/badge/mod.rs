@@ -70,7 +70,7 @@ mod browser {
     }
 
     /// A request of the fictitious phone: 0 question, 1 permission, 2 finished answer, 3 three
-    /// questions, 4 cut permission, 5 the latest request is handled elsewhere.
+    /// questions, 4 cut permission, 5 the latest request is handled elsewhere, 6 long permission.
     #[wasm_bindgen]
     pub fn badge_alert(kind: u8) {
         with(|runtime| runtime.alert(kind));
