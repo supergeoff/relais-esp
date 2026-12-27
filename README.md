@@ -27,13 +27,23 @@ Ce dépôt contient le firmware Rust d'un badge vocal sur la carte Waveshare ESP
 | Glissement vers le bas | Ouvre les réglages |
 | Appui long sur la réponse | La fait dire, quand elle n'a été qu'écrite |
 
+**Alertes.** Le badge annonce par un bip une question du modèle, une autorisation d'outil ou une réponse finie d'Open WebUI ([spécification](docs/superpowers/specs/2026-12-27-alertes-badge-design.md)).
+
+| Geste sur une alerte | Effet |
+| --- | --- |
+| Toucher | Ouvre la demande ou la conversation. Un choix, « Autoriser » et « Refuser » se font ensuite au toucher |
+| PWR | Répond à la voix à une question ou à un message. Il n'autorise jamais rien |
+| BOOT | Ignore l'alerte, qui reste en attente dans la liste des conversations |
+
+L'accueil affiche le nombre de demandes en attente, et elles sont en tête de la liste.
+
 **Association.** Un badge sans téléphone affiche « Ouvre RELAIS et touche Associer », puis un code à six chiffres à saisir sur le téléphone. Un badge associé n'accepte que ce téléphone. Pour en changer, il faut toucher « Oublier le téléphone » dans les réglages.
 
 **Bips et voix.** Trois bips marquent l'ouverture du micro, l'envoi et l'annulation. L'application choisit où les entendre (aucun, badge, téléphone) et où la réponse est lue (silence, badge, téléphone). Le micro et le haut-parleur du badge ne fonctionnent jamais en même temps.
 
 **Wi-Fi et mise à jour.** La voix passe par le Bluetooth. Le Wi-Fi ne sert qu'à la mise à jour : il s'allume sur les pages « Wi-Fi » et « Mise à jour » des réglages, et se coupe quand on les quitte. Il s'allume aussi au premier démarrage d'une version installée à distance, pour l'autotest. Le réseau et son mot de passe se saisissent sur le badge.
 
-**Veille.** Le badge s'endort après 15 secondes sans activité, ou 2 minutes sur les pages Wi-Fi et mise à jour et tant qu'aucun téléphone n'est associé. Il ne dort pas quand il est branché en USB. PWR le réveille et ouvre le micro, BOOT et le toucher le réveillent seulement. Associé à un téléphone, il dort en veille légère et reste joignable : une alerte rallume l'écran. Après 10 minutes sans liaison, ou sans téléphone associé, il passe en veille profonde. Branché pendant qu'il se repose, il peut mettre jusqu'à une minute à répondre en USB ; un toucher le réveille aussitôt.
+**Veille.** Le badge s'endort après 15 secondes sans activité, ou 2 minutes sur les pages Wi-Fi et mise à jour et tant qu'aucun téléphone n'est associé. Il ne dort pas quand il est branché en USB. PWR le réveille et ouvre le micro, BOOT et le toucher le réveillent seulement. Associé à un téléphone, il dort en veille légère, écran éteint et Bluetooth ouvert, avec un intervalle de liaison allongé : une alerte rallume l'écran. Après 10 minutes sans liaison, ou sans téléphone associé, il passe en veille profonde. Branché pendant qu'il se repose, il peut mettre jusqu'à une minute à répondre en USB, et un toucher le réveille aussitôt.
 
 ## Compiler et flasher
 
@@ -55,7 +65,7 @@ scripts/web.sh
 
 Le script compile la page puis la sert sur `http://127.0.0.1:8765/`. Les écrans, la navigation et la logique sont ceux du firmware. Le téléphone, le Wi-Fi et les mises à jour sont simulés par la page, et le micro vient de celui du navigateur.
 
-La page est le simulateur du badge, avec un téléphone fictif ou le relais du Mac (dépôt `application relais`). Avec le téléphone fictif, des boutons font arriver les alertes d'Open WebUI sur le badge. Les réseaux sont fictifs : `demo` (ouvert), `Voisin` (protégé, mot de passe `demo1234`) et `Bureau` (non pris en charge).
+La page est le simulateur du badge, avec un téléphone fictif ou le relais du Mac (dépôt `application relais`). Avec le téléphone fictif, les boutons « Alerte à simuler » font arriver sur le badge une question, une autorisation (courte, longue ou coupée), une réponse finie, trois questions à la suite, ou traitent la demande ailleurs. La liste « Panne à simuler » s'applique aussi aux réponses données à une alerte. Les réseaux sont fictifs : `demo` (ouvert), `Voisin` (protégé, mot de passe `demo1234`) et `Bureau` (non pris en charge).
 
 ## Lancer le firmware dans esp32sim
 
