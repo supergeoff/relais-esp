@@ -401,10 +401,11 @@ component Confirm inherits Center {
 // The column of a list that scrolls over the whole disc.
 component List inherits VerticalLayout {
     in property <bool> ready;
+    in property <length> bottom: 122px;
     padding-top: root.ready ? 6px : 64px;
     padding-left: 61px;
     padding-right: 61px;
-    padding-bottom: 122px;
+    padding-bottom: root.bottom;
     spacing: 16px;
     alignment: start;
 }
@@ -682,6 +683,9 @@ component Question inherits List {
     in property <string> note;
     in property <bool> locked;
     callback picked(int);
+
+    // The last line of the mockup stops lower than those of the other lists.
+    bottom: 92px;
 
     if root.note != "": Warning { text: root.note; }
     Caption {
@@ -1127,7 +1131,7 @@ export component BadgeScene inherits Window {
     in property <int> percent: -1;
     in property <int> action;
     in property <bool> offers-networks;
-    // « 1 demande en attente », or nothing.
+    // « 2 en attente », or nothing.
     in property <string> awaited;
     in property <[ConversationRow]> waiting;
     // The alert on screen.

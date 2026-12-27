@@ -244,9 +244,11 @@ impl Device {
         self.now_ms += ms;
         CLOCK_MS.set(self.now_ms);
         while self.app.step(self.now_ms).is_some() {}
-        self.window.draw_if_needed(|renderer| {
+        let drawn = self.window.draw_if_needed(|renderer| {
             renderer.render(&mut vec![Rgb565Pixel(0); SIZE * SIZE], SIZE);
-        })
+        });
+        self.app.drawn();
+        drawn
     }
 
     /// The scene as it stands.
@@ -256,6 +258,7 @@ impl Device {
         self.window.draw_if_needed(|renderer| {
             renderer.render(&mut frame, SIZE);
         });
+        self.app.drawn();
         frame.iter().map(|pixel| rgb(pixel.0)).collect()
     }
 }

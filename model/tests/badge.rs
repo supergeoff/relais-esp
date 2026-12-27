@@ -616,9 +616,15 @@ fn waiting_rows_come_first() {
     let shown: Vec<_> = slint::Model::iter(&rows)
         .map(|row| (row.title.to_string(), row.sub.to_string()))
         .collect();
-    assert_eq!(shown[0], ("Week-end à Annecy".into(), "Question".into()));
-    assert_eq!(shown[1], ("Mail à Camille".into(), "Autorisation".into()));
-    assert_eq!(shown[2], ("Semis de printemps".into(), "Réponse".into()));
+    assert_eq!(
+        shown[0],
+        ("Week-end à Annecy".into(), "Question en attente".into())
+    );
+    assert_eq!(shown[1], ("Mail à Camille".into(), "À autoriser".into()));
+    assert_eq!(
+        shown[2],
+        ("Semis de printemps".into(), "Nouveau message".into())
+    );
     device.wait(600);
     assert_eq!(
         tapped(&mut device, (233, 150)),
@@ -652,8 +658,8 @@ fn home_tells_how_many_wait() {
         device.app.scene().get_awaited().to_string()
     };
     assert_eq!(said(&mut device, 0), "");
-    assert_eq!(said(&mut device, 1), "1 demande en attente");
-    assert_eq!(said(&mut device, 2), "2 demandes en attente");
+    assert_eq!(said(&mut device, 1), "1 en attente");
+    assert_eq!(said(&mut device, 2), "2 en attente");
     device.tap(233, 270);
     assert_eq!(page_of(&device), Page::Conversations);
 }
@@ -665,4 +671,31 @@ fn a_tap_opens_an_alert_and_chooses_nothing() {
     assert_eq!(page_of(&device), Page::Question);
     opened(&mut device, "Week-end à Annecy", question(1, 2));
     assert_eq!(page_of(&device), Page::Question);
+}
+
+#[test]
+fn the_reading_view_is_not_read_before_it_is_drawn() {
+    let mut device = show("autorisation-longue", &Texts::mockup());
+    device.wait(600);
+    device.touch(touch::Event::Press(233, 190));
+    device.wait(120);
+    // In one round of the loop: the release that opens the text, then a second alert, whose
+    // receipt is an effect, so the loop steps twice before it draws.
+    device.touch(touch::Event::Release(233, 190));
+    device.phone(alert("b", "Autre", permission(SHORT, false)));
+    device.turn(16, []);
+    let scene = device.app.scene();
+    assert!(scene.get_reading());
+    assert!(scene.get_scroll_max() > 0.0);
+    assert!(!scene.get_can_allow());
+}
+
+#[test]
+fn a_new_title_shows_without_leaving_the_place_read() {
+    let mut device = show("question-bas", &Texts::mockup());
+    let scroll = device.app.scene().get_scroll();
+    device.phone(alert("a", "Week-end à Lyon", question(0, 3)));
+    device.wait(16);
+    assert_eq!(device.app.scene().get_request_title(), "Week-end à Lyon");
+    assert_eq!(device.app.scene().get_scroll(), scroll);
 }

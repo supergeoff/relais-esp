@@ -117,7 +117,9 @@ impl Runtime {
             return self.black_frame();
         }
         self.black_sent = false;
-        render(&self.window, &mut self.pixels, &mut self.rgba).then_some(&self.rgba[..])
+        let drawn = render(&self.window, &mut self.pixels, &mut self.rgba);
+        self.app.drawn();
+        drawn.then_some(&self.rgba[..])
     }
 
     /// The restart that ends an install: a new badge over what the board kept.

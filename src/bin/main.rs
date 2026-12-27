@@ -777,6 +777,7 @@ async fn run_badge(
                 times::mark(times::Mark::Frame);
             }
         });
+        app.drawn();
         if app.asleep() && !power::blocked() {
             if unsaved {
                 net::keep(memory.clone());

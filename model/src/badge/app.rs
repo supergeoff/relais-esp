@@ -9,8 +9,8 @@ use core::cell::RefCell;
 
 use log::error;
 use slint::{
-    ComponentHandle, LogicalPosition, Model, ModelRc, PhysicalSize, PlatformError, SharedString,
-    VecModel, Window,
+    ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, PlatformError, SharedString, VecModel,
+    Window,
     platform::{PointerEventButton, WindowEvent},
 };
 
@@ -138,6 +138,8 @@ struct RequestChange {
     renewed: bool,
     /// What is under the finger changed.
     changed: bool,
+    /// Only its title is new.
+    retitled: bool,
 }
 
 /// What the scene draws now, to redraw and to scroll back only when it changes.
@@ -159,6 +161,7 @@ struct Shown {
 #[derive(Default)]
 struct RequestShown {
     alert: Option<(String, Ask)>,
+    title: String,
     note: &'static str,
     locked: bool,
     done: bool,
@@ -188,8 +191,8 @@ pub struct BadgeApp {
     shown: Shown,
     /// The permission is read in its scrolled page.
     reading: bool,
-    /// The content already laid out at the previous turn.
-    laid_out: u32,
+    /// The last content that the loop has drawn.
+    drawn: u32,
 }
 
 impl BadgeApp {
@@ -220,7 +223,7 @@ impl BadgeApp {
             usb: false,
             shown: Shown::default(),
             reading: false,
-            laid_out: 0,
+            drawn: 0,
         };
         app.sync(now_ms);
         Ok(app)
@@ -459,17 +462,23 @@ impl BadgeApp {
         self.apply(now_ms, gesture);
     }
 
-    /// Tells the badge once the end of a permission is on screen. A content counts from the turn
-    /// after the one that gave it to the scene, when it has been laid out.
+    /// The loop has drawn the scene: what it holds now is laid out.
+    pub fn drawn(&mut self) {
+        self.drawn = self.shown.content;
+    }
+
+    /// Tells the badge once the end of a permission is on screen. A content counts once it has
+    /// been drawn: a loop can step several times before that.
     fn watch_end(&mut self, now_ms: u64) {
-        if core::mem::replace(&mut self.laid_out, self.shown.content) != self.shown.content
+        if self.drawn != self.shown.content
             || self.ui.get_page() != Page::Permission
             || self.ui.get_can_allow()
         {
             return;
         }
         let end = if self.reading {
-            self.scroll_edge().bottom
+            // The page never fits: no scroll to do means that it is not laid out.
+            self.ui.get_scroll_max() > 0.0 && self.scroll_edge().bottom
         } else {
             self.ui.get_permission_fits()
         };
@@ -507,7 +516,7 @@ impl BadgeApp {
         show_state(ui, screen, &view);
         show_texts(ui, &view);
         show_network(ui, network);
-        show_request(ui, &view);
+        show_request(ui, &view, opened || asked.renewed || asked.retitled);
         ui.set_reading(self.reading);
         ui.set_battery(self.battery_text());
         ui.set_notice(notice.into());
@@ -559,6 +568,11 @@ impl Shown {
         if alert != content {
             change.renewed = true;
             shown.alert = alert.map(|(id, ask)| (String::from(id), ask.clone()));
+        }
+        let title = view.alert.map_or("", |alert| alert.title.as_str());
+        if shown.title != title {
+            change.retitled = true;
+            shown.title = String::from(title);
         }
         change.renewed |= view.alert_note != shown.note && !view.alert_note.is_empty();
         let done = view.answered.is_some();
@@ -677,7 +691,7 @@ fn show_network(ui: &BadgeScene, view: NetworkView) {
     ui.set_offers_networks(view.offers_networks);
 }
 
-fn show_request(ui: &BadgeScene, view: &View<'_>) {
+fn show_request(ui: &BadgeScene, view: &View<'_>, fill: bool) {
     ui.set_awaited(awaited(view.waiting_count).into());
     ui.set_locked(view.alert_locked);
     ui.set_allowable(view.allowable);
@@ -687,7 +701,8 @@ fn show_request(ui: &BadgeScene, view: &View<'_>) {
     ui.set_done_text(detail.into());
     // Its place is in the page, not over it.
     ui.set_request_note(view.alert_note.into());
-    if let Some(alert) = view.alert {
+    // Its texts and rows are copied only when they or their page changed.
+    if let Some(alert) = view.alert.filter(|_| fill) {
         show_ask(ui, alert);
     }
 }
@@ -733,10 +748,7 @@ fn show_choices(ui: &BadgeScene, ask: &Ask) {
             selected: false,
         })
         .collect();
-    // A new model builds the rows again: only for other choices.
-    if !ui.get_choices().iter().eq(rows.iter().cloned()) {
-        ui.set_choices(ModelRc::new(VecModel::from(rows)));
-    }
+    ui.set_choices(ModelRc::new(VecModel::from(rows)));
 }
 
 /// The title and the detail of the screen that closes a request.
@@ -757,8 +769,7 @@ fn done<'a>(view: &View<'a>, chosen: &'a str) -> (&'a str, &'a str) {
 fn awaited(count: u16) -> String {
     match count {
         0 => String::new(),
-        1 => String::from("1 demande en attente"),
-        count => format!("{count} demandes en attente"),
+        count => format!("{count} en attente"),
     }
 }
 
@@ -768,9 +779,9 @@ fn waiting_rows(waiting: &[Waiting]) -> ModelRc<ConversationRow> {
         .map(|line| ConversationRow {
             title: line.title.as_str().into(),
             sub: match line.kind {
-                Kind::Question => "Question",
-                Kind::Permission => "Autorisation",
-                Kind::Message => "Réponse",
+                Kind::Question => "Question en attente",
+                Kind::Permission => "À autoriser",
+                Kind::Message => "Nouveau message",
             }
             .into(),
             selected: false,
