@@ -94,6 +94,8 @@ static CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// Set for good by `close`: nothing is advertised any more.
 static STOPPED: AtomicBool = AtomicBool::new(false);
 static CONNECTED: AtomicBool = AtomicBool::new(false);
+/// Set at each connection, until `came_up` reads it.
+static CAME_UP: AtomicBool = AtomicBool::new(false);
 /// Asks to send what remains and to drop the link.
 static DROP: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// Raised once that link is gone.
@@ -195,6 +197,11 @@ fn locked<R>(f: impl FnOnce(&mut Session) -> R) -> Option<R> {
 /// Whether a phone that may pair is connected.
 pub fn linked() -> bool {
     CONNECTED.load(Ordering::Relaxed)
+}
+
+/// Whether a phone has connected since the last call.
+pub fn came_up() -> bool {
+    CAME_UP.swap(false, Ordering::Relaxed)
 }
 
 /// Waits until what was said has left for the phone, 2 s at most.
@@ -617,6 +624,7 @@ async fn serve(
     }
     DROP.reset();
     CONNECTED.store(true, Ordering::Relaxed);
+    CAME_UP.store(true, Ordering::Relaxed);
     let link = Link {
         code_shown: Cell::new(false),
         ready: Cell::new(false),

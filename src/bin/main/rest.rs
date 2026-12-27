@@ -2,7 +2,7 @@
 //! codecs are parked, the link is slow, and the screen loop waits for an event instead of turning
 //! at each tick. When to rest is `board_model::badge::rest`'s business.
 
-use embassy_futures::select::{select, select4};
+use embassy_futures::select::{select, select3, select4};
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::rtc_cntl::WakeLock;
 use esp_hal_co5300::Co5300;
@@ -31,7 +31,13 @@ pub async fn enter(display: &mut Co5300<'_>) {
         error!("CO5300: sleep in failed: {err:?}");
     }
     power::codecs(true).await;
-    ble::flush().await;
+    // A button, a touch or the phone does not wait for it.
+    let input = select3(
+        BUTTON_EVENTS.ready_to_receive(),
+        TOUCH_EVENTS.ready_to_receive(),
+        ble::EVENTS.ready_to_receive(),
+    );
+    select(ble::flush(), input).await;
     power::REST.sender().send(true);
     WakeLock::release();
 }

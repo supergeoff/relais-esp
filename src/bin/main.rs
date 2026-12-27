@@ -698,6 +698,8 @@ async fn run_badge(
     // lock is released while both hold.
     let mut resting = false;
     let mut dark = false;
+    // The alert chime that waits for the panel to light.
+    let mut ring = false;
     loop {
         let now_ms = Instant::now().as_millis();
         let sample = power::sample();
@@ -777,6 +779,7 @@ async fn run_badge(
                 }
                 Effect::Chime(Chime::Open) => beep = true,
                 // The take is closed, and what ends it has gone to the session.
+                Effect::Chime(Chime::Alert) if dark => ring = true,
                 Effect::Chime(chime) => audio::chime(chime),
                 Effect::Hush => audio::hush(),
             }
@@ -820,7 +823,14 @@ async fn run_badge(
             app.drawn();
             if core::mem::take(&mut dark) {
                 light_sleep::display_on(display);
+                if core::mem::take(&mut ring) {
+                    audio::chime(Chime::Alert);
+                }
             }
+        }
+        if ble::came_up() {
+            // Even a link that has gone since restarts the count.
+            link.observe(true, now_ms);
         }
         let unlinked_ms = link.observe(ble::linked(), now_ms);
         times::sample_heap();

@@ -242,6 +242,8 @@ const ES7210: (u8, [[u8; 2]; 5]) = (
         [0x01, 0x7f],
     ],
 );
+/// The restart that ends the set-up of the ES7210, after its clocks and its power.
+const ES7210_RESTART: [[u8; 2]; 2] = [[0x00, 0x71], [0x00, 0x41]];
 /// ES8311 address, and the writes that switch the speaker codec off, a part of the suspend of
 /// Espressif's `esp_codec_dev` driver in its order: DAC volume at zero, every analog block down,
 /// the DAC down, digital reset, clocks off, and the reference down. `Es8311::standby` of the crate
@@ -269,9 +271,9 @@ async fn rest_codec(device: &mut Device, name: &str, (address, writes): (u8, &[[
     }
 }
 
-/// Reads the registers that the writes of `codec` will change, then writes it to rest. `None`
-/// when a read failed, and nothing was written then.
-async fn park_codec<const N: usize>(
+/// The registers that the writes of `codec` change, with their values now. `None` when a read
+/// failed.
+async fn read_codec<const N: usize>(
     device: &mut Device,
     name: &str,
     codec: (u8, [[u8; 2]; N]),
@@ -284,19 +286,18 @@ async fn park_codec<const N: usize>(
             return None;
         }
     }
-    rest_codec(device, name, (codec.0, &codec.1)).await;
     Some(saved)
 }
 
-/// Writes back what `park_codec` read, last register first.
-async fn unpark_codec<const N: usize>(
+/// Writes a codec back from its rest.
+async fn restore_codec(
     device: &mut Device,
     name: &str,
     address: u8,
-    saved: Option<[[u8; 2]; N]>,
+    writes: impl Iterator<Item = [u8; 2]>,
 ) {
-    for pair in saved.iter().flatten().rev() {
-        if let Err(err) = transact(device, address, pair, &mut []).await {
+    for pair in writes {
+        if let Err(err) = transact(device, address, &pair, &mut []).await {
             error!("Rest: {name} not restored: {err:?}");
         }
     }
@@ -311,19 +312,35 @@ async fn unpark_codec<const N: usize>(
 #[allow(clippy::large_stack_frames)]
 #[embassy_executor::task]
 pub async fn bus_task(mut device: Device, bus: &'static BusMutex) {
-    // The codecs also rest and come back with a badge that rests in light sleep.
+    // The codecs also rest and come back with a badge that rests in light sleep. Their registers
+    // are read once, so that a bad restore is never taken for the values to come back to.
     let mut mics = None;
     let mut speaker = None;
     while let Either::Second(rest) = select(STOP_BUS.wait(), CODECS.wait()).await {
-        if !rest {
-            unpark_codec(&mut device, "ES8311", ES8311.0, speaker.take()).await;
-            unpark_codec(&mut device, "ES7210", ES7210.0, mics.take()).await;
-        } else if mics.is_none() && speaker.is_none() {
+        if rest {
             if let Err(err) = imu_stop(&mut device).await {
                 error!("Rest: IMU power-down failed: {err:?}");
             }
-            mics = park_codec(&mut device, "ES7210", ES7210).await;
-            speaker = park_codec(&mut device, "ES8311", ES8311).await;
+            if mics.is_none() {
+                mics = read_codec(&mut device, "ES7210", ES7210).await;
+            }
+            if mics.is_some() {
+                rest_codec(&mut device, "ES7210", (ES7210.0, &ES7210.1)).await;
+            }
+            if speaker.is_none() {
+                speaker = read_codec(&mut device, "ES8311", ES8311).await;
+            }
+            if speaker.is_some() {
+                rest_codec(&mut device, "ES8311", (ES8311.0, &ES8311.1)).await;
+            }
+        } else {
+            // Last register first.
+            let writes = speaker.iter().flat_map(|saved| saved.iter().rev().copied());
+            restore_codec(&mut device, "ES8311", ES8311.0, writes).await;
+            let writes = mics
+                .iter()
+                .flat_map(|saved| saved.iter().rev().copied().chain(ES7210_RESTART));
+            restore_codec(&mut device, "ES7210", ES7210.0, writes).await;
         }
         CODECS_DONE.signal(());
     }
