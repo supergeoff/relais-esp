@@ -35,6 +35,8 @@ pub enum Out {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum About {
     Start(Turn),
+    /// A `Start` that answers a question: it does not wait for another link.
+    Dictate(Turn),
     Send(Turn),
     Discard(Turn),
     Mute(Turn),
@@ -68,10 +70,24 @@ impl Item {
             Item::Voice { turn, .. } => Some(*turn),
             Item::Message {
                 about:
-                    About::Start(turn) | About::Send(turn) | About::Discard(turn) | About::Mute(turn),
+                    About::Start(turn)
+                    | About::Dictate(turn)
+                    | About::Send(turn)
+                    | About::Discard(turn)
+                    | About::Mute(turn),
                 ..
             } => Some(*turn),
             Item::Message { .. } => None,
+        }
+    }
+
+    fn dictated(&self) -> Option<Turn> {
+        match self {
+            Item::Message {
+                about: About::Dictate(turn),
+                ..
+            } => Some(*turn),
+            _ => None,
         }
     }
 
@@ -134,8 +150,6 @@ pub struct Session {
     /// What the last message to leave is about: it may still be under way.
     under: About,
     battery: Option<u8>,
-    /// The last take that answers a question: it does not wait for another link.
-    dictated: Option<Turn>,
     /// Counts the links, to drop a message read from an earlier one.
     number: u32,
     /// The phone was forgotten on this link: it is not listened to any more.
@@ -161,7 +175,6 @@ impl Session {
             heard_link: false,
             under: About::Other,
             battery: None,
-            dictated: None,
             number: 0,
             forgotten: false,
         }
@@ -180,7 +193,7 @@ impl Session {
         self.mtu = Some(mtu);
         self.ready = false;
         self.refused = None;
-        self.queue.retain(|item| !item.is(About::Decision));
+        self.drop_link_bound();
         self.fragments = wire::fragments(&self.hello, mtu).collect();
     }
 
@@ -206,16 +219,7 @@ impl Session {
             let text = wire::encode(&ToPhone::Discard(turn));
             self.queue.push_front(Item::Message { about, text });
         }
-        // The phone has not heard of this one: there is nothing to tell it.
-        let unsent = self.dictated.take().filter(|&turn| {
-            let waits = |item: &Item| item.is(About::Start(turn));
-            self.queue.iter().any(waits)
-        });
-        if let Some(turn) = unsent {
-            self.close(turn);
-            self.queue.retain(|item| item.turn() != Some(turn));
-        }
-        self.queue.retain(|item| !item.is(About::Decision));
+        let unsent = self.drop_link_bound();
         if core::mem::take(&mut self.ready) {
             self.battery = None;
         }
@@ -229,6 +233,20 @@ impl Session {
         self.fragments.clear();
         self.reassembly = Reassembly::default();
         unsent.or(lost)
+    }
+
+    /// Forgets what must not wait for another link: decisions, and dictated takes of which
+    /// nothing has left. The phone has not heard of them, so there is nothing to tell it.
+    /// Gives the latest of those takes.
+    fn drop_link_bound(&mut self) -> Option<Turn> {
+        self.queue.retain(|item| !item.is(About::Decision));
+        let mut latest = None;
+        while let Some(turn) = self.queue.iter().find_map(Item::dictated) {
+            self.close(turn);
+            self.queue.retain(|item| item.turn() != Some(turn));
+            latest = Some(turn);
+        }
+        latest
     }
 
     /// The message of the phone that this fragment completes, to give to `parse`.
@@ -273,9 +291,11 @@ impl Session {
     pub fn push(&mut self, message: ToPhone) {
         let about = match message {
             ToPhone::Start(turn) => self.open_take(turn),
+            // Not opened: its voice is refused and its `Send` dropped.
+            ToPhone::Dictate { .. } if !self.ready => return,
             ToPhone::Dictate { turn, .. } => {
-                self.dictated = Some(turn);
-                self.open_take(turn)
+                self.open_take(turn);
+                About::Dictate(turn)
             }
             ToPhone::Decide { .. } | ToPhone::Choose { .. } if !self.ready => return,
             ToPhone::Decide { .. } | ToPhone::Choose { .. } => About::Decision,
@@ -342,7 +362,7 @@ impl Session {
                 !matches!(
                     item,
                     Item::Message {
-                        about: About::Start(_) | About::Select,
+                        about: About::Start(_) | About::Dictate(_) | About::Select,
                         ..
                     }
                 )
@@ -362,7 +382,10 @@ impl Session {
         if self.queue.iter().any(|item| item.is(About::Discard(turn))) {
             return false;
         }
-        let unheard = self.queue.iter().any(|item| item.is(About::Start(turn)));
+        let unheard = self
+            .queue
+            .iter()
+            .any(|item| item.is(About::Start(turn)) || item.is(About::Dictate(turn)));
         // Unless nothing of the take is known to the phone, a waiting `Mute` may still cut the
         // voice of its answer.
         self.queue
@@ -431,7 +454,7 @@ impl Session {
             Item::Message { about, text } => {
                 self.under = about;
                 match about {
-                    About::Start(turn) => {
+                    About::Start(turn) | About::Dictate(turn) => {
                         self.started = Some(turn);
                         self.ended = false;
                         self.awaited = false;
@@ -732,6 +755,27 @@ mod tests {
             [text(dictate(4)), text(ToPhone::Send(4))]
         );
         assert_eq!(session.closed(), None);
+        // Two wait: both are dropped, and the latest is the lost one.
+        link(&mut session);
+        session.push(dictate(5));
+        session.push(ToPhone::Send(5));
+        session.push(dictate(6));
+        assert_eq!(session.closed(), Some(6));
+        link(&mut session);
+        assert_eq!(drain(&mut session), []);
+        // Asked with no link: it is not taken at all.
+        session.closed();
+        session.push(dictate(7));
+        assert!(!session.voice(7, block(0)));
+        session.push(ToPhone::Send(7));
+        link(&mut session);
+        assert_eq!(drain(&mut session), []);
+        // The phone subscribes again without the end of the link being told.
+        session.push(dictate(8));
+        speak(&mut session, 8, 1);
+        session.push(ToPhone::Send(8));
+        link(&mut session);
+        assert_eq!(drain(&mut session), []);
     }
 
     #[test]

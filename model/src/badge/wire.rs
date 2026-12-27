@@ -767,6 +767,18 @@ mod tests {
     }
 
     #[test]
+    fn an_alert_with_an_unknown_or_missing_part_is_ignored() {
+        for bad in [
+            r#"{"type":"alert","id":"a","title":"t","sound":true,"ask":{"kind":"other","chat":"c","text":"x"}}"#,
+            r#"{"type":"alert","title":"t","sound":true,"ask":{"kind":"message","chat":"c","text":"x"}}"#,
+            r#"{"type":"waiting","items":[{"id":"a","kind":"other","title":"t","text":"x"}],"count":1}"#,
+            r#"{"type":"alert_result","id":"a","outcome":"other"}"#,
+        ] {
+            assert_eq!(decode(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn a_malformed_message_is_not_read() {
         for bad in [
             r#"{"type":"unknown"}"#,
