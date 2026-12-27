@@ -1,0 +1,26 @@
+# The alert messages, one JSON object per line. Read by Kotlin and Rust: keep both copies identical.
+# To the badge.
+{"type":"alert","id":"a1","title":"Voyage à Lyon","sound":true,"ask":{"kind":"question","index":0,"count":2,"text":"Quel jour ?","choices":[{"label":"Lundi","detail":"Départ à 8 h"},{"label":"Mardi","detail":""}],"other":true}}
+{"type":"alert","id":"a2","title":"Serveur","sound":false,"ask":{"kind":"permission","tool":"run_command","text":"command : echo **essai**\ndelay : 5","cut":false}}
+{"type":"alert","id":"a3","title":"Recette","sound":true,"ask":{"kind":"message","chat":"c-3","text":"Voici la recette."}}
+{"type":"alert_gone","id":"a1"}
+{"type":"waiting","items":[{"id":"a1","kind":"question","title":"Voyage à Lyon","text":"Quel jour ?"},{"id":"a2","kind":"permission","title":"Serveur","text":"run_command"},{"id":"a3","kind":"message","title":"Recette","text":"Voici la recette."}],"count":12}
+{"type":"waiting","items":[],"count":0}
+{"type":"alert_result","id":"a1","outcome":"sent"}
+{"type":"alert_result","id":"a2","outcome":"allowed"}
+{"type":"alert_result","id":"a2","outcome":"refused"}
+{"type":"alert_result","id":"a2","outcome":"already_handled"}
+{"type":"alert_result","id":"a1","outcome":"choose"}
+{"type":"alert_result","id":"a1","outcome":"not_understood"}
+{"type":"alert_result","id":"a1","outcome":"no_network"}
+{"type":"alert_result","id":"a1","outcome":"session_expired"}
+{"type":"alert_result","id":"a1","outcome":"failed"}
+# To the phone.
+{"type":"alert_received","id":"a1"}
+{"type":"open_alert","id":"a1"}
+{"type":"choose","id":"a1","question":1,"choice":2}
+{"type":"decide","id":"a2","allow":true}
+{"type":"decide","id":"a2","allow":false}
+{"type":"dictate","turn":7,"id":"a1","question":0}
+{"type":"awake","on":true}
+{"type":"awake","on":false}

@@ -42,6 +42,9 @@ enum About {
     NewConversation,
     Select,
     AskMessages,
+    /// `Decide` or `Choose`: it leaves on the link where it was asked, or never.
+    Decision,
+    Awake,
     Other,
 }
 
@@ -131,6 +134,8 @@ pub struct Session {
     /// What the last message to leave is about: it may still be under way.
     under: About,
     battery: Option<u8>,
+    /// The last take that answers a question: it does not wait for another link.
+    dictated: Option<Turn>,
     /// Counts the links, to drop a message read from an earlier one.
     number: u32,
     /// The phone was forgotten on this link: it is not listened to any more.
@@ -156,6 +161,7 @@ impl Session {
             heard_link: false,
             under: About::Other,
             battery: None,
+            dictated: None,
             number: 0,
             forgotten: false,
         }
@@ -174,6 +180,7 @@ impl Session {
         self.mtu = Some(mtu);
         self.ready = false;
         self.refused = None;
+        self.queue.retain(|item| !item.is(About::Decision));
         self.fragments = wire::fragments(&self.hello, mtu).collect();
     }
 
@@ -182,7 +189,8 @@ impl Session {
     /// learn of this end. The next link starts by discarding it, and its number is returned:
     /// the caller must give `FromPhone::Failed(turn, Failure::LinkLost)` to the badge, which
     /// may not have heard of this link yet and would wait for ever. A take whose `Start` has
-    /// not left stays, and so does one that left whole.
+    /// not left stays, unless it answers a question, and so does one that left whole. A
+    /// decision that has not left whole is forgotten.
     pub fn closed(&mut self) -> Option<Turn> {
         let cut = !self.fragments.is_empty() || matches!(self.refused, Some(Out::Message(_)));
         let cut_end = cut && matches!(self.under, About::Send(_) | About::Discard(_));
@@ -198,6 +206,16 @@ impl Session {
             let text = wire::encode(&ToPhone::Discard(turn));
             self.queue.push_front(Item::Message { about, text });
         }
+        // The phone has not heard of this one: there is nothing to tell it.
+        let unsent = self.dictated.take().filter(|&turn| {
+            let waits = |item: &Item| item.is(About::Start(turn));
+            self.queue.iter().any(waits)
+        });
+        if let Some(turn) = unsent {
+            self.close(turn);
+            self.queue.retain(|item| item.turn() != Some(turn));
+        }
+        self.queue.retain(|item| !item.is(About::Decision));
         if core::mem::take(&mut self.ready) {
             self.battery = None;
         }
@@ -210,7 +228,7 @@ impl Session {
         self.refused = None;
         self.fragments.clear();
         self.reassembly = Reassembly::default();
-        lost
+        unsent.or(lost)
     }
 
     /// The message of the phone that this fragment completes, to give to `parse`.
@@ -254,10 +272,16 @@ impl Session {
 
     pub fn push(&mut self, message: ToPhone) {
         let about = match message {
-            ToPhone::Start(turn) => {
-                self.open = Some(turn);
-                self.seq = 0;
-                About::Start(turn)
+            ToPhone::Start(turn) => self.open_take(turn),
+            ToPhone::Dictate { turn, .. } => {
+                self.dictated = Some(turn);
+                self.open_take(turn)
+            }
+            ToPhone::Decide { .. } | ToPhone::Choose { .. } if !self.ready => return,
+            ToPhone::Decide { .. } | ToPhone::Choose { .. } => About::Decision,
+            ToPhone::Awake(_) => {
+                self.queue.retain(|item| !item.is(About::Awake));
+                About::Awake
             }
             ToPhone::Send(turn) => {
                 // A take lost with its link has nothing left to send.
@@ -295,6 +319,13 @@ impl Session {
             _ => About::Other,
         };
         self.enqueue(about, &message);
+    }
+
+    /// Accepts the voice of a new take.
+    fn open_take(&mut self, turn: Turn) -> About {
+        self.open = Some(turn);
+        self.seq = 0;
+        About::Start(turn)
     }
 
     fn enqueue(&mut self, about: About, message: &ToPhone) {
@@ -608,6 +639,109 @@ mod tests {
                 text(ToPhone::Send(1))
             ]
         );
+    }
+
+    fn decisions() -> [ToPhone; 2] {
+        let id = String::from("a");
+        [
+            ToPhone::Decide {
+                id: id.clone(),
+                allow: true,
+            },
+            ToPhone::Choose {
+                id,
+                question: 0,
+                choice: 1,
+            },
+        ]
+    }
+
+    fn dictate(turn: u32) -> ToPhone {
+        ToPhone::Dictate {
+            turn,
+            id: String::from("a"),
+            question: 0,
+        }
+    }
+
+    #[test]
+    fn a_decision_never_waits_for_the_next_link() {
+        for decision in decisions() {
+            // Pushed with no link, or before the hello of the phone.
+            let mut session = Session::new(String::from("abc"));
+            session.push(decision.clone());
+            session.subscribed(247);
+            session.push(decision.clone());
+            assert_eq!(drain(&mut session), [hello()]);
+            assert_eq!(hear(&mut session, PHONE_HELLO), []);
+            assert_eq!(drain(&mut session), []);
+            // Still queued when the link ends.
+            session.push(decision.clone());
+            session.closed();
+            link(&mut session);
+            assert_eq!(drain(&mut session), []);
+            // Only part of its fragments had left.
+            session.closed();
+            session.subscribed(23);
+            drain(&mut session);
+            hear(&mut session, PHONE_HELLO);
+            session.push(decision.clone());
+            assert!(session.next().is_some());
+            session.closed();
+            link(&mut session);
+            assert_eq!(drain(&mut session), []);
+            // The phone subscribes again without the end of the link being told.
+            session.push(decision.clone());
+            link(&mut session);
+            assert_eq!(drain(&mut session), []);
+            // On a link it leaves at once.
+            session.push(decision.clone());
+            assert_eq!(drain(&mut session), [text(decision)]);
+        }
+    }
+
+    #[test]
+    fn a_dictated_take_is_lost_with_its_link() {
+        // The whole phrase waits in the queue.
+        let mut session = linked();
+        session.push(dictate(1));
+        speak(&mut session, 1, 2);
+        session.push(ToPhone::Send(1));
+        assert_eq!(session.closed(), Some(1));
+        link(&mut session);
+        assert_eq!(drain(&mut session), []);
+        // Still open: it takes no more voice.
+        session.push(dictate(2));
+        assert_eq!(session.closed(), Some(2));
+        assert!(!session.voice(2, block(0)));
+        session.push(ToPhone::Send(2));
+        link(&mut session);
+        assert_eq!(drain(&mut session), []);
+        // Begun: the phone is told to drop it, as for another take.
+        session.push(dictate(3));
+        session.next();
+        assert_eq!(session.closed(), Some(3));
+        link(&mut session);
+        assert_eq!(drain(&mut session), [text(ToPhone::Discard(3))]);
+        // Sent whole on a known link, it is with the phone.
+        heard_link(&mut session);
+        session.push(dictate(4));
+        session.push(ToPhone::Send(4));
+        assert_eq!(
+            drain(&mut session),
+            [text(dictate(4)), text(ToPhone::Send(4))]
+        );
+        assert_eq!(session.closed(), None);
+    }
+
+    #[test]
+    fn only_the_last_awake_waits() {
+        let mut session = Session::new(String::from("abc"));
+        for on in [true, false, true] {
+            session.push(ToPhone::Awake(on));
+        }
+        link(&mut session);
+        assert_eq!(drain(&mut session), [text(ToPhone::Awake(true))]);
     }
 
     #[test]

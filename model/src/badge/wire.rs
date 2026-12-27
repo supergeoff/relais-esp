@@ -5,7 +5,9 @@ use alloc::vec::Vec;
 
 use serde_json::{Value, json};
 
-use super::messages::{Conversation, Failure, FromPhone, Message, ToPhone};
+use super::messages::{
+    Alert, Ask, Choice, Conversation, Failure, FromPhone, Kind, Message, Outcome, ToPhone, Waiting,
+};
 use crate::adpcm::{Adpcm, BLOCK_BYTES};
 
 /// Version of the format, told in `hello`.
@@ -25,6 +27,8 @@ const FRAME_BYTES: usize = HEADER_BYTES + BLOCK_BYTES;
 /// The lists that the badge shows are bounded.
 const LISTED: usize = 10;
 const SHOWN_MESSAGES: usize = 6;
+/// An alert with more is ignored: a cut list would hide an answer.
+const CHOICES: usize = 12;
 
 /// Cuts `message` for a link of this `mtu`. The cut is on bytes, possibly inside a character.
 pub fn fragments(message: &str, mtu: usize) -> impl Iterator<Item = Vec<u8>> {
@@ -165,6 +169,18 @@ pub fn encode(message: &ToPhone) -> String {
         ToPhone::AskMessages => json!({"type": "ask_messages"}),
         ToPhone::ForgetPhone => json!({"type": "forget_phone"}),
         ToPhone::Battery(percent) => json!({"type": "battery", "percent": percent}),
+        ToPhone::AlertReceived(id) => json!({"type": "alert_received", "id": id}),
+        ToPhone::OpenAlert(id) => json!({"type": "open_alert", "id": id}),
+        ToPhone::Choose {
+            id,
+            question,
+            choice,
+        } => json!({"type": "choose", "id": id, "question": question, "choice": choice}),
+        ToPhone::Decide { id, allow } => json!({"type": "decide", "id": id, "allow": allow}),
+        ToPhone::Dictate { turn, id, question } => {
+            json!({"type": "dictate", "turn": turn, "id": id, "question": question})
+        }
+        ToPhone::Awake(on) => json!({"type": "awake", "on": on}),
     };
     value.to_string()
 }
@@ -218,6 +234,79 @@ fn failure(value: &Value) -> Option<Failure> {
     })
 }
 
+/// As `items`, but a longer list is not read.
+fn all<T>(value: &Value, max: usize, read: fn(&Value) -> Option<T>) -> Option<Vec<T>> {
+    (value.as_array()?.len() <= max).then(|| items(value, max, read))?
+}
+
+fn byte(value: &Value) -> Option<u8> {
+    value.as_u64()?.try_into().ok()
+}
+
+fn choice(value: &Value) -> Option<Choice> {
+    Some(Choice {
+        label: string(&value["label"])?,
+        detail: string(&value["detail"])?,
+    })
+}
+
+// The lint measures the value returned: its texts and choices are on the heap.
+#[allow(clippy::large_stack_frames)]
+fn ask(value: &Value) -> Option<Ask> {
+    Some(match value["kind"].as_str()? {
+        "question" => Ask::Question {
+            index: byte(&value["index"])?,
+            count: byte(&value["count"])?,
+            text: string(&value["text"])?,
+            choices: all(&value["choices"], CHOICES, choice)?,
+            other: value["other"].as_bool()?,
+        },
+        "permission" => Ask::Permission {
+            tool: string(&value["tool"])?,
+            text: string(&value["text"])?,
+            cut: value["cut"].as_bool()?,
+        },
+        "message" => Ask::Message {
+            chat: string(&value["chat"])?,
+            text: string(&value["text"])?,
+        },
+        _ => return None,
+    })
+}
+
+fn kind(value: &Value) -> Option<Kind> {
+    Some(match value.as_str()? {
+        "question" => Kind::Question,
+        "permission" => Kind::Permission,
+        "message" => Kind::Message,
+        _ => return None,
+    })
+}
+
+fn waiting(value: &Value) -> Option<Waiting> {
+    Some(Waiting {
+        id: string(&value["id"])?,
+        kind: kind(&value["kind"])?,
+        title: string(&value["title"])?,
+        text: string(&value["text"])?,
+    })
+}
+
+fn outcome(value: &Value) -> Option<Outcome> {
+    Some(match value.as_str()? {
+        "sent" => Outcome::Sent,
+        "allowed" => Outcome::Allowed,
+        "refused" => Outcome::Refused,
+        "already_handled" => Outcome::AlreadyHandled,
+        "choose" => Outcome::Choose,
+        "not_understood" => Outcome::NotUnderstood,
+        "no_network" => Outcome::NoNetwork,
+        "session_expired" => Outcome::SessionExpired,
+        "failed" => Outcome::Failed,
+        _ => return None,
+    })
+}
+
 /// `None` for anything that is not a well-formed message for the badge.
 // The lint measures the temporaries of `json!` and `Value`: trees on the heap, no large buffer.
 #[allow(clippy::large_stack_frames)]
@@ -250,6 +339,20 @@ pub fn decode(text: &str) -> Option<FromPhone> {
         "settings" => FromPhone::Settings {
             beep: value["beep"].as_bool()?,
         },
+        "alert" => FromPhone::Alert(Alert {
+            id: string(&value["id"])?,
+            title: string(&value["title"])?,
+            sound: value["sound"].as_bool()?,
+            ask: ask(&value["ask"])?,
+        }),
+        "alert_gone" => FromPhone::AlertGone(string(&value["id"])?),
+        "waiting" => FromPhone::Waiting {
+            items: all(&value["items"], LISTED, waiting)?,
+            count: value["count"].as_u64()?.try_into().ok()?,
+        },
+        "alert_result" => {
+            FromPhone::AlertResult(string(&value["id"])?, outcome(&value["outcome"])?)
+        }
         _ => return None,
     })
 }
@@ -532,6 +635,135 @@ mod tests {
             decode(&json),
             Some(FromPhone::Messages(std::vec![one; SHOWN_MESSAGES]))
         );
+    }
+
+    fn alert(id: &str, title: &str, sound: bool, ask: Ask) -> FromPhone {
+        FromPhone::Alert(Alert {
+            id: id.to_string(),
+            title: title.to_string(),
+            sound,
+            ask,
+        })
+    }
+
+    fn line(id: &str, kind: Kind, title: &str, said: &str) -> Waiting {
+        Waiting {
+            id: id.to_string(),
+            kind,
+            title: title.to_string(),
+            text: said.to_string(),
+        }
+    }
+
+    #[test]
+    fn every_alert_message_round_trips() {
+        let lines = include_str!("../../tests/data/alert-messages.txt");
+        let (to_badge, to_phone) = lines.split_once("# To the phone.").unwrap();
+        let written = |part: &'static str| {
+            part.lines()
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        };
+        let text = String::from;
+        let result = |id: &str, outcome| FromPhone::AlertResult(id.to_string(), outcome);
+        let choice = |label: &str, detail: &str| Choice {
+            label: label.to_string(),
+            detail: detail.to_string(),
+        };
+        let question = Ask::Question {
+            index: 0,
+            count: 2,
+            text: text("Quel jour ?"),
+            choices: std::vec![choice("Lundi", "Départ à 8 h"), choice("Mardi", "")],
+            other: true,
+        };
+        let permission = Ask::Permission {
+            tool: text("run_command"),
+            text: text("command : echo **essai**\ndelay : 5"),
+            cut: false,
+        };
+        let message = Ask::Message {
+            chat: text("c-3"),
+            text: text("Voici la recette."),
+        };
+        let waiting = std::vec![
+            line("a1", Kind::Question, "Voyage à Lyon", "Quel jour ?"),
+            line("a2", Kind::Permission, "Serveur", "run_command"),
+            line("a3", Kind::Message, "Recette", "Voici la recette."),
+        ];
+        let expected = [
+            alert("a1", "Voyage à Lyon", true, question),
+            alert("a2", "Serveur", false, permission),
+            alert("a3", "Recette", true, message),
+            FromPhone::AlertGone(text("a1")),
+            FromPhone::Waiting {
+                items: waiting,
+                count: 12,
+            },
+            FromPhone::Waiting {
+                items: Vec::new(),
+                count: 0,
+            },
+            result("a1", Outcome::Sent),
+            result("a2", Outcome::Allowed),
+            result("a2", Outcome::Refused),
+            result("a2", Outcome::AlreadyHandled),
+            result("a1", Outcome::Choose),
+            result("a1", Outcome::NotUnderstood),
+            result("a1", Outcome::NoNetwork),
+            result("a1", Outcome::SessionExpired),
+            result("a1", Outcome::Failed),
+        ];
+        let read: Vec<_> = written(to_badge).map(decode).collect();
+        assert_eq!(read, expected.map(Some));
+
+        let decide = |allow| ToPhone::Decide {
+            id: text("a2"),
+            allow,
+        };
+        let sent = [
+            ToPhone::AlertReceived(text("a1")),
+            ToPhone::OpenAlert(text("a1")),
+            ToPhone::Choose {
+                id: text("a1"),
+                question: 1,
+                choice: 2,
+            },
+            decide(true),
+            decide(false),
+            ToPhone::Dictate {
+                turn: 7,
+                id: text("a1"),
+                question: 0,
+            },
+            ToPhone::Awake(true),
+            ToPhone::Awake(false),
+        ];
+        let json = |line: &str| serde_json::from_str::<Value>(line).unwrap();
+        let expected: Vec<Value> = written(to_phone).map(json).collect();
+        let encoded: Vec<Value> = sent.iter().map(|m| json(&encode(m))).collect();
+        assert_eq!(encoded, expected);
+    }
+
+    #[test]
+    fn an_alert_beyond_its_limits_is_ignored() {
+        let listed = |one: &str, count: usize| std::vec![one; count].join(",");
+        for (count, read) in [(CHOICES, true), (CHOICES + 1, false)] {
+            let json = format!(
+                r#"{{"type":"alert","id":"a","title":"t","sound":true,"ask":{{"kind":"question","index":0,"count":1,"text":"?","choices":[{}],"other":false}}}}"#,
+                listed(r#"{"label":"l","detail":""}"#, count)
+            );
+            assert_eq!(decode(&json).is_some(), read, "{count} choices");
+        }
+        for (count, read) in [(LISTED, true), (LISTED + 1, false)] {
+            let json = format!(
+                r#"{{"type":"waiting","items":[{}],"count":30}}"#,
+                listed(
+                    r#"{"id":"a","kind":"message","title":"t","text":"x"}"#,
+                    count
+                )
+            );
+            assert_eq!(decode(&json).is_some(), read, "{count} lines");
+        }
     }
 
     #[test]

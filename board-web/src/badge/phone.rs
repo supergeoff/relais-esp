@@ -345,6 +345,13 @@ impl FakePhone {
             ToPhone::ForgetPhone => self.forget(now_ms),
             // The simulator has no battery to report.
             ToPhone::Battery(_) => {}
+            // The simulated phone has no alerts yet.
+            ToPhone::AlertReceived(_)
+            | ToPhone::OpenAlert(_)
+            | ToPhone::Choose { .. }
+            | ToPhone::Decide { .. }
+            | ToPhone::Dictate { .. }
+            | ToPhone::Awake(_) => {}
         }
     }
 
