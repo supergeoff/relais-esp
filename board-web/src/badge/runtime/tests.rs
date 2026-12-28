@@ -617,7 +617,7 @@ fn a_network_joined_from_the_settings_brings_an_update_that_installs() {
     assert_eq!(sim.status(), "Mise à jour");
     assert_eq!(
         sim.runtime.scene().get_headline(),
-        "Version 1.2.0 disponible"
+        "Version 1.3.0 disponible"
     );
     // « Installer ».
     tap(&mut sim, 320.0);
@@ -634,7 +634,7 @@ fn a_network_joined_from_the_settings_brings_an_update_that_installs() {
         sim.runtime
             .scene()
             .get_update_row()
-            .starts_with("Version 1.2.0")
+            .starts_with("Version 1.3.0")
     );
 }
 
