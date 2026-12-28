@@ -230,9 +230,8 @@ impl BadgeApp {
     }
 
     /// See `Badge::woken_by_pwr`.
-    pub fn woken_by_pwr(&mut self, opened_ms: u64) {
-        self.badge.woken_by_pwr(opened_ms);
-        self.sync(opened_ms);
+    pub fn woken_by_pwr(&mut self) {
+        self.badge.woken_by_pwr();
     }
 
     pub fn window(&self) -> &Window {
@@ -389,8 +388,9 @@ impl BadgeApp {
         self.sync(now_ms);
     }
 
-    pub fn button(&mut self, now_ms: u64, button: Button) {
-        self.badge.button(now_ms, button);
+    /// See `Badge::press`.
+    pub fn press(&mut self, now_ms: u64, pressed_ms: u64, button: Button) {
+        self.badge.press(now_ms, pressed_ms, button);
         self.sync(now_ms);
     }
 

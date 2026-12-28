@@ -370,7 +370,7 @@ fn drain_queues(press: &mut Press) {
             press.get_or_insert(false);
         }
     }
-    while let Ok(key) = BUTTON_EVENTS.try_receive() {
+    while let Ok((key, _)) = BUTTON_EVENTS.try_receive() {
         *press.get_or_insert(false) |= key == Key::Pwr;
     }
 }

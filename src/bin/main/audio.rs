@@ -107,8 +107,6 @@ static COMMANDS: Channel<CriticalSectionRawMutex, Command, 8> = Channel::new();
 static OPEN: AtomicU32 = AtomicU32::new(0);
 /// The take whose last blocks are in the session.
 static CLOSED: Signal<CriticalSectionRawMutex, Turn> = Signal::new();
-/// Raised once a take has opened the microphone, or has ended without it.
-static OPENED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// The take that a dead microphone ended.
 static FAULT: Signal<CriticalSectionRawMutex, Turn> = Signal::new();
 /// The amplifier is on, or about to be.
@@ -134,11 +132,6 @@ pub fn open(turn: Turn, chime: bool) {
     }
     LEVEL.lock(|cell| cell.set(None));
     ask(Command::Open { turn, chime });
-}
-
-/// Returns once the microphone of a take has opened, or that take has ended.
-pub async fn opened() {
-    OPENED.wait().await;
 }
 
 /// Closes the microphone, and returns once the last block of the take is in the session.
@@ -621,7 +614,6 @@ async fn take(
         if mic.is_some() {
             times::mark(Mark::Microphone);
         }
-        OPENED.signal(());
         let watch = watch.get_or_insert_with(|| Watch::new(Instant::now().as_millis()));
         let end = stream(mic.as_mut(), &mut capture, watch).await;
         if let Some(mic) = mic {
@@ -796,7 +788,6 @@ async fn audio_task(mut wires: Wires, mut amp: Output<'static>, mut buffers: Opt
             // Without them, no take can hear anything.
             None => End::Dead,
         };
-        OPENED.signal(());
         match end {
             // Also for a chime cut by the close, whose take is empty.
             End::Close => CLOSED.signal(turn),

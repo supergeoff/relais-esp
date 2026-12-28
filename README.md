@@ -20,7 +20,8 @@ Ce dépôt contient le firmware Rust d'un badge vocal sur la carte Waveshare ESP
 
 | Geste | Effet |
 | --- | --- |
-| PWR | Ouvre le micro, puis le ferme et envoie la phrase |
+| PWR, deux appuis en une demi-seconde | Ouvre le micro, en coupant la voix si elle parle |
+| PWR, un appui | Ferme le micro et envoie la phrase. Micro fermé, il allume seulement l'écran |
 | BOOT | Jette la phrase en cours, coupe la voix, ou prépare une nouvelle conversation |
 | Glissement horizontal | Ouvre la liste des conversations, ou referme l'écran consulté |
 | Glissement vers le haut | Ouvre les derniers messages |
@@ -32,7 +33,7 @@ Ce dépôt contient le firmware Rust d'un badge vocal sur la carte Waveshare ESP
 | Geste sur une alerte | Effet |
 | --- | --- |
 | Toucher | Ouvre la demande ou la conversation. Un choix, « Autoriser » et « Refuser » se font ensuite au toucher |
-| PWR | Répond à la voix à une question ou à un message. Il n'autorise jamais rien |
+| PWR, deux appuis | Répond à la voix à une question ou à un message. Il n'autorise jamais rien |
 | BOOT | Ignore l'alerte, qui reste en attente dans la liste des conversations |
 
 L'accueil affiche le nombre de demandes en attente, et elles sont en tête de la liste.
@@ -43,7 +44,7 @@ L'accueil affiche le nombre de demandes en attente, et elles sont en tête de la
 
 **Wi-Fi et mise à jour.** La voix passe par le Bluetooth. Le Wi-Fi ne sert qu'à la mise à jour : il s'allume sur les pages « Wi-Fi » et « Mise à jour » des réglages, et se coupe quand on les quitte. Il s'allume aussi au premier démarrage d'une version installée à distance, pour l'autotest. Le réseau et son mot de passe se saisissent sur le badge.
 
-**Veille.** Le badge s'endort après 15 secondes sans activité, ou 2 minutes sur les pages Wi-Fi et mise à jour et tant qu'aucun téléphone n'est associé. Il ne dort pas quand il est branché en USB. PWR le réveille et ouvre le micro, BOOT et le toucher le réveillent seulement. Associé à un téléphone, il dort en veille légère, écran éteint et Bluetooth ouvert, avec un intervalle de liaison allongé : une alerte rallume l'écran. Après 10 minutes sans liaison, ou sans téléphone associé, il passe en veille profonde. Branché pendant qu'il se repose, il peut mettre jusqu'à une minute à répondre en USB, et un toucher le réveille aussitôt.
+**Veille.** Le badge s'endort après 15 secondes sans activité, ou 2 minutes sur les pages Wi-Fi et mise à jour et tant qu'aucun téléphone n'est associé. Il ne dort pas quand il est branché en USB. PWR, BOOT et le toucher le réveillent, et deux appuis sur PWR ouvrent aussi le micro. En veille profonde, le second appui peut se perdre pendant le démarrage : il faut alors refaire le geste. Associé à un téléphone, il dort en veille légère, écran éteint et Bluetooth ouvert, avec un intervalle de liaison allongé : une alerte rallume l'écran. Après 10 minutes sans liaison, ou sans téléphone associé, il passe en veille profonde. Branché pendant qu'il se repose, il peut mettre jusqu'à une minute à répondre en USB, et un toucher le réveille aussitôt.
 
 ## Compiler et flasher
 

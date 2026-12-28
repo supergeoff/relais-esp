@@ -21,15 +21,8 @@ pub const SPEECH_LEVEL: f32 = 0.05;
 /// A speaker that still plays after this long no longer keeps the badge awake.
 pub const PLAYING_LIMIT_MS: u64 = 10 * 60_000;
 
-/// The number of the take that the wake by PWR opens: the first one of a start.
-pub const WAKE_TURN: Turn = 1;
-
-/// Whether PWR, which has just woken the badge, opens a take before the badge is built: `None`
-/// without a phone, else whether it beeps first. The caller opens `WAKE_TURN`, then gives it to
-/// the badge with `woken_by_pwr`.
-pub fn wake_take(memory: &Memory) -> Option<bool> {
-    memory.bond.is_some().then_some(memory.notes.beep)
-}
+/// Two presses of PWR at most this far apart open the microphone.
+pub const DOUBLE_MS: u64 = 500;
 
 pub(super) const NEW_CONVERSATION: &str = "Nouvelle conversation";
 
@@ -141,6 +134,8 @@ pub struct Badge {
     sounding_since: Option<u64>,
     sounding: bool,
     pub(super) linked: bool,
+    /// The first press of PWR, which waits for the second.
+    pwr_ms: Option<u64>,
     opened_ms: u64,
     speech_ms: u64,
     spoken: bool,
@@ -212,6 +207,7 @@ impl Badge {
             sounding_since: None,
             sounding: false,
             linked: false,
+            pwr_ms: None,
             opened_ms: now_ms,
             speech_ms: now_ms,
             spoken: false,
@@ -244,15 +240,9 @@ impl Badge {
         }
     }
 
-    /// The press of PWR that woke the badge, whose take the caller opened at `opened_ms`, as
-    /// `wake_take` said: its beep and its `Start` have gone, and every time of the take counts
-    /// from then. To call once, on a new badge.
-    pub fn woken_by_pwr(&mut self, opened_ms: u64) {
-        if !self.paired {
-            return;
-        }
-        self.open_mic(opened_ms);
-        self.effects.clear();
+    /// PWR woke the badge from the deep sleep: it was the first press, made as the clock started.
+    pub fn woken_by_pwr(&mut self) {
+        self.pwr_ms = Some(0);
     }
 
     /// A phone is associated: said by the firmware once a pairing succeeded. Nothing else says
@@ -316,6 +306,24 @@ impl Badge {
         Some(notes)
     }
 
+    /// A press as the hand made it, at `pressed_ms`, which may be earlier than `now_ms`. A single
+    /// PWR closes an open microphone, and otherwise only lights the screen.
+    pub fn press(&mut self, now_ms: u64, pressed_ms: u64, button: Button) {
+        let first = self.pwr_ms.take();
+        let double = first.is_some_and(|first| pressed_ms.saturating_sub(first) <= DOUBLE_MS);
+        if button == Button::Boot || self.screen == Screen::Listening || double {
+            return self.button(now_ms, button);
+        }
+        self.pwr_ms = Some(pressed_ms);
+        self.tick(now_ms);
+        self.active_ms = now_ms;
+        if self.asleep {
+            self.wake(now_ms);
+            self.present_alert(now_ms);
+        }
+    }
+
+    /// What a button asks for: BOOT, PWR over an open microphone, or PWR pressed twice.
     pub fn button(&mut self, now_ms: u64, button: Button) {
         let was_listening = self.screen == Screen::Listening;
         // BOOT drops an open take even on the frame where the silence would send it.
@@ -787,8 +795,6 @@ pub(super) mod tests {
     use super::*;
     use crate::badge::browse::{SLEEP_MS, ScrollEdge, UNPAIRED_SLEEP_MS};
     use crate::badge::gesture::Gesture;
-    use crate::badge::session::{self, Out, Session, VoiceBlock};
-    use crate::badge::wire;
     use alloc::vec::Vec;
 
     pub(crate) fn drain(badge: &mut Badge) -> Vec<Effect> {
@@ -1665,118 +1671,97 @@ pub(super) mod tests {
         }
     }
 
-    /// What the phone receives of `session`, once linked: texts, and `voice <turn> <number>`.
-    fn received(session: &mut Session) -> Vec<String> {
-        session.subscribed(247);
-        session.accept(session::Incoming::Hello(wire::VERSION));
-        let mut reassembly = wire::Reassembly::default();
-        let mut sent = Vec::new();
-        while let Some(out) = session.next() {
-            match out {
-                Out::Message(fragment) => sent.extend(reassembly.add(&fragment)),
-                Out::Voice(frame) => sent.push(std::format!("voice {} {}", frame[0], frame[4])),
-            }
-        }
-        sent
-    }
-
-    /// What the firmware does before the screen: the session takes the voice of the take.
-    fn opened_at_the_wake() -> Session {
-        let mut session = Session::new(String::from("abc"));
-        session.push(ToPhone::Start(WAKE_TURN));
-        let block = VoiceBlock {
-            predictor: 0,
-            index: 0,
-            data: [0; crate::adpcm::BLOCK_BYTES],
-        };
-        assert!(session.voice(WAKE_TURN, block));
-        session
+    fn double(badge: &mut Badge, now_ms: u64) {
+        badge.press(now_ms, now_ms, Button::Pwr);
+        badge.press(now_ms + 200, now_ms + 200, Button::Pwr);
     }
 
     #[test]
-    fn only_a_phone_makes_the_wake_open_a_take() {
-        assert_eq!(wake_take(&Memory::default()), None);
-        let mut memory = bonded();
-        assert_eq!(wake_take(&memory), Some(true));
-        memory.notes.beep = false;
-        assert_eq!(wake_take(&memory), Some(false));
-
-        let mut unpaired = Badge::new(0, &Memory::default());
-        unpaired.woken_by_pwr(0);
-        assert_eq!(unpaired.screen(), Screen::Pairing);
-        assert_eq!(drain(&mut unpaired), []);
-    }
-
-    #[test]
-    fn a_press_during_the_boot_closes_the_take_opened_by_the_wake() {
-        let mut session = opened_at_the_wake();
-        // The screen is built later, then gets what was heard and the press that waited.
-        let mut badge = Badge::new(700, &bonded());
-        badge.woken_by_pwr(200);
-        badge.level(700, 0.5);
-        badge.button(700, Button::Pwr);
-        assert_eq!(badge.screen(), Screen::Working);
-        for effect in drain(&mut badge) {
-            match effect {
-                Effect::Phone(message) => session.push(message),
-                Effect::Chime(Chime::Sent) => {}
-                other => panic!("a second chime: {other:?}"),
-            }
-        }
-        assert_eq!(
-            received(&mut session),
-            [
-                wire::encode_hello("abc"),
-                wire::encode(&ToPhone::Start(1)),
-                String::from("voice 1 0"),
-                wire::encode(&ToPhone::Send(1)),
-            ]
-        );
-    }
-
-    #[test]
-    fn the_wake_press_counts_once() {
-        // PWR, still held when its task starts: only its release is seen, and no press.
-        let mut pwr = crate::button::Button::starting(false, true);
-        assert_eq!(pwr.confirm(true), None);
-        assert_eq!(pwr.confirm(false), Some(crate::button::Transition::Release));
-        // The badge is in the take, and asks neither for it again nor for a beep.
-        let mut badge = Badge::new(700, &bonded());
-        badge.woken_by_pwr(200);
-        badge.tick(3_200);
-        assert_eq!(badge.screen(), Screen::Listening);
-        assert!(!badge.quiet());
+    fn two_presses_of_pwr_open_the_microphone_and_one_sends() {
+        let mut badge = linked();
+        badge.press(1_000, 1_000, Button::Pwr);
+        assert_eq!(badge.screen(), Screen::Home);
         assert_eq!(drain(&mut badge), []);
-        // The next take is another one.
-        badge.button(3_300, Button::Boot);
-        badge.button(3_400, Button::Pwr);
-        assert_eq!(
-            drain(&mut badge),
-            [
-                Effect::Phone(ToPhone::Discard(1)),
-                CANCELLED,
-                Effect::Chime(Chime::Open),
-                Effect::Phone(ToPhone::Start(2))
-            ]
-        );
+        badge.press(1_000 + DOUBLE_MS, 1_000 + DOUBLE_MS, Button::Pwr);
+        assert_eq!(badge.screen(), Screen::Listening);
+        badge.level(1_600, 0.5);
+        drain(&mut badge);
+        badge.press(1_700, 1_700, Button::Pwr);
+        assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Send(1)), SENT]);
+        // The press that sent is not the first of two.
+        badge.press(1_800, 1_800, Button::Pwr);
+        assert_eq!(badge.screen(), Screen::Working);
     }
 
     #[test]
-    fn the_times_of_the_wake_take_count_from_the_wake() {
-        let mut missing = Badge::new(700, &bonded());
-        missing.woken_by_pwr(200);
-        missing.tick(200 + PHONE_TIMEOUT_MS - 1);
-        assert_eq!(missing.screen(), Screen::Listening);
-        missing.tick(200 + PHONE_TIMEOUT_MS);
-        assert_eq!(missing.screen(), Screen::Failure(Failure::PhoneMissing));
+    fn presses_too_far_apart_or_split_by_boot_open_nothing() {
+        let mut badge = linked();
+        badge.press(1_000, 1_000, Button::Pwr);
+        badge.press(1_001 + DOUBLE_MS, 1_001 + DOUBLE_MS, Button::Pwr);
+        assert_eq!(badge.screen(), Screen::Home);
+        badge.press(1_600, 1_600, Button::Boot);
+        badge.press(1_700, 1_700, Button::Pwr);
+        assert_eq!(badge.screen(), Screen::Home);
+        // The late press was itself a first one.
+        badge.press(1_800, 1_800, Button::Pwr);
+        assert_eq!(badge.screen(), Screen::Listening);
+    }
 
-        let mut silent = Badge::new(700, &bonded());
-        silent.woken_by_pwr(200);
-        silent.phone(800, FromPhone::Link(true));
-        silent.tick(200 + SILENCE_MS - 1);
-        assert_eq!(silent.screen(), Screen::Listening);
-        silent.tick(200 + SILENCE_MS);
-        assert_eq!(silent.screen(), Screen::Home);
+    #[test]
+    fn the_time_of_the_hand_counts_rather_than_that_of_the_screen() {
+        let mut slow = linked();
+        slow.press(1_000, 1_000, Button::Pwr);
+        slow.press(3_000, 1_300, Button::Pwr);
+        assert_eq!(slow.screen(), Screen::Listening);
+        let mut late = linked();
+        late.press(3_000, 1_000, Button::Pwr);
+        late.press(3_000, 2_000, Button::Pwr);
+        assert_eq!(late.screen(), Screen::Home);
+    }
+
+    #[test]
+    fn one_press_of_pwr_only_lights_a_sleeping_badge() {
+        let mut badge = linked();
+        badge.tick(SLEEP_MS);
+        assert_eq!(badge.screen(), Screen::Asleep);
+        drain(&mut badge);
+        badge.press(20_000, 20_000, Button::Pwr);
+        assert_eq!(badge.screen(), Screen::Home);
+        assert_eq!(drain(&mut badge), [Effect::Phone(ToPhone::Awake(true))]);
+        // It counts as an activity.
+        badge.tick(20_000 + SLEEP_MS - 1);
+        assert_eq!(badge.screen(), Screen::Home);
+        badge.tick(20_000 + SLEEP_MS);
+        double(&mut badge, 50_000);
+        assert_eq!(badge.screen(), Screen::Listening);
+    }
+
+    #[test]
+    fn one_press_of_pwr_leaves_the_voice() {
+        let mut badge = aloud();
+        badge.press(600, 600, Button::Pwr);
+        assert_eq!(drain(&mut badge), []);
+        assert_eq!(badge.screen(), Screen::Answer);
+        badge.press(700, 700, Button::Pwr);
+        assert_eq!(drain(&mut badge)[..2], [Effect::Hush, mute()]);
+        assert_eq!(badge.screen(), Screen::Listening);
+    }
+
+    #[test]
+    fn the_wake_by_pwr_is_the_first_press() {
+        let mut badge = Badge::new(700, &bonded());
+        badge.woken_by_pwr();
+        badge.tick(700);
+        assert_eq!(badge.screen(), Screen::Home);
+        assert_eq!(drain(&mut badge), []);
+        // It waited for the screen.
+        badge.press(700, 400, Button::Pwr);
+        assert_eq!(badge.screen(), Screen::Listening);
+
+        let mut unpaired = Badge::new(700, &Memory::default());
+        unpaired.woken_by_pwr();
+        unpaired.press(700, 400, Button::Pwr);
+        assert_eq!(unpaired.screen(), Screen::Pairing);
     }
 
     /// Take 1 answered and said by the badge's own speaker.

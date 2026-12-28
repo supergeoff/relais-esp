@@ -24,8 +24,14 @@ impl Sim {
         }
     }
 
-    fn speak(&mut self) {
+    fn open_mic(&mut self) {
         self.runtime.press(false);
+        self.run(100);
+        self.runtime.press(false);
+    }
+
+    fn speak(&mut self) {
+        self.open_mic();
         self.run(100);
         self.runtime.level(0.5);
         self.run(100);
@@ -55,7 +61,7 @@ impl Sim {
 fn a_question_and_its_answer() {
     let mut sim = Sim::new();
     assert_eq!(sim.status(), "Accueil");
-    sim.runtime.press(false);
+    sim.open_mic();
     sim.run(100);
     assert_eq!(sim.status(), "Écoute");
     assert!(sim.runtime.take_beep());

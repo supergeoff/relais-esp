@@ -207,8 +207,10 @@ fn the_forget_button_asks_then_forgets() {
 }
 
 #[test]
-fn a_button_press_shows_the_next_screen() {
+fn the_second_press_of_pwr_shows_the_next_screen() {
     let mut device = show("accueil", &Texts::mockup());
+    device.press(Button::Pwr);
+    assert_eq!(device.app.scene().get_page(), Page::Home);
     device.press(Button::Pwr);
     assert_eq!(device.app.scene().get_page(), Page::Listening);
 }
@@ -583,7 +585,7 @@ fn a_press_begun_before_a_new_content_does_nothing() {
 fn a_choice_row_sends_its_index_after_scrolling() {
     let mut device = show("question-bas", &Texts::mockup());
     assert!(device.app.scene().get_scroll() < 0.0);
-    // The last row, over « PWR pour répondre à la voix ».
+    // The last row, over « PWR deux fois pour répondre à la voix ».
     let mut chosen = Vec::new();
     for y in (150..340).rev().step_by(20) {
         chosen = tapped(&mut device, (233, y));

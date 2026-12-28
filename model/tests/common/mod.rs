@@ -230,7 +230,13 @@ impl Device {
 
     pub fn press(&mut self, button: Button) {
         self.wait(100);
-        self.app.button(self.now_ms, button);
+        self.app.press(self.now_ms, self.now_ms, button);
+    }
+
+    /// Two presses of PWR.
+    pub fn open_mic(&mut self) {
+        self.press(Button::Pwr);
+        self.press(Button::Pwr);
     }
 
     /// The screen as RGB, after a turn of the loop.
@@ -424,9 +430,9 @@ fn linked(texts: &Texts) -> Device {
     device
 }
 
-/// PWR, a phrase, PWR.
+/// PWR twice, a phrase, PWR.
 fn sent(device: &mut Device) {
-    device.press(Button::Pwr);
+    device.open_mic();
     device.app.level(device.now_ms, 0.5);
     device.press(Button::Pwr);
 }
@@ -452,12 +458,12 @@ pub fn show(name: &str, texts: &Texts) -> Device {
         "accueil" => {}
         _ if ALERT_SCREENS.contains(&name) => alert_pages(&mut device, name),
         "accueil-annulee" => {
-            device.press(Button::Pwr);
+            device.open_mic();
             device.press(Button::Boot);
         }
         "accueil-hors-ligne" => device.phone(FromPhone::Link(false)),
         "ecoute" => {
-            device.press(Button::Pwr);
+            device.open_mic();
             device.wait(4_000);
             device.app.level(device.now_ms, 0.7);
         }

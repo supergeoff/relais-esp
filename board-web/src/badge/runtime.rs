@@ -189,7 +189,7 @@ impl Runtime {
 
     pub fn press(&mut self, boot: bool) {
         let button = if boot { Button::Boot } else { Button::Pwr };
-        self.app.button(self.now_ms, button);
+        self.app.press(self.now_ms, self.now_ms, button);
     }
 
     /// Microphone level, from 0.0 to 1.0.

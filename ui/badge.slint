@@ -174,7 +174,7 @@ component Home inherits Rectangle {
 
     Hint {
         y: 355px;
-        text: root.cancelled ? "Phrase annulée" : "Appuie sur PWR pour parler";
+        text: root.cancelled ? "Phrase annulée" : "Appuie deux fois sur PWR\npour parler";
     }
 }
 
@@ -268,9 +268,9 @@ component AnswerFrame inherits Rectangle {
 
     Hint {
         y: root.speaking || root.discreet ? 336px : 365px;
-        text: root.speaking ? "PWR pour enchaîner\nBOOT pour couper la voix"
-            : root.discreet ? "Appui long pour écouter\nPWR pour enchaîner"
-            : "PWR pour enchaîner";
+        text: root.speaking ? "PWR deux fois pour enchaîner\nBOOT pour couper la voix"
+            : root.discreet ? "Appui long pour écouter\nPWR deux fois pour enchaîner"
+            : "PWR deux fois pour enchaîner";
     }
 }
 
@@ -323,8 +323,8 @@ component Failure inherits Rectangle {
             text: root.fault == Fault.phone-missing ? "Ta phrase est abandonnée et ne sera pas renvoyée."
                 : root.fault == Fault.no-network ? "Ta phrase ne sera pas envoyée plus tard."
                 : root.fault == Fault.link-lost ? "Ce qui est déjà enregistré reste dans la conversation."
-                : root.fault == Fault.voice-unavailable ? "Appuie sur PWR pour réessayer."
-                : root.fault == Fault.not-understood ? "Appuie sur PWR pour recommencer."
+                : root.fault == Fault.voice-unavailable ? "Appuie deux fois sur PWR pour réessayer."
+                : root.fault == Fault.not-understood ? "Appuie deux fois sur PWR pour recommencer."
                 : root.fault == Fault.model-failed ? "La réponse du modèle n'a pas abouti."
                 : root.fault == Fault.badge-outdated ? "RELAIS est plus récent que lui."
                 : root.fault == Fault.phone-outdated ? "L'application est plus ancienne que le badge."
@@ -334,7 +334,7 @@ component Failure inherits Rectangle {
 
     if !root.retries: Hint {
         y: 355px;
-        text: "PWR pour parler";
+        text: "PWR deux fois pour parler";
     }
 }
 
@@ -669,8 +669,8 @@ component Alerted inherits Rectangle {
 
     Hint {
         y: 364px;
-        text: root.kind == Request.question ? "Toucher pour voir les choix\nPWR pour répondre"
-            : root.kind == Request.message ? "Toucher pour lire\nPWR pour répondre"
+        text: root.kind == Request.question ? "Toucher pour voir les choix\nPWR deux fois pour répondre"
+            : root.kind == Request.message ? "Toucher pour lire\nPWR deux fois pour répondre"
             : "Toucher pour voir";
     }
 }
@@ -708,7 +708,7 @@ component Question inherits List {
             clicked => { root.picked(i); }
         }
     }
-    Caption { text: "PWR pour répondre à la voix"; }
+    Caption { text: "PWR deux fois pour\nrépondre à la voix"; }
 }
 
 component Decision inherits HorizontalLayout {

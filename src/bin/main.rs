@@ -15,7 +15,7 @@ use embassy_futures::join::join;
 use embassy_sync::{
     blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, mutex::Mutex, signal::Signal,
 };
-use embassy_time::{Delay, Instant, Timer, with_timeout};
+use embassy_time::{Delay, Instant, Timer};
 use esp_backtrace as _;
 use esp_hal::{
     Blocking,
@@ -41,7 +41,7 @@ use esp_rtos::{
     sleep,
     thread::{Stack, ThreadSpawner},
 };
-use log::{error, info, warn};
+use log::{error, info};
 use slint::{
     PhysicalSize,
     platform::{
@@ -61,7 +61,7 @@ use board_model::{
         rest::{self, Rest},
         session::{self, Session},
         speaker::Chime,
-        state::{Button as BadgeButton, Effect, WAKE_TURN, wake_take},
+        state::{Button as BadgeButton, Effect},
     },
     button::{self, Key},
     clock, credentials, digits, networks, ota_logic, power_logic, release, touch,
@@ -113,8 +113,6 @@ static IO_STACK: ConstStaticCell<Stack<8192>> = ConstStaticCell::new(Stack::new(
 static IO_EXECUTOR: StaticCell<Executor> = StaticCell::new();
 /// The I2C bus and the touch pins, given to the input thread once the codecs are set up.
 static IO_BUS: Signal<CriticalSectionRawMutex, IoBus> = Signal::new();
-/// Longest wait for the microphone of the wake take, chime included, before the radio starts.
-const OPEN_LIMIT: embassy_time::Duration = embassy_time::Duration::from_millis(1_000);
 /// Longest way to the deep sleep, all its own limits together with a margin.
 const SLEEP_LIMIT: embassy_time::Duration = embassy_time::Duration::from_secs(40);
 
@@ -133,7 +131,9 @@ static TOUCH_EVENTS: Channel<CriticalSectionRawMutex, touch::Event, TOUCH_QUEUE_
     Channel::new();
 
 const BUTTON_QUEUE_DEPTH: usize = 8;
-static BUTTON_EVENTS: Channel<CriticalSectionRawMutex, Key, BUTTON_QUEUE_DEPTH> = Channel::new();
+/// Each press with its time in milliseconds: the screen may read it later.
+static BUTTON_EVENTS: Channel<CriticalSectionRawMutex, (Key, u64), BUTTON_QUEUE_DEPTH> =
+    Channel::new();
 
 struct DisplayPlatform(Rc<MinimalSoftwareWindow>);
 
@@ -156,7 +156,6 @@ fn custom_halt() -> ! {
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
-    // Nothing long is logged nor set up before the microphone of a wake by PWR is open.
     esp_println::logger::init_logger_from_env();
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
@@ -234,14 +233,8 @@ async fn main(spawner: Spawner) -> ! {
             },
             amp,
         );
-        // A software restart, as after an update, is not a wake: an image that waits for its
-        // self-test never comes here.
-        let early = match woke {
-            Some(Key::Pwr) => open_wake_take(&memory).await,
-            _ => None,
-        };
-        // The Bluetooth controller must exist before the Wi-Fi controller. Its set-up holds the
-        // processor, so it comes once the microphone is open. The emulator has no radio.
+        // The Bluetooth controller must exist before the Wi-Fi controller. The emulator has no
+        // radio.
         if !cfg!(feature = "sim") {
             ble::start(peripherals.BT, memory.bond);
         }
@@ -290,17 +283,12 @@ async fn main(spawner: Spawner) -> ! {
                 core::slice::from_raw_parts_mut(pixels, FRAMEBUFFER_PIXELS)
             };
             // `run_badge` returns `Ok` only for a sleep.
-            match run_badge(&mut display, framebuffer, memory, early).await {
+            match run_badge(&mut display, framebuffer, memory, woke).await {
                 // SAFETY: the light sleep hook takes the same peripheral, but only while every
                 // task waits with no wake lock, and one is held for good from here.
                 Ok(()) => go_to_sleep(&mut display, unsafe { LPWR::steal() }).await,
                 Err(err) => error!("Slint: startup failed: {err}"),
             }
-        }
-        // Without a screen, nothing would ever end the wake take and close the microphone.
-        if early.is_some() {
-            audio::discard(WAKE_TURN);
-            ble::session(|session| session.push(ToPhone::Discard(WAKE_TURN)));
         }
     } else {
         error!("CO5300: unusable PSRAM framebuffer and Slint heap ({bytes} bytes)");
@@ -310,20 +298,6 @@ async fn main(spawner: Spawner) -> ! {
         info!("Waveshare Rust: PSRAM={bytes} bytes");
         Timer::after_secs(1).await;
     }
-}
-
-/// Opens the take of the PWR press that woke the board, before the screen exists, and returns once
-/// the microphone runs. Gives the time it was asked, or `None` when no take opens.
-async fn open_wake_take(memory: &Memory) -> Option<u64> {
-    let beep = wake_take(memory)?;
-    let opened_ms = Instant::now().as_millis();
-    // The session takes the voice of the take from here on, and keeps it for the phone.
-    ble::session(|session| session.push(ToPhone::Start(WAKE_TURN)));
-    audio::open(WAKE_TURN, beep);
-    if with_timeout(OPEN_LIMIT, audio::opened()).await.is_err() {
-        warn!("Audio: the wake take is slow to open");
-    }
-    Some(opened_ms)
 }
 
 /// Saves what is pending, switches the panel off and puts it to sleep, then enters the deep sleep.
@@ -433,7 +407,7 @@ async fn watch_button(mut pin: Input<'static>, key: Key) {
         if let Some(transition) = button.confirm(high) {
             info!("Button {key:?}: {transition:?}, high={high}");
             if transition == Transition::Press {
-                BUTTON_EVENTS.send(key).await;
+                BUTTON_EVENTS.send((key, Instant::now().as_millis())).await;
             }
         }
     }
@@ -676,14 +650,14 @@ async fn run_badge(
     display: &mut Co5300<'_>,
     framebuffer: &mut [Rgb565Pixel],
     mut memory: Memory,
-    early: Option<u64>,
+    woke: Option<Key>,
 ) -> Result<(), PlatformError> {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
     slint::platform::set_platform(Box::new(DisplayPlatform(window.clone())))
         .map_err(|err| err.to_string())?;
     let mut app = new_app(Instant::now().as_millis(), &memory)?;
-    if let Some(opened_ms) = early {
-        app.woken_by_pwr(opened_ms);
+    if woke == Some(Key::Pwr) {
+        app.woken_by_pwr();
     }
     window.set_size(PhysicalSize::new(
         u32::from(FRAME_WIDTH),
@@ -729,12 +703,12 @@ async fn run_badge(
         if let Some(turn) = audio::take_fault() {
             app.phone(now_ms, FromPhone::Failed(turn, Failure::VoiceUnavailable));
         }
-        while let Ok(key) = BUTTON_EVENTS.try_receive() {
+        while let Ok((key, pressed_ms)) = BUTTON_EVENTS.try_receive() {
             let button = match key {
                 Key::Boot => BadgeButton::Boot,
                 Key::Pwr => BadgeButton::Pwr,
             };
-            app.button(now_ms, button);
+            app.press(now_ms, pressed_ms, button);
         }
         // The codecs come back before the effects, which may play or listen.
         if resting && !app.asleep() {
