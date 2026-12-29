@@ -126,7 +126,7 @@ fn streamed(name: str, letters: [u8], block: u32, move state: badge.screen.State
     provide { chip.screen.Panel.Qspi(block) } {
         let screen = chip.screen.Screen.new()
         if (try screen.init()) is .Err(e) { chip.app.say_screen(e, "panel initialization") }
-        let d = chip.app.Display { screen, frame: Vec.filled(SIDE * SIDE, 0u16) }
+        let d = chip.app.Display.new(move screen)
         if (try d.draw(host, letters, mut state, true, 2000)) is .Err(e) { chip.app.say_screen(e, "frame transfer") }
         let from = chip.kernel.now_us()
         for i in 1..21 {

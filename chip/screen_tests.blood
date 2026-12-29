@@ -93,6 +93,24 @@ test "screen: a full frame goes in RAMWR then 106 RAMWRC" {
     }
 }
 
+test "screen: rows sent piece by piece go on from one to the next" {
+    provide { chip.Tape.Memory } {
+        let four: [u16; 4] = [1, 2, 3, 4]
+        let ok = provide { Panel.Record } {
+            let s = Screen.new()
+            try {
+                s.init()?
+                s.open_rows(96, 252)?
+                s.write_pixels(four, true)?
+                s.write_pixels(four, false)?
+                true
+            } catch { e => e != .Transfer && false }
+        }
+        assert ok
+        assert chip.Tape.holds(22, "C 42 0 6 1 215; C 43 0 96 1 91; P 44 4 1 2 3 4; P 60 4 1 2 3 4")
+    }
+}
+
 test "screen: a bad region is refused before any write" {
     provide { chip.Tape.Memory } {
         let four: [u16; 4] = [0; 4]

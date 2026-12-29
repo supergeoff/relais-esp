@@ -103,6 +103,16 @@ pub fn Op.bounds(op: Op) -> Area {
     }
 }
 
+/// Copies into `near` what is drawn in `area`: that part of the frame can then be drawn in small
+/// pieces without going through the whole list for each.
+pub fn Picture.near(p: Picture, area: Area, mut near: Picture) {
+    near.background = p.background
+    near.ops.clear()
+    for op in p.ops {
+        if !op.bounds().meet(area).is_empty() { near.ops.push(op) }
+    }
+}
+
 fn same(a: Op, b: Op) -> bool {
     match a {
         .Glyph(m) => match b {

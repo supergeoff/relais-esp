@@ -367,33 +367,115 @@ fn blocked(power: Option<u32>, mailbox: view std.sync.Mutex<net.control.Mailbox>
 struct Display {
     screen: chip.screen.Screen
     frame: Vec<u16>
+    /// Ce qui se dessine dans la tranche en cours.
+    near: scene.Picture
+    /// Le défilement de la dernière image.
+    scroll: f32 = 0.0
+    /// Le dernier envoi n'est pas allé au bout : l'image et la dalle ne sont plus d'accord.
+    torn: bool = false
 }
 
-/// Dessine ce que la scène a changé, ou tout (`full`), et l'envoie. Rend vrai s'il y avait à
-/// dessiner.
-fn Display.draw(mut d: Display, host: view std.sync.Mutex<scene.Host>, data: [u8], mut state: badge.screen.State, full: bool, now: u64) -> bool
+fn Display.new(move screen: chip.screen.Screen) -> Display {
+    Display { screen, frame: Vec.filled(SIDE * SIDE, 0u16), near: scene.Picture.new() }
+}
+
+/// Lignes dessinées puis envoyées à la fois : un seul transfert, qui part pendant que les suivantes
+/// se dessinent.
+const BAND: i32 = 4
+/// Lignes dont les éléments sont triés à la fois ; un multiple de `BAND`.
+const STRIP: i32 = 32
+
+/// Les lignes à envoyer pour ces zones, premières et fin, paires comme la dalle le demande.
+fn rows(areas: [scene.Area]) -> (i32, i32) {
+    let top: i32 = 466
+    let bottom: i32 = 0
+    for area in areas {
+        top = std.num.min(top, area.y)
+        bottom = std.num.max(bottom, area.y + area.h)
+    }
+    (top - top % 2, bottom + bottom % 2)
+}
+
+/// Dessine les zones dans l'image et n'envoie que leurs lignes, au fur et à mesure : le défilement
+/// n'attend ni la fin du dessin ni le reste de l'écran.
+fn Display.stream(mut d: Display, picture: scene.Picture, data: [u8], areas: [scene.Area])
     needs { chip.Chip, chip.screen.Panel } fails { chip.screen.ScreenError }
 {
-    let areas: Vec<scene.Area> = []
-    std.sync.Mutex.with(host) { mut h =>
-        h.scene.show(mut state, data, now)
-        if full {
-            areas.push(scene.Area { x: 0, y: 0, w: 466, h: 466 })
-        } else {
-            for area in h.scene.dirty { areas.push(area) }
+    let (top, bottom) = rows(areas)
+    d.screen.open_rows(top.to_u16(), (bottom - top).to_u16())?
+    let y = top
+    while y < bottom {
+        if (y - top) % STRIP == 0 {
+            picture.near(scene.Area { x: 0, y, w: 466, h: STRIP }, mut d.near)
         }
+        let band = scene.Area { x: 0, y, w: 466, h: std.num.min(BAND, bottom - y) }
         for area in areas {
-            let at = area.y.to_u64() * SIDE + area.x.to_u64()
+            let part = area.meet(band)
+            if part.is_empty() { continue }
+            let at = part.y.to_u64() * SIDE + part.x.to_u64()
             let end = d.frame.len()
-            h.scene.draw(data, area, mut d.frame.items.slice_mut(at, end), SIDE)
+            scene.render(d.near, data, part, mut d.frame.items.slice_mut(at, end), SIDE)
         }
+        let pixels = d.frame.view_of()
+        let from = y.to_u64() * SIDE
+        d.screen.write_pixels(pixels[from..from + band.h.to_u64() * SIDE], y == top)?
+        y += BAND
     }
-    if areas.is_empty() { return false }
-    // Comme l'original, toute l'image part, même si une seule zone a été redessinée.
+    d.screen.wait()?
+}
+
+/// Dessine toutes les zones, puis envoie l'image entière.
+fn Display.send_whole(mut d: Display, picture: scene.Picture, data: [u8], areas: [scene.Area])
+    needs { chip.Chip, chip.screen.Panel } fails { chip.screen.ScreenError }
+{
+    for area in areas {
+        let at = area.y.to_u64() * SIDE + area.x.to_u64()
+        let end = d.frame.len()
+        scene.render(picture, data, area, mut d.frame.items.slice_mut(at, end), SIDE)
+    }
     let pixels = d.frame.view_of()
     d.screen.write_area(0, 0, 466, 466, pixels)?
     d.screen.wait()?
-    true
+}
+
+/// Dessine ce que la scène a changé, ou tout (`full`), et l'envoie. Rend vrai s'il y avait à
+/// dessiner. Hors défilement toute l'image part, comme dans l'original.
+fn Display.draw(mut d: Display, host: view std.sync.Mutex<scene.Host>, data: [u8], mut state: badge.screen.State, full: bool, now: u64) -> bool
+    needs { chip.Chip, chip.screen.Panel } fails { chip.screen.ScreenError }
+{
+    let sent: Result<bool, chip.screen.ScreenError> = std.sync.Mutex.with(host) { mut h =>
+        h.scene.show(mut state, data, now)
+        let scrolled = state.scroll != d.scroll
+        d.scroll = state.scroll
+        let areas: Vec<scene.Area> = []
+        if full || (d.torn && !h.scene.dirty.is_empty()) {
+            areas.push(scene.SCREEN)
+        } else {
+            for area in h.scene.dirty { areas.push(area) }
+        }
+        if areas.is_empty() {
+            .Ok(false)
+        } else {
+            let partial = scrolled && !full && !d.torn
+            d.torn = true
+            let done = if partial {
+                try d.stream(h.scene.picture(), data, areas.view_of())
+            } else {
+                try d.send_whole(h.scene.picture(), data, areas.view_of())
+            }
+            match done {
+                .Ok(_) => {
+                    d.torn = false
+                    .Ok(true)
+                }
+                .Err(e) => .Err(e)
+            }
+        }
+    }
+    match sent {
+        .Ok(drawn) => drawn
+        .Err(e) => fail e
+    }
 }
 
 fn say_screen(error: chip.screen.ScreenError, what: str) needs { chip.Chip } {
@@ -841,7 +923,7 @@ fn start_screen(board: Board, host: view std.sync.Mutex<scene.Host>, data: view 
         // L'essai du retour arrière : cette image échoue avant son autotest, et le chargeur choisit la
         // précédente au redémarrage.
         if chip.Chip.broken() != 0 { chip.kernel.panic("ota-broken: this build fails before its self-test") }
-        let d = Display { screen, frame: Vec.filled(SIDE * SIDE, 0u16) }
+        let d = Display.new(move screen)
         run_badge(board, mut d, host, data, mut l, mut kept, mut memory, woke, mut net_side, mailbox, mut times)
         go_to_sleep(board, mut d, mut l, mut net_side, mailbox, mut times)
     }

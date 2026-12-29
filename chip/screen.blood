@@ -176,10 +176,25 @@ pub fn Screen.write_area(s: Screen, x: u16, y: u16, width: u16, height: u16, dat
     if data.len() != expected { fail ScreenError.InvalidDataLength }
     ready(s)?
     window(s, x, y, width, height)?
+    s.write_pixels(data, true)?
+}
+
+/// Ouvre une bande de lignes entières, que `write_pixels` remplit ensuite morceau par morceau.
+pub fn Screen.open_rows(s: Screen, y: u16, height: u16) needs { Panel } fails { ScreenError } {
+    let _ = area(0, y, WIDTH, height)?
+    ready(s)?
+    window(s, 0, y, WIDTH, height)?
+}
+
+/// Les pixels suivants de la région ouverte ; `first` pour les premiers. Rend la main pendant que le
+/// dernier morceau part.
+pub fn Screen.write_pixels(s: Screen, data: [u16], first: bool) needs { Panel } fails { ScreenError } {
+    ready(s)?
+    let expected = data.len()
     loop (done: u64 = 0) {
         if done >= expected { break }
         let end = if expected - done > CHUNK_PIXELS { done + CHUNK_PIXELS } else { expected }
-        if !Panel.pixels(if done == 0 { RAMWR } else { RAMWRC }, data[done..end]) { fail ScreenError.Transfer }
+        if !Panel.pixels(if first && done == 0 { RAMWR } else { RAMWRC }, data[done..end]) { fail ScreenError.Transfer }
         continue(end)
     }
 }

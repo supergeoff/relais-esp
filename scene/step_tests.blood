@@ -88,6 +88,30 @@ test "a row whose list changes under the finger is not chosen" {
     }
 }
 
+test "a frame drawn in small pieces is the whole frame" {
+    provide { std.sys.Host } {
+        let data = letters()?
+        let .Some(made) = Scene.new(data.view_of()) else { assert false
+            return }
+        let state = listed("Semis")
+        state.scroll = -37.5
+        made.step(mut state, data.view_of(), .None, 1000)
+        let side = SIZE.to_u64()
+        let whole: Vec<u16> = Vec.filled(side * side, 0u16)
+        made.draw(data.view_of(), SCREEN, mut whole.items.slice_mut(0, side * side), side)
+        let pieces: Vec<u16> = Vec.filled(side * side, 0u16)
+        let near = Picture.new()
+        let y: i32 = 0
+        while y < SIZE {
+            if y % 32 == 0 { made.picture().near(Area { x: 0, y, w: SIZE, h: 32 }, mut near) }
+            let at = y.to_u64() * side
+            render(near, data.view_of(), Area { x: 0, y, w: SIZE, h: 4 }, mut pieces.items.slice_mut(at, side * side), side)
+            y += 4
+        }
+        assert whole == pieces
+    }
+}
+
 // No screen of this module scrolls: the layer under the clip is checked here.
 test "the scrolled layer keeps positions above its area, cut by it" {
     provide { std.sys.Host } {
