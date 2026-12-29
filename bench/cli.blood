@@ -184,6 +184,7 @@ priv fn tool_binary() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } 
         let cmd = std.sys.command(blood)
         for a in ["build", "tool.main", "-o"] { std.sys.arg(mut cmd, a) }
         std.sys.arg(mut cmd, binary)
+        cmd.env = .Some(tool.blood_env())
         let done = finish(move cmd)?
         if done.code != 0 { fail std.sys.io(std.sys.IoKind.Invalid, "construction de l'outil : ${done.stderr}") }
     }
@@ -672,7 +673,7 @@ priv fn web(mut f: Fixture, c: bench.case.Case) -> Option<str>
     for a in args { argv.push(a.clone()) }
     let done = finish(start(f, "${f.tmp}/repo/scripts/web.sh", argv.view_of(), f.tmp))?
 
-    let call: Vec<str> = ["blood", "run", "sim.main", "--"]
+    let call: Vec<str> = ["blood", "run", "web.main", "--"]
     for a in args { call.push(a.clone()) }
     let made: Vec<std.json.Value> = []
     for found in calls(f) { made.push(texts(found.view_of())) }

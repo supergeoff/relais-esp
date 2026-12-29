@@ -10,7 +10,7 @@ Ce dépôt contient le firmware d'un badge vocal sur la carte Waveshare ESP32-S3
 | `scene/` | Écrans, moteur de dessin, lettres, tactile et défilement |
 | `flash/`, `net/`, `ble/`, `aes/` | Écritures en flash, réseau et mise à jour, hôte Bluetooth, chiffrement AES |
 | `chip/`, `board/` | Démarrage, noyau, pilotes et radio, puis les images qui les assemblent |
-| `sim/` | Simulateur web : téléphone fictif, relais, serveur de la page |
+| `sim/`, `web/` | Simulateur web : téléphone fictif, relais, serveur de la page, puis le programme qui le lance |
 | `tool/` | Construction du firmware, émulateur, publication, contrôles, sons |
 | `bench/` | Banc d'équivalence avec la version Rust et parcours dans Chromium |
 | `ui/stack-ui/` | Copie des styles et de la police de Stack UI |
@@ -52,10 +52,10 @@ L'accueil affiche le nombre de demandes en attente, et elles sont en tête de la
 
 ## Installer
 
-Le projet est figé sur Blood 0.0.25. Installez Blood avec l'installateur décrit dans [son dépôt](https://github.com/anomalyco/blood), puis la version du projet :
+Le projet est figé sur Blood 0.0.26. Installez Blood avec l'installateur décrit dans [son dépôt](https://github.com/anomalyco/blood), puis la version du projet :
 
 ```
-blood toolchain install 0.0.25
+blood toolchain install 0.0.26
 ```
 
 Sur un clone neuf, récupérez les paquets **avant toute autre commande**, depuis la racine du dépôt :
@@ -79,7 +79,7 @@ blood check
 blood lint
 blood test
 blood build
-blood build sim.main -o build/sim-server
+blood build web.main -o build/sim-server
 blood build bench.main -o build/banc
 blood run tool.main -- firmware
 ```

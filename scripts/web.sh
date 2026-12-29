@@ -4,4 +4,4 @@
 #
 # Usage : scripts/web.sh           compile puis sert la page
 #         scripts/web.sh --build   compile seulement
-cd "$(dirname "$0")/.." && exec blood run sim.main -- "$@"
+cd "$(dirname "$0")/.." && exec blood run web.main -- "$@"

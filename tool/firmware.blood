@@ -200,7 +200,7 @@ fn firmware_modules(root: str, out: str, options: FirmwareOptions, entry: str) -
     let emit = command(blood, ["build", entry.clone(), "--emit", "ir", "--target", "wasm32-unknown-unknown", "-o", ir.clone()], root)
     if options.locked { std.sys.arg(mut emit, "--frozen") }
     // The Xtensa cores have no 128-bit SIMD.
-    emit.env = .Some(env_with("BLOOD_CPU", "-mno-simd128"))
+    emit.env = .Some(unmarked(env_with("BLOOD_CPU", "-mno-simd128")))
     exec(move emit)?
     let names: Vec<str> = []
     for file in std.sys.Fs.list(ir)? {

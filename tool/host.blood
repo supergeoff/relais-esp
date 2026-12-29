@@ -12,6 +12,23 @@ fn cache_dir() -> str needs { std.sys.Env } fails { Error } {
     "$base/board-esp-blood-tools"
 }
 
+/// The environment of a child `blood`, which must follow the version of the project. A `blood` that
+/// hands over to the pinned version leaves BLOOD_TOOLCHAIN_ACTIVE to its children, and the default
+/// one that they find in PATH then stays on its own version (Blood 0.0.25 and 0.0.26).
+pub fn blood_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for pair in std.sys.Env.vars() { out.push("${pair.0}=${pair.1}") }
+    unmarked(out)
+}
+
+fn unmarked(env: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in env {
+        if !pair.starts_with("BLOOD_TOOLCHAIN_ACTIVE=") { out.push(pair.clone()) }
+    }
+    out
+}
+
 /// The environment of a child: this one, with `name=value` set.
 fn env_with(name: str, value: str) -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []

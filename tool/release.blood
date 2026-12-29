@@ -188,6 +188,7 @@ fn release(args: Vec<str>) -> u8 needs { std.sys.Host } fails { Error, std.sys.I
     // The build is a child, so that its own messages and exit code are what the caller sees.
     let blood = std.sys.Env.var_non_empty("BLOOD") ?? "blood"
     let build = command(blood, ["run", "tool.main", "--", "firmware", "--locked"], root)
+    build.env = .Some(blood_env())
     if !options.features.is_empty() {
         std.sys.arg(mut build, "--features")
         std.sys.arg(mut build, options.features)
