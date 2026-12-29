@@ -139,10 +139,16 @@ fn rounded_line(mut buffer: [u16], line: i32, height: i32, s: Shape) {
     // Coordinates of the whole shape from here; `end` is its right edge.
     let end = s.left + width + s.right
     let (outer_left, inner_left) = corner(left_radius, left_at, border)
-    let (outer_right, inner_right) = corner(right_radius, right_at, border)
+    let (outer_right, inner_right) = if right_radius == left_radius && right_at == left_at {
+        (outer_left, inner_left)
+    } else {
+        corner(right_radius, right_at, border)
+    }
+    // Only these pixels are in the buffer: the ring around the screen has most of its own outside.
+    let seen = cut + width
     let edge_color = if border == 0 { s.color } else { s.border_color }
 
-    for x in outer_left.first..outer_left.end {
+    for x in std.num.max(outer_left.first, cut)..std.num.min(outer_left.end, seen) {
         mix_at(mut buffer, cut, x, soften(edge_color, coverage(outer_left, x)))
     }
     let outer_end = outer_left.end
@@ -159,13 +165,13 @@ fn rounded_line(mut buffer: [u16], line: i32, height: i32, s: Shape) {
         if left_end <= right_first {
             if border > 0 {
                 span(mut buffer, cut, outer_end, left_first, s.border_color)
-                for x in left_first..left_end {
+                for x in std.num.max(left_first, cut)..std.num.min(left_end, seen) {
                     mix_at(mut buffer, cut, x, between(coverage(inner_left, x), s.border_color, s.color))
                 }
             }
             if s.color.a > 0 { span(mut buffer, cut, left_end, right_first, s.color) }
             if border > 0 {
-                for x in right_first..right_end {
+                for x in std.num.max(right_first, cut)..std.num.min(right_end, seen) {
                     mix_at(mut buffer, cut, x, between(coverage(inner_right, end - 1 - x), s.border_color, s.color))
                 }
                 span(mut buffer, cut, right_end, outer_start, s.border_color)
@@ -175,7 +181,7 @@ fn rounded_line(mut buffer: [u16], line: i32, height: i32, s: Shape) {
             let begin = std.num.min(left_first, right_first)
             let stop = std.num.max(left_end, right_end)
             span(mut buffer, cut, outer_end, begin, s.border_color)
-            for x in std.num.max(begin, cut)..std.num.min(stop, cut + width) {
+            for x in std.num.max(begin, cut)..std.num.min(stop, seen) {
                 let a = if x < left_first {
                     0
                 } else if x >= left_end {
@@ -195,7 +201,7 @@ fn rounded_line(mut buffer: [u16], line: i32, height: i32, s: Shape) {
             span(mut buffer, cut, stop, outer_start, s.border_color)
         }
     }
-    for x in outer_start..outer_stop {
+    for x in std.num.max(outer_start, cut)..std.num.min(outer_stop, seen) {
         mix_at(mut buffer, cut, x, soften(edge_color, coverage(outer_right, end - 1 - x)))
     }
 }
