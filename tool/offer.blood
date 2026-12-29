@@ -28,44 +28,44 @@ const SAME: (str, str) = ("", "")
 const OFFERS: [Offer; 8] = [
     Offer {
         symbol: r"blood$tls_tls.client_hello$2a3226544db0e983877799735cd8dc88"
-        print: "28b48027b750bcc6d6243b824b747f0676a2ad6765db00fcc15b39f52be0a7f7"
+        print: "5409332e689c22d0ee8dae6ee36c226fc5598249fcb924d226fd3894c8d13aee"
         changes: [("store i64 3, ptr %slot_11,", "store i64 1, ptr %slot_11,"), SAME]
     },
     Offer {
         symbol: r"blood$tls_tls.CipherSuite.from_code$696634c1ec0fe962ff803ee154657687"
-        print: "41a6db57729d750898523249eaf6b1f581ed6dc9911466bc8e9beba0caf6a19b"
+        print: "6a7a9c3197c54795819a1d148053a8ac432a37173ee7ccb7279c4ab4ad03a7a4"
         changes: [("store i64 3, ptr %slot_3,", "store i64 1, ptr %slot_3,"), SAME]
     },
     Offer {
         symbol: r"blood$tls_tls.hs_push_extensions$1f228fe52a5f1fff91e98d3493b4ad81"
-        print: "1fe64ab6289b7ae448902f7c68b6e5b4c4babe9fcfe1f9794d797f626a7fc784"
+        print: "34cb397cd19a0263cf36701ce82eae8942d26985542598debb6c61a32786355c"
         changes: [("store i64 2, ptr %slot_15,", "store i64 1, ptr %slot_15,"), (GROUPS_TABLE, BADGE_GROUPS)]
     },
     Offer {
         symbol: r"blood$tls_tls.Group.from_code$2b2567e069ad9dcc1c2466d66527320e"
-        print: "0628c19c31a619c7f72f551c871d1c162fa20cef32205756b16872bc1b36a763"
+        print: "26d8f052320792151adc5ff4f8bfd9061d4d6e08b69c5f2a95fe9f13465b9089"
         changes: [("store i64 2, ptr %slot_3,", "store i64 1, ptr %slot_3,"), (GROUPS_TABLE, BADGE_GROUPS)]
     },
     Offer {
         symbol: r"blood$tls_tls.hs_start$33e6dc208c621da9cb99ee78491588eb"
-        print: "0ef653a7a5006bb7bf4a774461316d35ec674cf3a27348d679e6ca7d05fe49b5"
+        print: "03e66d72488404b7605d49e3fbbb253ac5d88999cd437c8ba2d34e9cc02a122e"
         changes: [(GROUPS_TABLE, BADGE_GROUPS), SAME]
     },
     // Bounds the length of the hello by the number of groups: one too many is only a larger bound.
     Offer {
         symbol: r"blood$tls_tls.hs_cfg_valid$b8101299cb5b249003873fef330e1127"
-        print: "0a5d05e48b54090ac9bf06e7eebdf3dde4924d0bc19dd521bd2f648aae3ab3e3"
+        print: "6eb6fb246128080be33a066fe2ae7384dde732ab70a93c867b4cf9f79fcdbb10"
         changes: [SAME, SAME]
     },
     // The numbers of the lists, as they are written on the wire.
     Offer {
         symbol: r"blood$tls_tls.CipherSuite.code$3652611af2e2db50582ebe2f599bfa8c"
-        print: "fde36508a080a214005df4f262324a5ee3a117583c7a8475b0fc15b0212fd880"
+        print: "7cf0b89e12df25a748d86b08964579cbeb793622498c31576875b79038971604"
         changes: [SAME, SAME]
     },
     Offer {
         symbol: r"blood$tls_tls.Group.code$d94be064b8e625e4f33c37274df170f7"
-        print: "8739f9bda503cfa115805c3b418ebb49ce31cadc8f7c76a82131e80252b53f34"
+        print: "da84b604a98c852222cda44a5bcdc11a920594f6afc2f4c9a8c3364e8e1ed310"
         changes: [SAME, SAME]
     },
 ]
