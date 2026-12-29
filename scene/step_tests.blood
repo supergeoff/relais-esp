@@ -103,10 +103,11 @@ test "a frame drawn in small pieces is the whole frame" {
         let near = Picture.new()
         let y: i32 = 0
         while y < SIZE {
-            if y % 32 == 0 { made.picture().near(Area { x: 0, y, w: SIZE, h: 32 }, mut near) }
+            let strip = Area { x: 0, y, w: SIZE, h: 32 }
+            made.picture().near(strip, mut near)
             let at = y.to_u64() * side
-            render(near, data.view_of(), Area { x: 0, y, w: SIZE, h: 4 }, mut pieces.items.slice_mut(at, side * side), side)
-            y += 4
+            render(near, data.view_of(), strip, mut pieces.items.slice_mut(at, side * side), side)
+            y += 32
         }
         assert whole == pieces
     }

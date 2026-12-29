@@ -379,10 +379,8 @@ fn Display.new(move screen: chip.screen.Screen) -> Display {
     Display { screen, frame: Vec.filled(SIDE * SIDE, 0u16), near: scene.Picture.new() }
 }
 
-/// Lignes dessinées puis envoyées à la fois : un seul transfert, qui part pendant que les suivantes
-/// se dessinent.
-const BAND: i32 = 4
-/// Lignes dont les éléments sont triés à la fois ; un multiple de `BAND`.
+/// Lignes dessinées à la fois pendant que les précédentes partent. Plus hautes, l'envoi commence plus
+/// tard ; plus basses, chaque élément est repris plus souvent.
 const STRIP: i32 = 32
 
 /// Les lignes à envoyer pour ces zones, premières et fin, paires comme la dalle le demande.
@@ -396,6 +394,21 @@ fn rows(areas: [scene.Area]) -> (i32, i32) {
     (top - top % 2, bottom + bottom % 2)
 }
 
+/// Ce qui reste à envoyer des pixels déjà dessinés.
+struct Outgoing {
+    first: u64
+    sent: u64
+    drawn: u64
+}
+
+/// Lance le morceau suivant si le bus est libre et qu'il est dessiné.
+fn feed(screen: chip.screen.Screen, frame: [u16], mut o: Outgoing) needs { chip.screen.Panel } fails { chip.screen.ScreenError } {
+    if o.sent == o.drawn || !chip.screen.Panel.idle() { return }
+    let end = std.num.min(o.sent + chip.screen.CHUNK_PIXELS, o.drawn)
+    screen.write_pixels(frame[o.sent..end], o.sent == o.first)?
+    o.sent = end
+}
+
 /// Dessine les zones dans l'image et n'envoie que leurs lignes, au fur et à mesure : le défilement
 /// n'attend ni la fin du dessin ni le reste de l'écran.
 fn Display.stream(mut d: Display, picture: scene.Picture, data: [u8], areas: [scene.Area])
@@ -403,24 +416,28 @@ fn Display.stream(mut d: Display, picture: scene.Picture, data: [u8], areas: [sc
 {
     let (top, bottom) = rows(areas)
     d.screen.open_rows(top.to_u16(), (bottom - top).to_u16())?
+    let first = top.to_u64() * SIDE
+    let out = Outgoing { first, sent: first, drawn: first }
     let y = top
     while y < bottom {
-        if (y - top) % STRIP == 0 {
-            picture.near(scene.Area { x: 0, y, w: 466, h: STRIP }, mut d.near)
-        }
-        let band = scene.Area { x: 0, y, w: 466, h: std.num.min(BAND, bottom - y) }
+        let strip = scene.Area { x: 0, y, w: 466, h: std.num.min(STRIP, bottom - y) }
+        picture.near(strip, mut d.near)
         for area in areas {
-            let part = area.meet(band)
+            let part = area.meet(strip)
             if part.is_empty() { continue }
             let at = part.y.to_u64() * SIDE + part.x.to_u64()
             let end = d.frame.len()
-            scene.render(d.near, data, part, mut d.frame.items.slice_mut(at, end), SIDE)
+            scene.render_background(d.near, part, mut d.frame.items.slice_mut(at, end), SIDE)
+            for op in d.near.ops {
+                feed(d.screen, d.frame.view_of(), mut out)?
+                scene.render_op(op, data, part, mut d.frame.items.slice_mut(at, end), SIDE)
+            }
         }
-        let pixels = d.frame.view_of()
-        let from = y.to_u64() * SIDE
-        d.screen.write_pixels(pixels[from..from + band.h.to_u64() * SIDE], y == top)?
-        y += BAND
+        y += strip.h
+        out.drawn = y.to_u64() * SIDE
     }
+    let pixels = d.frame.view_of()
+    if out.sent < out.drawn { d.screen.write_pixels(pixels[out.sent..out.drawn], out.sent == first)? }
     d.screen.wait()?
 }
 

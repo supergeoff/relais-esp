@@ -96,6 +96,8 @@ pub service Panel {
     fn delay_ms(ms: u32)
     /// Attend la fin du dernier transfert commencé.
     fn wait() -> bool
+    /// Le dernier transfert commencé est fini : la prochaine écriture n'attend pas.
+    fn idle() -> bool
 }
 
 pub struct Screen {

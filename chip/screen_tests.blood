@@ -23,6 +23,7 @@ priv layer Panel.Record: Panel needs { chip.Tape } {
     fn reset(high: bool) { chip.Tape.note("R ${high}") }
     fn delay_ms(ms: u32) { chip.Tape.note("D ${ms.to_u64()}") }
     fn wait() -> bool { true }
+    fn idle() -> bool { true }
 }
 
 priv fn assert_started(mut s: Screen, mut found: Vec<str>) needs { Panel } {

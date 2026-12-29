@@ -224,6 +224,7 @@ priv layer chip.screen.Panel.Noted: chip.screen.Panel needs { Notes } {
     fn reset(high: bool) { Notes.note("R $high") }
     fn delay_ms(ms: u32) { Notes.note("D ${ms.to_u64()}") }
     fn wait() -> bool { true }
+    fn idle() -> bool { true }
 }
 
 /// Each write as the registers of SPI2 describe it to the peripheral.
@@ -241,6 +242,7 @@ priv layer chip.screen.Panel.Raw: chip.screen.Panel needs { Notes, chip.sleep.So
     fn reset(high: bool) {}
     fn delay_ms(ms: u32) {}
     fn wait() -> bool { true }
+    fn idle() -> bool { true }
 }
 
 /// Four lines, two or one, by the bits of a phase.

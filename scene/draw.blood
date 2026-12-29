@@ -241,14 +241,23 @@ fn fill(mut out: [u16], stride: u64, origin: Area, area: Area, c: Rgba) {
 /// Draws the part `area` of the frame into `out`: the pixel at `area.x`, `area.y` is `out[0]`
 /// and each line starts `stride` pixels after the previous one. `data` is the letters file.
 pub fn render(picture: Picture, data: [u8], area: Area, mut out: [u16], stride: u64) {
+    render_background(picture, area, mut out, stride)
+    for op in picture.ops { render_op(op, data, area, mut out, stride) }
+}
+
+/// The first step of `render`, for a caller that has something to do between two steps.
+pub fn render_background(picture: Picture, area: Area, mut out: [u16], stride: u64) {
+    let shown = area.meet(SCREEN)
+    fill(mut out, stride, shown, shown, picture.background)
+}
+
+/// The next steps of `render`: each operation of the frame, in order.
+pub fn render_op(op: Op, data: [u8], area: Area, mut out: [u16], stride: u64) {
     let shown = area.meet(SCREEN)
     if shown.is_empty() { return }
-    fill(mut out, stride, shown, shown, picture.background)
-    for op in picture.ops {
-        match op {
-            .Rect(b) => draw_box(b, shown, mut out, stride)
-            .Glyph(m) => draw_mark(m, data, shown, mut out, stride)
-        }
+    match op {
+        .Rect(b) => draw_box(b, shown, mut out, stride)
+        .Glyph(m) => draw_mark(m, data, shown, mut out, stride)
     }
 }
 

@@ -214,4 +214,5 @@ pub layer Panel.Qspi(block: u32): Panel needs { chip.Chip } {
         chip.kernel.sleep_ms(ms)
     }
     fn wait() -> bool { finish(block) }
+    fn idle() -> bool { chip.Chip.read(block + BUSY) == 0 || chip.Chip.read(CMD) & USR == 0 }
 }
