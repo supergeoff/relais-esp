@@ -1,0 +1,374 @@
+namespace chip.i2s
+
+// I2S0 et le canal 1 du DMA général : les registres qu'écrit esp-hal 1.3 pour un TDM Philips de deux
+// voies de 16 bits à 16 kHz, et ses tampons `DmaTxStreamBuf`, `DmaRxStreamBuf` et `DmaLoopBuf`.
+
+// --- Broches et signaux de la matrice. ---
+
+pub const AMP_PIN: u32 = 46
+const MCLK_PIN: u32 = 16
+const BCLK_PIN: u32 = 9
+const WS_PIN: u32 = 45
+const DIN_PIN: u32 = 10
+const DOUT_PIN: u32 = 8
+const BCLK_SIGNAL: u32 = 22
+const MCLK_SIGNAL: u32 = 23
+const WS_SIGNAL: u32 = 24
+const SD_SIGNAL: u32 = 25
+/// Signal d'une broche pilotée par GPIO_OUT.
+const GPIO_SIGNAL: u32 = 0x100
+
+// --- Registres. ---
+
+const CLK_EN0: u32 = 0x600c0018
+const RST_EN0: u32 = 0x600c0020
+const I2S0_BIT: u32 = 1 << 4
+
+const I2S: u32 = 0x6000f000
+const INT_CLR: u32 = I2S + 0x18
+const RX_CONF: u32 = I2S + 0x20
+const TX_CONF: u32 = I2S + 0x24
+const RX_CONF1: u32 = I2S + 0x28
+const TX_CONF1: u32 = I2S + 0x2c
+const RX_CLKM_CONF: u32 = I2S + 0x30
+const TX_CLKM_CONF: u32 = I2S + 0x34
+const RX_CLKM_DIV: u32 = I2S + 0x38
+const TX_CLKM_DIV: u32 = I2S + 0x3c
+const RX_TDM_CTRL: u32 = I2S + 0x50
+const TX_TDM_CTRL: u32 = I2S + 0x54
+const RXEOF_NUM: u32 = I2S + 0x64
+const SINGLE_DATA: u32 = I2S + 0x68
+const STATE: u32 = I2S + 0x6c
+
+const RESET: u32 = 3
+const START: u32 = 1 << 2
+const SLAVE: u32 = 1 << 3
+const UPDATE: u32 = 1 << 8
+const LOOPBACK: u32 = 1 << 27
+
+const GDMA: u32 = 0x6003f0c0
+const IN_CONF0: u32 = GDMA
+const IN_CONF1: u32 = GDMA + 0x04
+const IN_INT_RAW: u32 = GDMA + 0x08
+const IN_INT_CLR: u32 = GDMA + 0x14
+const IN_LINK: u32 = GDMA + 0x20
+const IN_PERI_SEL: u32 = GDMA + 0x48
+const OUT_CONF0: u32 = GDMA + 0x60
+const OUT_CONF1: u32 = GDMA + 0x64
+const OUT_INT_RAW: u32 = GDMA + 0x68
+const OUT_INT_CLR: u32 = GDMA + 0x74
+const OUT_FIFO: u32 = GDMA + 0x78
+const OUT_LINK: u32 = GDMA + 0x80
+const OUT_PERI_SEL: u32 = GDMA + 0xa8
+const PERI_I2S0: u32 = 3
+const CHECK_OWNER: u32 = 1 << 12
+const FIFO_EMPTY: u32 = 1 << 5
+const OUT_DSCR_ERR: u32 = 1 << 2
+/// Descripteur fini, fin de bloc, erreur de descripteur, fin de chaîne.
+const OUT_EVENTS: u32 = 15
+const IN_DSCR_ERR: u32 = 1 << 3
+/// La chaîne de réception est pleine : le DMA s'est arrêté.
+const IN_DSCR_EMPTY: u32 = 1 << 4
+const START_LIMIT_US: u64 = 100000
+
+// --- Tampons, en RAM interne. ---
+
+/// Un bloc de 20 ms en stéréo.
+pub const BLOCK_BYTES: u32 = 1280
+/// Ce que le haut-parleur garde d'avance : 100 ms, en 10 descripteurs.
+pub const TX_CHUNKS: u32 = 10
+const TX_CHUNK: u32 = 640
+const TX_BYTES: u32 = TX_CHUNKS * TX_CHUNK
+/// 256 ms de stéréo reçus, par morceaux de 16 ms.
+pub const RX_CHUNKS: u32 = 16
+pub const RX_CHUNK: u32 = 1024
+const ZERO_BYTES: u32 = 1024
+
+const DESC: u32 = 12
+const OWNER_DMA: u32 = 1u32 << 31
+const SUC_EOF: u32 = 1 << 30
+
+const TX_DESC: u32 = 0
+const TX_BUF: u32 = TX_DESC + TX_CHUNKS * DESC
+const RX_DESC: u32 = TX_BUF + TX_BYTES
+const RX_BUF: u32 = RX_DESC + RX_CHUNKS * DESC
+const ZERO_DESC: u32 = RX_BUF + RX_CHUNKS * RX_CHUNK
+const ZERO_BUF: u32 = ZERO_DESC + DESC
+/// La mémoire à donner aux fonctions des tampons, en RAM interne et à zéro.
+pub const DMA_BYTES: u32 = ZERO_BUF + ZERO_BYTES
+
+fn set(at: u32, bits: u32) needs { chip.sleep.Soc } { chip.sleep.set(at, bits) }
+fn clear(at: u32, bits: u32) needs { chip.sleep.Soc } { chip.sleep.clear(at, bits) }
+fn update(at: u32, mask: u32, bits: u32) needs { chip.sleep.Soc } { chip.sleep.update(at, mask, bits) }
+fn read(at: u32) -> u32 needs { chip.sleep.Soc } { chip.sleep.Soc.read(at) }
+fn write(at: u32, value: u32) needs { chip.sleep.Soc } { chip.sleep.Soc.write(at, value) }
+
+// --- Amplificateur. ---
+
+/// GPIO46 en sortie basse : à faire avant toute autre chose sur les broches, pour aucun bruit.
+pub fn amp_init() needs { chip.sleep.Soc } {
+    amp(false)
+    write(0x60009004 + AMP_PIN * 4, (1 << 12) | (2 << 10))
+    write(0x60004554 + AMP_PIN * 4, GPIO_SIGNAL)
+    write(0x60004030, 1u32 << (AMP_PIN - 32))
+}
+
+pub fn amp(on: bool) needs { chip.sleep.Soc } {
+    write(if on { 0x60004014 } else { 0x60004018 }, 1u32 << (AMP_PIN - 32))
+}
+
+// --- I2S. ---
+
+/// Relie une broche à une sortie de l'I2S.
+fn route_out(pin: u32, signal: u32) needs { chip.sleep.Soc } {
+    write(0x60009004 + pin * 4, (1 << 12) | (2 << 10))
+    write(0x60004554 + pin * 4, signal)
+    let bank = if pin < 32 { 0x60004024u32 } else { 0x60004030u32 }
+    write(bank, 1u32 << (pin % 32))
+}
+
+fn route_in(pin: u32, signal: u32) needs { chip.sleep.Soc } {
+    write(0x60009004 + pin * 4, (1 << 12) | (2 << 10) | (1 << 9))
+    write(0x60004154 + signal * 4, (1 << 7) | pin)
+}
+
+/// MCLK = 160 MHz / (39 + 1/16) = 4,096 MHz, dans l'ordre d'écriture qui garde la fraction.
+fn divider(conf: u32, fraction: u32) needs { chip.sleep.Soc } {
+    update(conf, 0xff, 2)
+    clear(fraction, 1 << 27)
+    update(fraction, 0x1ff << 9, 1 << 9)
+    clear(fraction, 0x1ff)
+    clear(fraction, 0x1ff << 18)
+    // z = 1, y = 0, x = 15.
+    update(fraction, 0x1ff, 1)
+    update(fraction, 0x1ff << 9, 0)
+    update(fraction, 0x1ff << 18, 15 << 18)
+    // PLL à 160 MHz, diviseur entier 39.
+    update(conf, (3 << 27) | 0xff, (2 << 27) | 39)
+}
+
+/// Format commun aux deux sens : BCK = MCLK / 8, 16 bits dans 16, WS d'une demi-trame, décalage
+/// Philips.
+const CONF1: u32 = 15 | (7 << 7) | (15 << 13) | (15 << 18) | (15 << 24) | (1 << 29)
+const CONF1_MASK: u32 = 0x7f | (0x3f << 7) | (0x1f << 13) | (0x3f << 18) | (0x1f << 24) | (1 << 29)
+/// Deux voies sur deux.
+const TDM: u32 = (1 << 16) | 3
+
+/// Donne ou coupe l'horloge d'I2S0. Interruptions masquées par l'appelant : ces registres servent
+/// aussi à l'I2C et à l'écran, et une tâche interrompue entre lecture et écriture les écraserait.
+pub fn power(on: bool) needs { chip.sleep.Soc } {
+    if !on {
+        clear(CLK_EN0, I2S0_BIT)
+        return
+    }
+    set(CLK_EN0, I2S0_BIT)
+    set(RST_EN0, I2S0_BIT)
+    clear(RST_EN0, I2S0_BIT)
+}
+
+/// Règle I2S0 et son DMA, après `power(true)`. Les horloges sortent jusqu'à `close`.
+pub fn open() needs { chip.sleep.Soc } {
+    write(IN_PERI_SEL, PERI_I2S0)
+    write(OUT_PERI_SEL, PERI_I2S0)
+    clear(TX_CONF, SLAVE)
+    clear(RX_CONF, SLAVE)
+    // Émission.
+    set(TX_CLKM_CONF, (1 << 29) | (1 << 26))
+    divider(TX_CLKM_CONF, TX_CLKM_DIV)
+    clear(TX_CLKM_CONF, (1 << 29) | (1 << 26))
+    update(TX_CONF1, 0x3f << 7, 7 << 7)
+    update(TX_CONF1, CONF1_MASK, CONF1)
+    // MONO_FST_VLD, PCM_BYPASS, STOP_EN, LEFT_ALIGN, TDM, voies égales ; le reste à zéro.
+    update(TX_CONF, (1 << 5) | (1 << 6) | (1 << 7) | (1 << 9) | (1 << 12) | (1 << 13) | (1 << 15) | (1 << 17)
+        | (1 << 18) | (1 << 19) | (1 << 20) | (7 << 24),
+        (1 << 6) | (1 << 9) | (1 << 12) | (1 << 13) | (1 << 15) | (1 << 19))
+    update(TX_TDM_CTRL, 0x1fffff, TDM)
+    write(SINGLE_DATA, 0)
+    // Réception, arrêt en mode 2.
+    set(RX_CLKM_CONF, 1 << 26)
+    divider(RX_CLKM_CONF, RX_CLKM_DIV)
+    clear(RX_CLKM_CONF, 1 << 26)
+    update(RX_CONF1, 0x3f << 7, 7 << 7)
+    update(RX_CONF1, CONF1_MASK, CONF1)
+    update(RX_CONF, (1 << 5) | (1 << 7) | (1 << 9) | (1 << 12) | (3 << 13) | (1 << 15) | (1 << 17) | (1 << 18)
+        | (1 << 19) | (1 << 20),
+        (1 << 9) | (1 << 12) | (2 << 13) | (1 << 15) | (1 << 19))
+    update(RX_TDM_CTRL, 0xfffff, TDM)
+    // La broche MCLK suit l'horloge d'émission ; la réception prend les horloges de l'émission.
+    clear(RX_CLKM_CONF, 1 << 29)
+    set(TX_CONF, LOOPBACK)
+    set(RX_CONF, SLAVE)
+    set(RX_CLKM_CONF, 1 << 26)
+    set(TX_CLKM_CONF, (1 << 29) | (1 << 26))
+    commit(TX_CONF)
+    commit(RX_CONF)
+    route_out(MCLK_PIN, MCLK_SIGNAL)
+    route_in(DIN_PIN, SD_SIGNAL)
+    route_out(BCLK_PIN, BCLK_SIGNAL)
+    route_out(WS_PIN, WS_SIGNAL)
+    route_out(DOUT_PIN, SD_SIGNAL)
+}
+
+/// Recopie les réglages dans le domaine d'horloge de l'I2S.
+fn commit(conf: u32) needs { chip.sleep.Soc } {
+    set(conf, UPDATE)
+    while read(conf) & UPDATE != 0 {}
+}
+
+/// Coupe toute horloge, avant `power(false)` : rien ne sort hors d'une prise ou d'une lecture.
+pub fn close() needs { chip.sleep.Soc } {
+    clear(TX_CLKM_CONF, (1 << 29) | (1 << 26))
+    clear(RX_CLKM_CONF, 1 << 26)
+}
+
+// --- Émission. ---
+
+/// Arme le DMA d'émission sur `desc`. `false` s'il refuse ses descripteurs.
+fn start_tx(desc: u32, check_owner: bool) -> bool needs { chip.sleep.Soc } {
+    set(TX_CONF, RESET)
+    write(INT_CLR, (1 << 1) | (1 << 3))
+    // Rafales de données et de descripteurs ; les descripteurs rendus au processeur s'ils sont suivis.
+    update(OUT_CONF0, (1 << 2) | (1 << 4) | (1 << 5), (1 << 4) | (1 << 5) | (if check_owner { 1u32 << 2 } else { 0 }))
+    update(OUT_CONF1, CHECK_OWNER, if check_owner { CHECK_OWNER } else { 0 })
+    write(OUT_INT_CLR, 0xffffffff)
+    set(OUT_CONF0, 1)
+    clear(OUT_CONF0, 1)
+    update(OUT_LINK, 0xfffff, desc & 0xfffff)
+    set(OUT_LINK, 1 << 21)
+    // Les premiers octets attendus dans la FIFO avant de lancer l'I2S.
+    loop (i: u64 = 0) {
+        if read(OUT_FIFO) & FIFO_EMPTY == 0 || read(OUT_INT_RAW) & OUT_EVENTS != 0 || i >= START_LIMIT_US { break }
+        chip.sleep.Soc.delay_us(1)
+        continue(i + 1)
+    }
+    if read(OUT_INT_RAW) & OUT_DSCR_ERR != 0 { return false }
+    set(TX_CONF, START)
+    true
+}
+
+/// La lecture, tampon plein de silence : sans lui partirait ce que le tampon gardait.
+pub fn play(mem: u32) -> bool needs { chip.sleep.Soc } {
+    for w in 0..TX_BYTES / 4 { write(mem + TX_BUF + w * 4, 0) }
+    for i in 0..TX_CHUNKS {
+        let d = mem + TX_DESC + i * DESC
+        write(d, TX_CHUNK | (TX_CHUNK << 12) | SUC_EOF | OWNER_DMA)
+        write(d + 4, mem + TX_BUF + i * TX_CHUNK)
+        write(d + 8, if i + 1 < TX_CHUNKS { d + DESC } else { 0 })
+    }
+    start_tx(mem + TX_DESC, true)
+}
+
+/// Des zéros en boucle, qui donnent leurs horloges aux micros.
+pub fn play_silence(mem: u32) -> bool needs { chip.sleep.Soc } {
+    let d = mem + ZERO_DESC
+    for w in 0..ZERO_BYTES / 4 { write(mem + ZERO_BUF + w * 4, 0) }
+    write(d, ZERO_BYTES | (ZERO_BYTES << 12) | OWNER_DMA)
+    write(d + 4, mem + ZERO_BUF)
+    write(d + 8, d)
+    start_tx(d, false)
+}
+
+pub fn stop_tx() needs { chip.sleep.Soc } {
+    set(OUT_LINK, 1 << 20)
+    clear(TX_CONF, START)
+}
+
+/// L'émetteur s'est tu : le DMA était vide avant d'être nourri.
+pub fn tx_done() -> bool needs { chip.sleep.Soc } { read(STATE) & 1 != 0 }
+
+/// Le descripteur `i` est parti et peut être rempli à nouveau.
+pub fn sent(mem: u32, i: u32) -> bool needs { chip.sleep.Soc } { read(mem + TX_DESC + i * DESC) & OWNER_DMA == 0 }
+
+/// Deux descripteurs libres à partir de `next` : la place d'un bloc.
+pub fn room(mem: u32, next: u32) -> bool needs { chip.sleep.Soc } { sent(mem, next) && sent(mem, (next + 1) % TX_CHUNKS) }
+
+/// Met un bloc dans les descripteurs à partir de `next` et les remet au bout de la chaîne. Rend le
+/// descripteur à remplir ensuite.
+pub fn push(mem: u32, next: u32, block: [u8; 1280]) -> u32 needs { chip.sleep.Soc } {
+    for half in 0..2u32 {
+        let i = (next + half) % TX_CHUNKS
+        let from = (half * TX_CHUNK).to_u64()
+        for w in 0..(TX_CHUNK / 4).to_u64() {
+            let b = from + w * 4
+            write(mem + TX_BUF + i * TX_CHUNK + w.to_u32() * 4,
+                block[b].to_u32() | (block[b + 1].to_u32() << 8) | (block[b + 2].to_u32() << 16)
+                    | (block[b + 3].to_u32() << 24))
+        }
+        let d = mem + TX_DESC + i * DESC
+        write(d, TX_CHUNK | (TX_CHUNK << 12) | SUC_EOF | OWNER_DMA)
+        write(d + 8, 0)
+        write(mem + TX_DESC + ((i + TX_CHUNKS - 1) % TX_CHUNKS) * DESC + 8, d)
+    }
+    (next + 2) % TX_CHUNKS
+}
+
+// --- Réception. ---
+
+/// La capture, sur une chaîne neuve. `false` si le DMA refuse ses descripteurs.
+pub fn record(mem: u32) -> bool needs { chip.sleep.Soc } {
+    clear(RX_CONF, START)
+    set(RX_CONF, RESET)
+    write(INT_CLR, (1 << 0) | (1 << 2))
+    for i in 0..RX_CHUNKS {
+        let d = mem + RX_DESC + i * DESC
+        write(d, RX_CHUNK | OWNER_DMA)
+        write(d + 4, mem + RX_BUF + i * RX_CHUNK)
+        write(d + 8, if i + 1 < RX_CHUNKS { d + DESC } else { 0 })
+    }
+    set(IN_CONF0, (1 << 2) | (1 << 3))
+    set(IN_CONF1, CHECK_OWNER)
+    write(IN_INT_CLR, 0xffffffff)
+    set(IN_CONF0, 1)
+    clear(IN_CONF0, 1)
+    // Le bit 20 (AUTO_RET), à un au reset, reste.
+    update(IN_LINK, 0xfffff, (mem + RX_DESC) & 0xfffff)
+    set(IN_LINK, 1 << 22)
+    if read(IN_INT_RAW) & IN_DSCR_ERR != 0 { return false }
+    // Le registre tient sur 12 bits : un bloc finit avant la fin de son descripteur, au milieu d'un
+    // mot, et `pop` le suit.
+    write(RXEOF_NUM, 0xffe)
+    commit(RX_CONF)
+    set(RX_CONF, START)
+    true
+}
+
+pub fn stop_rx() needs { chip.sleep.Soc } {
+    set(IN_LINK, 1 << 21)
+    clear(RX_CONF, START)
+}
+
+/// La capture a rempli le DMA, qui s'est arrêté. Un nouveau transfert l'efface.
+pub fn overrun() -> bool needs { chip.sleep.Soc } { read(IN_INT_RAW) & IN_DSCR_EMPTY != 0 }
+
+/// Où en est la lecture de ce que le DMA a reçu.
+@derive(Copy, Eq)
+pub struct Cursor {
+    pub desc: u32 = 0
+    pub offset: u32 = 0
+}
+
+/// Copie dans `into` ce que le DMA tient, et lui rend les descripteurs vidés. Rend le nombre
+/// d'octets ; 0 quand il n'y a rien.
+pub fn pop(mem: u32, mut at: Cursor, mut into: [u8; 512]) -> u64 needs { chip.sleep.Soc } {
+    let d = mem + RX_DESC + at.desc * DESC
+    let head = read(d)
+    if head & OWNER_DMA != 0 { return 0 }
+    let length = (head >> 12) & 0xfff
+    let left = length - at.offset
+    let n = if left < 512 { left } else { 512 }
+    let from = mem + RX_BUF + at.desc * RX_CHUNK + at.offset
+    let word: u32 = 0
+    for b in 0..n {
+        if b % 4 == 0 { word = read(from + b) }
+        into[b.to_u64()] = (word >> (b % 4 * 8)).to_u8()
+    }
+    at.offset += n
+    if at.offset >= length {
+        write(d, RX_CHUNK | OWNER_DMA)
+        write(d + 8, 0)
+        write(mem + RX_DESC + ((at.desc + RX_CHUNKS - 1) % RX_CHUNKS) * DESC + 8, d)
+        at.desc = (at.desc + 1) % RX_CHUNKS
+        at.offset = 0
+    }
+    n.to_u64()
+}

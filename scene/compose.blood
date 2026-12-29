@@ -1,0 +1,130 @@
+namespace scene
+
+// From the frame of `ui` to the list the renderer draws: rectangles as they are, texts laid out
+// into glyphs, both in the order of the draw bands of `ui`.
+
+/// The linear values of `ui`'s colors for each sRGB byte, to take its colors back exactly.
+pub struct Palette {
+    linear: Vec<f32>
+}
+
+pub fn Palette.new() -> Palette {
+    let linear: Vec<f32> = Vec.with_capacity(256)
+    for v in 0..256 {
+        linear.push(ui.Color.srgb(v.to_u8(), 0, 0, 1.0).r)
+    }
+    Palette { linear }
+}
+
+fn byte(p: Palette, value: f32) -> u8 {
+    let low: u64 = 0
+    let high: u64 = 255
+    while low < high {
+        let mid = (low + high) / 2
+        if value <= (p.linear[mid] + p.linear[mid + 1]) * 0.5 { high = mid } else { low = mid + 1 }
+    }
+    low.to_u8()
+}
+
+/// The color of a linear premultiplied ink of a quad.
+fn ink(p: Palette, v: [f16; 4]) -> Rgba {
+    let a = v[3].to_f32()
+    if !(a > 0.0) { return Rgba { r: 0, g: 0, b: 0, a: 0 } }
+    Rgba {
+        r: byte(p, v[0].to_f32() / a)
+        g: byte(p, v[1].to_f32() / a)
+        b: byte(p, v[2].to_f32() / a)
+        a: std.num.min(round(a * 255.0), 255).to_u8()
+    }
+}
+
+/// The pixels of a clip of `ui`: all zero means none, one with no area hides.
+fn clip_area(c: [f32; 4]) -> Area {
+    if c[0] == 0.0 && c[1] == 0.0 && c[2] == 0.0 && c[3] == 0.0 { return SCREEN }
+    let x = round(c[0])
+    let y = round(c[1])
+    Area { x, y, w: round(c[0] + c[2]) - x, h: round(c[1] + c[3]) - y }.meet(SCREEN)
+}
+
+fn quad_band(q: ui.engine.QuadInst) -> u32 {
+    (q.flags & ui.engine.QUAD_DRAW_BAND_MASK) >> ui.engine.QUAD_DRAW_BAND_SHIFT
+}
+
+/// Where a run is drawn among the quads, and its clip.
+fn run_band(run: ui.engine.TextRun, clips: [ui.engine.ClipRect]) -> (u32, Area) {
+    let lanes = run.clip.to_array()
+    if (run.align & (ui.engine.RUN_CLIP_INDEX | 8)) == 0 { return (0, clip_area(lanes)) }
+    let slot = lanes[0].to_bits()
+    let band = if (run.align & 8) != 0 { lanes[1].to_bits() & 255 } else { 0 }
+    let clip = if slot.to_u64() < clips.len() { clip_area(clips[slot.to_u64()].rect.to_array()) } else { SCREEN }
+    (band, clip)
+}
+
+fn box_of(p: Palette, q: ui.engine.QuadInst) -> Box {
+    let r = q.rect.to_array()
+    let radii = q.radii.to_array()
+    Box {
+        x: r[0], y: r[1], w: r[2], h: r[3]
+        tl: radii[0].to_f32(), tr: radii[1].to_f32(), br: radii[2].to_f32(), bl: radii[3].to_f32()
+        border: q.border.to_array()[0].to_f32()
+        color: ink(p, q.fill.to_array())
+        border_color: ink(p, q.second_ink.to_array())
+        clip: clip_area(q.clip.to_array())
+    }
+}
+
+/// What `ui` drew.
+@derive(Copy)
+pub struct Drawn {
+    pub quads: [ui.engine.QuadInst]
+    pub runs: [ui.engine.TextRun]
+    pub clips: [ui.engine.ClipRect]
+    pub text: [u8]
+}
+
+/// Fills `picture` from the frame of `screen`. `placed` is a scratch buffer.
+pub fn compose(p: Palette, letters: Letters, data: [u8], screen: Screen, drawn: Drawn, mut placed: Vec<Placed>, mut picture: Picture) {
+    picture.background = Rgba {
+        r: (screen.background >> 24).to_u8()
+        g: (screen.background >> 16).to_u8()
+        b: (screen.background >> 8).to_u8()
+        a: 255
+    }
+    picture.ops.clear()
+    let band: u32 = 0
+    loop {
+        // The smallest band above this one, if any.
+        let next: u32 = std.u32.MAX
+        for q in drawn.quads {
+            let at = quad_band(q)
+            if at == band { picture.ops.push(Op.Rect(box_of(p, q))) }
+            if at > band { next = std.num.min(next, at) }
+        }
+        for run in drawn.runs {
+            let (at, clip) = run_band(run, drawn.clips)
+            if at == band { glyphs(letters, data, screen, drawn.text, run, clip, mut placed, mut picture) }
+            if at > band { next = std.num.min(next, at) }
+        }
+        if next == std.u32.MAX { break }
+        band = next
+    }
+}
+
+fn glyphs(letters: Letters, data: [u8], screen: Screen, text: [u8], run: ui.engine.TextRun, clip: Area, mut placed: Vec<Placed>, mut picture: Picture) {
+    let index = (run.face - ui.FACE_USER).to_u64()
+    let from = run.byte_off.to_u64()
+    let to = from + run.byte_len.to_u64()
+    if index >= screen.styles.len() || to > text.len() { return }
+    let written: str = std.text.from_utf8_slice(text[from..to]) catch { std.Malformed => return }
+    let r = run.rect.to_array()
+    placed.clear()
+    layout(letters, data, screen.styles[index], written, r[0], r[1], r[2], r[3], mut placed)
+    // Glyphs are cut by their item and by the clip around it.
+    let seen = clip_area(r).meet(clip)
+    let color = Rgba { r: run.rgba[0], g: run.rgba[1], b: run.rgba[2], a: run.rgba[3] }
+    for g in placed {
+        picture.ops.push(Op.Glyph(Mark {
+            x: g.x, y: g.y, w: g.glyph.width, h: g.glyph.height, at: g.glyph.at, color, clip: seen
+        }))
+    }
+}

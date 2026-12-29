@@ -1,0 +1,194 @@
+namespace bench.net_wpa
+
+// Lecteur de `bench/cases/net-wpa` : les dérivations et le demandeur de `net.wpa`.
+
+fn text_of(value: std.json.Value, key: str) -> str {
+    bench.case.member(value, key).as_str().unwrap_or("")
+}
+
+fn number_of(value: std.json.Value, key: str) -> u64 { bench.case.member(value, key).as_u64().unwrap_or(0) }
+
+fn bytes_of(value: std.json.Value, key: str) -> Vec<u8> {
+    bench.case.unhex(text_of(value, key)).unwrap_or(Vec.new())
+}
+
+fn array6(data: [u8]) -> [u8; 6] {
+    let out: [u8; 6] = [0u8; 6]
+    for i in 0..6u64 { if i < data.len { out[i] = data[i] } }
+    out
+}
+
+fn array16(data: [u8]) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { if i < data.len { out[i] = data[i] } }
+    out
+}
+
+fn array32(data: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { if i < data.len { out[i] = data[i] } }
+    out
+}
+
+fn one(key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push(key, value)
+    out.finish()
+}
+
+fn text(s: str) -> std.json.Value { std.json.Value.Str(s.clone()) }
+
+fn number(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+fn hex_text(data: [u8]) -> std.json.Value { text(bench.case.hex(data)) }
+
+/// `None` when the case passes, else the first difference.
+pub fn run(subject: str, c: bench.case.Case) -> Option<str> {
+    match subject {
+        "psk" => bench.case.diff(c.output, one("psk", psk(c.input))),
+        "pbkdf2" => bench.case.diff(c.output, one("key", pbkdf2(c.input))),
+        "prf" => {
+            let key = bytes_of(c.input, "key")
+            let data = bytes_of(c.input, "data")
+            let label = text_of(c.input, "label")
+            let got = net.wpa.prf_sha1(key.view_of(), label, data.view_of(), number_of(c.input, "len"))
+            bench.case.diff(c.output, one("prf", hex_text(got.view_of())))
+        }
+        "crypto" => bench.case.diff(c.output, crypto(c.input)),
+        "handshake" => handshake(c),
+        _ => .Some("sujet inconnu : $subject"),
+    }
+}
+
+/// En tranches de 100 tours, comme le badge les donnerait.
+fn psk(input: std.json.Value) -> std.json.Value {
+    let ssid = bytes_of(input, "ssid")
+    let phrase = bytes_of(input, "phrase")
+    let cache = net.wpa.PskCache.new()
+    loop () {
+        match cache.advance(ssid.view_of(), phrase.view_of(), 100) {
+            .More => {}
+            .Ready(key) => { break hex_text(key) }
+            .Invalid => { break text("invalide") }
+        }
+        continue()
+    }
+}
+
+fn pbkdf2(input: std.json.Value) -> std.json.Value {
+    let password = bytes_of(input, "password")
+    let salt = bytes_of(input, "salt")
+    let run = net.wpa.Pbkdf2.new(password.view_of(), salt.view_of(), number_of(input, "iterations").to_u32(), number_of(input, "len"))
+    loop () {
+        if run.step(1000) is .Some(key) { break hex_text(key.view_of()) }
+        continue()
+    }
+}
+
+fn crypto(input: std.json.Value) -> std.json.Value {
+    let data = bytes_of(input, "data")
+    if bench.case.member(input, "cmac").as_str().is_some() {
+        let key = bytes_of(input, "cmac")
+        return one("mac", hex_text(aes.cmac(array16(key.view_of()), data.view_of())))
+    }
+    let kek = bytes_of(input, "unwrap")
+    match aes.key_unwrap(array16(kek.view_of()), data.view_of()) {
+        .Some(plain) => one("plain", hex_text(plain.view_of())),
+        .None => one("plain", text("refus")),
+    }
+}
+
+fn config(input: std.json.Value) -> net.wpa.Config {
+    let akm: net.wpa.Akm = if text_of(input, "akm") == "psk-sha256" { .PskSha256 } else { .Psk }
+    let group: net.wpa.Cipher = if text_of(input, "group") == "tkip" { .Tkip } else { .Ccmp }
+    let name = text_of(input, "mgmt")
+    let mgmt: Option<net.wpa.MgmtCipher> = if name == "cmac" {
+        .Some(.Cmac)
+    } else if name == "gmac128" {
+        .Some(.Gmac128)
+    } else if name == "gmac256" {
+        .Some(.Gmac256)
+    } else {
+        .None
+    }
+    let own = bytes_of(input, "own")
+    let bssid = bytes_of(input, "bssid")
+    let key = bytes_of(input, "psk")
+    net.wpa.Config {
+        own: array6(own.view_of()),
+        bssid: array6(bssid.view_of()),
+        psk: array32(key.view_of()),
+        akm,
+        group,
+        mgmt,
+        ap_rsn_ie: bytes_of(input, "ap_rsn"),
+        ap_rsnxe: bytes_of(input, "ap_rsnxe"),
+        rsne_complete: bench.case.member(input, "rsne_complete").as_bool().unwrap_or(true),
+    }
+}
+
+fn key_value(k: net.wpa.Key) -> std.json.Value {
+    let out = std.json.object()
+    out.push("alg", number(k.alg.to_u64()))
+    out.push("addr", hex_text(k.addr))
+    out.push("index", number(k.index.to_u64()))
+    out.push("set_tx", std.json.Value.Bool(k.set_tx))
+    out.push("seq", hex_text(k.seq))
+    out.push("seq_len", number(k.seq_len.to_u64()))
+    out.push("key", hex_text(k.key[0..k.key_len.to_u64()]))
+    out.push("flags", number(k.flags.to_u64()))
+    out.finish()
+}
+
+fn igtk_value(k: net.wpa.Igtk) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", hex_text(k.key_id))
+    out.push("ipn", hex_text(k.ipn))
+    out.push("key", hex_text(k.key[0..k.len.to_u64()]))
+    out.finish()
+}
+
+fn outputs(list: Vec<net.wpa.Output>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..list.len() {
+        let value: std.json.Value = match list[i] {
+            .Send(frame) => one("send", hex_text(frame.view_of())),
+            .InstallKey(k) => one("key", key_value(k)),
+            .InstallIgtk(k) => one("igtk", igtk_value(k)),
+            .Authorized => text("authorized"),
+            .Deauthenticate(reason) => one("deauth", number(reason.to_u64())),
+            .Disconnect(reason) => one("disconnect", number(reason.to_u64())),
+        }
+        out.push(value)
+    }
+    .List { items: out }
+}
+
+fn act(mut s: net.wpa.Supplicant, action: std.json.Value) -> Vec<net.wpa.Output> {
+    if bench.case.member(action, "rx").as_str().is_some() {
+        let frame = bytes_of(action, "rx")
+        let random = bytes_of(action, "random")
+        return s.rx_eapol(frame.view_of(), array32(random.view_of()))
+    }
+    if bench.case.member(action, "tx_done").as_str().is_some() {
+        let frame = bytes_of(action, "tx_done")
+        return s.tx_done(frame.view_of(), false)
+    }
+    if bench.case.member(action, "mic_failure").as_bool() is .Some(unicast) {
+        return s.michael_mic_failure(unicast, number_of(action, "now"))
+    }
+    s.tick(number_of(action, "tick"))
+    Vec.new()
+}
+
+fn handshake(c: bench.case.Case) -> Option<str> {
+    let s = net.wpa.Supplicant.new(config(c.input))
+    for i in 0..c.steps.len() {
+        let found = act(mut s, c.steps[i].action.clone())
+        let got = std.json.object()
+        got.push("state", text("${s.state}".replace("State.", "")))
+        got.push("out", outputs(found))
+        if bench.case.step_diff(i, c.steps[i], got.finish()) is .Some(d) { return .Some(d) }
+    }
+    .None
+}

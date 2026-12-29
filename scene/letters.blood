@@ -1,0 +1,108 @@
+namespace scene
+
+// The glyphs that Slint embedded in the original scene: `lettres.bin`, whose format is
+// bench/cases/lettres/README.md. Only the style table is parsed; glyphs are read from the
+// bytes where they lie, so the file costs no memory beyond its place in flash.
+
+/// One size and weight of the font: its vertical metrics, in pixels.
+@derive(Copy)
+pub struct Face {
+    pub size: u16
+    pub weight: u16
+    pub ascent: i32
+    pub descent: i32
+    pub height: i32
+    /// Where the glyph records of this style start.
+    at: u64
+}
+
+/// One glyph: `x` from the pen to the left of the bitmap, `y` from the baseline up to its bottom.
+@derive(Copy)
+pub struct Glyph {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+    pub advance: i32
+    /// Where its `width * height` coverage bytes start in the file.
+    pub at: u64
+}
+
+pub struct Letters {
+    pub faces: Vec<Face>
+    /// The number of characters, listed from byte 8.
+    count: u64
+    blob: u64
+}
+
+const RECORD: u64 = 14
+
+fn u16_at(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() | (data[at + 1].to_u16() << 8)
+}
+
+fn u32_at(data: [u8], at: u64) -> u32 {
+    u16_at(data, at).to_u32() | (u16_at(data, at + 2).to_u32() << 16)
+}
+
+fn i16_at(data: [u8], at: u64) -> i32 {
+    let v = u16_at(data, at).to_i32()
+    if v >= 0x8000 { v - 0x10000 } else { v }
+}
+
+/// `None` for another file, another version or a truncated one.
+pub fn Letters.parse(data: [u8]) -> Option<Letters> {
+    if data.len() < 10 || u32_at(data, 0) != 0x5254544c || u16_at(data, 4) != 1 { return .None }
+    let count = u16_at(data, 6).to_u64()
+    let at = 8 + 4 * count
+    if data.len() < at + 2 { return .None }
+    let styles = u16_at(data, at).to_u64()
+    let stride = 10 + RECORD * count
+    let end = at + 2 + styles * stride
+    if data.len() < end + 4 || data.len() != end + 4 + u32_at(data, end).to_u64() { return .None }
+    let faces: Vec<Face> = Vec.with_capacity(styles)
+    for i in 0..styles {
+        let s = at + 2 + i * stride
+        faces.push(Face {
+            size: u16_at(data, s)
+            weight: u16_at(data, s + 2)
+            ascent: i16_at(data, s + 4)
+            descent: i16_at(data, s + 6)
+            height: i16_at(data, s + 8)
+            at: s + 10
+        })
+    }
+    .Some(Letters { faces, count, blob: end + 4 })
+}
+
+/// The style of this size and weight. The scene uses no other: a missing one is a bug.
+pub fn Letters.face(l: Letters, size: u16, weight: u16) -> Face {
+    for f in l.faces {
+        if f.size == size && f.weight == weight { return f }
+    }
+    assert false
+    l.faces[0]
+}
+
+/// The glyph of the character `code`, `None` when the font does not have it.
+pub fn Letters.glyph(l: Letters, data: [u8], face: Face, code: u32) -> Option<Glyph> {
+    let low: u64 = 0
+    let high = l.count
+    while low < high {
+        let mid = (low + high) / 2
+        let found = u32_at(data, 8 + 4 * mid)
+        if found == code {
+            let r = face.at + RECORD * mid
+            return .Some(Glyph {
+                x: i16_at(data, r)
+                y: i16_at(data, r + 2)
+                width: u16_at(data, r + 4).to_i32()
+                height: u16_at(data, r + 6).to_i32()
+                advance: (u16_at(data, r + 8).to_i32() + 32) / 64
+                at: l.blob + u32_at(data, r + 10).to_u64()
+            })
+        }
+        if found < code { low = mid + 1 } else { high = mid }
+    }
+    .None
+}

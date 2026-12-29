@@ -1,0 +1,37 @@
+namespace board.fulltest
+
+// Entrée `board.fulltest.main` du programme d'essai chip/fulltest.blood.
+
+@export("chip_with_sounds") pub fn lent_sounds(state: u32, alert: [u8], cancelled: [u8], open: [u8], sent: [u8]) needs { chip.Chip } { chip.audiotest.lent_sounds(state, alert, cancelled, open, sent) }
+@export("chip_with_assets") pub fn run(letters: [u8], alert: [u8], cancelled: [u8], open: [u8], sent: [u8]) needs { chip.Chip, chip.Radio, chip.btdm.Controller } {
+    let _ = (alert.len(), cancelled.len(), open.len(), sent.len())
+    chip.fulltest.run(letters)
+}
+@export("chip_selftest") pub fn chip_fulltest(unused: u32) needs { chip.assets.Flash } {
+    let _ = unused
+    chip.assets.Flash.lend()
+}
+
+pub fn main() -> u8 {
+    provide { chip.Chip, chip.Radio, chip.btdm.Controller, chip.assets.Flash } {
+        chip_fulltest(0)
+        run([], [], [], [], [])
+        // `main` n'est jamais exécuté : il enracine les entrées que le noyau et le matériel appellent.
+        lent_sounds(0, [], [], [], [])
+        board.network_task(0)
+        board.audio_task(0)
+        board.button_task(0)
+        board.touch_task(0)
+        board.gauge_task(0)
+        board.light_sleep_task(0)
+        board.bus_task(0)
+        board.gpio_isr(0)
+        board.i2c_isr(0)
+        board.kernel_roots()
+        board.wifi_roots()
+        board.crypto_roots()
+        board.wpa_roots()
+        board.bluetooth_roots()
+    }
+    0
+}

@@ -1,0 +1,146 @@
+// bench/cases/page: what the page of the badge shows and what it tells its microphone.
+namespace bench.page
+
+const TICK_MS: u64 = 16
+
+pub fn run(c: bench.case.Case) -> Option<str> needs { std.sys.Fs } {
+    if c.steps.is_empty() { return level(c) }
+    let letters = std.sys.Fs.read("scene/lettres.bin") ?? []
+    provide {
+        sim.glass.LiveGlass(letters),
+        sim.glass.GlassSurface,
+        // The relay is absent: the network is an empty one, in memory.
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimNet,
+        std.sim.SimPoll,
+        std.sim.SimClock,
+        std.sim.SimRandom,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+    } { walk(c) }
+}
+
+/// The level given to the badge, as the bits of its 32-bit number.
+fn level(c: bench.case.Case) -> Option<str> {
+    let samples = bench.case.member(c.input, "samples")
+    let got: f32 = if samples.is_array() {
+        let block: Vec<f32> = []
+        for i in 0..samples.len() { block.push((std.num.parse_f64(bench.case.member_at(samples, i).encode()) ?? 0.0).to_f32()) }
+        sim.page.level(block.view_of())
+    } else {
+        sim.page.fake_level(bench.badge_leaves.u64_of(c.input, "now"))
+    }
+    let out = std.json.object()
+    out.push("level", std.json.Value.from_u64(got.to_bits().to_u64()))
+    bench.case.diff(c.output, out.finish())
+}
+
+fn walk(c: bench.case.Case) -> Option<str>
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let reachable = !(bench.case.member(c.input, "reachable") == std.json.Value.Bool(false))
+    let hub = sim.page.Hub.new(0, reachable, "system", 0, sim.bridge.URL)
+    let last = std.json.Value.Null
+    let now: u64 = 0
+    let why: Option<str> = .None
+    for step in c.steps {
+        let told: Vec<std.json.Value> = []
+        if step.at != now { why = .Some("pas à ${step.at} ms, horloge à $now ms") }
+        let ms = bench.case.member(step.action, "run").as_u64() ?? 0
+        if ms == 0 && !act(mut hub, step.action) { why = .Some("action inconnue") }
+        hear(mut hub, c.input, mut told)
+        for _ in 0..ms / TICK_MS {
+            now += TICK_MS
+            hub.tick(now)
+            if hub.take_dial() is .Some(dial) { hub.dialed(dial.generation, .None) }
+            hear(mut hub, c.input, mut told)
+        }
+        let shown = shown_by(hub)
+        let got = std.json.object()
+        got.push("shown", bench.case.changed(last, shown))
+        got.push("told", std.json.Value.List(told.items))
+        last = shown
+        if why is .None { why = bench.case.diff(step.expect, got.finish()) }
+        if why is .Some(d) {
+            why = .Some("à ${step.at} ms, ${step.action.encode()} : $d")
+            break
+        }
+    }
+    hub.shut_down()
+    why
+}
+
+/// Plays the script of the page for what the hub tells it, and keeps what its microphone hears.
+fn hear(mut hub: sim.page.Hub, page: std.json.Value, mut told: Vec<std.json.Value>) {
+    loop {
+        let commands = hub.take_outbox()
+        if commands.is_empty() { return }
+        for command in commands {
+            let said = std.json.Value.parse(command) ?? std.json.Value.Null
+            if bench.case.member(said, "mic").as_str() == .Some("start") {
+                let relay = bench.case.member(said, "relay") == std.json.Value.Bool(true)
+                let why = bench.badge_leaves.str_of(page, "mic")
+                if relay && !bench.case.member(page, "rate").is_null() { why = "NotSupportedError" }
+                if why.is_empty() { hub.mic_on(relay) } else { hub.mic_failed(why, relay) }
+            } else {
+                told.push(said)
+            }
+        }
+    }
+}
+
+fn act(mut hub: sim.page.Hub, action: std.json.Value) -> bool
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if action.as_str() == .Some("lost") {
+        hub.mic_lost()
+        return true
+    }
+    if bench.case.member(action, "click").as_str() is .Some(id) { return sim.server.act(mut hub, path_of(id), "") }
+    if bench.case.member(action, "fault").as_u64() is .Some(n) { return sim.server.act(mut hub, "/fault", "failure=$n") }
+    if bench.case.member(action, "battery").as_u64() is .Some(n) { return sim.server.act(mut hub, "/battery", "battery=$n") }
+    if bench.case.member(action, "hidden") is .Bool(hidden) {
+        hub.hidden(hidden)
+        return true
+    }
+    let samples = bench.case.member(action, "samples")
+    if !samples.is_array() { return false }
+    let block: Vec<f32> = []
+    for i in 0..samples.len() { block.push((std.num.parse_f64(bench.case.member_at(samples, i).encode()) ?? 0.0).to_f32()) }
+    hub.voice(sim.page.NO_TURN, block.view_of())
+    true
+}
+
+/// The address that the button `id` posts to.
+fn path_of(id: str) -> str {
+    match id {
+        "pwr" => "/press/pwr"
+        "boot" => "/press/boot"
+        "out-quiet" => "/output/quiet"
+        "out-speaker" => "/output/speaker"
+        _ => "/${id.replace("-", "/")}"
+    }
+}
+
+fn shown_by(hub: sim.page.Hub) -> std.json.Value {
+    let patches = hub.show()
+    let noticed = true
+    for patch in patches {
+        if patch.id == "relay-notice" && patch.name == "hidden" { noticed = patch.value is .None }
+    }
+    let out = std.json.object()
+    for patch in patches {
+        let value: std.json.Value = if patch.name == "hidden" {
+            .Bool(patch.value is .Some(_))
+        } else {
+            match patch.value {
+                .Some(text) => .Str(text.clone())
+                .None => .Null
+            }
+        }
+        // A hidden notice keeps a colour, which nobody sees.
+        if patch.id == "relay-notice" && patch.name == "class" && !noticed { value = .Str("") }
+        out.push("${patch.id} ${patch.name}", value)
+    }
+    out.finish()
+}

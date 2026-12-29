@@ -1,0 +1,54 @@
+namespace badge.power_logic
+
+test "power_logic: the sleep arms the pins that rested" {
+    let rest = Rest.new()
+    for _ in 1..REST_STEPS { assert !rest.step([true, true, true]) }
+    assert rest.step([true, true, true])
+    assert rest.armed() == [true, true, true]
+    assert timer_wake_ms(rest.armed()) == .None
+}
+
+test "power_logic: a pin that does not rest is not armed" {
+    let rest = Rest.new()
+    // Touch pulses, BOOT is stuck, PWR rests.
+    for step in 0..500 { assert !rest.step([step % 3 != 0, false, true]) }
+    assert rest.armed() == [false, false, true]
+    assert timer_wake_ms(rest.armed()) == .None
+}
+
+test "power_logic: a timer wakes a sleep without any pin" {
+    let rest = Rest.new()
+    let _ = rest.step([false, false, false])
+    assert timer_wake_ms(rest.armed()) == .Some(TIMER_WAKE_MS)
+}
+
+test "power_logic: only a sleep or a press at shutdown names a key" {
+    assert wake_key(.DeepSleep, false, false, true) == .Some(.Pwr)
+    assert wake_key(.DeepSleep, false, true, false) == .Some(.Boot)
+    assert wake_key(.DeepSleep, false, true, true) == .Some(.Pwr)
+    // Touch.
+    assert wake_key(.DeepSleep, false, false, false) == .None
+    assert wake_key(.Software, true, false, false) == .Some(.Pwr)
+    // An update or a panic.
+    assert wake_key(.Software, false, false, true) == .None
+    // A power-on: its RTC memory holds anything.
+    assert wake_key(.Other, true, true, true) == .None
+}
+
+test "power_logic: the sleep waits two minutes for the first reading" {
+    assert awaits_gauge(false, 0)
+    assert awaits_gauge(false, 119_999)
+    assert !awaits_gauge(false, 120_000)
+    assert !awaits_gauge(true, 0)
+}
+
+test "power_logic: nothing blocks when idle" {
+    assert blocker(Activity {}) == .None
+}
+
+test "power_logic: the first blocker wins" {
+    let all = Activity { update: true, self_test: true, connecting: true }
+    assert blocker(all) == .Some(.Update)
+    let later = Activity { connecting: true }
+    assert blocker(later) == .Some(.Connecting)
+}

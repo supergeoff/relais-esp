@@ -1,0 +1,19 @@
+namespace board.gcmtest
+
+// Entrée `board.gcmtest.main` du programme d'essai chip/gcmtest.blood.
+
+@export("chip_fn12") pub fn work(done: u32) needs { chip.Chip } { chip.gcmtest.work(done) }
+@export("chip_selftest") pub fn chip_gcmtest(unused: u32) needs { chip.Chip } {
+    let _ = unused
+    chip.gcmtest.run()
+}
+
+pub fn main() -> u8 {
+    provide { chip.Chip } {
+        chip_gcmtest(0)
+        work(0)
+        board.kernel_roots()
+        board.gcm_roots()
+    }
+    0
+}

@@ -1,0 +1,51 @@
+/// The values that the readers of the leaf modules of `badge` build to compare with a case.
+namespace bench.badge_leaves
+
+pub fn text(s: str) -> std.json.Value {
+    .Str(s.clone())
+}
+
+pub fn flag(b: bool) -> std.json.Value {
+    .Bool(b)
+}
+
+pub fn num(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+pub fn int(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+pub fn list(items: Vec<std.json.Value>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in items { out.push(item.clone()) }
+    .List { items: out }
+}
+
+/// An object of one member.
+pub fn one(key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push(key, value)
+    out.finish()
+}
+
+/// The member `key` of the action or input, as text; empty when absent.
+pub fn str_of(value: std.json.Value, key: str) -> str {
+    bench.case.member(value, key).as_str() ?? ""
+}
+
+/// The member `key` as a number; 0 when absent.
+pub fn u64_of(value: std.json.Value, key: str) -> u64 {
+    bench.case.member(value, key).as_u64() ?? 0
+}
+
+pub fn bool_of(value: std.json.Value, key: str) -> bool {
+    bench.case.member(value, key).as_bool() ?? false
+}
+
+/// The bytes the member `key` writes in hexadecimal; empty when it is not hexadecimal, which the
+/// comparison then shows.
+pub fn bytes_of(value: std.json.Value, key: str) -> Vec<u8> {
+    bench.case.unhex(str_of(value, key)) ?? []
+}

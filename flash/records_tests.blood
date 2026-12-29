@@ -1,0 +1,374 @@
+//! Tests of the records on the memory flash, which stops in the middle of a write or an
+//! erase.
+namespace flash.records
+
+/// The `nvs` partition: six pages of 4 KiB.
+priv const SIZE: u32 = 24576
+
+priv fn blank(read_size: u32) -> flash.Memory {
+    flash.Memory.new(SIZE.to_u64(), read_size)
+}
+
+priv fn copy_of(chip: flash.Memory, read_size: u32) -> flash.Memory {
+    let out = blank(read_size)
+    out.poke(0, chip.bytes())
+    out
+}
+
+priv fn records() -> Records {
+    let log: Vec<str> = []
+    let .Some(found) = open(0, SIZE, mut log) else { return records() }
+    move found
+}
+
+priv fn wifi() -> badge.credentials.Credentials {
+    let .Some(found) = badge.credentials.Credentials.new(std.bytes.of_str("home"), std.bytes.of_str("password1")) else {
+        return wifi()
+    }
+    move found
+}
+
+priv fn name_of(found: Option<badge.credentials.Credentials>) -> str {
+    let .Some(credentials) = found else { return "-" }
+    let out: str = ""
+    for b in credentials.ssid() { out.push_scalar(b.to_u32()) }
+    out
+}
+
+/// A paired memory whose texts differ with `n` and whose record is large.
+priv fn memory(n: u8) -> badge.memory.Memory {
+    let titles: Vec<str> = []
+    for i in 0..10u32 {
+        let title = "title-$n-$i-"
+        for _ in 0..45 { title.push("x") }
+        titles.push(title)
+    }
+    badge.memory.Memory {
+        bond: .Some([n; 40])
+        notes: badge.memory.Notes { phone_name: "phone-$n", beep: false, titles }
+    }
+}
+
+priv fn erased(beep: bool) -> badge.memory.Memory {
+    let out = badge.memory.Memory.default()
+    out.notes.beep = beep
+    out
+}
+
+priv struct Loaded {
+    wifi: str
+    memory: badge.memory.Memory
+}
+
+priv fn load(chip: flash.Memory) -> Loaded {
+    let r = records()
+    let out = Loaded { wifi: "", memory: badge.memory.Memory.default() }
+    provide { flash.Flash.Memory(chip) } {
+        out.wifi = name_of(load_wifi(mut r))
+        out.memory = load_memory(mut r)
+    }
+    move out
+}
+
+priv fn save(chip: flash.Memory, value: badge.memory.Memory) -> bool {
+    let r = records()
+    let done = false
+    provide { flash.Flash.Memory(chip) } { done = save_memory(mut r, value) }
+    done
+}
+
+priv fn save_network(chip: flash.Memory) -> bool {
+    let r = records()
+    let done = false
+    provide { flash.Flash.Memory(chip) } { done = save_wifi(mut r, wifi()) }
+    done
+}
+
+priv fn forget_phone(chip: flash.Memory) -> bool {
+    let r = records()
+    let done = false
+    provide { flash.Flash.Memory(chip) } { done = erase_phone(mut r) }
+    done
+}
+
+priv fn holds(chip: flash.Memory, needle: [u8]) -> bool {
+    let bytes = chip.bytes()
+    for at in 0..bytes.len() - needle.len() + 1 {
+        let same = true
+        for i in 0..needle.len() {
+            if bytes[at + i] != needle[i] {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+    }
+    false
+}
+
+priv fn saved_times(read_size: u32, saves: u8) -> flash.Memory {
+    let chip = blank(read_size)
+    assert save_network(chip)
+    for n in 0..saves { assert save(chip, memory(n)) }
+    chip
+}
+
+test "flash-store a blank partition reads as nothing" {
+    let got = load(blank(4))
+    assert got.wifi == "-"
+    assert got.memory == badge.memory.Memory.default()
+}
+
+test "flash-store the records come back" {
+    for read_size in [1u32, 4] {
+        let got = load(saved_times(read_size, 20))
+        assert got.wifi == "home"
+        assert got.memory == memory(19)
+    }
+}
+
+test "flash-store a wifi record of the demo is read and its volume ignored" {
+    let chip = blank(4)
+    let r = records()
+    let record: [u8; 98] = [0; 98]
+    let len = wifi().encode(mut record)
+    provide { flash.Flash.Memory(chip) } {
+        assert (try r.map.store_item(1, record[0..len])).is_ok()
+        assert (try r.map.store_item(2, [1, 3])).is_ok()
+    }
+    let got = load(chip)
+    assert got.wifi == "home"
+    assert got.memory == badge.memory.Memory.default()
+}
+
+test "flash-store a forgotten network is gone" {
+    let chip = blank(4)
+    assert save(chip, memory(1))
+    assert save_network(chip)
+    let r = records()
+    provide { flash.Flash.Memory(chip) } { assert forget_wifi(mut r) }
+    let got = load(chip)
+    assert got.wifi == "-"
+    assert got.memory == memory(1)
+}
+
+test "flash-store forgetting the phone leaves no trace of it" {
+    for beep in [false, true] {
+        let chip = blank(4)
+        assert save_network(chip)
+        let kept = memory(7)
+        kept.notes.beep = beep
+        for _ in 0..8 { assert save(chip, kept) }
+        assert holds(chip, std.bytes.of_str("title-7-"))
+        assert forget_phone(chip)
+        let got = load(chip)
+        assert got.wifi == "home"
+        assert got.memory == erased(beep)
+        assert !holds(chip, std.bytes.of_str("title-7-"))
+        assert !holds(chip, std.bytes.of_str("phone-7"))
+        assert !holds(chip, Vec.filled<u8>(40, 7))
+    }
+}
+
+/// Cuts the save that follows `saves` of them at every byte written or erased.
+priv fn cut_save(read_size: u32, saves: u8) {
+    let start = saved_times(read_size, saves)
+    let old = memory(saves - 1)
+    loop (after: u64 = 0) {
+        let chip = copy_of(start, read_size)
+        chip.cut_after(after)
+        let done = save(chip, memory(100))
+        let ran_to_the_end = chip.restore()
+        let got = load(chip)
+        assert got.wifi == "home"
+        assert got.memory == old || got.memory == memory(100)
+        assert save(chip, memory(101))
+        assert load(chip).memory == memory(101)
+        if ran_to_the_end {
+            assert done
+            break
+        }
+        // Every byte around the record, then one in 61 across a page erase.
+        continue(after + (if after < 1300 { 1 } else { 61 }))
+    }
+}
+
+// Every number of earlier saves over the first pages, so that the cut save also lands on a page
+// change, then around the 31st, the first that erases a page and migrates it. Few per test, since
+// each cuts the save at every byte and a test has a time limit.
+test "flash-store a cut save gives the old or the new memory after 1 to 3 saves" {
+    for saves in 1..=3u8 { cut_save(4, saves) }
+}
+
+test "flash-store a cut save gives the old or the new memory after 4 to 6 saves" {
+    for saves in 4..=6u8 { cut_save(4, saves) }
+}
+
+test "flash-store a cut save gives the old or the new memory after 7 to 9 saves" {
+    for saves in 7..=9u8 { cut_save(4, saves) }
+}
+
+test "flash-store a cut save gives the old or the new memory after 10 to 12 saves" {
+    for saves in 10..=12u8 { cut_save(4, saves) }
+}
+
+test "flash-store a cut save gives the old or the new memory after 13 to 14 saves" {
+    for saves in 13..=14u8 { cut_save(4, saves) }
+}
+
+test "flash-store a cut save gives the old or the new memory after 29 saves" {
+    cut_save(4, 29)
+}
+
+test "flash-store a cut save gives the old or the new memory after 30 saves" {
+    cut_save(4, 30)
+}
+
+test "flash-store a cut save gives the old or the new memory after 31 saves" {
+    cut_save(4, 31)
+}
+
+test "flash-store a cut save gives the old or the new memory after 32 saves" {
+    cut_save(4, 32)
+}
+
+test "flash-store a cut save gives the old or the new memory after 33 saves" {
+    cut_save(4, 33)
+}
+
+test "flash-store a cut save gives the old or the new memory after 34 saves" {
+    cut_save(4, 34)
+}
+
+test "flash-store a cut save gives the old or the new memory after 35 saves" {
+    cut_save(4, 35)
+}
+
+test "flash-store a cut save gives the old or the new memory after 36 saves" {
+    cut_save(4, 36)
+}
+
+test "flash-store a cut save gives the old or the new memory after 37 saves" {
+    cut_save(4, 37)
+}
+
+test "flash-store a cut save gives the old or the new memory after 38 saves" {
+    cut_save(4, 38)
+}
+
+test "flash-store a cut save holds on the chip too after 1 saves" {
+    cut_save(1, 1)
+}
+
+test "flash-store a cut save holds on the chip too after 7 saves" {
+    cut_save(1, 7)
+}
+
+test "flash-store a cut save holds on the chip too after 31 saves" {
+    cut_save(1, 31)
+}
+
+priv fn cut_erase(read_size: u32, saves: u8) {
+    let start = saved_times(read_size, saves)
+    let last = memory(saves - 1)
+    loop (after: u64 = 0) {
+        let chip = copy_of(start, read_size)
+        chip.cut_after(after)
+        let done = forget_phone(chip)
+        let ran_to_the_end = chip.restore()
+        let got = load(chip)
+        // The old phone, or none: the Wi-Fi may be lost.
+        assert got.memory == last || got.memory == erased(false)
+            || got.memory == badge.memory.Memory.default()
+        assert got.wifi == "-" || got.wifi == "home"
+        if got.memory == last { assert got.wifi == "home" }
+        if ran_to_the_end {
+            assert done
+            assert got.memory == erased(false)
+            break
+        }
+        continue(after + (if after < 64 { 1 } else { 61 }))
+    }
+}
+
+test "flash-store a cut erase never brings back an older phone" {
+    for saves in [1u8, 3, 6, 11, 14] { cut_erase(4, saves) }
+}
+
+test "flash-store a cut erase never brings back an older phone once pages turned" {
+    for saves in [30u8, 31, 36] { cut_erase(4, saves) }
+    cut_erase(1, 31)
+}
+
+/// Every operation once; the flash may hold anything.
+priv fn exercise(chip: flash.Memory) {
+    let r = records()
+    provide { flash.Flash.Memory(chip) } {
+        let _ = load_wifi(mut r)
+        let _ = load_memory(mut r)
+        let _ = save_memory(mut r, memory(3))
+        let _ = save_wifi(mut r, wifi())
+        let _ = forget_wifi(mut r)
+        let _ = erase_phone(mut r)
+    }
+}
+
+@overflow(wrap)
+priv fn noise(mut seed: u32) -> u32 {
+    seed = seed * 1664525 + 1013904223
+    seed >> 16
+}
+
+test "flash-store damaged flash never stops the program" {
+    let used = saved_times(1, 33)
+    let seed: u32 = 1
+    for round in 0..120 {
+        let chip = copy_of(used, 1)
+        for _ in 0..1 + round % 12 {
+            let at = (noise(mut seed) % SIZE).to_u64()
+            // Markers and item headers are what steers the map: aim at them one time in two.
+            let aim = if round % 2 == 0 { at } else { at / 4096 * 4096 + at % 24 }
+            let value = (noise(mut seed) % 256).to_u8()
+            chip.poke(aim, [value, 0])
+        }
+        exercise(chip)
+    }
+    // Headers that pass their checksum and hold nothing, or more than the buffer.
+    for length in [0u16, 1, 3000] {
+        let chip = blank(1)
+        let r = records()
+        provide { flash.Flash.Memory(chip) } {
+            let _ = save_memory(mut r, memory(1))
+        }
+        chip.poke(4, forged(length))
+        exercise(chip)
+    }
+}
+
+/// An item header with a sound length checksum and the data checksum of nothing.
+priv fn forged(length: u16) -> Vec<u8> {
+    let low = length.to_u8()
+    let high = (length >> 8).to_u8()
+    let crc: u16 = 0xffff
+    for byte in [low, high] {
+        crc = crc ^ byte.to_u16()
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { (crc >> 1) ^ 0x1a2e } else { crc >> 1 }
+        }
+    }
+    crc = crc ^ 0xffff
+    if crc == 0xffff { crc = 0xfffe }
+    [0x11, 0x11, 0x11, 0x11, low, high, crc.to_u8(), (crc >> 8).to_u8()]
+}
+
+test "flash-store a flash failure leaves the partition and logs its kind alone" {
+    let chip = saved_times(4, 1)
+    let before = chip.bytes()
+    let r = records()
+    chip.cut_after(0)
+    provide { flash.Flash.Memory(chip) } { assert !save_memory(mut r, memory(2)) }
+    assert r.log.len() == 1
+    assert r.log[0] == "ERROR Store: save memory failed: flash error"
+    let after = chip.bytes()
+    for i in 0..after.len() { assert after[i] == before[i] }
+}

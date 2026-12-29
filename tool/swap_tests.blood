@@ -1,0 +1,63 @@
+namespace tool
+
+fn definition(i: u64) -> str {
+    let list: Vec<str> = []
+    for parameter in SWAPS[i].parameters.split(", ") { list.push(parameter.replace("ptr ", "ptr noalias readonly align 1 dereferenceable(16) ").replace("i64 ", "i64 noundef ")) }
+    "define hidden fastcc i8 @${SWAPS[i].symbol}(${std.text.join(list, ", ")}) align 64 #0 {\nentry:\n  %x = call i8 @slow()\n  ret i8 %x\n}\n"
+}
+
+fn swap_refusal(text: str) -> bool {
+    let done: [bool; 4] = [false; 4]
+    let result: Result<str, Error> = try { swap_crypto(text, mut done)? }
+    result is .Err(_)
+}
+
+test "tool: AES-GCM of std.crypto calls the 32-bit one" {
+    let done: [bool; 4] = [false; 4]
+    for i in 0..4u64 {
+        let before = "define void @f() {\n  %r = call fastcc i8 @${SWAPS[i].symbol}(ptr %a)\n  ret void\n}\n"
+        let ir = swap_crypto("$before${definition(i)}", mut done)?
+        assert ir.starts_with(before) && !ir.contains("@slow")
+        assert ir.contains(" align 64 #0 {\n${SWAPS[i].body}  ret i8 0\n}\n")
+        assert ir.contains(SWAP_ENTRIES[i].1) && ir.contains("call void ${SWAP_ENTRIES[i].0}")
+        assert done[i]
+        check_swaps([("a.ll", ir.clone())], [true; 4])?
+        let missing: [bool; 4] = [true; 4]
+        missing[i] = false
+        let refused: Result<(), Error> = try { check_swaps([("a.ll", ir.clone())], missing)? }
+        assert refused is .Err(_)
+    }
+    check_swaps([("a.ll", "define void @f() {\n}\n")], [false; 4])?
+}
+
+test "tool: a function of AES-GCM with other parameters stops the build" {
+    for i in 0..4u64 {
+        assert !swap_refusal(definition(i))
+        assert swap_refusal(definition(i).replace(", i32 %__blame_site", ""))
+        assert swap_refusal(definition(i).replace("%arg_1,", "%arg_9,"))
+        assert swap_refusal(definition(i).replace("fastcc i8", "fastcc i32"))
+    }
+}
+
+fn crypto_refusal(text: str) -> bool {
+    let result: Result<(), Error> = try { check_crypto(text)? }
+    result is .Err(_)
+}
+
+test "tool: a changed body in AES-GCM stops the build" {
+    for i in 0..4u64 { assert crypto_refusal(definition(i)) }
+    for (holder, _) in HOLDERS { assert crypto_refusal("define hidden fastcc i8 @$holder(ptr %a) #0 {\n  ret i8 0\n}\n") }
+}
+
+test "tool: a function that calls AES-GCM another way stops the build" {
+    for swap in SWAPS {
+        assert crypto_refusal("define void @f() {\n  %r = call fastcc i8 @${swap.symbol}(ptr %a)\n  ret void\n}\n")
+        assert !crypto_refusal("declare hidden fastcc i8 @${swap.symbol}(ptr)\ndefine void @f() {\n  ret void\n}\n")
+    }
+}
+
+test "tool: the fingerprint of a function ignores the numbers of its attributes" {
+    assert stable("define i8 @f(ptr %a) align 64 #12 {") == "define i8 @f(ptr %a) align 64 # {"
+    assert stable("  br i1 %r_8, label %bb_7, label %bb_14, !prof !14") == "  br i1 %r_8, label %bb_7, label %bb_14, !prof !"
+    assert stable("  %r_1 = add i64 %a, 12") == "  %r_1 = add i64 %a, 12"
+}

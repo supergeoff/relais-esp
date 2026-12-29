@@ -1,0 +1,1266 @@
+namespace chip.kernel
+
+/// La mémoire vue par les parties pures du noyau : la vraie, ou un tableau dans les tests.
+pub service Mem {
+    fn load(at: u32) -> u32
+    fn store(at: u32, value: u32)
+    fn copy(dst: u32, src: u32, len: u32)
+}
+
+pub layer Mem.Live: Mem needs { chip.Chip } {
+    fn load(at: u32) -> u32 { chip.Chip.read(at) }
+    fn store(at: u32, value: u32) { chip.Chip.write(at, value) }
+    fn copy(dst: u32, src: u32, len: u32) { chip.Chip.copy(dst, src, len) }
+}
+
+fn wipe(at: u32, bytes: u32) needs { Mem } {
+    for i in 0..bytes / 4 { Mem.store(at + i * 4, 0) }
+}
+
+// --- Tas radio : liste implicite de blocs { taille, occupé }, premier bloc libre assez grand. ---
+
+pub fn heap_init(start: u32, end: u32) needs { Mem } {
+    Mem.store(start, end - start)
+    Mem.store(start + 4, 0)
+}
+
+/// 0 si aucun bloc ne convient. L'appelant masque les interruptions.
+pub fn heap_alloc(start: u32, end: u32, len: u32) -> u32 needs { Mem } {
+    if len > end - start { return 0 }
+    let need = ((len + 7) & 0xfffffff8) + 8
+    loop (p = start) {
+        if p >= end { break 0 }
+        // Parcours linéaire : les blocs libres voisins se rejoignent au passage, sans liste à tenir, et la
+        // RAM interne porte peu de blocs.
+        let size = Mem.load(p)
+        if Mem.load(p + 4) == 1 { continue(p + size) }
+        let joined = loop (total = size) {
+            if p + total >= end || Mem.load(p + total + 4) == 1 { break total }
+            continue(total + Mem.load(p + total))
+        }
+        if joined < need {
+            Mem.store(p, joined)
+            continue(p + joined)
+        }
+        if joined - need >= 16 {
+            Mem.store(p + need, joined - need)
+            Mem.store(p + need + 4, 0)
+            Mem.store(p, need)
+        } else {
+            Mem.store(p, joined)
+        }
+        Mem.store(p + 4, 1)
+        break p + 8
+    }
+}
+
+pub fn heap_release(at: u32) needs { Mem } {
+    if at != 0 { Mem.store(at - 4, 0) }
+}
+
+/// Octets utiles du bloc alloué en `at`.
+pub fn heap_size_of(at: u32) -> u32 needs { Mem } { Mem.load(at - 8) - 8 }
+
+pub fn heap_available(start: u32, end: u32) -> u32 needs { Mem } {
+    loop (p = start, total: u32 = 0) {
+        if p >= end { break total }
+        let size = Mem.load(p)
+        if Mem.load(p + 4) == 1 { continue(p + size, total) }
+        continue(p + size, total + size)
+    }
+}
+
+// --- Objets d'attente : files, sémaphores et mutex partagent leur en-tête. ---
+// 0 genre, 4 capacité, 8 taille d'élément, 12 compte, 16 tête, 20 propriétaire, 24 récursion.
+
+pub const OBJ_QUEUE: u32 = 1
+pub const OBJ_SEMAPHORE: u32 = 2
+pub const OBJ_MUTEX: u32 = 3
+pub const OBJ_RECURSIVE: u32 = 4
+pub const OBJ_HEADER: u32 = 32
+
+fn slot_size(item: u32) -> u32 { (item + 3) & 0xfffffffc }
+
+pub fn obj_bytes(capacity: u32, item: u32) -> u32 { OBJ_HEADER + capacity * slot_size(item) }
+
+pub fn obj_init(q: u32, kind: u32, capacity: u32, item: u32, count: u32) needs { Mem } {
+    wipe(q, OBJ_HEADER)
+    Mem.store(q, kind)
+    Mem.store(q + 4, capacity)
+    Mem.store(q + 8, item)
+    Mem.store(q + 12, count)
+}
+
+pub fn obj_count(q: u32) -> u32 needs { Mem } { Mem.load(q + 12) }
+
+/// Faux si la file est pleine. Une source nulle ne copie rien (sémaphore).
+pub fn queue_push(q: u32, src: u32, front: bool) -> bool needs { Mem } {
+    let cap = Mem.load(q + 4)
+    let count = Mem.load(q + 12)
+    if count >= cap { return false }
+    let item = Mem.load(q + 8)
+    if item > 0 {
+        let head = Mem.load(q + 16)
+        let index = if front { (head + cap - 1) % cap } else { (head + count) % cap }
+        if front { Mem.store(q + 16, index) }
+        Mem.copy(q + OBJ_HEADER + index * slot_size(item), src, item)
+    }
+    Mem.store(q + 12, count + 1)
+    true
+}
+
+pub fn queue_pop(q: u32, dst: u32) -> bool needs { Mem } {
+    let count = Mem.load(q + 12)
+    if count == 0 { return false }
+    let item = Mem.load(q + 8)
+    if item > 0 {
+        let head = Mem.load(q + 16)
+        Mem.copy(dst, q + OBJ_HEADER + head * slot_size(item), item)
+        Mem.store(q + 16, (head + 1) % Mem.load(q + 4))
+    }
+    Mem.store(q + 12, count - 1)
+    true
+}
+
+/// `who` est l'identifiant de tâche (indice + 1).
+pub fn mutex_try(m: u32, who: u32) -> bool needs { Mem } {
+    let owner = Mem.load(m + 20)
+    if owner == 0 {
+        Mem.store(m + 20, who)
+        Mem.store(m + 24, 1)
+        return true
+    }
+    if owner != who || Mem.load(m) != OBJ_RECURSIVE { return false }
+    Mem.store(m + 24, Mem.load(m + 24) + 1)
+    true
+}
+
+/// Rend vrai quand le mutex redevient libre ; faux s'il reste tenu ou n'est pas à `who`.
+pub fn mutex_release(m: u32, who: u32) -> bool needs { Mem } {
+    if Mem.load(m + 20) != who { return false }
+    let depth = Mem.load(m + 24) - 1
+    Mem.store(m + 24, depth)
+    if depth > 0 { return false }
+    Mem.store(m + 20, 0)
+    true
+}
+
+// --- Ordonnanceur : table de TCB de 64 octets. ---
+// 0 état, 4 priorité, 8 sp, 12/16 réveil (µs), 20 objet attendu, 24 pile, 28 état du runtime,
+// 32 sémaphore propre, 36 échéance atteinte, 40 priorité de base, 44 nombre d'entrées en exécution.
+
+pub const MAX_TASKS: u32 = 24
+pub const TCB: u32 = 64
+pub const FREE: u32 = 0
+pub const READY: u32 = 1
+pub const BLOCKED: u32 = 2
+pub const FOREVER: u64 = 0xffffffffffffffff
+
+fn load64(at: u32) -> u64 needs { Mem } {
+    Mem.load(at).to_u64() | (Mem.load(at + 4).to_u64() << 32)
+}
+
+fn store64(at: u32, value: u64) needs { Mem } {
+    Mem.store(at, value.to_u32())
+    Mem.store(at + 4, (value >> 32).to_u32())
+}
+
+/// La tâche prête la plus prioritaire, en commençant après `current` pour tourner à priorité égale.
+pub fn sched_pick(tasks: u32, current: u32) -> u32 needs { Mem } {
+    loop (i: u32 = 1, best = current, prio: u32 = 0, found = false) {
+        if i > MAX_TASKS { break best }
+        let at = (current + i) % MAX_TASKS
+        let t = tasks + at * TCB
+        if Mem.load(t) == READY && (!found || Mem.load(t + 4) > prio) {
+            continue(i + 1, at, Mem.load(t + 4), true)
+        }
+        continue(i + 1, best, prio, found)
+    }
+}
+
+pub fn sched_block(t: u32, object: u32, deadline: u64) needs { Mem } {
+    Mem.store(t, BLOCKED)
+    Mem.store(t + 20, object)
+    Mem.store(t + 36, 0)
+    store64(t + 12, deadline)
+}
+
+/// Réveille les tâches arrivées à échéance et rend la prochaine échéance.
+pub fn sched_expire(tasks: u32, now: u64) -> u64 needs { Mem } {
+    loop (i: u32 = 0, next = FOREVER) {
+        if i >= MAX_TASKS { break next }
+        let t = tasks + i * TCB
+        if Mem.load(t) != BLOCKED { continue(i + 1, next) }
+        let at = load64(t + 12)
+        if at <= now {
+            Mem.store(t, READY)
+            Mem.store(t + 36, 1)
+            continue(i + 1, next)
+        }
+        continue(i + 1, if at < next { at } else { next })
+    }
+}
+
+/// Réveille les tâches qui attendent `object` et rend leur plus haute priorité (0 sans réveil).
+pub fn sched_wake(tasks: u32, object: u32) -> u32 needs { Mem } {
+    loop (i: u32 = 0, high: u32 = 0) {
+        if i >= MAX_TASKS { break high }
+        let t = tasks + i * TCB
+        if Mem.load(t) != BLOCKED || Mem.load(t + 20) != object { continue(i + 1, high) }
+        Mem.store(t, READY)
+        let p = Mem.load(t + 4)
+        continue(i + 1, if p > high { p } else { high })
+    }
+}
+
+/// Priorité due à `who` : la sienne, ou celle de la tâche la plus haute qui attend un de ses mutex.
+pub fn sched_inherited(tasks: u32, who: u32) -> u32 needs { Mem } {
+    loop (i: u32 = 0, high = Mem.load(tasks + (who - 1) * TCB + 40)) {
+        if i >= MAX_TASKS { break high }
+        let t = tasks + i * TCB
+        if Mem.load(t) != BLOCKED { continue(i + 1, high) }
+        let object = Mem.load(t + 20)
+        let kind = Mem.load(object)
+        if (kind != OBJ_MUTEX && kind != OBJ_RECURSIVE) || Mem.load(object + 20) != who { continue(i + 1, high) }
+        let p = Mem.load(t + 4)
+        continue(i + 1, if p > high { p } else { high })
+    }
+}
+
+// --- Minuteries logicielles : 0 prise, 4 active, 8 fonction, 12 argument, 16/20 échéance, 24 période. ---
+
+pub const MAX_TIMERS: u32 = 48
+pub const TIMER: u32 = 32
+
+/// La minuterie échue la plus ancienne (adresse), 0 sinon, et la prochaine échéance.
+pub fn timer_due(timers: u32, now: u64) -> (u32, u64) needs { Mem } {
+    loop (i: u32 = 0, due: u32 = 0, first = FOREVER) {
+        if i >= MAX_TIMERS { break (due, first) }
+        let t = timers + i * TIMER
+        if Mem.load(t + 4) == 0 { continue(i + 1, due, first) }
+        let at = load64(t + 16)
+        if at >= first { continue(i + 1, due, first) }
+        continue(i + 1, if at <= now { t } else { due }, at)
+    }
+}
+
+/// Désarme une minuterie échue ou la reporte d'une période, sans rattraper les retards.
+pub fn timer_advance(t: u32, now: u64) needs { Mem } {
+    let period = Mem.load(t + 24).to_u64()
+    if period == 0 {
+        Mem.store(t + 4, 0)
+        return
+    }
+    let next = load64(t + 16) + period
+    store64(t + 16, if next > now { next } else { now + period })
+}
+
+// --- Partie liée à la puce. ---
+
+const CUR: u32 = 0
+const HEAP_START: u32 = 4
+const HEAP_END: u32 = 8
+const SWITCHES: u32 = 12
+/// Vrai quand personne ne lit le journal USB.
+const LOG_STUCK: u32 = 16
+/// Sémaphore de la tâche de l'application et mot qu'elle prête à la tâche du son, 0 sans elles.
+const APP_WAKE: u32 = 20
+const APP_SLOT: u32 = 24
+/// Octets pris dans les piles des pilotes en PSRAM.
+const DRIVERS_USED: u32 = 28
+/// Vrai quand le tas du noyau en PSRAM est ouvert.
+const OUTER_OPEN: u32 = 32
+/// Octets de la PSRAM ; trop petite, elle n'est pas mappée et rien ne doit y toucher.
+const PSRAM_SEEN: u32 = 36
+const TASKS: u32 = 256
+const TIMERS: u32 = 2048
+const IRQS: u32 = 4096
+/// Objet d'attente de la tâche des minuteries, puis celui des sommeils.
+const TIMER_WAIT: u32 = 4352
+const SLEEP_WAIT: u32 = 4356
+/// Taille de `chip_kernel_mem` (chip/boot.blood).
+const KERNEL_BYTES: u32 = 4480
+
+const RAM_END: u32 = 0x3fced000
+const CANARY: u32 = 0x5afe57ac
+const INT_SOFT: u32 = 7
+const INT_TICK: u32 = 12
+const SLICE_US: u64 = 10000
+pub const NO_TIMEOUT: u32 = 0xffffffff
+pub const TIMER_PRIORITY: u32 = 29
+/// Celle de la tâche principale, donc de l'écran. Le réseau est dessous, ce qui se touche et s'entend
+/// dessus, les radios bien au-dessus.
+pub const MAIN_PRIORITY: u32 = 2
+
+fn base() -> u32 needs { chip.Chip } { chip.Chip.area(0) }
+
+fn current_tcb() -> u32 needs { chip.Chip } {
+    base() + TASKS + chip.Chip.read(base() + CUR) * TCB
+}
+
+/// Identifiant de la tâche en cours (jamais 0).
+pub fn task_current() -> u32 needs { chip.Chip } { chip.Chip.read(base() + CUR) + 1 }
+
+/// Octet vers le journal USB Serial/JTAG ; perdu si personne ne lit, et l'attente n'a lieu qu'une fois.
+pub fn put(byte: u32) needs { chip.Chip } {
+    let stuck = chip.Chip.read(base() + LOG_STUCK) != 0
+    for _ in 0..(if stuck { 1u32 } else { 20000 }) {
+        if chip.Chip.read(0x60038004) & 2 != 0 {
+            chip.Chip.write(0x60038000, byte)
+            if byte == 10 { chip.Chip.write(0x60038004, 1) }
+            if stuck { chip.Chip.write(base() + LOG_STUCK, 0) }
+            return
+        }
+    }
+    chip.Chip.write(base() + LOG_STUCK, 1)
+}
+
+/// N'alloue rien : utilisable dans les interruptions.
+pub fn say(text: str) needs { chip.Chip } {
+    for i in 0..text.len() { put(text.byte(i).to_u32()) }
+}
+
+pub fn say_hex(value: u32) needs { chip.Chip } {
+    say("0x")
+    for i in 0..8u32 {
+        let d = (value >> (28 - i * 4)) & 15
+        put(if d < 10 { 48 + d } else { 87 + d })
+    }
+}
+
+pub fn say_num(value: u64) needs { chip.Chip } {
+    let scale = loop (s: u64 = 1) {
+        if value / s < 10 { break s }
+        continue(s * 10)
+    }
+    loop (s = scale) {
+        put((48 + (value / s) % 10).to_u32())
+        if s == 1 { break }
+        continue(s / 10)
+    }
+}
+
+/// Microsecondes depuis le démarrage, du SYSTIMER à 16 MHz.
+pub fn now_us() -> u64 needs { chip.Chip } {
+    let ps = chip.Chip.lock()
+    chip.Chip.write(0x60023004, 0x40000000)
+    while chip.Chip.read(0x60023004) & 0x20000000 == 0 {}
+    let hi = chip.Chip.read(0x60023040).to_u64()
+    let lo = chip.Chip.read(0x60023044).to_u64()
+    chip.Chip.unlock(ps)
+    ((hi << 32) | lo) / 16
+}
+
+fn set_alarm(at_us: u64) needs { chip.Chip } {
+    let ticks = at_us * 16
+    chip.Chip.write(0x60023034, 0)
+    chip.Chip.write(0x6002301c, (ticks >> 32).to_u32())
+    chip.Chip.write(0x60023020, ticks.to_u32())
+    chip.Chip.write(0x60023050, 1)
+}
+
+// --- Interruptions. ---
+// Les entrées 7 (réveil de l'ordonnanceur) et 12 (SYSTIMER) sont au noyau.
+
+/// Branche une source de la matrice sur une entrée du processeur.
+pub fn irq_route(source: u32, cpu_int: u32) needs { chip.Chip } {
+    chip.Chip.write(0x600c2000 + source * 4, cpu_int)
+}
+
+/// `handler` est un pointeur de fonction C `void (*)(void *)`, appelé en interruption.
+pub fn irq_register(cpu_int: u32, handler: u32, arg: u32) needs { chip.Chip } {
+    chip.Chip.write(base() + IRQS + cpu_int * 8 + 4, arg)
+    chip.Chip.write(base() + IRQS + cpu_int * 8, handler)
+}
+
+fn level_mask(level: u32) -> u32 {
+    if level == 1 { 0x000637ff } else if level == 2 { 0x00380000 } else { 0x28c08800 }
+}
+
+fn interrupts(level: u32) needs { chip.Chip } {
+    let pending = chip.Chip.ints_pending() & level_mask(level)
+    for n in 0..32u32 {
+        if pending & (1u32 << n) == 0 { continue }
+        if n == INT_TICK {
+            chip.Chip.write(0x6002306c, 1)
+        } else if n == INT_SOFT {
+            chip.Chip.ints_clear(1u32 << n)
+        } else {
+            let handler = chip.Chip.read(base() + IRQS + n * 8)
+            if handler == 0 {
+                chip.Chip.ints_off(1u32 << n)
+            } else {
+                let _ = chip.Chip.call1(handler, chip.Chip.read(base() + IRQS + n * 8 + 4))
+            }
+        }
+    }
+}
+
+// --- Commutation. ---
+
+fn reschedule(frame: u32) -> u32 needs { chip.Chip } {
+    provide { Mem.Live } {
+        let k = base()
+        let cur = Mem.load(k + CUR)
+        let old = k + TASKS + cur * TCB
+        Mem.store(old + 8, frame)
+        let stack = Mem.load(old + 24)
+        if Mem.load(old) != FREE && (frame < stack + 16 || Mem.load(stack) != CANARY) { panic("pile de tache debordee") }
+        let now = now_us()
+        let wake = sched_expire(k + TASKS, now)
+        let next = sched_pick(k + TASKS, cur)
+        let t = k + TASKS + next * TCB
+        if next != cur {
+            chip.Chip.set_switch(Mem.load(old + 28), Mem.load(t + 28))
+            chip.Chip.guard(Mem.load(t + 24))
+            Mem.store(k + CUR, next)
+            Mem.store(k + SWITCHES, Mem.load(k + SWITCHES) + 1)
+            Mem.store(t + 44, Mem.load(t + 44) + 1)
+        }
+        let slice = now + SLICE_US
+        set_alarm(if wake < slice { wake } else { slice })
+        Mem.load(t + 8)
+    }
+}
+
+/// Appelé par les vecteurs : `frame` est la trame sauvée, la valeur rendue celle à restaurer.
+pub fn chip_isr(frame: u32, level: u32) -> u32 needs { chip.Chip } {
+    if level == 1 {
+        let cause = chip.Chip.read(frame + 168)
+        if cause == 4 {
+            interrupts(1)
+        } else if cause == 1 {
+            chip.Chip.write(frame, chip.Chip.read(frame) + 3)
+        } else {
+            fatal(frame)
+        }
+    } else {
+        interrupts(level)
+    }
+    if chip.Chip.isr_depth() > 1 { return frame }
+    // Reste masqué jusqu'à `chip_swap` : une interruption imbriquée échangerait l'état du runtime sous ce code.
+    let _ = chip.Chip.lock()
+    reschedule(frame)
+}
+
+fn say_field(name: str, value: u32) needs { chip.Chip } {
+    say(name)
+    say_hex(value)
+}
+
+fn restart() needs { chip.Chip } {
+    say("redemarrage\n")
+    chip.Chip.delay_us(100000)
+    chip.Chip.reset()
+}
+
+/// La RAM interne vue comme données.
+fn in_dram(at: u32) -> bool { at >= 0x3fc88000 && at < 0x3fd00000 }
+
+/// Lignes de la pile d'appels au plus, comme esp-backtrace.
+const BACKTRACE: u32 = 10
+
+/// La pile d'appels à partir de la trame `sp`, dont les registres sont versés sur la pile : au plus
+/// 10 adresses d'appel, tant que les trames restent dans la RAM interne.
+pub fn say_backtrace(sp: u32) needs { chip.Chip } {
+    say("\nBacktrace:\n\n")
+    let at = sp
+    for _ in 0..BACKTRACE {
+        if !in_dram(at) { break }
+        // Les deux bits hauts d'une adresse de retour portent la taille de la fenêtre.
+        let back = (chip.Chip.read(at - 16) & 0x3fffffff) | 0x40000000
+        at = chip.Chip.read(at - 12)
+        if back == 0x40000000 || !in_dram(at) { break }
+        say_hex(back - 3)
+        say("\n")
+    }
+    say("\n")
+}
+
+/// Arrêt sur erreur : le message, la pile d'appels, puis un redémarrage.
+pub fn panic(why: str) needs { chip.Chip } {
+    let _ = chip.Chip.lock()
+    say("\n====================== PANIC ======================\n")
+    say(why)
+    say("\n")
+    say_backtrace(chip.Chip.frames())
+    restart()
+}
+
+/// Genre, expression et fonction notés par le runtime : un nom (longueur non nulle) ou un numéro.
+fn say_trap(at: u32) needs { chip.Chip } {
+    say_field(" piege_blood=", chip.Chip.read(at))
+    say_field(" expr=", chip.Chip.read(at + 4))
+    let name = chip.Chip.read(at + 8)
+    let len = chip.Chip.read(at + 12)
+    if len == 0 {
+        say_field(" fonction=", name)
+        return
+    }
+    say(" fonction=")
+    for i in 0..len { put((chip.Chip.read((name + i) & 0xfffffffc) >> (((name + i) & 3) * 8)) & 255) }
+}
+
+fn fatal(frame: u32) needs { chip.Chip } {
+    let _ = chip.Chip.lock()
+    let cause = chip.Chip.read(frame + 168)
+    say_field("\nPANIC exccause=", cause)
+    say_field(" pc=", chip.Chip.read(frame))
+    say_field(" addr=", chip.Chip.read(frame + 172))
+    say_field(" sp=", chip.Chip.read(frame + 12))
+    say(" tache=")
+    say_num(task_current().to_u64())
+    // Un piège Blood finit par une instruction illégale après avoir noté son code.
+    if cause == 0 { say_trap(chip.Chip.area(5)) }
+    say("\n")
+    say_backtrace(chip.Chip.read(frame + 12))
+    restart()
+}
+
+/// Double exception, ou point de surveillance si `cause` dépasse 255 (`addr` est alors la pile).
+pub fn chip_fatal_double(depc: u32, cause: u32, addr: u32) needs { chip.Chip } {
+    say(if cause > 255 { "\nPANIC pile debordee" } else { "\nPANIC double exception" })
+    say(" tache=")
+    say_num(task_current().to_u64())
+    say_field(" pc=", depc)
+    say_field(" exccause=", cause)
+    say_field(" addr=", addr)
+    say("\n")
+    restart()
+}
+
+// --- Tâches. ---
+
+/// Demande une commutation dès que les interruptions le permettent.
+fn preempt_if(priority: u32) needs { chip.Chip } {
+    if priority > chip.Chip.read(current_tcb() + 4) { chip.Chip.ints_set(1u32 << INT_SOFT) }
+}
+
+pub fn yield_now() needs { chip.Chip } { chip.Chip.switch_now() }
+
+/// Octets de la PSRAM que la puce annonce, 0 sans elle.
+pub fn psram_bytes() -> u32 needs { chip.Chip } { chip.Chip.read(base() + PSRAM_SEEN) }
+
+/// Octets libres du tas radio.
+pub fn free_bytes() -> u32 needs { chip.Chip } {
+    provide { Mem.Live } {
+        let ps = chip.Chip.lock()
+        let n = heap_available(Mem.load(base() + HEAP_START), Mem.load(base() + HEAP_END))
+        chip.Chip.unlock(ps)
+        n
+    }
+}
+
+/// Tas radio en RAM interne, aligné sur 8, hors du tas de Blood ; 0 s'il est plein.
+pub fn malloc(len: u32) -> u32 needs { chip.Chip } {
+    provide { Mem.Live } {
+        let ps = chip.Chip.lock()
+        let at = heap_alloc(Mem.load(base() + HEAP_START), Mem.load(base() + HEAP_END), len)
+        chip.Chip.unlock(ps)
+        at
+    }
+}
+
+pub fn free(at: u32) needs { chip.Chip } {
+    let ps = chip.Chip.lock()
+    provide { Mem.Live } { heap_release(at) }
+    chip.Chip.unlock(ps)
+}
+
+pub fn calloc(len: u32) -> u32 needs { chip.Chip } {
+    let at = malloc(len)
+    provide { Mem.Live } {
+        if at != 0 { wipe(at, (len + 3) & 0xfffffffc) }
+    }
+    at
+}
+
+/// 0 si le nouveau bloc n'a pas pu être pris : l'ancien reste alors valable.
+pub fn realloc(at: u32, len: u32) -> u32 needs { chip.Chip } {
+    if at == 0 { return malloc(len) }
+    let old = provide { Mem.Live } { heap_size_of(at) }
+    let new = malloc(len)
+    if new == 0 { return 0 }
+    chip.Chip.copy(new, at, if old < len { old } else { len })
+    free(at)
+    new
+}
+
+/// Tas du noyau en PSRAM, de `_outer_heap` à `_outer_stack` (chip/app.ld).
+const POOL_BYTES: u32 = 0x20000
+
+/// Comme `calloc`, en PSRAM : pour ce que seul le processeur lit, jamais un périphérique (DMA) ni la
+/// pile d'une tâche qui écrit en flash. Les interruptions peuvent s'en servir : elles sont masquées
+/// tant que le cache est suspendu. `free` le rend.
+pub fn calloc_outer(len: u32) -> u32 needs { chip.Chip } {
+    if !chip.ram.usable(psram_bytes()) { return 0 }
+    let start = chip.Chip.area(9)
+    provide { Mem.Live } {
+        let ps = chip.Chip.lock()
+        // Ouvert à la première demande : l'autotest écrit d'abord dans toute la PSRAM.
+        if Mem.load(base() + OUTER_OPEN) == 0 {
+            heap_init(start, start + POOL_BYTES)
+            Mem.store(base() + OUTER_OPEN, 1)
+        }
+        let at = heap_alloc(start, start + POOL_BYTES, len)
+        chip.Chip.unlock(ps)
+        if at != 0 { wipe(at, (len + 3) & 0xfffffffc) }
+        at
+    }
+}
+
+/// Crée une tâche : `entry` est un pointeur `void (*)(void *)`. 0 si mémoire ou table pleines.
+pub fn task_spawn(entry: u32, arg: u32, priority: u32, stack_bytes: u32) -> u32 needs { chip.Chip } {
+    // Marge pour la trame d'interruption et les fenêtres débordées.
+    let size = (stack_bytes + 1024 + 15) & 0xfffffff0
+    task_on(malloc(size), size, entry, arg, priority)
+}
+
+/// La pile de 160 Kio en PSRAM, à une seule tâche à la fois : la poignée de main TLS en prend plus
+/// que la RAM interne n'en laisse. Ses opérations de flash passent par la tâche des minuteries.
+const OUTER_BYTES: u32 = 0x28000
+/// Les piles des tâches des pilotes, après celle-ci.
+const DRIVERS_BYTES: u32 = 0x8000
+
+/// Comme `task_spawn`, sur la pile en PSRAM.
+pub fn task_spawn_outer(entry: u32, arg: u32, priority: u32) -> u32 needs { chip.Chip } {
+    let stack = chip.Chip.area(7)
+    provide { Mem.Live } { wipe(stack, OUTER_BYTES) }
+    task_on(stack, OUTER_BYTES, entry, arg, priority)
+}
+
+/// Comme `task_spawn`, pile en PSRAM, pour une tâche de pilote qui ne finit jamais : la RAM interne
+/// reste aux radios et aux tampons DMA. Sans PSRAM, ni radio ni DMA : la pile vient de la RAM interne.
+pub fn task_spawn_driver(entry: u32, arg: u32, priority: u32, stack_bytes: u32) -> u32 needs { chip.Chip } {
+    if !chip.ram.usable(psram_bytes()) { return task_spawn(entry, arg, priority, stack_bytes) }
+    let size = (stack_bytes + 1024 + 15) & 0xfffffff0
+    let ps = chip.Chip.lock()
+    let used = chip.Chip.read(base() + DRIVERS_USED)
+    let fits = used + size <= DRIVERS_BYTES
+    if fits { chip.Chip.write(base() + DRIVERS_USED, used + size) }
+    chip.Chip.unlock(ps)
+    if !fits { return 0 }
+    task_on(chip.Chip.area(7) + OUTER_BYTES + used, size, entry, arg, priority)
+}
+
+/// Vrai pour une adresse de la PSRAM.
+fn is_outer(at: u32) -> bool { at < 0x3e000000 }
+
+/// Rend une pile prise dans le tas radio.
+fn release_stack(stack: u32) needs { Mem } {
+    if stack != 0 && !is_outer(stack) { heap_release(stack) }
+}
+
+/// Les listes de travail du runtime pour la tâche d'indice `index` (chip/boot.blood).
+fn work_lists(index: u32) -> u32 needs { chip.Chip } { chip.Chip.area(8) + index * 2560 }
+
+fn task_on(stack: u32, size: u32, entry: u32, arg: u32, priority: u32) -> u32 needs { chip.Chip } {
+    let state = malloc(chip.Chip.state_size())
+    if stack == 0 || state == 0 {
+        if !is_outer(stack) { free(stack) }
+        free(state)
+        return 0
+    }
+    provide { Mem.Live } {
+        let top = (stack + size) & 0xfffffff0
+        let frame = top - 288
+        wipe(frame, 288)
+        Mem.store(stack, CANARY)
+        Mem.store(frame, chip.Chip.entry(4))
+        Mem.store(frame + 4, 0x40020)
+        Mem.store(frame + 12, top - 32)
+        Mem.store(frame + 16, entry)
+        Mem.store(frame + 20, arg)
+        let ps = chip.Chip.lock()
+        let k = base()
+        let id = loop (i: u32 = 0) {
+            if i >= MAX_TASKS { break 0 }
+            let t = k + TASKS + i * TCB
+            if Mem.load(t) != FREE { continue(i + 1) }
+            wipe(t, TCB)
+            chip.Chip.state_init(state, work_lists(i))
+            Mem.store(t + 4, priority)
+            Mem.store(t + 40, priority)
+            Mem.store(t + 8, frame)
+            Mem.store(t + 24, stack)
+            Mem.store(t + 28, state)
+            Mem.store(t, READY)
+            break i + 1
+        }
+        if id == 0 {
+            release_stack(stack)
+            heap_release(state)
+        } else {
+            preempt_if(priority)
+        }
+        chip.Chip.unlock(ps)
+        id
+    }
+}
+
+/// Supprime une tâche, la sienne si `id` vaut 0 ; la tâche principale ne se supprime pas.
+pub fn task_delete(id: u32) needs { chip.Chip } {
+    let who = if id == 0 { task_current() } else { id }
+    if who == 1 || who > MAX_TASKS { return }
+    provide { Mem.Live } {
+        let ps = chip.Chip.lock()
+        let t = base() + TASKS + (who - 1) * TCB
+        if Mem.load(t) != FREE {
+            Mem.store(t, FREE)
+            // La mémoire rendue reste intacte jusqu'à la commutation, interruptions masquées.
+            release_stack(Mem.load(t + 24))
+            heap_release(Mem.load(t + 28))
+            heap_release(Mem.load(t + 32))
+            if who == task_current() { chip.Chip.switch_now() }
+        }
+        chip.Chip.unlock(ps)
+    }
+}
+
+pub fn chip_exit() needs { chip.Chip } { task_delete(0) }
+
+fn deadline_after(timeout_ms: u32) -> u64 needs { chip.Chip } {
+    if timeout_ms == NO_TIMEOUT { FOREVER } else { now_us() + timeout_ms.to_u64() * 1000 }
+}
+
+/// Interruptions masquées : endort la tâche sur `object` jusqu'à un réveil ou l'échéance.
+fn block(object: u32, deadline: u64) needs { chip.Chip } {
+    provide { Mem.Live } { sched_block(current_tcb(), object, deadline) }
+    chip.Chip.switch_now()
+}
+
+pub fn sleep_us(us: u64) needs { chip.Chip } {
+    let until = now_us() + us
+    while now_us() < until {
+        let ps = chip.Chip.lock()
+        block(base() + SLEEP_WAIT, until)
+        chip.Chip.unlock(ps)
+    }
+}
+
+pub fn sleep_ms(ms: u32) needs { chip.Chip } { sleep_us(ms.to_u64() * 1000) }
+
+fn wake(object: u32) needs { chip.Chip } {
+    let high = provide { Mem.Live } { sched_wake(base() + TASKS, object) }
+    preempt_if(high)
+}
+
+// --- Sémaphores, mutex, files. ---
+
+fn obj_new(kind: u32, capacity: u32, item: u32, count: u32) -> u32 needs { chip.Chip } {
+    let q = malloc(obj_bytes(capacity, item))
+    provide { Mem.Live } {
+        if q != 0 { obj_init(q, kind, capacity, item, count) }
+    }
+    q
+}
+
+pub fn sem_new(max: u32, initial: u32) -> u32 needs { chip.Chip } { obj_new(OBJ_SEMAPHORE, max, 0, initial) }
+
+pub fn mutex_new(recursive: bool) -> u32 needs { chip.Chip } {
+    obj_new(if recursive { OBJ_RECURSIVE } else { OBJ_MUTEX }, 0, 0, 0)
+}
+
+pub fn queue_new(capacity: u32, item: u32) -> u32 needs { chip.Chip } { obj_new(OBJ_QUEUE, capacity, item, 0) }
+
+/// Une file en PSRAM (`calloc_outer`).
+pub fn queue_new_outer(capacity: u32, item: u32) -> u32 needs { chip.Chip } {
+    let q = calloc_outer(obj_bytes(capacity, item))
+    provide { Mem.Live } {
+        if q != 0 { obj_init(q, OBJ_QUEUE, capacity, item, 0) }
+    }
+    q
+}
+
+pub fn obj_delete(q: u32) needs { chip.Chip } { free(q) }
+
+pub fn queue_len(q: u32) -> u32 needs { chip.Chip } {
+    provide { Mem.Live } { obj_count(q) }
+}
+
+/// Envoi (`send`) ou réception d'un élément ; en interruption, n'attend jamais.
+priv fn transfer(q: u32, at: u32, timeout_ms: u32, send: bool, front: bool) -> bool needs { chip.Chip } {
+    let deadline = deadline_after(timeout_ms)
+    loop (waiting = true) {
+        let ps = chip.Chip.lock()
+        let done = provide { Mem.Live } {
+            if send { queue_push(q, at, front) } else { queue_pop(q, at) }
+        }
+        if done {
+            wake(q)
+            chip.Chip.unlock(ps)
+            break true
+        }
+        if !waiting || timeout_ms == 0 || chip.Chip.isr_depth() > 0 {
+            chip.Chip.unlock(ps)
+            break false
+        }
+        block(q, deadline)
+        let more = now_us() < deadline
+        chip.Chip.unlock(ps)
+        continue(more)
+    }
+}
+
+pub fn queue_send(q: u32, item: u32, timeout_ms: u32) -> bool needs { chip.Chip } {
+    transfer(q, item, timeout_ms, true, false)
+}
+
+pub fn queue_send_front(q: u32, item: u32, timeout_ms: u32) -> bool needs { chip.Chip } {
+    transfer(q, item, timeout_ms, true, true)
+}
+
+pub fn queue_recv(q: u32, item: u32, timeout_ms: u32) -> bool needs { chip.Chip } {
+    transfer(q, item, timeout_ms, false, false)
+}
+
+pub fn sem_give(s: u32) -> bool needs { chip.Chip } { transfer(s, 0, 0, true, false) }
+
+pub fn sem_take(s: u32, timeout_ms: u32) -> bool needs { chip.Chip } { transfer(s, 0, timeout_ms, false, false) }
+
+/// Le réveil de la tâche de l'application : ce qui l'attend (appui, contact, jauge, paquet
+/// Bluetooth) le donne avec `app_signal`.
+pub fn app_wake_open() needs { chip.Chip } { chip.Chip.write(base() + APP_WAKE, sem_new(1, 0)) }
+
+pub fn app_signal() needs { chip.Chip } {
+    let sem = chip.Chip.read(base() + APP_WAKE)
+    if sem != 0 { let _ = sem_give(sem) }
+}
+
+pub fn app_wait(ms: u32) needs { chip.Chip } { let _ = sem_take(chip.Chip.read(base() + APP_WAKE), ms) }
+
+pub fn set_app_slot(value: u32) needs { chip.Chip } { chip.Chip.write(base() + APP_SLOT, value) }
+pub fn app_slot() -> u32 needs { chip.Chip } { chip.Chip.read(base() + APP_SLOT) }
+
+/// Héritage de priorité : le détenteur monte au niveau de qui l'attend.
+pub fn mutex_lock(m: u32, timeout_ms: u32) -> bool needs { chip.Chip } {
+    let deadline = deadline_after(timeout_ms)
+    let who = task_current()
+    loop (waiting = true) {
+        let ps = chip.Chip.lock()
+        let done = provide { Mem.Live } { mutex_try(m, who) }
+        if done || !waiting || timeout_ms == 0 || chip.Chip.isr_depth() > 0 {
+            chip.Chip.unlock(ps)
+            break done
+        }
+        let owner = base() + TASKS + (chip.Chip.read(m + 20) - 1) * TCB
+        let mine = chip.Chip.read(current_tcb() + 4)
+        if chip.Chip.read(owner + 4) < mine { chip.Chip.write(owner + 4, mine) }
+        block(m, deadline)
+        let more = now_us() < deadline
+        chip.Chip.unlock(ps)
+        continue(more)
+    }
+}
+
+pub fn mutex_unlock(m: u32) -> bool needs { chip.Chip } {
+    let who = task_current()
+    let ps = chip.Chip.lock()
+    let owned = chip.Chip.read(m + 20) == who
+    if provide { Mem.Live } { mutex_release(m, who) } {
+        let t = current_tcb()
+        let had = chip.Chip.read(t + 4)
+        let due = provide { Mem.Live } { sched_inherited(base() + TASKS, who) }
+        chip.Chip.write(t + 4, due)
+        wake(m)
+        // Une tâche prête entre les deux priorités n'attend pas la fin de la tranche.
+        if due < had { chip.Chip.ints_set(1u32 << INT_SOFT) }
+    }
+    chip.Chip.unlock(ps)
+    owned
+}
+
+/// Sémaphore propre à la tâche en cours (`wifi_thread_semphr_get`).
+pub fn thread_semaphore() -> u32 needs { chip.Chip } {
+    let t = current_tcb()
+    if chip.Chip.read(t + 32) == 0 { chip.Chip.write(t + 32, sem_new(1, 0)) }
+    chip.Chip.read(t + 32)
+}
+
+/// Octets jamais touchés de la pile de la tâche en cours, au-dessus de sa marque.
+pub fn stack_left() -> u64 needs { chip.Chip } {
+    let bottom = chip.Chip.read(current_tcb() + 24)
+    loop (i: u32 = 4) {
+        if chip.Chip.read(bottom + i) != 0 { break i.to_u64() }
+        continue(i + 4)
+    }
+}
+
+/// Nombre de commutations depuis le démarrage.
+pub fn switches() -> u32 needs { chip.Chip } { chip.Chip.read(base() + SWITCHES) }
+
+/// Bas de la pile d'une tâche endormie et son pointeur de pile, pour mesurer sa marge.
+pub fn task_stack(id: u32) -> (u32, u32) needs { chip.Chip } {
+    let t = base() + TASKS + (id - 1) * TCB
+    (chip.Chip.read(t + 24), chip.Chip.read(t + 8))
+}
+
+pub fn task_runs(id: u32) -> u32 needs { chip.Chip } { chip.Chip.read(base() + TASKS + (id - 1) * TCB + 44) }
+
+// --- Minuteries logicielles, appelées par une tâche dédiée. ---
+
+/// `handler` est un pointeur `void (*)(void *)`. 0 si la table est pleine.
+pub fn timer_new(handler: u32, arg: u32) -> u32 needs { chip.Chip } {
+    provide { Mem.Live } {
+        let ps = chip.Chip.lock()
+        let first = base() + TIMERS
+        let found = loop (i: u32 = 0) {
+            if i >= MAX_TIMERS { break 0 }
+            let t = first + i * TIMER
+            if Mem.load(t) != 0 { continue(i + 1) }
+            wipe(t, TIMER)
+            Mem.store(t, 1)
+            Mem.store(t + 8, handler)
+            Mem.store(t + 12, arg)
+            break t
+        }
+        chip.Chip.unlock(ps)
+        found
+    }
+}
+
+pub fn timer_start(t: u32, us: u32, periodic: bool) needs { chip.Chip } {
+    let at = now_us() + us.to_u64()
+    let ps = chip.Chip.lock()
+    chip.Chip.write(t + 16, at.to_u32())
+    chip.Chip.write(t + 20, (at >> 32).to_u32())
+    chip.Chip.write(t + 24, if periodic { us } else { 0 })
+    chip.Chip.write(t + 4, 1)
+    wake(base() + TIMER_WAIT)
+    chip.Chip.unlock(ps)
+}
+
+pub fn timer_stop(t: u32) needs { chip.Chip } { chip.Chip.write(t + 4, 0) }
+
+pub fn timer_delete(t: u32) needs { chip.Chip } {
+    let ps = chip.Chip.lock()
+    chip.Chip.write(t + 4, 0)
+    chip.Chip.write(t, 0)
+    chip.Chip.unlock(ps)
+}
+
+/// `unused` vaut 0 sur la puce : la boucle ne finit pas.
+pub fn chip_timer_task(unused: u32) needs { chip.Chip } {
+    loop (n = unused) {
+        let now = now_us()
+        let ps = chip.Chip.lock()
+        let call = provide { Mem.Live } {
+            let (due, next) = timer_due(base() + TIMERS, now)
+            if due == 0 {
+                block(base() + TIMER_WAIT, next)
+                (0u32, 0u32)
+            } else {
+                let pair = (Mem.load(due + 8), Mem.load(due + 12))
+                timer_advance(due, now)
+                pair
+            }
+        }
+        chip.Chip.unlock(ps)
+        if call.0 != 0 { let _ = chip.Chip.call1(call.0, call.1) }
+        if n > 0 { break }
+        continue(n)
+    }
+}
+
+// --- Identité, hasard, chiens de garde, horloge. ---
+
+/// Générateur matériel (aléa vrai quand une radio tourne).
+pub fn random() -> u32 needs { chip.Chip } { chip.Chip.read(0x6003507c) }
+
+/// Adresse MAC d'usine, octet de poids fort dans les bits 47..40.
+pub fn mac() -> u64 needs { chip.Chip } {
+    (chip.Chip.read(0x60007048).to_u64() & 0xffff) << 32 | chip.Chip.read(0x60007044).to_u64()
+}
+
+pub fn watchdogs_off() needs { chip.sleep.Soc } {
+    rwdt_off()
+    // Super-watchdog : alimentation automatique.
+    chip.sleep.Soc.write(0x600080b8, 0x8f1d312a)
+    chip.sleep.Soc.write(0x600080b4, chip.sleep.Soc.read(0x600080b4) | 0x80000000)
+    chip.sleep.Soc.write(0x600080b8, 0)
+    for group in [0x6001f000u32, 0x60020000u32] {
+        chip.sleep.Soc.write(group + 0x64, 0x50d83aa1)
+        chip.sleep.Soc.write(group + 0x48, 0)
+        chip.sleep.Soc.write(group + 0x64, 0)
+    }
+}
+
+pub fn rwdt_disarm() needs { chip.Chip } { provide { chip.sleep.Soc.Live } { rwdt_off() } }
+
+pub fn rwdt_off() needs { chip.sleep.Soc } {
+    chip.sleep.Soc.write(0x600080b0, 0x50d83aa1)
+    chip.sleep.Soc.write(0x60008098, 0)
+    chip.sleep.Soc.write(0x600080b0, 0)
+}
+
+/// Période d'une horloge lente à 136 kHz, en Q13.19 comme STORE1.
+const NOMINAL_PERIOD: u32 = 3855058
+
+/// Remise à zéro du système après `ms`, sauf `rwdt_disarm`.
+pub fn rwdt_arm(ms: u32) needs { chip.Chip } { provide { chip.sleep.Soc.Live } { rwdt_on(ms) } }
+
+pub fn rwdt_on(ms: u32) needs { chip.sleep.Soc } {
+    chip.sleep.Soc.write(0x600080b0, 0x50d83aa1)
+    // La période mesurée au démarrage ; sans mesure, celle de 136 kHz : un délai nul redémarrerait aussitôt.
+    let measured = chip.sleep.Soc.read(chip.sleep.STORE1)
+    let ticks = chip.sleep.us_to_rtc_ticks(ms.to_u64() * 1000, if measured == 0 { NOMINAL_PERIOD } else { measured })
+    // L'étage 0 compte 2 << WDT_DELAY_SEL (eFuse) fois plus lentement que son registre.
+    let shift = 1 + ((chip.sleep.Soc.read(0x60007034) >> 16) & 3)
+    chip.sleep.Soc.write(0x6000809c, ((ticks & 0xffffffff) >> shift.to_u64()).to_u32())
+    // Remise à zéro du système et du domaine RTC (4), durées de reset longues, arrêt en veille.
+    chip.sleep.Soc.write(0x60008098, 0xc007e200)
+    chip.sleep.Soc.write(0x600080ac, 0x80000000)
+    chip.sleep.Soc.write(0x600080b0, 0)
+}
+
+/// Réglages (RTC, numérique) de la tension à 240 MHz, depuis les mots 3 à 5 du bloc eFuse 1 et la
+/// version majeure du bloc 2. 28 sans étalonnage d'usine, comme esp-hal.
+pub fn dbias_240mhz(w3: u32, w4: u32, w5: u32, major: u32) -> (u32, u32) {
+    let minor = (w3 >> 24) & 7
+    let hvt = ((w5 >> 11) & 31).to_i32()
+    let known = (major == 0 && minor == 1) || (major == 1 && minor >= 2) || major > 1
+    if !known || hvt == 0 { return (28, 28) }
+    let k_rtc = 198 + chip.sleep.signed(w4 >> 13, 7)
+    let k_dig = 211 + chip.sleep.signed(w4 >> 20, 7)
+    let v_rtc = 10181 + chip.sleep.signed((w4 >> 27) | (w5 << 5), 8) * 20
+    let v_dig = 10841 + chip.sleep.signed(w5 >> 3, 8) * 20
+    let top = chip.sleep.lowest_dbias(v_dig, k_dig, 13000)
+    let dig = if top < hvt + 3 { top } else { hvt + 3 }
+    let rtc = chip.sleep.lowest_dbias(v_rtc, k_rtc, v_dig + k_dig * (dig - 20) - 250)
+    (rtc.to_u32(), dig.to_u32())
+}
+
+pub fn cpu_240mhz() needs { chip.sleep.Soc } {
+    let (rtc, dig) = dbias_240mhz(chip.sleep.Soc.read(0x60007050), chip.sleep.Soc.read(0x60007054),
+        chip.sleep.Soc.read(0x60007058), chip.sleep.Soc.read(0x6000706c) & 3)
+    chip.sleep.Soc.regi2c(0x6d, 1, 4, 4, 0, rtc)
+    chip.sleep.Soc.regi2c(0x6d, 1, 6, 4, 0, dig)
+    chip.sleep.Soc.delay_us(40)
+    // Les six étages du régulateur interne, requis à 240 MHz.
+    chip.sleep.Soc.write(0x600081fc, chip.sleep.Soc.read(0x600081fc) & 0xfff81fff)
+    // PLL à 480 MHz (bit 2), CPU à 240 (période 2), source PLL.
+    chip.sleep.Soc.write(0x600c0010, (chip.sleep.Soc.read(0x600c0010) & 0xfffffff8) | 6)
+    chip.sleep.Soc.write(0x600c0060, (chip.sleep.Soc.read(0x600c0060) & 0xfffff000) | 0x400)
+    chip.sleep.Soc.cpu_mhz(240)
+}
+
+// --- Flash : par la ROM, à travers un tampon de RAM interne. ---
+
+pub const SECTOR: u32 = 4096
+const FLASH_LIMIT: u32 = 0x1000000
+
+/// Le cache de la PSRAM est suspendu pendant l'opération : une tâche dont la pile y est la confie à
+/// la tâche des minuteries. Une seule tâche à la fois, comme pour le tampon.
+fn flash_op(op: u32, at: u32, buf: u32, len: u32) -> u32 needs { chip.Chip } {
+    if !is_outer(chip.Chip.read(current_tcb() + 24)) { return chip.Chip.flash(op, at, buf, len) }
+    let job = chip.Chip.area(6)
+    if chip.Chip.read(job + 24) == 0 { chip.Chip.write(job + 24, timer_new(chip.Chip.entry(5), job)) }
+    let timer = chip.Chip.read(job + 24)
+    if timer == 0 { panic("plus de minuterie pour la flash") }
+    chip.Chip.write(job, op)
+    chip.Chip.write(job + 4, at)
+    chip.Chip.write(job + 8, buf)
+    chip.Chip.write(job + 12, len)
+    chip.Chip.write(job + 20, 0)
+    timer_start(timer, 0, false)
+    // La tâche des minuteries passe devant : l'attente ne sert que si une autre minuterie la retient.
+    while chip.Chip.read(job + 20) == 0 { sleep_us(100) }
+    chip.Chip.read(job + 16)
+}
+
+/// `at`, `into` et `len` sont alignés sur 4 ; `into` est en RAM interne.
+/// La ROM adresse la flash en 24 bits : les partitions sont toutes sous 16 Mio, et le reste est refusé.
+pub fn flash_read_raw(at: u32, into: u32, len: u32) -> bool needs { chip.Chip } {
+    at < FLASH_LIMIT && len <= FLASH_LIMIT - at && flash_op(0, at, into, len) == 0
+}
+
+pub fn flash_write_raw(at: u32, from: u32, len: u32) -> bool needs { chip.Chip } {
+    at < FLASH_LIMIT && len <= FLASH_LIMIT - at && flash_op(1, at, from, len) == 0
+}
+
+pub fn flash_erase_sector(at: u32) -> bool needs { chip.Chip } {
+    at < FLASH_LIMIT && flash_op(2, at, 0, SECTOR) == 0
+}
+
+/// Lit `len` octets à partir d'une adresse alignée sur 4. Une seule tâche à la fois (tampon unique).
+pub fn flash_read(at: u32, len: u32) -> Option<Vec<u8>> needs { chip.Chip } {
+    let out = Vec.with_capacity<u8>(len.to_u64())
+    let bounce = chip.Chip.area(4)
+    loop (done: u32 = 0) {
+        if done >= len { break }
+        let n = if len - done < SECTOR { len - done } else { SECTOR }
+        if !flash_read_raw(at + done, bounce, (n + 3) & 0xfffffffc) { return .None }
+        for i in 0..n { out.push((chip.Chip.read(bounce + (i & 0xfffffffc)) >> ((i & 3) * 8)).to_u8()) }
+        continue(done + n)
+    }
+    .Some(out)
+}
+
+/// Écrit dans des secteurs effacés ; la fin du dernier mot est complétée de 0xff.
+pub fn flash_write(at: u32, data: [u8]) -> bool needs { chip.Chip } {
+    let bounce = chip.Chip.area(4)
+    let len = data.len()
+    loop (done: u64 = 0) {
+        if done >= len { break true }
+        let n = if len - done < 4096 { len - done } else { 4096 }
+        for w in 0..(n + 3) / 4 {
+            let word = loop (b: u64 = 0, acc: u32 = 0) {
+                if b >= 4 { break acc }
+                let i = w * 4 + b
+                let byte = if i < n { data[done + i].to_u32() } else { 0xff }
+                continue(b + 1, acc | (byte << (b * 8).to_u32()))
+            }
+            chip.Chip.write(bounce + (w * 4).to_u32(), word)
+        }
+        if !flash_write_raw(at + done.to_u32(), bounce, ((n + 3) & 0xfffffffc).to_u32()) { break false }
+        continue(done + n)
+    }
+}
+
+// --- Démarrage. ---
+
+fn init() needs { chip.Chip } {
+    provide { chip.sleep.Soc.Live } {
+        watchdogs_off()
+        cpu_240mhz()
+    }
+    say("noyau: 240 MHz\n")
+    let psram = chip.ram.psram_init()
+    provide { Mem.Live } {
+        let k = base()
+        wipe(k, KERNEL_BYTES)
+        Mem.store(k + PSRAM_SEEN, psram)
+        let start = (chip.Chip.area(3) + 7) & 0xfffffff8
+        heap_init(start, RAM_END)
+        Mem.store(k + HEAP_START, start)
+        Mem.store(k + HEAP_END, RAM_END)
+        // Toute source de la matrice part sur une entrée jamais activée.
+        for source in 0..99u32 { irq_route(source, 16) }
+        // La tâche en cours devient la tâche 1, sur la pile principale.
+        let main = k + TASKS
+        Mem.store(main, READY)
+        Mem.store(main + 4, MAIN_PRIORITY)
+        Mem.store(main + 40, MAIN_PRIORITY)
+        Mem.store(main + 24, chip.Chip.area(2))
+        Mem.store(chip.Chip.area(2), CANARY)
+        chip.Chip.guard(chip.Chip.area(2))
+        let state = malloc(chip.Chip.state_size())
+        chip.Chip.state_init(state, work_lists(0))
+        Mem.store(main + 28, state)
+    }
+    // La tâche de repos ne rend jamais la main : `chip_idle` remplace l'enrobage.
+    let idle = task_spawn(chip.Chip.entry(3), 0, 0, 1024)
+    let timers = task_spawn(chip.Chip.entry(2), 0, TIMER_PRIORITY, 8192)
+    if idle == 0 || timers == 0 { panic("taches du noyau") }
+    // SYSTIMER : unité 0 et comparateur 0 actifs, interruption sur l'entrée de niveau 1.
+    chip.Chip.write(0x60023000, chip.Chip.read(0x60023000) | 0x41000000)
+    chip.Chip.write(0x6002306c, 1)
+    chip.Chip.write(0x60023064, 1)
+    irq_route(57, INT_TICK)
+    set_alarm(now_us() + SLICE_US)
+    chip.Chip.ints_on((1u32 << INT_TICK) | (1u32 << INT_SOFT))
+    // Le point d'entrée a tout masqué : la tâche principale devient interruptible.
+    chip.Chip.unlock(0x40020)
+}
+
+/// Appelé par le point d'entrée, interruptions fermées, sur la pile principale. L'application reçoit la
+/// taille de la PSRAM : c'est elle qui vit sans, un programme d'essai non.
+pub fn chip_start() needs { chip.Chip } {
+    init()
+    say("noyau: ordonnanceur lance\n")
+    // Le programme d'essai, lié seulement s'il est l'entrée de la construction, passe avant l'application.
+    let selftest = chip.Chip.entry(1)
+    let program = if selftest != 0 { selftest } else { chip.Chip.entry(0) }
+    if selftest != 0 && !chip.ram.usable(psram_bytes()) { panic("PSRAM de 8 Mio absente") }
+    if program != 0 { let _ = chip.Chip.call1(program, psram_bytes()) }
+    while true { sleep_ms(3600000) }
+}
+
+namespace chip.ram
+
+// Tout ce qui suit reste en RAM interne : l'horloge de la flash change sous les pieds du code.
+
+const SPI0: u32 = 0x60003000
+const SPI1: u32 = 0x60002000
+
+fn rmw(at: u32, clear: u32, set: u32) needs { chip.Chip } {
+    chip.Chip.write(at, (chip.Chip.read(at) & (clear ^ 0xffffffff)) | set)
+}
+
+fn divider(div: u32) -> u32 { ((div / 2 - 1) << 8) | ((div - 1) << 16) | (div - 1) }
+
+/// Horloge du cœur SPI (0 = 80 MHz, 2 = 160), flash et PSRAM divisées.
+fn timing(core: u32, div: u32) needs { chip.Chip } {
+    rmw(SPI0 + 0xec, 3, core)
+    chip.Chip.write(SPI0 + 0x14, divider(div))
+    chip.Chip.write(SPI1 + 0x14, divider(div))
+    chip.Chip.write(SPI0 + 0x50, divider(div))
+}
+
+/// Registre de mode de la PSRAM, deux octets.
+fn mode_read(reg: u32) -> u32 needs { chip.Chip } {
+    let buf = chip.Chip.area(4)
+    chip.Chip.write(buf, 0)
+    chip.Chip.opi(0x4040, reg, 18, 0, 0, buf, 16)
+    chip.Chip.read(buf) & 0xffff
+}
+
+/// Ce que le programme mappe de la PSRAM : l'image, les piles et le tas (chip/app.ld) y ont leur place.
+const MAPPED_BYTES: u32 = 0x800000
+
+/// Vrai quand la PSRAM tient ce que le programme y range.
+/// Le badge en porte 8 Mio, que chip/app.ld répartit en entier. Une puce plus petite laisse l'écran
+/// éteint, comme une PSRAM absente.
+pub fn usable(bytes: u32) -> bool { bytes >= MAPPED_BYTES }
+
+/// Taille d'après la densité de MR2, comme esp-hal ; 0 pour un autre constructeur ou sans puce.
+pub fn psram_size(vendor: u32, density: u32) -> u32 {
+    if vendor != 0x0d { return 0 }
+    match density {
+        1 => 0x400000,
+        3 => 0x800000,
+        5 => 0x1000000,
+        7 => 0x2000000,
+        6 => 0x4000000,
+        _ => 0,
+    }
+}
+
+/// Ouvre la PSRAM octale à 80 MHz (séquence d'esp-hal) et mappe ses 8 premiers Mio à 0x3D800000. Rend
+/// sa taille ; une PSRAM trop petite n'est pas mappée.
+pub fn psram_init() -> u32 needs { chip.Chip } {
+    chip.Chip.opi_pins()
+    rmw(SPI0 + 0x3fc, 0xf, 0x1f)
+    for pin in [26u32, 27, 28, 31, 32, 33, 34, 35, 36, 37] {
+        rmw(0x60009004 + pin * 4, 0, 0xc00)
+    }
+    rmw(0x60009004 + 26 * 4, 0x7000, 0)
+    rmw(SPI0 + 0xdc, 0x7e000fff, 3 | (3 << 2) | (3 << 7) | (2u32 << 25))
+    timing(0, 4)
+    rmw(SPI1 + 0xe0, 0, 2)
+    // MR0 : latence fixe (bit 5), code de latence 2, force de sortie pleine.
+    let buf = chip.Chip.area(4)
+    let mr0 = (mode_read(0) & 0xffc0) | 0x28
+    chip.Chip.write(buf, mr0)
+    chip.Chip.opi(0xc0c0, 0, 0, buf, 16, 0, 0)
+    let vendor = (mode_read(0) >> 8) & 0x1f
+    let density = mode_read(2) & 7
+    let bytes = psram_size(vendor, density)
+    if !usable(bytes) {
+        rmw(SPI1 + 0xe0, 2, 0)
+        chip.kernel.say("PSRAM inutilisable, constructeur et densite : ")
+        chip.kernel.say_hex((vendor << 8) | density)
+        chip.kernel.say("\n")
+        return bytes
+    }
+    timing(2, 2)
+    rmw(SPI1 + 0xe0, 2, 0)
+    rmw(SPI0 + 0x40, (0x3fu32 << 6) | (0x3fu32 << 14) | (0x3fu32 << 22),
+        1 | (1 << 3) | (1 << 4) | (1 << 5) | (17u32 << 6) | (31u32 << 14) | (1u32 << 20) | (1u32 << 21) | (7u32 << 22))
+    chip.Chip.write(SPI0 + 0x4c, 0x8080 | (15u32 << 28))
+    chip.Chip.write(SPI0 + 0x48, 15u32 << 28)
+    rmw(SPI0 + 0xe4, 0xc, 3)
+    rmw(SPI0 + 0x44, 0, 0x7c0000)
+    chip.Chip.psram_map(0x180, MAPPED_BYTES / 0x10000)
+    bytes
+}

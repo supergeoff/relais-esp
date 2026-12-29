@@ -1,0 +1,131 @@
+//! The page as a badge starts, with its number and its theme: the script then only changes what
+//! `Hub.show` says. No text that came from outside is written here.
+namespace sim.page
+
+fn faults() -> str {
+    let names = ["Aucune", "Téléphone injoignable", "Pas de réseau mobile", "Bluetooth coupé pendant l'appel",
+        "Appel refusé", "Phrase non comprise", "Réponse du modèle en échec", "Session expirée", "Approbation demandée"]
+    let out = ""
+    for i in 0..names.len() {
+        let selected = if i == 0 { " selected" } else { "" }
+        out.push("<option value=\"$i\"$selected>${names[i]}</option>")
+    }
+    out
+}
+
+fn alerts() -> str {
+    let buttons: Vec<(u64, str)> = [(0, "Question"), (1, "Autorisation"), (2, "Réponse finie"), (3, "Trois questions"),
+        (6, "Autorisation longue"), (4, "Autorisation coupée"), (5, "Traitée ailleurs")]
+    let out = ""
+    for button in buttons {
+        out.push("<button type=\"button\" class=\"button\" data-alert=\"${button.0}\" data-once hx-post=\"/alert/${button.0}\">${button.1}</button>")
+    }
+    out
+}
+
+fn themes(chosen: str) -> str {
+    let names = ["Clair", "Sombre", "Système"]
+    let out = ""
+    for i in 0..THEMES.len() {
+        let theme = THEMES[i]
+        out.push("<button type=\"button\" class=\"theme-option\" id=\"theme-$theme\" data-theme-choice=\"$theme\" aria-pressed=\"${theme == chosen}\" hx-post=\"/theme/$theme\">${names[i]}</button>")
+    }
+    out
+}
+
+/// The page numbered `tab`, dressed in `theme`.
+pub fn render(tab: u64, theme: str) -> str {
+    let dressed: str = if theme == "system" { "" } else { " data-theme=\"$theme\"" }
+    """
+    <!doctype html>
+    <html lang="fr" id="page"$dressed>
+    <head>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"historyEnabled":false}'>
+      <title>Simulateur du badge</title>
+      <link rel="icon" href="data:,">
+      <link rel="stylesheet" href="stack-ui/tokens.css">
+      <link rel="stylesheet" href="stack-ui/bundle.css">
+      <link rel="stylesheet" href="badge.css">
+      <script src="htmx.min.js" defer></script>
+      <script src="sim.js" defer></script>
+    </head>
+    <body data-page="$tab" hx-headers='{"X-Page":"$tab"}' hx-swap="none">
+    <main class="content sim">
+      <header class="page-header">
+        <div>
+          <h1 class="page-title">Simulateur du badge</h1>
+          <p class="page-description">Essaie les écrans et les gestes du badge vocal avec un téléphone fictif ou avec le relais du Mac.</p>
+        </div>
+        <div class="theme-toggle" role="group" aria-label="Thème">
+          ${themes(theme)}
+        </div>
+      </header>
+
+      <div class="notice notice-destructive" id="error" role="alert" hidden><p>Le badge simulé s'est arrêté : le serveur ne répond plus. Relance-le, puis recharge la page.</p></div>
+
+      <div class="cols">
+        <div class="device">
+          <div class="case" data-theme="dark">
+            <canvas id="disc" width="466" height="466" role="img" aria-label="Écran du badge"></canvas>
+            <button type="button" id="pwr" class="button side-pwr" aria-label="Bouton PWR" data-once hx-post="/press/pwr" hx-sync="this:queue all">PWR</button>
+            <button type="button" id="boot" class="button side-boot" aria-label="Bouton BOOT" data-once hx-post="/press/boot" hx-sync="this:queue all">BOOT</button>
+          </div>
+          <p class="field-hint">Deux appuis sur PWR (ou la barre d'espace) ouvrent le micro, un seul le ferme. BOOT annule la phrase, coupe la voix ou prépare une nouvelle conversation. Glisse sur l'écran pour consulter. Sur une alerte, un toucher l'ouvre, deux appuis sur PWR répondent à la voix et BOOT l'ignore.</p>
+          <p id="live" class="field-hint" role="status" aria-live="polite"></p>
+        </div>
+
+        <div class="stack">
+          <section class="card">
+            <div class="card-header"><h2 class="card-title">Téléphone</h2></div>
+            <div class="stack stack-sm">
+              <div class="segmented" role="group" aria-label="Type de téléphone">
+                <button type="button" class="segmented-option" id="phone-fake" data-phone="fake" hx-post="/phone/fake" aria-pressed="true">Fictif</button>
+                <button type="button" class="segmented-option" id="phone-relay" data-phone="relay" hx-post="/phone/relay" aria-describedby="relay-hint" aria-pressed="false">Relais du Mac</button>
+              </div>
+              <p class="field-hint" id="relay-hint">Le relais mène les appels avec Open WebUI et joue la réponse sur le Mac.</p>
+              <div id="relay-notice" role="status" class="notice" hidden>
+                <div class="notice-text">
+                  <p id="relay-state"></p>
+                  <p id="relay-command">Depuis le dossier du relais : <code>mise exec -- mac/build/install/badge-relais/bin/badge-relais relais</code></p>
+                </div>
+                <button type="button" class="button notice-action" id="relay-resume" hx-post="/resume">Reprendre ici</button>
+              </div>
+              <div class="field" id="failure-field">
+                <label for="failure">Panne à simuler</label>
+                <select id="failure" name="failure" class="input" hx-post="/fault" hx-trigger="change, ready from:body" hx-sync="this:queue all">${faults()}</select>
+              </div>
+              <div class="field" id="alerts-field">
+                <span id="lbl-alerts">Alerte à simuler</span>
+                <div class="actions" id="alerts" role="group" aria-labelledby="lbl-alerts">${alerts()}</div>
+              </div>
+              <div class="switch-row"><span id="lbl-ear">Écouteurs connectés</span><button type="button" class="switch" role="switch" id="ear" aria-labelledby="lbl-ear" hx-post="/ear" hx-sync="this:queue all" aria-checked="true"></button></div>
+              <div class="segmented" role="group" aria-label="Sortie sans écouteurs" id="output" hidden>
+                <button type="button" class="segmented-option" id="out-quiet" data-out="quiet" hx-post="/output/quiet" aria-pressed="true">Discret</button>
+                <button type="button" class="segmented-option" id="out-speaker" data-out="speaker" hx-post="/output/speaker" aria-pressed="false">Haut-parleur</button>
+              </div>
+              <p class="field-hint" id="says" role="status"></p>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-header"><h2 class="card-title">Badge</h2></div>
+            <div class="stack stack-sm">
+              <div class="field">
+                <label for="battery">Batterie : <span id="batval">82 %</span></label>
+                <input type="range" id="battery" name="battery" min="0" max="100" hx-post="/battery" hx-trigger="input, ready from:body" hx-sync="this:queue last" value="82">
+              </div>
+              <div class="switch-row"><span id="lbl-usb">Branché en USB</span><button type="button" class="switch" role="switch" id="usb" aria-labelledby="lbl-usb" hx-post="/usb" hx-sync="this:queue all" aria-checked="false"></button></div>
+              <div class="actions"><button type="button" class="button" id="mic" data-once hx-post="/mic">Activer le micro</button></div>
+              <p class="field-hint" id="mic-note" role="status">$FAKE_NOTE</p>
+              <p class="field-hint" id="privacy">$FAKE_PRIVACY</p>
+            </div>
+          </section>
+        </div>
+      </div>
+    </main>
+    </body>
+    </html>
+    """
+}

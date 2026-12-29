@@ -1,0 +1,92 @@
+//! `check-tree`: the repository holds only Blood and the files that SPEC § 8 of docs/blood admits,
+//! and no marker of unfinished work in its code.
+namespace tool
+
+/// The admitted files that are not told by their folder or their extension.
+const ADMITTED: [str; 20] = [
+    ".gitignore", "LICENSE", "package.lock", "partitions.csv", "chip/app.ld", "scene/lettres.bin",
+    "tools/esp32sim/amoled175c.patch", "tools/esp32sim/upstream",
+    "bootloader/bootloader.bin", "bootloader/build.sh", "bootloader/sdkconfig.defaults",
+    "sim/www/badge.css", "sim/www/sim.js", "sim/www/htmx.min.js", "sim/www/htmx.VERSION",
+    "ui/stack-ui/bundle.css", "ui/stack-ui/tokens.css", "ui/stack-ui/tokens.json", "ui/stack-ui/VERSION",
+    "ui/stack-ui/Figtree-Variable.ttf",
+]
+
+/// The one-line shell launchers.
+const LAUNCHERS: [str; 2] = ["scripts/check-private.sh", "scripts/web.sh"]
+
+/// What the bench reads: its cases, the images and sounds beside them, and their pages.
+const CASES: [str; 6] = [".jsonl", ".bin", ".r565", ".pcm", ".txt", ".md"]
+
+/// Spelled in two halves, so that this file does not find itself.
+const MARKERS: [(str, str); 3] = [("TO", "DO"), ("FIX", "ME"), ("short", "cut:")]
+
+fn admitted(path: str) -> bool {
+    if path.ends_with(".blood") || path == "AGENTS.md" || path == "README.md" || path == "bench/carte.md" { return true }
+    if path.ends_with("/README.md") || (path.starts_with("docs/") && path.ends_with(".md")) { return true }
+    if path.starts_with("bench/cases/") {
+        for end in CASES { if path.ends_with(end) { return true } }
+        return false
+    }
+    if path.starts_with("certs/") { return path.ends_with(".der") }
+    if path.starts_with("badge/sounds/") { return path.ends_with(".pcm") }
+    // Documentation: its pages and their pictures, never archived code.
+    if path.starts_with("docs/") { return path.ends_with(".html") || path.ends_with(".webp") }
+    // The licence of the font travels with it.
+    if path == "ui/stack-ui/OFL.txt" { return true }
+    for name in ADMITTED { if path == name { return true } }
+    for name in LAUNCHERS { if path == name { return true } }
+    false
+}
+
+/// Whether the markers are looked for in this file: the code written here, not what is copied.
+fn is_code(path: str) -> bool {
+    if path == "sim/www/htmx.min.js" || path.starts_with("bench/cases/") { return false }
+    for end in [".blood", ".sh", ".js", ".css", ".ld"] { if path.ends_with(end) { return true } }
+    false
+}
+
+/// The lines of a launcher that run something.
+fn commands(script: str) -> u64 {
+    let count: u64 = 0
+    for line in script.lines() {
+        let text = line.trim()
+        if !text.is_empty() && !text.starts_with("#") { count += 1 }
+    }
+    count
+}
+
+/// What one tracked file has against it, one line for each find.
+fn faults(path: str, text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    if !admitted(path) { found.push("$path : fichier hors de la liste du § 8") }
+    for name in LAUNCHERS {
+        if path == name && commands(text) != 1 { found.push("$path : un lanceur tient en une ligne") }
+    }
+    if !is_code(path) { return found }
+    let number: u64 = 0
+    for line in text.lines() {
+        number += 1
+        for marker in MARKERS {
+            let word = "${marker.0}${marker.1}"
+            if line.contains(word) { found.push("$path:$number : $word") }
+        }
+    }
+    found
+}
+
+/// Refuses a tracked file that does not belong, or a marker left in the code.
+fn check_tree() -> u8 needs { std.sys.Host } fails { Error, std.sys.IoError, std.Malformed } {
+    let root = repo_root()?
+    let files = capture(command("git", ["-c", "core.quotePath=false", "ls-files"], root))?
+    let count: u64 = 0
+    for path in files.lines() {
+        let text = if is_code(path) { std.sys.Fs.read_text("$root/$path")? } else { "" }
+        for fault in faults(path, text) {
+            std.sys.Stdio.eprintln(fault)
+            count += 1
+        }
+    }
+    std.sys.Stdio.eprintln("check-tree : $count refus")
+    if count == 0 { 0 } else { 1 }
+}

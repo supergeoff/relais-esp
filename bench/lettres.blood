@@ -1,0 +1,59 @@
+namespace bench.lettres
+
+// bench/cases/lettres: every glyph of `scene/lettres.bin` as the scene reads it.
+
+fn fnv64(bytes: [u8]) -> u64 { bench.scene.digest(bytes) }
+
+fn metric(value: std.json.Value, index: u64) -> i64 {
+    bench.case.member_at(value, index).as_i64() ?? -100000
+}
+
+pub fn run(c: bench.case.Case) -> Option<str> needs { std.sys.Fs } {
+    let .Some(data) = bench.scene.letters_file() else { return .Some("scene/lettres.bin illisible") }
+    let .Some(letters) = scene.Letters.parse(data.view_of()) else { return .Some("scene/lettres.bin refusé") }
+    let size = bench.case.member(c.input, "size").as_u64() ?? 0
+    let weight = bench.case.member(c.input, "weight").as_u64() ?? 0
+    let face = letters.face(size.to_u16(), weight.to_u16())
+    let glyphs = bench.case.member(c.output, "glyphs")
+    let got = std.json.object()
+    got.push("ascent", std.json.Value.from_i64(face.ascent.to_i64()))
+    got.push("descent", std.json.Value.from_i64(face.descent.to_i64()))
+    let want = std.json.object()
+    want.push("ascent", bench.case.member(c.output, "ascent"))
+    want.push("descent", bench.case.member(c.output, "descent"))
+    got.push("height", std.json.Value.from_i64(face.height.to_i64()))
+    want.push("height", bench.case.member(c.output, "height"))
+    if bench.case.diff(want.finish(), got.finish()) is .Some(d) { return .Some(d) }
+    if glyphs.len() == 0 { return .Some("aucun glyphe") }
+    for i in 0..glyphs.len() {
+        let row = bench.case.member_at(glyphs, i)
+        let text = bench.case.member_at(row, 0).as_str().unwrap_or("")
+        let code: u32 = 0
+        for scalar: u32 in text.chars() { code = scalar }
+        let .Some(g) = letters.glyph(data.view_of(), face, code) else { return .Some("glyphe absent : $text") }
+        let pixels = data.view_of()[g.at..g.at + (g.width * g.height).to_u64()]
+        let found = [g.x, g.y, g.width, g.height, g.advance]
+        for k in 0..5 {
+            if metric(row, k + 1) != found[k].to_i64() {
+                return .Some("glyphe $text, champ ${k + 1} : attendu ${metric(row, k + 1)}, obtenu ${found[k]}")
+            }
+        }
+        let hash = bench.scene.hex64(fnv64(pixels))
+        if bench.case.member_at(row, 6).as_str().unwrap_or("") != hash { return .Some("glyphe $text : bitmap différent") }
+        if row.len() != 7 { return .Some("glyphe $text : ${row.len()} champs") }
+    }
+    if bench.case.member(c.output, "glyphs").len() != count(letters, data.view_of(), face) {
+        return .Some("nombre de glyphes différent")
+    }
+    if c.output.len() != 4 { return .Some("champ de sortie inconnu") }
+    .None
+}
+
+/// The characters the file holds, counted by asking for each scalar of its list.
+fn count(letters: scene.Letters, data: [u8], face: scene.Face) -> u64 {
+    let found: u64 = 0
+    for code in 0u32..0x3000u32 {
+        if letters.glyph(data, face, code).is_some() { found += 1 }
+    }
+    found
+}

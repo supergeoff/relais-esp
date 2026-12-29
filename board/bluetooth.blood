@@ -1,0 +1,44 @@
+namespace board
+
+// Les rappels du contrôleur Bluetooth, par les tables de chip/btdm_table.blood.
+
+@export("chip_b_int_alloc") pub fn b_int_alloc(cpu: u32, source: u32, handler: u32, arg: u32, handle: u32) -> u32 needs { chip.Chip } { chip.btdm.b_int_alloc(cpu, source, handler, arg, handle) }
+@export("chip_b_int_handler_set") pub fn b_int_handler_set(number: u32, handler: u32, arg: u32) needs { chip.Chip } { chip.btdm.b_int_handler_set(number, handler, arg) }
+@export("chip_b_int_disable") pub fn b_int_disable() needs { chip.Chip, chip.btdm.Controller } { chip.btdm.b_int_disable() }
+@export("chip_b_int_restore") pub fn b_int_restore() needs { chip.Chip, chip.btdm.Controller } { chip.btdm.b_int_restore() }
+@export("chip_b_yield") pub fn b_yield() needs { chip.Chip } { chip.btdm.b_yield() }
+@export("chip_b_queue_recv_isr") pub fn b_queue_recv_isr(queue: u32, item: u32, woken: u32) -> u32 needs { chip.Chip } { chip.btdm.b_queue_recv_isr(queue, item, woken) }
+@export("chip_b_task_create") pub fn b_task_create(entry: u32, name: u32, stack: u32, arg: u32, priority: u32, handle: u32, core: u32) -> u32 needs { chip.Chip } { chip.btdm.b_task_create(entry, name, stack, arg, priority, handle, core) }
+@export("chip_b_read_mac") pub fn b_read_mac(into: u32) -> u32 needs { chip.Chip, chip.Radio } { chip.btdm.b_read_mac(into) }
+@export("chip_b_cycles_to_hus") pub fn b_cycles_to_hus(cycles: u32, carry: u32) -> u32 needs { chip.Chip } { chip.btdm.b_cycles_to_hus(cycles, carry) }
+@export("chip_b_hus_to_cycles") pub fn b_hus_to_cycles(hus: u32) -> u32 needs { chip.Chip } { chip.btdm.b_hus_to_cycles(hus) }
+@export("chip_b_sleep_check") pub fn b_sleep_check(slots: u32) -> u32 needs { chip.Chip } { chip.btdm.b_sleep_check(slots) }
+@export("chip_b_sleep_plan") pub fn b_sleep_plan(cycles: u32) needs { chip.Chip, chip.btdm.Controller } { chip.btdm.b_sleep_plan(cycles) }
+@export("chip_b_sleep_hook") pub fn b_sleep_hook(block: u32) needs { chip.Chip, chip.Radio, chip.btdm.Controller } { chip.btdm.b_sleep_hook(block) }
+@export("chip_b_sleep_enter") pub fn b_sleep_enter() needs { chip.Chip, chip.Radio, chip.btdm.Controller } { chip.btdm.b_sleep_enter() }
+@export("chip_b_sleep_exit") pub fn b_sleep_exit() needs { chip.Chip, chip.Radio, chip.btdm.Controller } { chip.btdm.b_sleep_exit() }
+@export("chip_b_coex_register") pub fn b_coex_register(callback: u32) -> u32 needs { chip.Radio } { chip.btdm.b_coex_register(callback) }
+@export("chip_b_coex_wake") pub fn b_coex_wake() -> u32 needs { chip.btdm.Controller } { chip.btdm.b_coex_wake() }
+@export("chip_b_assert") pub fn b_assert() needs { chip.Chip } { chip.btdm.b_assert() }
+@export("chip_b_unused") pub fn b_unused() -> u32 needs { chip.Chip } { chip.btdm.b_unused() }
+@export("chip_b_host_send_available") pub fn b_host_send_available() needs { chip.Chip, chip.btdm.Controller } { chip.btdm.b_host_send_available() }
+@export("chip_b_host_recv") pub fn b_host_recv(data: u32, len: u32) -> u32 needs { chip.Chip, chip.Radio, chip.btdm.Controller } { chip.btdm.b_host_recv(data, len) }
+
+/// Le contrôleur.
+pub fn bluetooth_roots() needs { chip.Chip, chip.Radio, chip.btdm.Controller } {
+    let _ = b_int_alloc(0, 8, 0, 0, 0)
+    b_int_handler_set(5, 0, 0)
+    b_int_disable()
+    b_int_restore()
+    b_yield()
+    let _ = b_queue_recv_isr(0, 0, 0) + b_task_create(0, 0, 0, 0, 0, 0, 0) + b_read_mac(0)
+    let _ = b_cycles_to_hus(0, 0) + b_hus_to_cycles(0) + b_sleep_check(0)
+    b_sleep_plan(0)
+    b_sleep_hook(0)
+    b_sleep_enter()
+    b_sleep_exit()
+    let _ = b_coex_register(0) + b_coex_wake() + b_unused()
+    b_assert()
+    b_host_send_available()
+    let _ = b_host_recv(0, 0)
+}

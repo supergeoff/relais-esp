@@ -1,0 +1,9 @@
+namespace sim.glass
+
+test "expansion_reaches_both_ends" {
+    let rgba: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    expand(0, 0, mut rgba)
+    expand(0xFFFF, 4, mut rgba)
+    let want: Vec<u8> = [0, 0, 0, 255, 255, 255, 255, 255]
+    assert rgba == want
+}

@@ -1,0 +1,207 @@
+namespace scene
+
+// The scene as the badge runs it: one step takes the state, a touch and the time, and tells
+// what to redraw and which callbacks were made.
+
+/// A mouse-like event, as the badge feeds it to the scene.
+@derive(Copy)
+pub enum Touch {
+    Press { x: f32, y: f32 },
+    Move { x: f32, y: f32 },
+    Release { x: f32, y: f32 },
+    Cancel
+}
+
+/// The nodes `ui` reserves room for, about what the fullest screen declares: it grows past them.
+const CAPACITY: u64 = 64
+
+/// Redrawn when Slint draws a frame that changes no pixel: a corner that the round screen hides, and
+/// that the panel takes, being even.
+const UNCHANGED: Area = Area { x: 0, y: 0, w: 2, h: 2 }
+
+/// What the last layout was made from. Its scroll does not count: `Screen.offset` holds it.
+struct Laid {
+    /// Nothing was laid out yet.
+    never: bool = true
+    state: badge.screen.State
+    keys: u8 = 0
+    pressed: Option<Action> = .None
+}
+
+pub struct Scene {
+    pub letters: Letters
+    palette: Palette
+    /// On the heap: its 17 KB would go through the stack with the scene.
+    surface: std.Box<ui.web.Surface<Msg>>
+    flick: Flick
+    /// The layout of the last state seen, which the finger touches: made only when it changes.
+    layout: Screen
+    laid: Laid
+    /// The layout is newer than the frame.
+    stale: bool = false
+    /// The keyboard layer.
+    pub keys: u8 = 0
+    picture: Picture
+    previous: Picture
+    placed: Vec<Placed>
+    text: Vec<u8> = []
+    clicked: Vec<Action>
+    /// The areas to redraw after the last `show`.
+    pub dirty: Vec<Area>
+    /// The callbacks made since they were last cleared.
+    pub calls: Vec<badge.screen.Call>
+}
+
+/// `None` when `data` is not the letters file.
+pub fn Scene.new(data: [u8]) -> Option<Scene> {
+    let .Some(letters) = Letters.parse(data) else { return .None }
+    .Some(Scene {
+        letters
+        palette: Palette.new()
+        surface: std.Box.new(ui.web.Surface.open_with_capacity<Msg>(CAPACITY, SIZE.to_f32(), SIZE.to_f32(), true))
+        flick: Flick.new()
+        layout: Screen { background: 0 }
+        laid: Laid { state: badge.screen.State {} }
+        picture: Picture.new()
+        previous: Picture.new()
+        placed: []
+        clicked: []
+        dirty: []
+        calls: []
+    })
+}
+
+/// Whether `action` is the touch of a row whose list changed: Slint makes all its rows again, and the
+/// finger no longer presses any.
+fn remade(action: Action, before: badge.screen.State, after: badge.screen.State) -> bool {
+    match action {
+        .Report(.Chosen(_)) => before.conversations != after.conversations
+        .Report(.WaitingChosen(_)) => before.waiting != after.waiting
+        .Report(.PickedChoice(_)) => before.choices != after.choices
+        .Report(.Picked(_)) => before.networks != after.networks
+        _ => false
+    }
+}
+
+/// Lays `state` out, unless nothing that it reads changed.
+fn Scene.lay(mut s: Scene, state: badge.screen.State, data: [u8]) {
+    // The keyboard opens on its letters.
+    if state.page != .Password { s.keys = 0 }
+    if s.layout.offset != state.scroll {
+        s.layout.offset = state.scroll
+        s.stale = true
+        s.flick.redraw = true
+    }
+    s.laid.state.scroll = state.scroll
+    if !s.laid.never && s.laid.keys == s.keys && s.laid.pressed == s.flick.grabbed && s.laid.state == state { return }
+    if s.flick.grabbed is .Some(action) && remade(action, s.laid.state, state) { s.flick.grabbed = .None }
+    let context = Context { letters: s.letters.clone(), data, keys: s.keys, pressed: s.flick.grabbed }
+    s.layout = screen(context, state)
+    s.layout.offset = state.scroll
+    s.laid = Laid { never: false, state: state.clone(), keys: s.keys, pressed: s.flick.grabbed.clone() }
+    s.stale = true
+}
+
+/// How far the content of `state` can still go: `scroll-max`.
+pub fn Scene.scroll_max(mut s: Scene, state: badge.screen.State, data: [u8]) -> f32 {
+    s.lay(state, data)
+    s.layout.scroll_max()
+}
+
+/// `permission-fits` of `state`.
+pub fn Scene.permission_fits(mut s: Scene, state: badge.screen.State, data: [u8]) -> bool {
+    permission_fits(s.letters, data, state)
+}
+
+/// The time of the next step to make without any event.
+pub fn Scene.next_deadline(s: Scene, now_ms: u64) -> Option<u64> { s.flick.next_deadline(now_ms) }
+
+/// Draws `area` of the frame shown into `out`, whose lines are `stride` pixels apart.
+pub fn Scene.draw(s: Scene, data: [u8], area: Area, mut out: [u16], stride: u64) {
+    render(s.picture, data, area, mut out, stride)
+}
+
+/// The list of what is drawn by the last `show`.
+pub fn Scene.picture(s: Scene) -> view Picture from { s } { s.picture }
+
+/// Moves what the time moves (a fling, a press held back) and brings the scroll back within a
+/// content that got shorter.
+pub fn Scene.advance(mut s: Scene, mut state: badge.screen.State, data: [u8], now_ms: u64) {
+    s.lay(state, data)
+    s.flick.advance(now_ms, s.layout, mut state.scroll)
+    s.flick.settle(s.layout, mut state.scroll)
+}
+
+/// Gives an event of the finger to the layout of `state`. It may move `state.scroll` and add to
+/// `calls`. A fling under way is taken to `now_ms` first.
+pub fn Scene.touch(mut s: Scene, mut state: badge.screen.State, data: [u8], event: Touch, now_ms: u64) {
+    s.lay(state, data)
+    s.flick.forget_missing(s.layout)
+    match event {
+        .Press { x, y } => s.flick.press(now_ms, x, y, s.layout, mut state.scroll)
+        .Move { x, y } => s.flick.moved(now_ms, x, y, s.layout, mut state.scroll)
+        .Release { x, y } => s.flick.release(now_ms, x, y, s.layout, mut state.scroll, mut s.clicked)
+        .Cancel => s.flick.cancel(now_ms, s.layout, mut state.scroll)
+    }
+    for action in s.clicked {
+        match action {
+            .Report(call) => s.calls.push(call.clone())
+            .Layer(keys) => s.keys = keys
+            .Nothing => {}
+        }
+    }
+    s.clicked.clear()
+}
+
+/// One turn: the time, then the finger, then the frame of `state`.
+pub fn Scene.step(mut s: Scene, mut state: badge.screen.State, data: [u8], touch: Option<Touch>, now_ms: u64) {
+    s.calls.clear()
+    s.advance(mut state, data, now_ms)
+    if touch is .Some(event) { s.touch(mut state, data, event, now_ms) }
+    s.show(mut state, data, now_ms)
+}
+
+/// Makes the frame of `state`, whose `scroll` is brought back within the content, and says in
+/// `dirty` what to redraw. A frame already made is left as it is.
+pub fn Scene.show(mut s: Scene, mut state: badge.screen.State, data: [u8], now_ms: u64) {
+    s.lay(state, data)
+    s.flick.settle(s.layout, mut state.scroll)
+    s.lay(state, data)
+    s.flick.forget_missing(s.layout)
+    s.dirty.clear()
+    if s.stale { s.remake(data, now_ms) }
+    if s.flick.redraw && s.dirty.is_empty() { s.dirty.push(UNCHANGED) }
+    s.stale = false
+    s.flick.redraw = false
+}
+
+/// Makes the frame of the layout, and says in `dirty` what it changes.
+fn Scene.remake(mut s: Scene, data: [u8], now_ms: u64) {
+    let surface = s.surface.view_of_mut()
+    declare(mut surface[0], mut s.layout, now_ms, mut s.text)
+    std.mem.swap(mut s.picture, mut s.previous)
+    let drawn = drawn_by(s.surface.view(), s.text)
+    compose(s.palette, s.letters, data, s.layout, drawn, mut s.placed, mut s.picture)
+    damage(s.previous, s.picture, mut s.dirty)
+}
+
+/// Has `ui` draw `next`, and copies its texts into `text`.
+fn declare(mut surface: ui.web.Surface<Msg>, mut next: Screen, now_ms: u64, mut text: Vec<u8>) {
+    // The state is not an event of `ui`: it must be told to declare again.
+    surface.win.invalidate()
+    let header = surface.step_with(mut next, now_ms * 1_000_000, 0, 0, 0, 0, view, ignore)
+    text.clear()
+    let size = header.text_bytes.to_u64()
+    text.reserve(size)
+    while text.len() < size { text.push(0) }
+    let _ = surface.copy_text(mut text.items.slice_mut(0, size))
+}
+
+fn drawn_by(surface: ui.web.Surface<Msg>, text: Vec<u8>) -> Drawn from { surface, text } {
+    Drawn {
+        quads: surface.shell.core.fb.quads.view_of()
+        runs: surface.runs.view_of()
+        clips: surface.shell.core.fb.clips.view_of()
+        text: text.view_of()
+    }
+}

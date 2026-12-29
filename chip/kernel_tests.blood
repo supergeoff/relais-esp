@@ -1,0 +1,203 @@
+namespace chip.kernel
+
+fn blank(words: u64) -> Vec<std.cell.Cell<u32>> {
+    let cells: Vec<std.cell.Cell<u32>> = []
+    for _ in 0..words { cells.push(std.cell.Cell.new(0)) }
+    cells
+}
+
+/// Mémoire de 16 Kio pour les parties pures du noyau.
+pub layer Mem.Ram: Mem {
+    let cells: Vec<std.cell.Cell<u32>> = blank(4096)
+
+    fn load(at: u32) -> u32 { cells[(at / 4).to_u64()].get() }
+    fn store(at: u32, value: u32) { cells[(at / 4).to_u64()].set(value) }
+    fn copy(dst: u32, src: u32, len: u32) {
+        for i in 0..(len + 3) / 4 { cells[(dst / 4 + i).to_u64()].set(cells[(src / 4 + i).to_u64()].get()) }
+    }
+}
+
+test "kernel allocator: blocks are aligned, disjoint and merged once released" {
+    provide { Mem.Ram } {
+        heap_init(1024, 2048)
+        assert heap_available(1024, 2048) == 1024
+        let a = heap_alloc(1024, 2048, 1)
+        let b = heap_alloc(1024, 2048, 100)
+        let c = heap_alloc(1024, 2048, 40)
+        assert a == 1032 && b == a + 16 && c == b + 112
+        assert a % 8 == 0 && heap_size_of(b) == 104
+        assert heap_alloc(1024, 2048, 2000) == 0
+        heap_release(a)
+        heap_release(b)
+        assert heap_alloc(1024, 2048, 120) == a
+        heap_release(a)
+        heap_release(c)
+        assert heap_alloc(1024, 2048, 1016) == a
+        assert heap_alloc(1024, 2048, 1) == 0
+        assert heap_available(1024, 2048) == 0
+    }
+}
+
+test "kernel allocator: a huge length is refused without overflow" {
+    provide { Mem.Ram } {
+        heap_init(1024, 2048)
+        assert heap_alloc(1024, 2048, 0xffffffff) == 0
+    }
+}
+
+test "kernel queue: order, capacity, front and wrap-around" {
+    provide { Mem.Ram } {
+        obj_init(256, OBJ_QUEUE, 3, 4, 0)
+        for v in [1u32, 2, 3] {
+            Mem.store(64, v)
+            assert queue_push(256, 64, false)
+        }
+        assert !queue_push(256, 64, false)
+        assert queue_pop(256, 68) && Mem.load(68) == 1
+        Mem.store(64, 9)
+        assert queue_push(256, 64, true)
+        for v in [9u32, 2, 3] { assert queue_pop(256, 68) && Mem.load(68) == v }
+        assert !queue_pop(256, 68)
+        assert obj_count(256) == 0
+    }
+}
+
+test "kernel semaphore: the count stays within its bounds" {
+    provide { Mem.Ram } {
+        obj_init(256, OBJ_SEMAPHORE, 2, 0, 1)
+        assert queue_push(256, 0, false)
+        assert !queue_push(256, 0, false)
+        assert queue_pop(256, 0)
+        assert queue_pop(256, 0)
+        assert !queue_pop(256, 0)
+    }
+}
+
+test "kernel mutex: only a recursive one nests, only the owner releases" {
+    provide { Mem.Ram } {
+        obj_init(256, OBJ_MUTEX, 0, 0, 0)
+        assert mutex_try(256, 2) && !mutex_try(256, 2) && !mutex_try(256, 3)
+        assert !mutex_release(256, 3)
+        assert mutex_release(256, 2)
+        obj_init(256, OBJ_RECURSIVE, 0, 0, 0)
+        assert mutex_try(256, 2) && mutex_try(256, 2)
+        assert !mutex_release(256, 2)
+        assert !mutex_try(256, 3)
+        assert mutex_release(256, 2)
+        assert mutex_try(256, 3)
+    }
+}
+
+fn ready(tasks: u32, at: u32, priority: u32) needs { Mem } {
+    Mem.store(tasks + at * TCB, READY)
+    Mem.store(tasks + at * TCB + 4, priority)
+}
+
+test "kernel scheduler: highest priority first, round robin between equals" {
+    provide { Mem.Ram } {
+        ready(1024, 0, 0)
+        ready(1024, 1, 5)
+        ready(1024, 2, 5)
+        ready(1024, 3, 1)
+        assert sched_pick(1024, 0) == 1
+        assert sched_pick(1024, 1) == 2
+        assert sched_pick(1024, 2) == 1
+        sched_block(1024 + TCB, 7, FOREVER)
+        sched_block(1024 + 2 * TCB, 8, 1000)
+        assert sched_pick(1024, 2) == 3
+        assert sched_expire(1024, 500) == 1000
+        assert sched_expire(1024, 1000) == FOREVER
+        assert Mem.load(1024 + 2 * TCB + 36) == 1
+        assert sched_pick(1024, 3) == 2
+        assert sched_wake(1024, 7) == 5
+        assert sched_wake(1024, 7) == 0
+        assert Mem.load(1024 + TCB + 36) == 0
+    }
+}
+
+test "kernel timers: earliest due first, periods without drift or catch-up" {
+    provide { Mem.Ram } {
+        let t = 2048
+        for (i, at, period) in [(0u32, 300u32, 0u32), (1, 100, 50)] {
+            Mem.store(t + i * TIMER + 4, 1)
+            Mem.store(t + i * TIMER + 16, at)
+            Mem.store(t + i * TIMER + 24, period)
+        }
+        assert timer_due(t, 50) == (0, 100)
+        assert timer_due(t, 400) == (t + TIMER, 100)
+        timer_advance(t + TIMER, 120)
+        assert timer_due(t, 120) == (0, 150)
+        timer_advance(t + TIMER, 1000)
+        assert timer_due(t, 1000) == (t, 300)
+        timer_advance(t, 1000)
+        assert timer_due(t, 1000) == (0, 1050)
+    }
+}
+
+test "kernel mutex: the owner keeps the highest priority still waiting on one of its mutexes" {
+    provide { Mem.Ram } {
+        for (i, p) in [(0u32, 3u32), (1, 9), (2, 6), (3, 20)] {
+            ready(1024, i, p)
+            Mem.store(1024 + i * TCB + 40, p)
+        }
+        obj_init(256, OBJ_MUTEX, 0, 0, 0)
+        obj_init(320, OBJ_RECURSIVE, 0, 0, 0)
+        obj_init(384, OBJ_SEMAPHORE, 1, 0, 0)
+        assert mutex_try(256, 1) && mutex_try(320, 1)
+        assert sched_inherited(1024, 1) == 3
+        sched_block(1024 + TCB, 256, FOREVER)
+        sched_block(1024 + 2 * TCB, 320, FOREVER)
+        sched_block(1024 + 3 * TCB, 384, FOREVER)
+        assert sched_inherited(1024, 1) == 9
+        assert mutex_release(256, 1)
+        assert sched_inherited(1024, 1) == 6
+        assert mutex_release(320, 1)
+        assert sched_inherited(1024, 1) == 3
+    }
+}
+
+test "kernel voltage: factory calibration gives the values of esp-hal, 28 without it" {
+    assert dbias_240mhz(0, 0, 0, 0) == (28, 28)
+    assert dbias_240mhz(0x01000000, 0, 0, 1) == (28, 28)
+    let cases: Vec<(u32, u32, u32, u32)> = [
+        (0x0, 0xc800, 31, 28),
+        (0xd780a000, 0xb01f, 28, 25),
+        (0x889c8000, 0xdf80, 31, 30),
+        (0x40706000, 0xd119, 30, 27),
+        (0x801fe000, 0xa0ac, 31, 23),
+    ]
+    for (w4, w5, rtc, dig) in cases {
+        assert dbias_240mhz(0x02000000, w4, w5, 1) == (rtc, dig)
+        assert dbias_240mhz(0x01000000, w4, w5, 0) == (rtc, dig)
+        assert dbias_240mhz(0, w4, w5, 1) == (28, 28)
+    }
+}
+
+test "kernel idle: the nearest deadline of the tasks and timers, none while another task is ready" {
+    provide { Mem.Ram } {
+        // Ce bloc : la tâche de veille (3), la tâche de repos (1), deux tâches qui attendent.
+        ready(1024, 3, 0)
+        ready(1024, 1, 0)
+        ready(1024, 0, 1)
+        sched_block(1024, 7, 9000)
+        ready(1024, 2, 5)
+        sched_block(1024 + 2 * TCB, 8, FOREVER)
+        assert deadline_of(1024, 4096, 3) == 9000
+        Mem.store(4096 + 4, 1)
+        Mem.store(4096 + 16, 4000)
+        assert deadline_of(1024, 4096, 3) == 4000
+        // Lire l'échéance ne réveille personne.
+        assert Mem.load(1024) == BLOCKED
+        assert sched_wake(1024, 8) == 5
+        assert deadline_of(1024, 4096, 3) == 0
+    }
+}
+
+test "psram: a chip that is absent, unknown or below 8 MiB is refused" {
+    assert chip.ram.psram_size(0x0d, 3) == 8388608 && chip.ram.usable(8388608)
+    assert chip.ram.psram_size(0x0d, 5) == 16777216 && chip.ram.usable(16777216)
+    assert chip.ram.psram_size(0x0d, 1) == 4194304 && !chip.ram.usable(4194304)
+    // Le bus au repos lit des zéros ou des uns.
+    assert chip.ram.psram_size(0, 0) == 0 && chip.ram.psram_size(0x1f, 7) == 0 && chip.ram.psram_size(0x0d, 2) == 0
+    assert !chip.ram.usable(0)
+}

@@ -1,0 +1,177 @@
+namespace chip.updatetest
+
+// Essai de la mise à jour dans l'émulateur : lié seulement quand l'entrée de la construction est
+// `board.updatetest.main` ou `board.updatetest_broken.main` ; `chip.apptrial` en reprend le scénario pour
+// le badge entier. Il rejoint le point d'accès d'essai,
+// lit l'heure, installe la version d'un serveur local qui joue Cloudflare et GitHub, redémarre et
+// passe l'autotest. `tool update-test` construit les deux images et tient ce serveur.
+//
+// La racine d'essai n'est pas dans le programme : cette commande l'écrit dans la partition `storage` de
+// l'image de flash, sa longueur puis ses octets.
+
+const SSID: str = "esp32sim"
+const PASSWORD: str = "motdepasse12"
+/// La partition `storage`, que le firmware ne lit jamais.
+const ROOT_AT: u32 = 0x820000
+/// 127.0.0.1 : le NAT de l'émulateur joint les adresses de la machine telles quelles.
+const LOCAL: u32 = 0x7f000001
+
+pub layer Hosts.Local: net.ip.Hosts {
+    fn fixed() -> Option<u32> { .Some(LOCAL) }
+}
+
+fn say_line(text: str) needs { chip.Chip } {
+    chip.kernel.say("maj: ")
+    chip.kernel.say(text)
+    chip.kernel.say("\n")
+}
+
+/// Demande la version proposée, depuis le premier emplacement seulement. Vrai si elle est acceptée.
+pub fn install_offered(mut m: net.control.Mailbox) -> bool {
+    let second_slot = match m.boot {
+        .Some(info) => info.slot == 1
+        .None => false
+    }
+    if m.available.is_none() || second_slot || m.awaiting_verdict || !(m.update is .Available(_)) { return false }
+    m.request(.Install)
+}
+
+/// Allume le réseau et rejoint le point d'accès d'essai : au premier démarrage, il est saisi ;
+/// ensuite il est en flash.
+pub fn join_test(mailbox: view std.sync.Mutex<net.control.Mailbox>) {
+    let name = std.bytes.of_str(SSID)
+    let secret = std.bytes.of_str(PASSWORD)
+    let typed = badge.credentials.Credentials.new(name.view_of(), secret.view_of())
+    mailbox.with { mut m => {
+        m.on()
+        if m.saved.is_none() && typed is .Some(credentials) {
+            let _ = m.request(.Connect(credentials.clone(), .Wpa2))
+        }
+    } }
+}
+
+/// Le script de l'écran : il demande l'installation quand une version est proposée.
+layer Script(mailbox: view std.sync.Mutex<net.control.Mailbox>, screen: bool): net.control.Device
+    needs { chip.Chip }
+{
+    fn screen_ready() -> bool { screen }
+    fn touch_ready() -> bool { true }
+    fn sleep_ms(ms: u32) {
+        let asked = mailbox.with { mut m => {
+            m.quiet = true
+            install_offered(mut m)
+        } }
+        if asked { say_line("installation demandee") }
+        chip.kernel.sleep_ms(ms)
+    }
+}
+
+/// Le plus bas de la mémoire interne et de la pile, vus aux attentes du réseau.
+@derive(Copy)
+struct Low {
+    free: u32 = 0xffff_ffff
+    stack: u64 = 0xffff_ffff
+    turns: u64 = 0
+}
+
+/// Les attentes du réseau, qui disent chaque nouveau creux.
+layer Measured(mailbox: view std.sync.Mutex<net.control.Mailbox>, low: view std.sync.Mutex<Low>): net.ip.Wait needs { chip.Chip } {
+    fn sleep_ms(ms: u32) {
+        low.with { mut l => {
+            let free = chip.kernel.free_bytes()
+            let stack = if l.turns % 32 == 0 { chip.kernel.stack_left() } else { l.stack }
+            l.turns += 1
+            if free + 2048 <= l.free || stack + 1024 <= l.stack {
+                chip.kernel.say("maj: memoire libre ")
+                chip.kernel.say_num(free.to_u64())
+                chip.kernel.say(", pile restante ")
+                chip.kernel.say_num(stack)
+                chip.kernel.say("\n")
+                l.free = std.num.min(free, l.free)
+                l.stack = stack
+            }
+        } }
+        chip.kernel.sleep_ms(ms)
+    }
+    fn stopped() -> bool { mailbox.with { mut m => m.sleep } }
+}
+
+pub fn root() -> Vec<u8> needs { chip.Chip } {
+    let head: Vec<u8> = chip.kernel.flash_read(ROOT_AT, 4) ?? []
+    if head.len() != 4 { return [] }
+    let len = head[0].to_u32() | (head[1].to_u32() << 8)
+    if len == 0 || len > 2048 { return [] }
+    chip.kernel.flash_read(ROOT_AT + 4, len) ?? []
+}
+
+fn trusted(der: [u8]) -> net.https.Roots {
+    net.https.Roots { anchors: [net.https.Anchor.new("test root", der)], first: 0 }
+}
+
+/// La racine d'essai à la place de toutes les autres.
+pub fn trust(mut c: net.control.Control, der: [u8]) {
+    c.time = trusted(der)
+    c.updater.api = trusted(der)
+    c.updater.web = trusted(der)
+    c.updater.asset = trusted(der)
+}
+
+fn app(screen: bool) needs { chip.Chip, chip.Radio } {
+    let booted = chip.net.booted_offset()
+    chip.kernel.say("maj: image a l'adresse ")
+    chip.kernel.say_hex(booted)
+    chip.kernel.say("\n")
+    let der = root()
+    if der.is_empty() {
+        say_line("pas de racine d'essai en flash")
+        return
+    }
+    let opened: Option<flash.store.Store> = provide { chip.net.FlashChip } {
+        let log: Vec<str> = []
+        flash.store.Store.new(mut log)
+    }
+    let .Some(store) = opened else {
+        say_line("pas de table de partitions")
+        return
+    }
+    let mailbox: std.sync.Mutex<net.control.Mailbox> = std.sync.Mutex.new(net.control.Mailbox {})
+    let stream: std.sync.Mutex<net.ip.Stream> = std.sync.Mutex.new(net.ip.Stream.new(net.ip.Stack.new(chip.wifi.station_mac())))
+    let wire: std.sync.Mutex<net.https.Wire> = std.sync.Mutex.new(net.https.Wire.new())
+    let wifi: std.sync.Mutex<chip.net.Wifi> = std.sync.Mutex.new(chip.net.Wifi { station: chip.wifi.station_new() })
+    let low: std.sync.Mutex<Low> = std.sync.Mutex.new(Low {})
+    provide { chip.net.FlashChip, chip.net.Console } {
+        let flash.store.Store { records, .. } = move store
+        let c = net.control.Control.new(move records)
+        trust(mut c, der.view_of())
+        provide {
+            chip.wifi.StationLink, chip.wifi.StationClock, chip.wifi.StationEntropy, Measured(mailbox, low), Hosts.Local,
+        } {
+            provide {
+                net.ip.StackTcp(stream), net.ota.FlashSlots(booted), chip.net.BoardOta(mailbox),
+                Script(mailbox, screen),
+            } {
+                provide { net.https.TlsDialer(wire), chip.net.WifiStation(wifi, stream) } {
+                    c.boot(mailbox)
+                    join_test(mailbox)
+                    c.serve(mailbox)
+                }
+            }
+        }
+    }
+    let _ = mailbox.into_inner()
+    let _ = stream.into_inner()
+    let _ = wifi.into_inner()
+    let _ = low.into_inner()
+    net.https.retire_wire(wire.into_inner())
+    say_line("fin")
+}
+
+/// L'essai sur la pile de la tâche réseau.
+pub fn network_task(screen: u32) needs { chip.Chip, chip.Radio } { app(screen != 0) }
+
+/// `screen` dit si l'autotest réussit.
+pub fn run(screen: bool) needs { chip.Chip } {
+    if chip.kernel.task_spawn_outer(chip.Chip.entry(19), if screen { 1 } else { 0 }, 1) == 0 {
+        say_line("pas de tache reseau")
+    }
+}

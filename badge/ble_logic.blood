@@ -1,0 +1,32 @@
+//! Pure logic of the BLE link: the static random address from the efuse MAC, which phone may pair,
+//! and when a link that does not get ready is closed.
+namespace badge.ble_logic
+
+/// Random static address of the board, derived from the efuse MAC.
+///
+/// The efuse MAC lists its most significant byte first, while BLE sends the address least
+/// significant byte first, so the bytes are reversed. The two top bits of the last byte, which
+/// is the most significant byte of the address, are then set. That marks a static random address.
+pub fn static_address(mac: [u8; 6]) -> [u8; 6] {
+    let address: [u8; 6] = [mac[5], mac[4], mac[3], mac[2], mac[1], mac[0]]
+    address[5] |= 0xC0
+    address
+}
+
+/// Whether a phone may pair: any phone while none is bonded, afterwards the bonded one only,
+/// after a new install for instance.
+pub fn may_pair(bonded: bool, known_peer: bool) -> bool {
+    !bonded || known_peer
+}
+
+/// The time a link has to be encrypted and subscribed.
+pub const SETUP_LIMIT_MS: u64 = 30_000
+/// The same while a pairing code shows, which someone has to type.
+pub const PAIRING_LIMIT_MS: u64 = 90_000
+
+/// Whether a link of this age is to be closed, so that it does not keep the known phone out.
+/// `ready` means encrypted and subscribed.
+pub fn link_overdue(age_ms: u64, ready: bool, code_shown: bool) -> bool {
+    let limit = if code_shown { PAIRING_LIMIT_MS } else { SETUP_LIMIT_MS }
+    !ready && age_ms >= limit
+}

@@ -1,0 +1,215 @@
+namespace chip.sleep
+
+// `RtcSleepConfig` d'esp-hal 1.3 (rtc_cntl/sleep/esp32s3.rs) : les réglages par défaut du démarrage,
+// et les deux configurations que le firmware emploie, veille légère et profonde.
+
+// --- RTC_CNTL. ---
+pub const RTC: u32 = 0x60008000
+pub const OPTIONS0: u32 = 0x60008000
+pub const SLP_TIMER0: u32 = 0x60008004
+pub const SLP_TIMER1: u32 = 0x60008008
+pub const TIME_UPDATE: u32 = 0x6000800c
+pub const TIME_LOW0: u32 = 0x60008010
+pub const TIME_HIGH0: u32 = 0x60008014
+pub const STATE0: u32 = 0x60008018
+pub const TIMER1: u32 = 0x6000801c
+pub const TIMER2: u32 = 0x60008020
+pub const TIMER3: u32 = 0x60008024
+pub const TIMER4: u32 = 0x60008028
+pub const TIMER5: u32 = 0x6000802c
+pub const TIMER6: u32 = 0x60008030
+pub const ANA_CONF: u32 = 0x60008034
+pub const RESET_STATE: u32 = 0x60008038
+pub const WAKEUP_STATE: u32 = 0x6000803c
+pub const INT_ENA: u32 = 0x60008040
+pub const INT_RAW: u32 = 0x60008044
+pub const INT_CLR: u32 = 0x6000804c
+/// Période de l'horloge lente, en microsecondes à 19 bits de fraction.
+pub const STORE1: u32 = 0x60008054
+pub const EXT_WAKEUP_CONF: u32 = 0x60008064
+pub const SLP_REJECT_CONF: u32 = 0x60008068
+pub const CLK_CONF: u32 = 0x60008074
+pub const SDIO_CONF: u32 = 0x6000807c
+pub const BIAS_CONF: u32 = 0x60008080
+pub const RTC_REG: u32 = 0x60008084
+pub const PWC: u32 = 0x60008088
+pub const REGULATOR_DRV: u32 = 0x6000808c
+pub const DIG_PWC: u32 = 0x60008090
+pub const DIG_ISO: u32 = 0x60008094
+pub const PAD_HOLD: u32 = 0x600080d8
+pub const DIG_PAD_HOLD: u32 = 0x600080dc
+pub const EXT_WAKEUP1: u32 = 0x600080e0
+pub const EXT_WAKEUP1_STATUS: u32 = 0x600080e4
+pub const WAKEUP_CAUSE: u32 = 0x60008130
+pub const LDO_SLAVE: u32 = 0x600081fc
+
+// --- Mémoires, hors RTC_CNTL. ---
+const APB_FRONT_END_MEM_PD: u32 = 0x6002609c
+const APB_CLKGATE_FORCE_ON: u32 = 0x600260a8
+const APB_MEM_POWER_UP: u32 = 0x600260b0
+const BB_PD: u32 = 0x6001d054
+const NRX_PD: u32 = 0x6001ccd4
+const FE_GEN: u32 = 0x60006090
+const FE2_TX_INTERP: u32 = 0x600050f0
+const CACHE_MMU_POWER: u32 = 0x600c412c
+const DCACHE_TAG_POWER: u32 = 0x600c4008
+const ICACHE_TAG_POWER: u32 = 0x600c4068
+const SPI0_CLOCK_GATE: u32 = 0x600030e8
+const SPI1_CLOCK_GATE: u32 = 0x600020e8
+const SYSTEM_MEM_PD_MASK: u32 = 0x600c0014
+pub const CPU_PER_CONF: u32 = 0x600c0010
+pub const SYSCLK_CONF: u32 = 0x600c0060
+
+/// Régulateurs analogiques : bloc 0x6d, hôte 1.
+const DIG_REG: u32 = 0x6d
+
+pub fn dreg(reg: u32, value: u32) needs { Soc } { Soc.regi2c(DIG_REG, 1, reg, 4, 0, value) }
+
+/// Ce qui distingue les configurations : profonde ou légère, et ce qu'une source de réveil ou
+/// une radio garde sous tension.
+@derive(Copy, Eq)
+pub struct Config {
+    pub deep: bool
+    pub keep_rtc_periph: bool = false
+    pub keep_dig_periph: bool = false
+    pub keep_xtal: bool = false
+    pub keep_rc_fast: bool = false
+}
+
+/// Force l'alimentation des mémoires (`rtc_sleep_pu`).
+pub fn memories_powered(on: bool) needs { Soc } {
+    assign(DIG_PWC, 1u32 << 4, on)
+    assign(PWC, (1u32 << 11) | (1u32 << 8), on)
+    assign(APB_FRONT_END_MEM_PD, (1u32 << 4) | (1u32 << 2) | 1, on)
+    assign(BB_PD, (1u32 << 3) | (1u32 << 1), on)
+    assign(NRX_PD, (1u32 << 5) | (1u32 << 3) | (1u32 << 1), on)
+    assign(FE_GEN, 1u32 << 5, on)
+    assign(FE2_TX_INTERP, 1u32 << 10, on)
+    update(APB_MEM_POWER_UP, (0x7ffu32 << 3) | 7, if on { (0x7ffu32 << 3) | 7 } else { 0 })
+}
+
+/// Règle la référence de tension du domaine RTC sur la valeur d'usine (`calibrate_ocode`), après une
+/// mise sous tension seulement : le domaine analogique la garde ensuite.
+pub fn trim_bandgap() needs { Soc } {
+    let calibration = Soc.read(0x6000706c)
+    if Soc.read(RESET_STATE) & 0x3f != 1 || calibration & 3 != 1 { return }
+    Soc.regi2c(0x61, 1, 6, 7, 0, (calibration >> 13) & 255)
+    Soc.regi2c(0x61, 1, 5, 6, 6, 1)
+}
+
+/// `RtcSleepConfig::base_settings`, qu'`esp_hal::init` applique une fois au démarrage.
+pub fn base_settings() needs { Soc } {
+    clear(DIG_PWC, 1u32 << 17)
+    clear(DIG_ISO, 1u32 << 28)
+    Soc.regi2c(DIG_REG, 1, 13, 2, 2, 0)
+    Soc.regi2c(DIG_REG, 1, 13, 3, 3, 0)
+    clear(ANA_CONF, 1u32 << 26)
+    update(TIMER1, (0xffu32 << 24) | (0xffu32 << 6), (20u32 << 24) | (20u32 << 6))
+    update(TIMER5, 0xffu32 << 8, 2u32 << 8)
+    update(TIMER3, 0xffffffff, (1u32 << 25) | (1u32 << 16) | (1u32 << 9) | 1)
+    update(TIMER6, 0xffff, (1u32 << 9) | 1)
+    update(TIMER4, 0xffffffff, (1u32 << 25) | (1u32 << 16) | (1u32 << 9) | 1)
+    update(TIMER6, 0xffff0000, (1u32 << 25) | (1u32 << 16))
+    dreg(5, 23)
+    dreg(4, 23)
+    update(TIMER2, 0x1ffu32 << 15, 0x10u32 << 15)
+    dreg(4, 30)
+    dreg(6, 30)
+    clear(CACHE_MMU_POWER, 1)
+    Soc.write(APB_CLKGATE_FORCE_ON, 0)
+    clear(DCACHE_TAG_POWER, 1)
+    clear(ICACHE_TAG_POWER, 1)
+    clear(SPI0_CLOCK_GATE, 1)
+    clear(SPI1_CLOCK_GATE, 1)
+    clear(CLK_CONF, 1u32 << 26)
+    clear(OPTIONS0, 1u32 << 13)
+    clear(ANA_CONF, 1u32 << 18)
+    clear(OPTIONS0, (1u32 << 11) | (1u32 << 9) | (1u32 << 7))
+    clear(PWC, 1u32 << 19)
+    clear(RTC_REG, (1u32 << 31) | (1u32 << 29))
+    clear(PWC, (1u32 << 2) | 1)
+    set(RTC_REG, 1u32 << 28)
+    clear(SYSTEM_MEM_PD_MASK, 1)
+    memories_powered(false)
+    clear(DIG_PWC, 1u32 << 20)
+    clear(DIG_ISO, (1u32 << 31) | (1u32 << 30))
+    clear(DIG_ISO, (1u32 << 29) | (1u32 << 28))
+    clear(DIG_PWC, 1u32 << 18)
+    clear(DIG_ISO, (1u32 << 23) | (1u32 << 22))
+    clear(DIG_PWC, 1u32 << 12)
+    clear(DIG_ISO, (1u32 << 27) | (1u32 << 26))
+    clear(DIG_PWC, 1u32 << 22)
+    clear(DIG_ISO, (1u32 << 25) | (1u32 << 24))
+    clear(DIG_PWC, 1u32 << 14)
+    clear(PWC, (1u32 << 5) | (1u32 << 4) | (1u32 << 19))
+    clear(CPU_PER_CONF, 1u32 << 3)
+    clear(DIG_ISO, (1u32 << 14) | (1u32 << 12))
+    set(DIG_ISO, 1u32 << 28)
+    set(DIG_PWC, 1u32 << 17)
+    Soc.write(INT_ENA, 0)
+    Soc.write(INT_CLR, 0xffffffff)
+}
+
+/// `RtcSleepConfig::apply`, dans l'ordre d'esp-hal.
+pub fn apply(c: Config) needs { Soc } {
+    let deep = c.deep
+    let modem_pd = deep
+    let cpu_pd = deep
+    let dig_peri_pd = deep && !c.keep_dig_periph
+    let rtc_peri_pd = deep && !c.keep_rtc_periph
+    let xtal_fpu = c.keep_xtal
+    // La veille profonde du firmware n'a pas d'horloge interne 8 MHz, sauf demande d'une radio.
+    let rc_fast_on = c.keep_rc_fast
+    if modem_pd { clear(DIG_ISO, 1u32 << 29) }
+    update(DIG_PWC, (1u32 << 30) | (if modem_pd { 1u32 << 18 } else { 0 }), if modem_pd { 1u32 << 30 } else { 0 })
+    if cpu_pd {
+        clear(DIG_ISO, (1u32 << 27) | (1u32 << 26))
+        update(DIG_PWC, 1u32 << 22, 1u32 << 29)
+    } else {
+        clear(DIG_PWC, 1u32 << 29)
+    }
+    if dig_peri_pd {
+        clear(DIG_ISO, (1u32 << 25) | (1u32 << 24))
+        update(DIG_PWC, 1u32 << 14, 1u32 << 28)
+    } else {
+        clear(DIG_PWC, 1u32 << 28)
+    }
+    if rtc_peri_pd {
+        update(PWC, (1u32 << 5) | (1u32 << 4) | (1u32 << 19), 1u32 << 20)
+    } else {
+        clear(PWC, 1u32 << 20)
+    }
+    let xtal_on = xtal_fpu && !deep
+    let bias = !xtal_on
+    let regulator_fpu = !deep || rc_fast_on
+    let (dig_dbias, atten): (u32, u32) = if deep && rc_fast_on {
+        (0, 0)
+    } else if xtal_on || rc_fast_on {
+        (23, 0)
+    } else if deep {
+        (0, 15)
+    } else {
+        (5, 5)
+    }
+    dreg(5, 23)
+    dreg(7, dig_dbias)
+    update(BIAS_CONF, (0xffu32 << 18) | (0xfu32 << 14),
+        (atten << 18) | (if bias { 0xfu32 << 14 } else { 0 }))
+    if deep {
+        set(DIG_PWC, 1u32 << 31)
+        clear(ANA_CONF, (1u32 << 30) | (1u32 << 31) | (1u32 << 28) | (1u32 << 27))
+        clear(OPTIONS0, 1u32 << 7)
+    } else {
+        update(REGULATOR_DRV, 0xffu32 << 12, 0xfu32 << 12)
+        clear(DIG_PWC, 1u32 << 31)
+    }
+    set(DIG_PWC, 1u32 << 4)
+    assign(RTC_REG, 1u32 << 31, regulator_fpu)
+    assign(CLK_CONF, 1u32 << 26, rc_fast_on)
+    // Le régulateur SDIO ne s'arrête qu'en veille profonde.
+    update(SDIO_CONF, (1u32 << 22) | (1u32 << 21), if deep { 1u32 << 21 } else { 0 })
+    set(SLP_REJECT_CONF, (1u32 << 31) | (1u32 << 30))
+    update(TIMER2, 0x1ffu32 << 15, 0xffu32 << 15)
+    assign(OPTIONS0, 1u32 << 13, xtal_fpu)
+    assign(CLK_CONF, 1u32 << 28, xtal_fpu)
+}

@@ -1,0 +1,130 @@
+namespace net.ip
+
+pub const ETH_HEADER: u64 = 14
+pub const IP_HEADER: u64 = 20
+pub const UDP_HEADER: u64 = 8
+pub const TCP_HEADER: u64 = 20
+pub const MTU: u64 = 1500
+pub const TYPE_IPV4: u16 = 0x0800
+pub const TYPE_ARP: u16 = 0x0806
+pub const PROTO_TCP: u8 = 6
+pub const PROTO_UDP: u8 = 17
+pub const IP_BROADCAST: u32 = 0xFFFF_FFFF
+
+pub fn ipv4(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32()
+}
+
+/// A class D, broadcast or unspecified address never names one host.
+pub fn is_unicast(a: u32) -> bool { a != 0 && a != IP_BROADCAST && (a >> 28) != 0xE }
+
+pub fn put8(mut v: Vec<u8>, x: u8) { v.push(x) }
+
+pub fn put16(mut v: Vec<u8>, x: u16) {
+    v.push((x >> 8).to_u8())
+    v.push(x.to_u8())
+}
+
+pub fn put32(mut v: Vec<u8>, x: u32) {
+    put16(mut v, (x >> 16).to_u16())
+    put16(mut v, x.to_u16())
+}
+
+pub fn put(mut v: Vec<u8>, xs: [u8]) {
+    for b in xs { v.push(b) }
+}
+
+/// Reads below require the caller to have checked the length.
+pub fn get16(d: [u8], at: u64) -> u16 { (d[at].to_u16() << 8) | d[at + 1].to_u16() }
+
+pub fn get32(d: [u8], at: u64) -> u32 { (get16(d, at).to_u32() << 16) | get16(d, at + 2).to_u32() }
+
+pub fn get_mac(d: [u8], at: u64) -> [u8; 6] {
+    [d[at], d[at + 1], d[at + 2], d[at + 3], d[at + 4], d[at + 5]]
+}
+
+/// Running one's complement sum of 16-bit words; an odd tail is padded with zero.
+pub fn sum_words(start: u64, d: [u8]) -> u64 {
+    let sum: u64 = start
+    let n: u64 = d.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        sum += get16(d, i).to_u64()
+        i += 2
+    }
+    if i < n { sum += d[i].to_u64() << 8 }
+    sum
+}
+
+pub fn fold(sum: u64) -> u16 {
+    let s: u64 = sum
+    while (s >> 16) != 0 { s = (s & 0xFFFF) + (s >> 16) }
+    (s.to_u16()) ^ 0xFFFF
+}
+
+pub fn checksum(d: [u8]) -> u16 { fold(sum_words(0, d)) }
+
+/// Checksum of a UDP or TCP segment with the IPv4 pseudo header.
+pub fn transport_checksum(src: u32, dst: u32, proto: u8, segment: [u8]) -> u16 {
+    let pseudo: u64 = (src >> 16).to_u64() + (src & 0xFFFF).to_u64() + (dst >> 16).to_u64()
+        + (dst & 0xFFFF).to_u64() + proto.to_u64() + segment.len()
+    fold(sum_words(pseudo, segment))
+}
+
+pub fn eth_frame(dst: [u8; 6], src: [u8; 6], kind: u16, payload: [u8]) -> Vec<u8> {
+    let f: Vec<u8> = Vec.with_capacity<u8>(ETH_HEADER + payload.len())
+    put(mut f, dst)
+    put(mut f, src)
+    put16(mut f, kind)
+    put(mut f, payload)
+    f
+}
+
+pub fn ip_packet(src: u32, dst: u32, proto: u8, ident: u16, payload: [u8]) -> Vec<u8> {
+    let p: Vec<u8> = Vec.with_capacity<u8>(IP_HEADER + payload.len())
+    put8(mut p, 0x45)
+    put8(mut p, 0)
+    put16(mut p, (IP_HEADER + payload.len()).to_u16())
+    put16(mut p, ident)
+    // Don't fragment: the stack reassembles nothing, so it sends nothing above the MTU.
+    put16(mut p, 0x4000)
+    put8(mut p, 64)
+    put8(mut p, proto)
+    put16(mut p, 0)
+    put32(mut p, src)
+    put32(mut p, dst)
+    let c: u16 = checksum(p)
+    p[10] = (c >> 8).to_u8()
+    p[11] = c.to_u8()
+    put(mut p, payload)
+    p
+}
+
+pub fn udp_segment(src: u32, dst: u32, src_port: u16, dst_port: u16, data: [u8]) -> Vec<u8> {
+    let u: Vec<u8> = []
+    put16(mut u, src_port)
+    put16(mut u, dst_port)
+    put16(mut u, (UDP_HEADER + data.len()).to_u16())
+    put16(mut u, 0)
+    put(mut u, data)
+    let c: u16 = transport_checksum(src, dst, PROTO_UDP, u)
+    // Zero means "no checksum" in UDP.
+    let c: u16 = if c == 0 { 0xFFFF } else { c }
+    u[6] = (c >> 8).to_u8()
+    u[7] = c.to_u8()
+    u
+}
+
+pub fn arp_packet(op: u16, sender_mac: [u8; 6], sender_ip: u32, target_mac: [u8; 6], target_ip: u32) -> Vec<u8> {
+    let a: Vec<u8> = []
+    put16(mut a, 1)
+    put16(mut a, TYPE_IPV4)
+    put8(mut a, 6)
+    put8(mut a, 4)
+    put16(mut a, op)
+    put(mut a, sender_mac)
+    put32(mut a, sender_ip)
+    put(mut a, target_mac)
+    put32(mut a, target_ip)
+    a
+}

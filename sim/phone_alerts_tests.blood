@@ -1,0 +1,316 @@
+namespace sim.phone
+
+fn alerts(heard: Vec<badge.messages.FromPhone>) -> Vec<badge.messages.Alert> {
+    let found: Vec<badge.messages.Alert> = []
+    for message in heard {
+        if message is .Alert(alert) { found.push(alert.clone()) }
+    }
+    found
+}
+
+/// The number of lines of the last waiting list, `None` when none was heard.
+fn waiting_len(heard: Vec<badge.messages.FromPhone>) -> Option<u64> {
+    let found: Option<u64> = .None
+    for message in heard {
+        if message is .Waiting { items, .. } { found = .Some(items.len()) }
+    }
+    found
+}
+
+fn waiting(heard: Vec<badge.messages.FromPhone>) -> Vec<badge.messages.Waiting> {
+    let found: Vec<badge.messages.Waiting> = []
+    for message in heard {
+        if message is .Waiting { items, .. } { found = items.clone() }
+    }
+    found
+}
+
+fn results(heard: Vec<badge.messages.FromPhone>) -> Vec<badge.messages.Outcome> {
+    let found: Vec<badge.messages.Outcome> = []
+    for message in heard {
+        if message is .AlertResult(_, outcome) { found.push(outcome) }
+    }
+    found
+}
+
+fn only(heard: Vec<badge.messages.FromPhone>, outcome: badge.messages.Outcome) -> bool {
+    let found = results(heard)
+    found.len() == 1 && found[0] == outcome
+}
+
+/// The phone after a button of the page, and the alert it sent.
+fn alerted(kind: u8) -> (FakePhone, badge.messages.Alert) {
+    let phone = linked()
+    phone.alert(400, kind)
+    let heard = hear(mut phone, 400, 400)
+    let alert = alerts(heard)[0].clone()
+    assert waiting_len(heard) == .Some(1)
+    (phone, alert)
+}
+
+fn after(mut phone: FakePhone, now: u64, move message: badge.messages.ToPhone) -> Vec<badge.messages.FromPhone> {
+    phone.send(now, message)
+    hear(mut phone, now, now + 2_000)
+}
+
+fn choose(id: str, question: u8) -> badge.messages.ToPhone {
+    .Choose { id: id.clone(), question, choice: 1 }
+}
+
+fn decide(id: str, allow: bool) -> badge.messages.ToPhone {
+    .Decide { id: id.clone(), allow }
+}
+
+fn dictate(mut phone: FakePhone, now: u64, turn: u32, id: str, question: u8) {
+    phone.send(now, .Dictate { turn, id: id.clone(), question })
+}
+
+test "each_button_gives_its_alert" {
+    let buttons: Vec<(u8, str, badge.messages.Kind)> = [
+        (0, "Week-end à Annecy", .Question),
+        (1, "Mail à Camille", .Permission),
+        (2, "Semis de printemps", .Message),
+        (3, "Week-end à Annecy", .Question),
+        (4, "Mail à Camille", .Permission),
+        (6, "Mail à Camille", .Permission),
+    ]
+    for button in buttons {
+        let kind = button.0
+        let phone = linked()
+        phone.alert(400, kind)
+        let heard = hear(mut phone, 400, 400)
+        let alert = alerts(heard)[0].clone()
+        assert alert.title == button.1 && alert.sound
+        let line = waiting(heard)[0].clone()
+        assert line.id == alert.id && line.kind == button.2
+        let shaped = match alert.ask {
+            .Question { count, .. } => count == (if kind == 3 { 3 } else { 1 })
+            // Only the plain permission fits on the screen.
+            .Permission { cut, text, .. } => cut == (kind == 4) && (std.bytes.of_str(text).len() < 100) == (kind == 1)
+            .Message { chat, .. } => chat == "c7"
+        }
+        assert shaped
+    }
+}
+
+test "blocks_come_first_and_the_newest_of_them" {
+    let phone = linked()
+    for kind in [0u8, 1, 2] { phone.alert(400, kind) }
+    let items = waiting(hear(mut phone, 400, 400))
+    assert items.len() == 3
+    assert items[0].kind == .Permission && items[1].kind == .Question && items[2].kind == .Message
+}
+
+test "the_same_button_again_replaces_its_request" {
+    let (phone, old) = alerted(0)
+    phone.alert(500, 0)
+    let heard = hear(mut phone, 500, 500)
+    assert contains(heard, .AlertGone(old.id.clone()))
+    assert waiting_len(heard) == .Some(1)
+}
+
+test "a_choice_is_sent_once" {
+    let (phone, alert) = alerted(0)
+    let heard = after(mut phone, 500, choose(alert.id, 0))
+    assert only(heard, .Sent)
+    assert waiting_len(heard) == .Some(0)
+    assert only(after(mut phone, 3_000, choose(alert.id, 0)), .AlreadyHandled)
+}
+
+test "three_questions_follow_each_other" {
+    let (phone, alert) = alerted(3)
+    let turns: Vec<(u64, u8)> = [(500, 0), (3_000, 1)]
+    for turn in turns {
+        let question = turn.1
+        let heard = after(mut phone, turn.0, choose(alert.id, question))
+        assert results(heard).is_empty()
+        let next = alerts(heard)[0].clone()
+        assert next.id == alert.id && !next.sound
+        assert next.ask is .Question { .. }
+        if next.ask is .Question { index, .. } { assert index == question + 1 }
+        assert waiting_len(heard) == .Some(1)
+    }
+    assert only(after(mut phone, 6_000, choose(alert.id, 2)), .Sent)
+}
+
+test "a_decision_gives_its_outcome_and_a_second_one_none" {
+    for allow in [true, false] {
+        let outcome: badge.messages.Outcome = if allow { .Allowed } else { .Refused }
+        let (phone, alert) = alerted(1)
+        let heard = after(mut phone, 500, decide(alert.id, allow))
+        assert only(heard, outcome)
+        assert waiting_len(heard) == .Some(0)
+        assert only(after(mut phone, 3_000, decide(alert.id, allow)), .AlreadyHandled)
+    }
+}
+
+test "a_cut_permission_is_never_allowed" {
+    let (phone, alert) = alerted(4)
+    assert only(after(mut phone, 500, decide(alert.id, true)), .Failed)
+}
+
+test "a_long_permission_can_be_allowed" {
+    let (phone, alert) = alerted(6)
+    assert alert.ask is .Permission { .. }
+    if alert.ask is .Permission { text, .. } { assert std.bytes.of_str(text).len() > 200 }
+    assert only(after(mut phone, 500, decide(alert.id, true)), .Allowed)
+}
+
+test "a_choice_for_another_question_sends_the_current_one_again" {
+    let (phone, alert) = alerted(3)
+    let heard = after(mut phone, 500, choose(alert.id, 2))
+    assert results(heard).is_empty()
+    let again = alerts(heard)
+    assert again.len() == 1
+    assert again[0].ask == alert.ask && !again[0].sound
+}
+
+test "a_second_answer_on_its_way_says_nothing" {
+    for kind in [0u8, 1] {
+        let outcome: badge.messages.Outcome = if kind == 0 { .Sent } else { .Allowed }
+        let (phone, _) = alerted(kind)
+        phone.send(500, if kind == 0 { choose("a1", 0) } else { decide("a1", true) })
+        let heard = after(mut phone, 600, if kind == 0 { choose("a1", 0) } else { decide("a1", true) })
+        assert only(heard, outcome)
+    }
+}
+
+test "a_dictated_answer_to_a_past_question_is_already_handled" {
+    let (phone, alert) = alerted(3)
+    let _ = after(mut phone, 500, choose(alert.id, 0))
+    dictate(mut phone, 3_000, 1, alert.id, 0)
+    assert only(after(mut phone, 3_100, .Send(1)), .AlreadyHandled)
+}
+
+test "the_link_returns_with_the_list_then_one_alert" {
+    let phone = linked()
+    phone.fault(400, 1)
+    for kind in [0u8, 1, 2] { phone.alert(500, kind) }
+    let _ = hear(mut phone, 500, 500)
+    phone.fault(600, 0)
+    let heard = hear(mut phone, 600, 2_000)
+    let rang = alerts(heard)
+    assert rang.len() == 1 && rang[0].title == "Mail à Camille"
+    assert rang[0].sound
+    let listed_at: u64 = heard.len()
+    let rang_at: u64 = heard.len()
+    for i in 0..heard.len() {
+        if heard[i] is .Waiting { .. } && listed_at == heard.len() { listed_at = i }
+        if heard[i] is .Alert(_) && rang_at == heard.len() { rang_at = i }
+    }
+    assert listed_at < rang_at
+    // What was announced once does not ring again at the next return of the link.
+    phone.fault(3_000, 1)
+    let _ = hear(mut phone, 3_000, 3_000)
+    phone.fault(3_100, 0)
+    let back = hear(mut phone, 3_100, 4_000)
+    assert alerts(back).is_empty()
+    assert waiting_len(back) == .Some(3)
+}
+
+test "a_dictated_answer_is_sent_or_moves_to_the_next_question" {
+    let (phone, alert) = alerted(3)
+    dictate(mut phone, 500, 1, alert.id, 0)
+    let heard = after(mut phone, 600, .Send(1))
+    let next = alerts(heard)[0].clone()
+    assert next.ask is .Question { .. }
+    if next.ask is .Question { index, .. } { assert index == 1 }
+    assert !any(heard, { m => m is .Understood(_, _) })
+
+    let (other, single) = alerted(0)
+    dictate(mut other, 500, 1, single.id, 0)
+    assert only(after(mut other, 600, .Send(1)), .Sent)
+}
+
+test "a_discarded_dictation_answers_nothing" {
+    let (phone, alert) = alerted(0)
+    dictate(mut phone, 500, 1, alert.id, 0)
+    phone.send(600, .Discard(1))
+    let heard = after(mut phone, 700, .OpenAlert(alert.id.clone()))
+    assert results(heard).is_empty()
+    assert alerts(heard)[0].id == alert.id
+}
+
+test "discarding_another_take_keeps_the_dictated_answer" {
+    let (phone, alert) = alerted(0)
+    dictate(mut phone, 500, 1, alert.id, 0)
+    phone.send(600, .Discard(2))
+    assert only(after(mut phone, 700, .Send(1)), .Sent)
+}
+
+test "the_call_of_a_dictated_answer_closes_when_idle" {
+    let (phone, alert) = alerted(0)
+    dictate(mut phone, 500, 1, alert.id, 0)
+    phone.send(600, .Send(1))
+    assert contains(hear(mut phone, 600, 30_000), .CallClosed(1))
+}
+
+test "an_answer_takes_a_second_to_reach_the_server" {
+    let (phone, alert) = alerted(1)
+    phone.send(500, decide(alert.id, true))
+    assert results(hear(mut phone, 500, 1_400)).is_empty()
+    assert only(hear(mut phone, 1_500, 1_500), .Allowed)
+}
+
+test "the_history_of_the_message_chat_is_a_question_and_its_answer" {
+    let history_of_chat = message_history()
+    assert history_of_chat.len() == 2 && history_of_chat[0].mine && !history_of_chat[1].mine
+}
+
+test "an_opened_line_is_silent_and_a_handled_one_is_gone" {
+    let (phone, alert) = alerted(1)
+    let heard = after(mut phone, 500, .OpenAlert(alert.id.clone()))
+    assert !alerts(heard)[0].sound
+    let _ = after(mut phone, 3_000, decide(alert.id, false))
+    assert contains(after(mut phone, 6_000, .OpenAlert(alert.id.clone())), .AlertGone(alert.id.clone()))
+}
+
+test "handled_elsewhere_while_being_answered" {
+    let (phone, alert) = alerted(1)
+    phone.send(500, decide(alert.id, true))
+    phone.alert(600, 5)
+    let heard = hear(mut phone, 600, 3_000)
+    assert contains(heard, .AlertGone(alert.id.clone()))
+    assert only(heard, .AlreadyHandled)
+    assert waiting_len(heard) == .Some(0)
+}
+
+test "reading_the_chat_settles_its_message" {
+    let (phone, _) = alerted(2)
+    let heard = after(mut phone, 500, .Select("c7"))
+    assert waiting_len(heard) == .Some(0)
+    let found = false
+    for message in heard {
+        if message is .Messages(list) && !list.is_empty() && list[list.len() - 1].text.contains("tomates") { found = true }
+    }
+    assert found
+}
+
+test "an_alert_waits_for_the_link_but_an_answer_does_not" {
+    let (phone, alert) = alerted(0)
+    phone.fault(500, 1)
+    phone.send(600, choose(alert.id, 0))
+    phone.alert(700, 1)
+    let _ = hear(mut phone, 700, 700)
+    phone.fault(800, 0)
+    let heard = hear(mut phone, 800, 4_000)
+    assert results(heard).is_empty()
+    assert alerts(heard)[0].title == "Mail à Camille"
+    assert waiting_len(heard) == .Some(2)
+}
+
+test "the_faults_of_the_page_reach_the_answers" {
+    for fault in [2u8, 7] {
+        let outcome: badge.messages.Outcome = if fault == 2 { .NoNetwork } else { .SessionExpired }
+        let (phone, alert) = alerted(1)
+        phone.fault(500, fault)
+        assert only(after(mut phone, 500, decide(alert.id, true)), outcome)
+    }
+    for fault in [5u8, 4] {
+        let outcome: badge.messages.Outcome = if fault == 5 { .NotUnderstood } else { .Failed }
+        let (phone, alert) = alerted(0)
+        phone.fault(500, fault)
+        dictate(mut phone, 500, 1, alert.id, 0)
+        assert only(after(mut phone, 600, .Send(1)), outcome)
+    }
+}

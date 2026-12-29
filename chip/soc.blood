@@ -1,0 +1,32 @@
+namespace chip.sleep
+
+// Les gestes de la veille sur la puce, derrière un service : les tests relisent registre par registre
+// ce qu'écrit esp-hal.
+
+pub service Soc {
+    fn read(at: u32) -> u32
+    fn write(at: u32, value: u32)
+    /// Registre analogique, bus interne (bloc, hôte, registre, champ msb..lsb).
+    fn regi2c(block: u32, host: u32, reg: u32, msb: u32, lsb: u32, data: u32)
+    fn delay_us(us: u32)
+    fn cpu_mhz(mhz: u32)
+}
+
+pub layer Soc.Live: Soc needs { chip.Chip } {
+    fn read(at: u32) -> u32 { chip.Chip.read(at) }
+    fn write(at: u32, value: u32) { chip.Chip.write(at, value) }
+    fn regi2c(block: u32, host: u32, reg: u32, msb: u32, lsb: u32, data: u32) {
+        chip.Chip.regi2c(block, host, reg, msb, lsb, data)
+    }
+    fn delay_us(us: u32) { chip.Chip.delay_us(us) }
+    fn cpu_mhz(mhz: u32) { chip.Chip.cpu_freq_hint(mhz) }
+}
+
+/// Une lecture puis une écriture : `clear` effacé, puis `bits` posés.
+pub fn update(at: u32, clear: u32, bits: u32) needs { Soc } {
+    Soc.write(at, (Soc.read(at) & (clear ^ 0xffffffff)) | bits)
+}
+pub fn set(at: u32, bits: u32) needs { Soc } { update(at, 0, bits) }
+pub fn clear(at: u32, bits: u32) needs { Soc } { update(at, bits, 0) }
+/// Met les bits de `mask` à un ou à zéro.
+pub fn assign(at: u32, mask: u32, on: bool) needs { Soc } { update(at, mask, if on { mask } else { 0 }) }

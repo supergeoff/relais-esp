@@ -1,0 +1,98 @@
+/// The colors, radii and type of `pages.blood` are written by hand: this keeps them equal to the
+/// Stack UI copy.
+namespace scene
+
+fn named(list: std.json.Value, name: str) -> std.json.Value {
+    for i in 0..list.len() {
+        let one = token(list, i)
+        if (field(one, "name").as_str() ?? "") == name { return one }
+    }
+    // Not found: the assertion that reads it fails.
+    std.json.Value.Null
+}
+
+fn token(list: std.json.Value, index: u64) -> std.json.Value {
+    if list.at_view(index) is .Some(found) { return found.to_owned() }
+    std.json.Value.Null
+}
+
+fn field(value: std.json.Value, key: str) -> std.json.Value {
+    if value.get_view(key) is .Some(found) { return found.to_owned() }
+    std.json.Value.Null
+}
+
+/// Follows `{gray-950}` references down to the dark hex value.
+fn dark_color(tokens: std.json.Value, name: str) -> str {
+    let value = field(named(field(field(tokens, "color"), "tokens"), name), "value")
+    let text = value.as_str() ?? field(value, "dark").as_str() ?? ""
+    if text.starts_with("{") {
+        let inner: str = text[1..text.len() - 1].clone()
+        return dark_color(tokens, inner)
+    }
+    text
+}
+
+fn hex(color: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = "#"
+    let count: u32 = if color % 256 == 255 { 6 } else { 8 }
+    for i: u32 in 0u32..count {
+        let at = ((color >> (28 - 4 * i)) % 16).to_u64()
+        out.push(digits[at..at + 1])
+    }
+    out
+}
+
+fn parsed(text: str) -> std.json.Value {
+    let value: Option<std.json.Value> = try std.json.Value.parse(text)
+    value ?? std.json.Value.Null
+}
+
+/// A CSS length, times the 1.6 by which the badge multiplies every Stack UI measure.
+fn scaled(value: std.json.Value) -> f32 {
+    let text = value.as_str() ?? "  "
+    let number: str = text[0..text.len() - 2].clone()
+    std.f32.round((parsed(number).as_f64() ?? 0.0).to_f32() * 1.6)
+}
+
+fn text_style(tokens: std.json.Value, name: str) -> std.json.Value {
+    let groups = field(field(tokens, "type"), "groups")
+    for i in 0..groups.len() {
+        let styles = field(token(groups, i), "styles")
+        for n in 0..styles.len() {
+            let one = token(styles, n)
+            if (field(one, "name").as_str() ?? "") == name { return one }
+        }
+    }
+    // Not found: the assertion that reads it fails.
+    std.json.Value.Null
+}
+
+test "stack_tokens the colors, radii and type match Stack UI" {
+    provide { std.sys.Host } {
+        let tokens = parsed(std.sys.Fs.read_text("ui/stack-ui/tokens.json")?)
+        let colors: [(str, u32); 15] = [
+            ("background", BACKGROUND), ("foreground", FOREGROUND), ("card", CARD), ("muted", MUTED),
+            ("muted-foreground", MUTED_FOREGROUND), ("border", BORDER), ("accent", ACCENT),
+            ("warning", WARNING), ("warning-surface", WARNING_SURFACE), ("destructive", DESTRUCTIVE),
+            ("destructive-surface", DESTRUCTIVE_SURFACE), ("button-secondary-bg", BUTTON_SECONDARY),
+            ("button-danger-bg", BUTTON_DANGER), ("button-danger-text", BUTTON_DANGER_TEXT),
+            ("accent-foreground", FOREGROUND)
+        ]
+        for (name, color) in colors { assert hex(color) == dark_color(tokens, name.clone()) }
+        let radii: [(str, f32); 4] = [("radius-sm", RADIUS_SM), ("radius-md", RADIUS_MD), ("radius-lg", RADIUS_LG), ("radius-xl", RADIUS_XL)]
+        let list = field(field(tokens, "radius"), "tokens")
+        for (name, radius) in radii { assert scaled(field(named(list, name), "value")) == radius }
+        let styles: [(str, TextStyle); 9] = [
+            ("title-page", TITLE_PAGE), ("title-section", TITLE_SECTION), ("title-modal", TITLE_MODAL),
+            ("title-item", TITLE_ITEM), ("body", BODY), ("body-sm", BODY_SM), ("caption", CAPTION),
+            ("caption-strong", PILL_TEXT), ("caption-strong", KEY_TEXT)
+        ]
+        for (name, style) in styles {
+            let wanted = text_style(tokens, name.clone())
+            let size = scaled(field(wanted, "fontSize"))
+            assert size.to_f64() == style.size.to_f64()
+            assert field(wanted, "fontWeight").as_f64() == .Some(style.weight.to_f64())
+        }
+    }
+}

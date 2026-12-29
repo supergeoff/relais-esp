@@ -1,0 +1,442 @@
+namespace ble
+
+priv const STRANGER: [u8; 6] = [9, 8, 7, 6, 5, 4]
+
+priv fn Central.badge(bond: Option<flash.bond.Bond>) -> Central {
+    let c = Central.new()
+    c.tap.push(Peripheral.new(badge.session.Session.new("cafe"), bond))
+    c.run(0)
+    c
+}
+
+priv fn known_bond() -> flash.bond.Bond { flash.bond.Bond { ltk: [7; 16], kind: 0, address: PHONE, irk: .Some(PHONE_IRK) } }
+
+/// Lets the badge live until `now`.
+priv fn Central.run(mut c: Central, now: u64) {
+    c.now = now
+    c.tap[0].tick(mut c.host, now)
+    c.settle()
+}
+
+priv fn Central.dial(mut c: Central, address: [u8; 6]) {
+    c.address = address
+    c.events.clear()
+    c.heard.clear()
+    let data: Vec<u8> = [1, 0, 1, 0, 1, 1]
+    data.push_bytes(address)
+    data.push_bytes([24, 0, 0, 0, 200, 0, 0])
+    c.host.receive(event_packet(0x3e, data.view_of()).view_of(), c.now)
+    c.settle()
+}
+
+/// The controller's last command of this opcode.
+priv fn Central.command_of(c: Central, opcode: u16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..c.commands.len() {
+        if c.commands[i][1] == opcode.to_u8() && c.commands[i][2] == (opcode >> 8).to_u8() {
+            out.clear()
+            out.push_bytes(c.commands[i].view_of())
+        }
+    }
+    out
+}
+
+priv fn Central.count_of(c: Central, opcode: u16) -> u64 {
+    let n: u64 = 0
+    for i in 0..c.commands.len() {
+        if c.commands[i][1] == opcode.to_u8() && c.commands[i][2] == (opcode >> 8).to_u8() { n += 1 }
+    }
+    n
+}
+
+/// The interval of the last parameter request, in units of 1.25 ms; 0 without one.
+priv fn Central.asked_interval(c: Central) -> u16 {
+    let pdu = c.answer(5, 0x12)
+    if pdu.len() < 6 { 0 } else { pdu[4].to_u16() | (pdu[5].to_u16() << 8) }
+}
+
+/// The notices of the badge, one word each.
+priv fn Central.notices(mut c: Central) -> str {
+    let words: Vec<str> = []
+    while c.tap[0].next_notice() is .Some(notice) {
+        words.push(match notice {
+            .Code(code) => if code is .Some(_) { "code" } else { "nocode" }
+            .Bonded(_) => "bonded"
+            .Text(_, text) => "text:$text"
+            .Closed(_) => "closed"
+        })
+    }
+    std.text.join(words, " ")
+}
+
+/// A fragment of `text`, whole, as the phone writes it on `to_badge`.
+priv fn Central.say(mut c: Central, text: str) {
+    let pdu: Vec<u8> = [0x12, 15, 0, 0xc0]
+    pdu.push_bytes(std.bytes.of_str(text).view_of())
+    c.send(4, pdu.view_of())
+}
+
+priv fn Central.subscribe(mut c: Central) { c.send(4, [0x12, 13, 0, 1, 0]) }
+
+/// Whether a notification of `to_phone` left.
+priv fn Central.told(c: Central) -> bool { c.answer(4, 0x1b).len() > 3 }
+
+/// A paired and subscribed phone.
+priv fn Central.ready() -> Central {
+    let c = Central.badge(.Some(known_bond()))
+    c.dial(private_address(0x41))
+    c.encrypt()
+    c.subscribe()
+    c
+}
+
+test "BLE-005 BLE-006 the badge advertises, slower at rest, and starts again on a change" {
+    let c = Central.badge(.None)
+    assert is(c.command_of(0x2006), [0x01, 0x06, 0x20, 15, 32, 0, 48, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7, 0])
+    assert c.command_of(0x2008)[4] == 21
+    assert c.command_of(0x200a)[4] == 1
+    c.run(10)
+    assert c.count_of(0x2006) == 1
+    c.tap[0].set_rest(true)
+    c.run(20)
+    assert c.count_of(0x2006) == 2
+    assert c.command_of(0x2006)[4] == 0x40 && c.command_of(0x2006)[5] == 0x06
+}
+
+test "BLE-007 a refused advertising is tried again after 1 s" {
+    let c = Central.badge(.None)
+    c.now = 5
+    c.host.receive([0x04, 0x0e, 4, 1, 0x0a, 0x20, 0x0c], 5)
+    c.settle()
+    c.run(1004)
+    assert c.count_of(0x2006) == 1
+    c.run(1005)
+    assert c.count_of(0x2006) == 2
+}
+
+test "BLE-009 BLE-019 BLE-023 BLE-024 a new phone is tuned, shown a code and remembered" {
+    let c = Central.badge(.None)
+    c.dial(private_address(0x41))
+    assert c.tap[0].linked()
+    assert c.tap[0].came_up() && !c.tap[0].came_up()
+    assert c.asked_interval() == 12
+    assert c.count_of(0x2003) == 1
+    // BLE-008: nothing is advertised during a link.
+    c.run(50)
+    assert c.count_of(0x2006) == 1
+    assert c.pair()
+    assert c.notices() == "code bonded nocode"
+}
+
+test "BLE-014 BLE-021 the link is ready once the known phone subscribes, on this link" {
+    let c = Central.badge(.Some(known_bond()))
+    c.dial(private_address(0x41))
+    // The badge asks for the security of a known phone.
+    assert c.answer(6, 0x0b).len() == 2
+    c.encrypt()
+    c.run(10)
+    assert !c.told()
+    c.heard.clear()
+    c.subscribe()
+    c.run(11)
+    assert c.told()
+    // The host keeps the subscription of the phone: the next link still waits for its write.
+    c.disconnect()
+    c.run(200)
+    c.run(300)
+    c.dial(private_address(0x42))
+    c.encrypt()
+    c.run(400)
+    assert !c.told()
+}
+
+test "BLE-015 BLE-030 a link that does not get ready is cut after 30 s, 90 s with a code" {
+    let c = Central.badge(.Some(known_bond()))
+    c.dial(private_address(0x41))
+    c.run(29_999)
+    assert c.count_of(0x0406) == 0
+    c.run(30_000)
+    assert c.count_of(0x0406) == 1
+    c.disconnect()
+    assert !c.tap[0].linked() && c.notices() == "closed"
+    let fresh = Central.badge(.None)
+    fresh.dial(private_address(0x41))
+    fresh.send(6, [1, 4, 0, 0x2d, 16, 0x0f, 0x0f])
+    let secret: [u8; 32] = [9; 32]
+    let public = ble.crypto.public_key(secret)
+    let mine: Vec<u8> = [0x0c]
+    for i in 0..32u64 { mine.push(public[31 - i]) }
+    for i in 0..32u64 { mine.push(public[63 - i]) }
+    fresh.send(6, mine.view_of())
+    assert fresh.notices() == "code"
+    // The pairing itself is given up by the host after 30 s, and the link waits for the code.
+    fresh.run(89_999)
+    assert fresh.count_of(0x0406) == 0
+    fresh.run(90_000)
+    assert fresh.count_of(0x0406) == 1
+}
+
+test "BLE-020 a stranger is left 3 s to fail, without a code, then cut" {
+    let c = Central.badge(.Some(known_bond()))
+    c.dial(STRANGER)
+    assert !c.tap[0].linked()
+    c.send(6, [1, 4, 0, 0x2d, 16, 0x0f, 0x0f])
+    c.run(2999)
+    assert c.count_of(0x0406) == 0
+    c.run(3000)
+    assert c.count_of(0x0406) == 1
+    c.disconnect()
+    c.run(3100)
+    assert c.notices() == "" && c.count_of(0x2006) == 2
+}
+
+test "BLE-022 a failed pairing cuts the link" {
+    let c = Central.badge(.None)
+    c.dial(private_address(0x41))
+    // Pairing Failed by the phone, during a pairing.
+    c.send(6, [1, 4, 0, 0x2d, 16, 0x0f, 0x0f])
+    c.send(6, [5, 8])
+    assert c.count_of(0x0406) == 1
+}
+
+test "BLE-037 the answer to a write waits for room in the badge's queue" {
+    let c = Central.ready()
+    let _ = c.notices()
+    for i in 0..8u64 {
+        c.say("$i")
+        assert c.answer(4, 0x13).len() == 1
+    }
+    c.say("later")
+    assert c.answer(4, 0x13).len() == 0
+    assert c.notices() == "text:0 text:1 text:2 text:3 text:4 text:5 text:6 text:7"
+    c.heard.clear()
+    c.tap[0].work(mut c.host, 10)
+    c.settle()
+    assert c.answer(4, 0x13).len() == 1
+    assert c.notices() == "text:later"
+}
+
+test "BLE-011 BLE-012 a resting badge slows the link, never in the first 5 s" {
+    let c = Central.ready()
+    c.tap[0].set_rest(true)
+    c.heard.clear()
+    c.run(4999)
+    assert c.asked_interval() == 0
+    c.run(5000)
+    assert c.asked_interval() == 400
+    // The phone takes a fast one back: the next wake of a resting badge asks again.
+    c.heard.clear()
+    c.run(65_000)
+    assert c.asked_interval() == 400
+    c.host.receive(event_packet(0x3e, [3, 0, 1, 0, 0x90, 0x01, 0, 0, 0x58, 0x02]).view_of(), 65_100)
+    c.settle()
+    assert c.tap[0].interval_ms() == 500
+    c.heard.clear()
+    c.run(125_000)
+    assert c.asked_interval() == 0
+    c.tap[0].set_rest(false)
+    c.run(125_001)
+    assert c.asked_interval() == 12
+}
+
+test "BLE-013 the signal is read every 5 s" {
+    let c = Central.ready()
+    let before = c.count_of(0x1405)
+    c.run(5000)
+    c.run(5001)
+    assert c.count_of(0x1405) == before + 1
+    c.run(10_000)
+    assert c.count_of(0x1405) == before + 2
+}
+
+test "BLE-027 BLE-028 forgetting tells the phone, drains, cuts and lets another phone pair" {
+    let c = Central.ready()
+    c.say("{\"type\":\"hello\"}")
+    c.tap[0].session.push(.ForgetPhone)
+    c.heard.clear()
+    c.tap[0].forget(100)
+    c.run(100)
+    assert c.told()
+    assert c.tap[0].closing(100)
+    c.run(299)
+    assert c.count_of(0x0406) == 0
+    c.run(300)
+    assert c.count_of(0x0406) == 1
+    c.disconnect()
+    assert !c.tap[0].closing(300)
+    let _ = c.notices()
+    c.run(400)
+    c.run(500)
+    c.dial(STRANGER)
+    assert c.tap[0].linked()
+}
+
+test "BLE-028 BLE-031 after close nothing is advertised, and a silent link is given up" {
+    let c = Central.ready()
+    c.tap[0].close(1000)
+    c.run(1000)
+    c.run(1200)
+    // The controller never says that the link ended.
+    c.run(1300)
+    assert c.notices() == "closed"
+    assert !c.tap[0].closing(1300)
+    c.run(5000)
+    assert c.count_of(0x2006) == 1
+}
+
+test "BLE-029 a flush waits 200 ms after the session is drained, 2 s at most" {
+    let session = badge.session.Session.new("x")
+    let drain = Drain.new(10)
+    assert !drain.over(session, 10)
+    assert !drain.over(session, 209)
+    assert drain.over(session, 210)
+    session.subscribed(23)
+    let held = Drain.new(10)
+    assert !held.over(session, 2009)
+    assert held.over(session, 2010)
+}
+
+test "BLE-033 a resting badge wakes the controller, closes, then lets the advertising stop" {
+    let c = Central.badge(.None)
+    let farewell = Farewell.new(true, 1000)
+    assert !farewell.over(mut c.tap[0], 2099)
+    assert !farewell.over(mut c.tap[0], 2100)
+    assert farewell.over(mut c.tap[0], 2300)
+    c.run(2300)
+    assert c.command_of(0x200a)[4] == 0
+}
+
+test "BLE-028 BLE-038 what finds no room waits in the session until the controller takes a packet" {
+    let c = Central.ready()
+    c.say("{\"type\":\"hello\"}")
+    // The controller keeps its buffers: the host fills up.
+    for _ in 0..50 { let _ = c.host.notify(ble.gatt.TO_PHONE, [1], 0) }
+    c.tap[0].session.battery(42)
+    c.tap[0].tick(mut c.host, 100)
+    assert !c.tap[0].session.drained()
+    c.settle()
+    c.run(101)
+    assert c.tap[0].session.drained()
+}
+
+test "BLE-039 the voice goes to the reserve, and its write has no reply" {
+    let c = Central.ready()
+    let frame: Vec<u8> = [0x52, 17, 0]
+    for i in 0..169u64 { frame.push(if i == 0 { 1 } else { 0 }) }
+    c.heard.clear()
+    c.send(4, frame.view_of())
+    assert c.tap[0].playback.pending() && c.tap[0].voice_signal()
+    assert c.answer(4, 0x13).len() == 0
+    c.tap[0].stop_voice(0)
+    assert !c.tap[0].playback.pending()
+}
+
+/// Lets time alone work until `end`, turning the badge at its deadlines only; the number of turns.
+priv fn Central.live(mut c: Central, end: u64) -> u64 {
+    let turns: u64 = 0
+    while c.tap[0].deadline(c.host, c.now) is .Some(at) {
+        if at > end { break }
+        c.host.poll(at)
+        c.run(if at > c.now { at } else { c.now })
+        turns += 1
+        assert turns < 1000
+    }
+    turns
+}
+
+test "BLE-010 the badge never asks for the 2M PHY and accepts the phone's" {
+    let c = Central.ready()
+    c.run(10_000)
+    assert c.count_of(0x2031) == 0 && c.count_of(0x2032) == 0
+    // LE PHY Update Complete, 2M both ways.
+    c.host.receive(event_packet(0x3e, [0x0c, 0, 1, 0, 2, 2]).view_of(), 10_001)
+    c.settle()
+    assert c.tap[0].linked() && c.count_of(0x0406) == 0
+}
+
+test "BLE-017 a phone that may pair is linked before the link is ready, and seen once" {
+    let c = Central.badge(.Some(known_bond()))
+    assert !c.tap[0].linked() && !c.tap[0].came_up()
+    c.dial(private_address(0x41))
+    assert !c.told()
+    assert c.tap[0].linked()
+    assert c.tap[0].came_up() && !c.tap[0].came_up()
+    c.disconnect()
+    c.run(200)
+    assert !c.tap[0].linked()
+    // A stranger is neither.
+    let refused = Central.badge(.Some(known_bond()))
+    refused.dial(STRANGER)
+    assert !refused.tap[0].linked() && !refused.tap[0].came_up()
+}
+
+test "BLE-026 each advertising starts with the host knowing the kept pairing alone" {
+    let c = Central.badge(.Some(known_bond()))
+    // A pairing that the badge did not keep, as one that failed after its keys.
+    let other: flash.bond.Bond = flash.bond.Bond { ltk: [9; 16], kind: 0, address: STRANGER, irk: .None }
+    c.host.add_bond(other)
+    assert c.host.security.bonds.len() == 2
+    c.tap[0].set_rest(true)
+    c.run(10)
+    assert c.host.security.bonds.len() == 1
+    for i in 0..6u64 { assert c.host.security.bonds[0].identity.address[i] == PHONE[i] }
+    c.tap[0].forget(20)
+    c.run(20)
+    assert c.host.security.bonds.is_empty()
+}
+
+test "BLE-032 any connection starts the count of the time without a link again" {
+    let c = Central.badge(.Some(known_bond()))
+    let clock = badge.rest.LinkClock.new()
+    let _ = clock.observe(c.tap[0].linked(), 0)
+    assert badge.rest.mode(true, clock.observe(c.tap[0].linked(), 599_999)) == .Light
+    c.dial(private_address(0x41))
+    assert clock.observe(c.tap[0].linked(), 599_999).is_none()
+    c.disconnect()
+    c.run(600_200)
+    assert clock.observe(c.tap[0].linked(), 600_200) == .Some(0)
+    assert badge.rest.mode(true, clock.observe(c.tap[0].linked(), 1_200_199)) == .Light
+    assert badge.rest.mode(true, clock.observe(c.tap[0].linked(), 1_200_200)) == .Deep
+    assert badge.rest.mode(false, .None) == .Deep
+}
+
+test "the badge turns at its deadlines only, and misses none" {
+    // Advertising waits for a phone: nothing to turn for.
+    let idle = Central.badge(.None)
+    assert idle.tap[0].deadline(idle.host, 0).is_none()
+    idle.tap[0].set_rest(true)
+    assert idle.tap[0].deadline(idle.host, 7) == .Some(7)
+    // A served link: its signal at once, then twelve times a minute.
+    let c = Central.ready()
+    let before = c.count_of(0x1405)
+    assert c.live(60_000) <= 14
+    assert c.count_of(0x1405) == before + 13
+    // At rest: the interval at once, the signal once a minute.
+    c.tap[0].set_rest(true)
+    c.run(60_001)
+    assert c.live(180_000) <= 2
+    // A link that never gets ready is cut on time, and so is a stranger.
+    let slow = Central.badge(.Some(known_bond()))
+    slow.dial(private_address(0x41))
+    let _ = slow.live(29_999)
+    assert slow.count_of(0x0406) == 0
+    let _ = slow.live(30_000)
+    assert slow.count_of(0x0406) == 1
+    let stranger = Central.badge(.Some(known_bond()))
+    stranger.dial(STRANGER)
+    assert stranger.tap[0].deadline(stranger.host, 0) == .Some(3000)
+    // A pairing left silent, before the limit of its link.
+    let silent = Central.badge(.None)
+    silent.dial(private_address(0x41))
+    silent.send(6, [1, 4, 0, 0x2d, 16, 0x0f, 0x0f])
+    assert silent.host.deadline() == .Some(30_000)
+    // A drain: 200 ms once empty, then the end of the link.
+    let closing = Central.ready()
+    closing.tap[0].close(1000)
+    closing.run(1000)
+    assert closing.tap[0].deadline(closing.host, 1000) == .Some(1200)
+    let _ = closing.live(1200)
+    assert closing.count_of(0x0406) == 1
+    let _ = closing.live(1300)
+    assert !closing.tap[0].linked() && closing.tap[0].deadline(closing.host, 1300).is_none()
+}

@@ -1,0 +1,226 @@
+//! An update whose power goes at any byte written or erased: the board always boots a whole image.
+namespace net.ota
+
+priv const NOW: u64 = 1_798_500_000
+/// Two slots of 64 KiB behind the table, `otadata` and the running image.
+priv const SLOT: u32 = 0x10000
+priv const OTADATA: u32 = 0x10000
+priv const FIRST: u32 = 0x20000
+
+priv fn put(mut out: Vec<u8>, value: u32) { for i in 0..4u32 { out.push((value >> (8 * i)).to_u8()) } }
+
+priv fn entry(mut table: Vec<u8>, kind: u8, subtype: u8, at: u32, len: u32) {
+    for b in [0xaau8, 0x50, kind, subtype] { table.push(b) }
+    put(mut table, at)
+    put(mut table, len)
+    for _ in 0..20 { table.push(0) }
+}
+
+/// A board that runs `ota_0`, with `otadata` as an earlier update left it, or blank.
+priv fn board(updated: bool) -> flash.Memory {
+    let chip = flash.Memory.new((FIRST + 2 * SLOT).to_u64(), 4)
+    let table: Vec<u8> = []
+    entry(mut table, 1, 0, OTADATA, 0x2000)
+    entry(mut table, 0, 0x10, FIRST, SLOT)
+    entry(mut table, 0, 0x11, FIRST + SLOT, SLOT)
+    let digest = std.crypto.md5(table)
+    table.push(0xeb)
+    table.push(0xeb)
+    for _ in 0..14 { table.push(0xff) }
+    for b in digest { table.push(b) }
+    chip.poke(0x8000, table)
+    if updated {
+        // Sequence 3, state Valid, and the CRC of the sequence.
+        let ruling: Vec<u8> = []
+        put(mut ruling, 3)
+        for _ in 0..20 { ruling.push(0xff) }
+        put(mut ruling, 2)
+        put(mut ruling, 0)
+        let sum = crc(ruling.view_of()[0..4])
+        for i in 0..4u64 { ruling[28 + i] = (sum >> (8 * i).to_u32()).to_u8() }
+        chip.poke(OTADATA.to_u64(), ruling)
+    }
+    chip
+}
+
+/// The CRC that the bootloader computes over the sequence.
+priv fn crc(data: [u8]) -> u32 {
+    let sum: u32 = 0
+    for b in data {
+        sum = sum ^ b.to_u32()
+        for _ in 0..8 { sum = (sum >> 1) ^ (if sum & 1 == 1 { 0xedb8_8320u32 } else { 0 }) }
+    }
+    sum ^ 0xffff_ffff
+}
+
+priv fn word(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+}
+
+/// The slot that the bootloader of ESP-IDF starts: the highest valid sequence, else the first slot.
+priv fn booted_slot(flash: [u8]) -> u32 {
+    let best: Option<u32> = .None
+    for i in 0..2u64 {
+        let at = OTADATA.to_u64() + i * 0x1000
+        let seq = word(flash, at)
+        let state = word(flash, at + 24)
+        if seq == 0xffff_ffff || state == 3 || state == 4 || word(flash, at + 28) != crc(flash[at..at + 4]) { continue }
+        best = .Some(match best {
+            .Some(other) => std.num.max(other, seq)
+            .None => seq
+        })
+    }
+    match best {
+        .Some(seq) => seq.wrapping_sub(1) % 2
+        .None => 0
+    }
+}
+
+priv fn sent_image() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..9001u64 { out.push(((i * 7 + 3) % 251).to_u8()) }
+    out[0] = 0xE9
+    out[12] = 9
+    out[13] = 0
+    out
+}
+
+priv struct Wire {
+    site: net.fake.Site
+    waiting: std.bytes.Bytes
+    restarted: bool = false
+}
+
+/// The answers of `net.fake`, without the encryption.
+priv layer Plain(wire: view std.sync.Mutex<Wire>): net.https.Dialer {
+    fn resolve(host: str, deadline: u64) -> net.https.Resolved { .Address(1) }
+    fn connect(address: u32, deadline: u64) -> net.https.Dialed { .Open }
+    fn handshake(host: str, root: net.https.Anchor, now: Option<u64>, deadline: u64) -> net.https.Shake { .Done }
+    fn send(data: [u8], deadline: u64) -> bool {
+        let text = std.bytes.Bytes.from_vec(std.slice.to_vec(data)).to_str() ?? ""
+        let path = text.split(" ").get_cloned(1) ?? ""
+        wire.with { mut w => {
+            w.waiting.clear()
+            let answer = w.site.answer(path)
+            w.waiting.push_bytes(answer.view_of())
+        } }
+        true
+    }
+    fn receive(mut into: Vec<u8>, max: u64, deadline: u64) -> net.https.Received {
+        wire.with { mut w => {
+            into.clear()
+            let n = std.num.min(max, w.waiting.len())
+            if n == 0 { return .End }
+            for b in w.waiting.view_of()[0..n] { into.push(b) }
+            w.waiting.consume(n)
+            .Data
+        } }
+    }
+    fn close() {}
+    fn abort() {}
+}
+
+priv layer Idle(wire: view std.sync.Mutex<Wire>): Board {
+    fn arm_watchdog(secs: u64) -> bool { true }
+    fn disarm_watchdog() {}
+    fn restart() { wire.with { mut w => w.restarted = true } }
+    fn sleep_ms(ms: u32) {}
+    fn publish(status: badge.network.UpdateStatus) {}
+}
+
+priv layer Silent: net.Log {
+    fn info(line: str) {}
+    fn warn(line: str) {}
+    fn error(line: str) {}
+}
+
+priv layer Frozen: net.Clock {
+    fn now_ms() -> u64 { 0 }
+}
+
+/// The flash after a cut: the call that met it fails, and every later one does nothing.
+priv layer Powered(dead: view std.cell.Cell<bool>): flash.Flash needs { flash.Flash } {
+    fn read_size() -> u32 { flash.Flash.read_size() }
+    fn read(at: u32, len: u32) -> Vec<u8> fails { flash.Fault } {
+        if dead.get() { fail flash.Fault {} }
+        flash.Flash.read(at, len)?
+    }
+    fn write(at: u32, data: [u8]) fails { flash.Fault } {
+        if dead.get() { fail flash.Fault {} }
+        dead.set(true)
+        flash.Flash.write(at, data)?
+        dead.set(false)
+    }
+    fn erase(from: u32, to: u32) fails { flash.Fault } {
+        if dead.get() { fail flash.Fault {} }
+        dead.set(true)
+        flash.Flash.erase(from, to)?
+        dead.set(false)
+    }
+}
+
+/// Runs a whole update on `chip`. True when it asks for the restart.
+priv fn update(chip: flash.Memory, fault: net.fake.Fault) -> bool fails { tls.CertWriteError, tls.ServerConfigError } {
+    let root = net.fake.root("root", NOW - 1, NOW + 1)?
+    let site = net.fake.Site.new(root.view_of(), ["github.com"], NOW - 1, NOW + 1, sent_image(), NOW)?
+    site.fault = fault
+    let wire: std.sync.Mutex<Wire> = std.sync.Mutex.new(Wire { site, waiting: std.bytes.Bytes.new() })
+    let dead = std.cell.Cell.new(false)
+    provide { flash.Flash.Memory(chip) } {
+        provide { Powered(dead) } { provide { Plain(wire), FlashSlots(FIRST), Idle(wire), Silent, Frozen } {
+            let u = Updater.new()
+            let done: Result<Installed, badge.ota_logic.UpdateFailure> = try {
+                let release = u.check(.Some(NOW))?
+                u.install(release, .Some(NOW))?
+            }
+            let _ = done
+        } }
+    }
+    let Wire { site: open, restarted, .. } = wire.into_inner()
+    open.retire()
+    restarted
+}
+
+priv fn holds_image(flash: [u8]) -> bool {
+    let at = (FIRST + SLOT).to_u64()
+    let image = sent_image()
+    std.bytes.eq(flash[at..at + image.len()], image.view_of())
+}
+
+/// Cuts the power after `count` bytes. True when the update had already ended.
+priv fn cut(updated: bool, count: u64) -> bool fails { tls.CertWriteError, tls.ServerConfigError } {
+    let chip = board(updated)
+    chip.cut_after(count)
+    let restarted = update(chip, .Nothing)?
+    let whole = chip.restore()
+    let flash = chip.bytes()
+    assert whole == restarted
+    let slot = booted_slot(flash.view_of())
+    assert slot == 0 || holds_image(flash.view_of())
+    whole
+}
+
+test "net a power cut at any step of an update leaves a whole image to boot" {
+    // Three sectors erased and written, then `otadata` twice.
+    let image: u64 = 3 * 4096 + 4096 * 2 + 812
+    for updated in [false, true] {
+        for step in 0..40u64 { assert !cut(updated, step * 521)? }
+        for write in 0..2u64 {
+            let start = image + write * (4096 + 32)
+            for at in [0u64, 1, 4095, 4096, 4097, 4099, 4100, 4104, 4120, 4124, 4127] { assert !cut(updated, start + at)? }
+        }
+        assert cut(updated, image + 2 * (4096 + 32))?
+    }
+}
+
+test "net a refused image never reaches otadata" {
+    for fault in [net.fake.Fault.CutBody, .ShortSize, .BadSha] {
+        let chip = board(true)
+        let before = chip.bytes()
+        assert !update(chip, fault)?
+        let after = chip.bytes()
+        let at = OTADATA.to_u64()
+        assert std.bytes.eq(before.view_of()[at..at + 0x2000], after.view_of()[at..at + 0x2000])
+        assert booted_slot(after.view_of()) == 0
+    }
+}

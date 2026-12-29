@@ -1,0 +1,18 @@
+namespace scene
+
+test "scene: the root is the nearest integer" {
+    for n in 0..60000 {
+        let v = n.to_i32()
+        let r = nearest_root(v)
+        assert 4 * v <= (2 * r + 1) * (2 * r + 1) && (r == 0 || 4 * v > (2 * r - 1) * (2 * r - 1))
+    }
+}
+
+// No recorded screen has a half-transparent border over a color: the values come from the formula
+// of Slint, worked out by hand.
+test "scene: a half-transparent border is laid over the color" {
+    let c = over_background(Rgba { r: 200, g: 100, b: 255, a: 255 }, Rgba { r: 64, g: 0, b: 10, a: 128 })
+    assert c == Rgba { r: 163, g: 49, b: 137, a: 255 }
+    let c = over_background(Rgba { r: 255, g: 1, b: 0, a: 255 }, Rgba { r: 0, g: 0, b: 0, a: 0 })
+    assert c == Rgba { r: 255, g: 1, b: 0, a: 255 }
+}

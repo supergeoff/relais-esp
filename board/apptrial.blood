@@ -1,0 +1,16 @@
+namespace board.apptrial
+
+// Entrée `board.apptrial.main` : le badge entier, dont la tâche réseau joue l'essai de chip/apptrial.blood.
+
+@export("chip_fn12") pub fn net_task(block: u32) needs { chip.Chip, chip.Radio } {
+    provide { chip.apptrial.Local, chip.updatetest.Hosts.Local } { chip.nettask.serve(block) }
+}
+
+pub fn main() -> u8 {
+    provide { chip.Chip, chip.assets.Flash, chip.Radio, chip.btdm.Controller } {
+        // `main` n'est jamais exécuté : il enracine les entrées que le noyau et le matériel appellent.
+        board.badge_roots()
+        net_task(0)
+    }
+    0
+}

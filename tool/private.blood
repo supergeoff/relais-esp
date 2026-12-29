@@ -1,0 +1,129 @@
+namespace tool
+
+/// Motifs généraux : dossier personnel, adresse de messagerie courante, document Google.
+const PRIVATE_PATTERNS: str = r#"/Users/[a-z]|[a-z]:[/\\]+Users[/\\]|/home/[a-z]+/|@(gmail|outlook|hotmail|icloud)\.|(docs|drive)\.google\.com/[a-z]"#
+
+fn say_err(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+/// The list of private words, outside the repository: without it nothing can be checked.
+fn private_words() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let words = "$home/.config/board-esp/private-words"
+    let size: Option<u64> = match try std.sys.Fs.stat(words) {
+        .Ok(found) => .Some(found.len),
+        .Err(_) => .None,
+    }
+    if (size ?? 0) == 0 {
+        say_err("check-private.sh : liste des mots privés absente ou vide : $words")
+        return .None
+    }
+    .Some(words)
+}
+
+/// The first 20 lines of `found`, each cut at 200 bytes.
+fn excerpt(found: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let lines: u64 = 0
+    let column: u64 = 0
+    for b in found {
+        if lines == 20 { break }
+        if b == '\n' {
+            out.push(b)
+            lines += 1
+            column = 0
+        } else {
+            if column < 200 { out.push(b) }
+            column += 1
+        }
+    }
+    if column > 0 && lines < 20 { out.push('\n') }
+    out
+}
+
+/// Whether `file` is clean. grep reads it: the private words are its extended expressions.
+fn clean_file(words: str, file: str, label: str) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+    let cmd = command("grep", ["-a", "-i", "-n", "-E", "-e", PRIVATE_PATTERNS, "-f", words.clone(), file.clone()], "")
+    cmd.env = .Some(env_with("LC_ALL", "C"))
+    let out = std.sys.run_bytes(cmd, 0)?
+    std.sys.Stdio.write_err_bytes(out.stderr.view_of())?
+    let shown = excerpt(out.stdout.view_of())
+    std.sys.Stdio.write_err_bytes(shown.view_of())?
+    // 1: nothing found. Anything else, a find as much as a read error, is a refusal.
+    if out.status == .Code(1) { return true }
+    say_err("check-private.sh : donnée personnelle ou erreur de lecture dans $label.")
+    false
+}
+
+/// Reads the whole history of `commit`, so that an old history cannot leave again by mistake.
+fn check_history(words: str, commit: str, cwd: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let folder = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let history = "$folder/check-private-${std.sys.Process.pid()}"
+    let fd = std.sys.Fs.open(history, .CreateNew)?
+    defer remove_history(history)
+    defer std.sys.Fs.close_quiet(move fd)
+    // The history holds what must not be published: nobody else reads it.
+    std.sys.set_file_mode(fd, 0o600)?
+    let cmd = command("git", ["log", "-p", "--format=%an <%ae>%n%cn <%ce>%n%B", commit.clone(), "--"], cwd)
+    cmd.stdout = .File { path: history.clone() }
+    cmd.stderr = .Inherit
+    let status = std.sys.Process.run_status(cmd)?.status
+    if !succeeded(status) { return exit_code(status) }
+    if clean_file(words, history, "l'historique de $commit")? { 0 } else { 1 }
+}
+
+/// A failure to remove the history is said: it holds what must not stay.
+fn remove_history(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { kind, .. } => say_err("check-private.sh : historique non effacé : $path (${std.sys.IoKind.message(kind)})")
+    }
+}
+
+fn standard_input() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let all = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        chunk.clear()
+        if std.sys.Stdio.read_in(mut chunk)? == 0 { break }
+        all.push_bytes(chunk.view_of())
+    }
+    all.to_str()?
+}
+
+/// The commits of the lines Git gives to a pre-push hook; zeros mean a deletion. Like `read`, an
+/// unfinished last line is left out.
+fn pushed_commits(input: str) -> Vec<str> {
+    let commits: Vec<str> = []
+    let lines = input.split("\n")
+    for i in 0..lines.len() - 1 {
+        let fields: Vec<str> = []
+        for field in lines[i].replace("\t", " ").split(" ") {
+            if !field.is_empty() { fields.push(field.clone()) }
+        }
+        if fields.len() < 2 { continue }
+        if !fields[1].replace("0", "").is_empty() { commits.push(fields[1].clone()) }
+    }
+    commits
+}
+
+/// Refuses personal data in the history of HEAD, in the files given, or in what a push sends. The hook
+/// is `hooks/pre-push` in the Git folder of each machine, and starts at the root of the repository:
+///   #!/bin/sh
+///   exec blood run tool.main -- check-private --pre-push
+fn check_private(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let .Some(words) = private_words() else { return 1 }
+    if args.is_empty() {
+        let code = check_history(words, "HEAD", cwd)?
+        if code != 0 { return code }
+    } else if args[0] == "--pre-push" {
+        for commit in pushed_commits(standard_input()?) {
+            let code = check_history(words, commit, cwd)?
+            if code != 0 { return code }
+        }
+    } else {
+        for file in args {
+            if !clean_file(words, file, file)? { return 1 }
+        }
+    }
+    say_err("check-private.sh : aucune donnée personnelle trouvée.")
+    0
+}

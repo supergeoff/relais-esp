@@ -1,0 +1,93 @@
+//! The `OtaUpdater` of `esp-bootloader-esp-idf` 0.7.0: which slot the next image goes to.
+namespace flash.ota
+
+pub struct OtaUpdater {
+    priv entries: Vec<flash.partitions.PartitionEntry>
+    priv data: Ota
+    priv ota_count: u32
+    /// Flash offset of the running image.
+    priv booted: Option<u32>
+}
+
+/// Refuses a table without `otadata` or with fewer than two application slots.
+pub fn OtaUpdater.new(table: flash.partitions.PartitionTable, booted: Option<u32>) -> OtaUpdater
+    fails { flash.partitions.Error }
+{
+    let ota_count: u32 = 0
+    for entry in table.entries {
+        if entry.app() is .Some(app) {
+            if app is .Ota(_) { ota_count += 1 }
+        }
+    }
+    let .Some(data) = table.find_otadata() else { fail flash.partitions.Error.Invalid }
+    if ota_count < 2 { fail flash.partitions.Error.Invalid }
+    OtaUpdater { entries: table.entries.clone(), data: Ota.new(data, ota_count)?, ota_count, booted }
+}
+
+pub fn OtaUpdater.ota_data(u: OtaUpdater) -> Ota {
+    u.data
+}
+
+pub fn OtaUpdater.selected_partition(u: OtaUpdater) -> flash.partitions.AppPartitionSubType
+    needs { flash.Flash }
+    fails { flash.partitions.Error }
+{
+    u.data.current_app_partition()?
+}
+
+pub fn OtaUpdater.current_ota_state(u: OtaUpdater) -> OtaImageState
+    needs { flash.Flash }
+    fails { flash.partitions.Error }
+{
+    u.data.current_ota_state()?
+}
+
+pub fn OtaUpdater.set_current_ota_state(u: OtaUpdater, state: OtaImageState)
+    needs { flash.Flash }
+    fails { flash.partitions.Error }
+{
+    u.data.set_current_ota_state(state)?
+}
+
+/// The slot after the selected one, stepping over the one that runs.
+priv fn next_ota_part(u: OtaUpdater) -> flash.partitions.AppPartitionSubType
+    needs { flash.Flash }
+    fails { flash.partitions.Error }
+{
+    let index: u32 = 0
+    if u.selected_partition()? is .Ota(n) { index = (n.to_u32() + 1) % u.ota_count }
+    let next: flash.partitions.AppPartitionSubType = .Ota(index.to_u8())
+    if u.booted is .Some(offset) {
+        for entry in u.entries {
+            if entry.offset != offset { continue }
+            if entry.app() is .Some(running) {
+                if running == next { return .Ota(((index + 1) % u.ota_count).to_u8()) }
+            }
+            break
+        }
+    }
+    next
+}
+
+pub fn OtaUpdater.activate_next_partition(u: OtaUpdater)
+    needs { flash.Flash }
+    fails { flash.partitions.Error }
+{
+    let next = next_ota_part(u)?
+    u.data.set_current_app_partition(next)?
+}
+
+/// Where the next image is written, and its slot.
+pub fn OtaUpdater.next_partition(u: OtaUpdater)
+    -> (flash.partitions.PartitionEntry, flash.partitions.AppPartitionSubType)
+    needs { flash.Flash }
+    fails { flash.partitions.Error }
+{
+    let slot = next_ota_part(u)?
+    for entry in u.entries {
+        if entry.app() is .Some(app) {
+            if app == slot { return (entry, slot) }
+        }
+    }
+    fail flash.partitions.Error.Invalid
+}

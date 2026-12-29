@@ -1,0 +1,127 @@
+namespace tool
+
+/// A server hello that a real server never sends to the badge: it chooses what was not offered.
+struct Lie {
+    name: str
+    suite: u16
+    group: u16
+    /// Asks for another hello (HelloRetryRequest) with a share of `group`.
+    retry: bool = false
+    /// Without `supported_versions`, the server speaks TLS 1.2.
+    tls13: bool = true
+    /// The description of the alert that the badge must send at once, 0 for none.
+    alert: u8
+}
+
+const ILLEGAL_PARAMETER: u8 = 47
+const PROTOCOL_VERSION: u8 = 70
+/// The first one keeps to the offer: the badge accepts it and waits for the rest, which shows that the
+/// others are refused for their choice alone.
+const LIES: [Lie; 7] = [
+    Lie { name: "suite 1301, P-256", suite: 0x1301, group: 0x0017, alert: 0 },
+    Lie { name: "suite 1302", suite: 0x1302, group: 0x0017, alert: ILLEGAL_PARAMETER },
+    Lie { name: "suite 1303", suite: 0x1303, group: 0x0017, alert: ILLEGAL_PARAMETER },
+    Lie { name: "clé X25519", suite: 0x1301, group: 0x001d, alert: ILLEGAL_PARAMETER },
+    Lie { name: "nouvelle demande, X25519", suite: 0x1301, group: 0x001d, retry: true, alert: ILLEGAL_PARAMETER },
+    Lie { name: "nouvelle demande, P-256", suite: 0x1301, group: 0x0017, retry: true, alert: ILLEGAL_PARAMETER },
+    Lie { name: "TLS 1.2", suite: 0x1301, group: 0x0017, tls13: false, alert: PROTOCOL_VERSION },
+]
+/// Where the record of a client hello of `tls` has its session identifier, of 32 bytes.
+const SESSION_AT: u64 = 44
+/// `refusals` ends at its last connection, not at a line of the journal.
+const NEVER_SAID: str = "refusals: end"
+const ALERT_BYTES: u64 = 7
+
+fn push_sized(mut out: std.bytes.Bytes, bytes: [u8]) {
+    push_u16(mut out, bytes.len.to_u16())
+    out.push_bytes(bytes)
+}
+
+fn push_u16(mut out: std.bytes.Bytes, value: u16) {
+    out.push_byte((value >> 8).to_u8())
+    out.push_byte((value & 255).to_u8())
+}
+
+/// The record of the server hello of `lie`, for the client hello `heard`.
+fn lying_hello(lie: Lie, heard: [u8]) -> std.bytes.Bytes {
+    let extensions = std.bytes.Bytes.new()
+    if lie.tls13 {
+        push_u16(mut extensions, 0x002b)
+        push_sized(mut extensions, [3, 4])
+    }
+    let share = std.bytes.Bytes.new()
+    push_u16(mut share, lie.group)
+    if !lie.retry {
+        let key = std.bytes.Bytes.new()
+        if lie.group == 0x0017 { tls.p256_public([7; 32], mut key) } else { key.push_bytes([9; 32]) }
+        push_sized(mut share, key.view_of())
+    }
+    push_u16(mut extensions, 0x0033)
+    push_sized(mut extensions, share.view_of())
+    let body = std.bytes.Bytes.new()
+    push_u16(mut body, 0x0303)
+    // The random of a HelloRetryRequest is this digest (RFC 8446, 4.1.3).
+    body.push_bytes(if lie.retry { std.crypto.sha256("HelloRetryRequest") } else { [0x42; 32] })
+    body.push_byte(32)
+    body.push_bytes(heard[SESSION_AT..SESSION_AT + 32])
+    push_u16(mut body, lie.suite)
+    body.push_byte(0)
+    push_sized(mut body, extensions.view_of())
+    let message = std.bytes.Bytes.new()
+    message.push_bytes([2, 0])
+    push_sized(mut message, body.view_of())
+    let record = std.bytes.Bytes.new()
+    record.push_bytes([22, 3, 3])
+    push_sized(mut record, message.view_of())
+    record
+}
+
+/// Whether `said` is a client hello then the answer expected by `lie`, and nothing else.
+fn refused_as(lie: Lie, said: [u8]) -> bool {
+    if said.len < 5 { return false }
+    let hello = 5 + said[3].to_u64() * 256 + said[4].to_u64()
+    if lie.alert == 0 { return said.len == hello }
+    said.len == hello + ALERT_BYTES && std.bytes.eq(said[hello..said.len], [21, 3, 3, 0, 2, 2, lie.alert])
+}
+
+/// Gives the server hello of `lie`, then listens until the board hangs up.
+fn deceive(lie: Lie, move fd: std.os.Fd) -> Visit needs { std.sys.Net } {
+    let said = std.bytes.Bytes.new()
+    let talk: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, false)?
+        let told = false
+        while std.sys.Net.recv_upto(fd, mut said, 4096)? != 0 {
+            if told || said.len() < SESSION_AT + 32 { continue }
+            told = true
+            std.sys.Net.send(fd, lying_hello(lie, said.view_of()).view_of())?
+        }
+    }
+    // The board ends a connection that failed with a reset, so an error here is a normal end.
+    let _ = talk
+    std.sys.Net.close_quiet(move fd)
+    Visit { said, path: "" }
+}
+
+/// Connections of one run: without the time, the badge tries again about every minute, then sleeps.
+const LIES_PER_RUN: u64 = 4
+
+/// The badge in the emulator, before a server that chooses each time something else.
+fn refusals() -> u8 needs { std.sys.Host } fails { Error, std.sys.IoError, std.Malformed } {
+    let now = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    let trial = Trial { unix: now, from: now - net.fake.DAY, to: now + net.fake.DAY, until: NEVER_SAID }
+    build_trial()?
+    let failures: u64 = 0
+    let from: u64 = 0
+    while from < LIES.len {
+        let to = std.num.min(from + LIES_PER_RUN, LIES.len)
+        let visits: Vec<Visit> = []
+        let _ = meet(trial, LIES[from..to], mut visits)?
+        for i in from..to {
+            let good = i - from < visits.len() && refused_as(LIES[i], visits[i - from].said.view_of())
+            if !good { failures += 1 }
+            std.sys.Stdio.eprintln("refusals, ${LIES[i].name} : ${if good { "ok" } else { "ECHEC" }}")
+        }
+        from = to
+    }
+    if failures == 0 { 0 } else { 1 }
+}

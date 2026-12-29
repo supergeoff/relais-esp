@@ -1,0 +1,33 @@
+namespace tool
+
+/// A client hello of 80 bytes whose session identifier holds 5.
+fn short_hello() -> Vec<u8> {
+    let out: Vec<u8> = [22, 3, 1, 0, 75]
+    while out.len() < 80 { out.push(if out.len() < SESSION_AT { 0 } else { 5 }) }
+    out
+}
+
+test "tool: a lying server hello is whole and gives back the session" {
+    let heard = short_hello()
+    for lie in LIES {
+        let hello = lying_hello(lie, heard.view_of())
+        let bytes = hello.view_of()
+        assert bytes[3].to_u64() * 256 + bytes[4].to_u64() == bytes.len - 5
+        assert bytes[7].to_u64() * 256 + bytes[8].to_u64() == bytes.len - 9
+        assert bytes[43] == 32 && std.bytes.eq(bytes[44..76], [5; 32])
+        assert bytes[76].to_u16() * 256 + bytes[77].to_u16() == lie.suite
+    }
+}
+
+test "tool: only the expected alert is a refusal" {
+    let said = short_hello()
+    assert refused_as(LIES[0], said.view_of())
+    assert !refused_as(LIES[1], said.view_of())
+    for b in [21u8, 3, 3, 0, 2, 2, 47] { said.push(b) }
+    assert !refused_as(LIES[0], said.view_of())
+    assert refused_as(LIES[1], said.view_of())
+    assert !refused_as(LIES[6], said.view_of())
+    said.push(0)
+    assert !refused_as(LIES[1], said.view_of())
+    assert !refused_as(LIES[0], [])
+}

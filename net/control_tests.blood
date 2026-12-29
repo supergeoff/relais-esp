@@ -1,0 +1,192 @@
+//! The control task over a fake radio and a flash in memory. The requests fail at the name lookup.
+namespace net.control
+
+priv struct Radio {
+    now: u64 = 0
+    joins: u64 = 0
+    /// Disconnect reason of every association; 0 accepts.
+    refuse: u32 = 0
+    up: bool = false
+    lost: bool = false
+    lines: Vec<str> = []
+    dns: u64 = 0
+}
+
+priv layer FakeStation(radio: view std.sync.Mutex<Radio>): Station {
+    fn start() -> bool { true }
+    fn stop() {}
+    fn scan(limit_ms: u32) -> Option<Vec<badge.networks.Network>> { .Some([]) }
+    fn join(ssid: [u8], password: [u8]) -> bool {
+        radio.with { mut r => r.joins += 1 }
+        true
+    }
+    fn link() -> net.control.Link {
+        radio.with { mut r => if r.refuse == 0 { .Associated } else { .Failed(r.refuse) } }
+    }
+    fn address() -> bool { true }
+    fn disconnect() {}
+    fn lost() -> bool { radio.with { mut r => std.mem.replace(mut r.lost, false) } }
+}
+
+/// The waits advance the clock, and the task is put to sleep after ten minutes.
+priv layer FakeDevice(radio: view std.sync.Mutex<Radio>, mailbox: view std.sync.Mutex<Mailbox>): Device {
+    fn screen_ready() -> bool { true }
+    fn touch_ready() -> bool { true }
+    fn sleep_ms(ms: u32) {
+        let now = radio.with { mut r => {
+            r.now += ms.to_u64()
+            r.now
+        } }
+        mailbox.with { mut m => {
+            if now >= 100_000 { m.sleep = true }
+        } }
+    }
+}
+
+priv layer FakeClock(radio: view std.sync.Mutex<Radio>): net.Clock {
+    fn now_ms() -> u64 { radio.with { mut r => r.now } }
+}
+
+priv layer Lines(radio: view std.sync.Mutex<Radio>): net.Log {
+    fn info(line: str) { radio.with { mut r => r.lines.push(line.clone()) } }
+    fn warn(line: str) { radio.with { mut r => r.lines.push(line.clone()) } }
+    fn error(line: str) { radio.with { mut r => r.lines.push(line.clone()) } }
+}
+
+priv layer NoNames(radio: view std.sync.Mutex<Radio>): net.https.Dialer {
+    fn resolve(host: str, deadline: u64) -> net.https.Resolved {
+        radio.with { mut r => r.dns += 1 }
+        .Failed
+    }
+    fn connect(address: u32, deadline: u64) -> net.https.Dialed { .Failed }
+    fn handshake(host: str, root: net.https.Anchor, now: Option<u64>, deadline: u64) -> net.https.Shake { .Expired }
+    fn send(data: [u8], deadline: u64) -> bool { false }
+    fn receive(mut into: Vec<u8>, max: u64, deadline: u64) -> net.https.Received { .End }
+    fn close() {}
+    fn abort() {}
+}
+
+priv layer NoSlots: net.ota.Slots {
+    fn open() fails { net.ota.SlotFault } { fail net.ota.SlotFault { name: "Invalid" } }
+    fn booted() -> Option<flash.partitions.AppPartitionSubType> fails { net.ota.SlotFault } { .Some(.Ota(0)) }
+    fn selected() -> flash.partitions.AppPartitionSubType fails { net.ota.SlotFault } { .Ota(0) }
+    fn state() -> badge.ota_logic.SlotState fails { net.ota.SlotFault } { .Valid }
+    fn set_state(state: badge.ota_logic.SlotState) fails { net.ota.SlotFault } {}
+    fn next() -> (flash.partitions.AppPartitionSubType, u32) fails { net.ota.SlotFault } { (.Ota(1), 0) }
+    fn erase(from: u32, to: u32) fails { net.ota.SlotFault } {}
+    fn write(at: u32, data: [u8]) fails { net.ota.SlotFault } {}
+    fn activate_next() fails { net.ota.SlotFault } {}
+    fn select(slot: flash.partitions.AppPartitionSubType) fails { net.ota.SlotFault } {}
+    fn read_head(slot: flash.partitions.AppPartitionSubType, len: u32) -> Vec<u8> fails { net.ota.SlotFault } { [] }
+}
+
+priv layer NoBoard: net.ota.Board {
+    fn arm_watchdog(secs: u64) -> bool { true }
+    fn disarm_watchdog() {}
+    fn restart() {}
+    fn sleep_ms(ms: u32) {}
+    fn publish(status: badge.network.UpdateStatus) {}
+}
+
+/// Asks for a typed network with a page open, and serves until the sleep.
+priv fn session(refuse: u32, password: str) -> (badge.net_state.Status, u64, u64, bool) {
+    let chip = flash.Memory.new(0x2000, 4)
+    let radio: std.sync.Mutex<Radio> = std.sync.Mutex.new(Radio { refuse })
+    let mailbox: std.sync.Mutex<Mailbox> = std.sync.Mutex.new(Mailbox {})
+    let seen: (badge.net_state.Status, u64, u64, bool) = provide { flash.Flash.Memory(chip) } {
+        let log: Vec<str> = []
+        let assert .Some(records) = flash.records.open(0, 0x2000, mut log)
+        let c = Control.new(move records)
+        provide {
+            FakeStation(radio), FakeDevice(radio, mailbox), FakeClock(radio), Lines(radio), NoNames(radio), NoSlots, NoBoard,
+        } {
+            c.boot(mailbox)
+            let name = std.bytes.of_str("maison")
+            let secret = std.bytes.of_str(password)
+            let assert .Some(credentials) = badge.credentials.Credentials.new(name.view_of(), secret.view_of())
+            mailbox.with { mut m => {
+                m.quiet = true
+                m.on()
+                assert m.request(.Connect(credentials.clone(), .Wpa2))
+                assert !m.request(.Scan)
+            } }
+            c.serve(mailbox)
+        }
+        let saved = flash.records.load_wifi(mut c.records).is_some()
+        let status = mailbox.with { mut m => m.status }
+        let counts = radio.with { mut r => (r.joins, r.dns) }
+        (status, counts.0, counts.1, saved)
+    }
+    let _ = radio.into_inner()
+    let _ = mailbox.into_inner()
+    seen
+}
+
+test "net a sleep writes what waits, even while a sound holds the flash" {
+    let chip = flash.Memory.new(0x2000, 4)
+    let radio: std.sync.Mutex<Radio> = std.sync.Mutex.new(Radio {})
+    let mailbox: std.sync.Mutex<Mailbox> = std.sync.Mutex.new(Mailbox {})
+    provide { flash.Flash.Memory(chip) } {
+        let log: Vec<str> = []
+        let assert .Some(records) = flash.records.open(0, 0x2000, mut log)
+        let c = Control.new(move records)
+        provide {
+            FakeStation(radio), FakeDevice(radio, mailbox), FakeClock(radio), Lines(radio), NoNames(radio), NoSlots, NoBoard,
+        } {
+            c.boot(mailbox)
+            let name = std.bytes.of_str("maison")
+            let secret = std.bytes.of_str("motdepasse12")
+            let assert .Some(credentials) = badge.credentials.Credentials.new(name.view_of(), secret.view_of())
+            let memory = badge.memory.Memory.default()
+            memory.notes.phone_name = "Poco"
+            // Never quiet: the network that joined waits to be saved until the sleep.
+            mailbox.with { mut m => {
+                m.keep(memory.clone())
+                m.on()
+                assert m.request(.Connect(credentials.clone(), .Wpa2))
+            } }
+            c.serve(mailbox)
+        }
+        let kept = flash.records.load_memory(mut c.records).notes.phone_name
+        let saved = flash.records.load_wifi(mut c.records).is_some()
+        let slept = mailbox.into_inner().slept
+        let requests = radio.into_inner().dns
+        assert kept == "Poco" && slept
+        assert !saved && requests == 0
+    }
+}
+
+test "net a typed network is joined, saved, then its time request is retried every 30 s" {
+    let (status, joins, requests, saved) = session(0, "motdepasse12")
+    assert status == .Failed(.Time)
+    assert saved
+    assert joins == 1
+    // At the join, then 30, 60 and 90 s later.
+    assert requests == 4
+}
+
+test "net a refused password is not saved and not retried" {
+    let (_, joins, requests, saved) = session(15, "motdepasse12")
+    assert joins == 1
+    assert requests == 0
+    assert !saved
+}
+
+test "net a password that does not fit never reaches the radio" {
+    let (_, joins, _, saved) = session(0, "")
+    assert joins == 0
+    assert !saved
+}
+
+test "net only the password reasons are an authentication failure" {
+    for reason in [14u32, 15, 17, 23, 202, 204] { assert failure_event(reason) == .AuthFailed }
+    for reason in [1u32, 2, 200, 201, 203, 205] { assert failure_event(reason) == .DhcpFailed }
+}
+
+test "the board waits 15 s for the saves before a sleep, and no longer" {
+    let m = Mailbox {}
+    assert m.saves_over(3_000, 17_999) is .None
+    assert m.saves_over(3_000, 18_000) is .Some(false)
+    m.slept = true
+    assert m.saves_over(3_000, 3_000) is .Some(true)
+}

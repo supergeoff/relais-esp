@@ -1,0 +1,484 @@
+namespace ble
+
+/// A central simulated over the host's HCI packets.
+struct Central {
+    host: Host
+    address: [u8; 6]
+    /// The L2CAP payloads of the host, by channel, since the last look.
+    heard: Vec<(u16, Vec<u8>)> = []
+    events: Vec<Event> = []
+    /// The commands of the host, whole.
+    commands: Vec<Vec<u8>> = []
+    /// The link of `peripheral_tests`, when it takes the events instead of the test.
+    tap: Vec<Peripheral> = []
+    now: u64 = 0
+}
+
+const BOARD: [u8; 6] = [0x11, 0x22, 0x33, 0x44, 0x55, 0xc6]
+/// The phone's identity resolving key and identity address.
+const PHONE_IRK: [u8; 16] = [0x9b, 0x7d, 0x39, 0x0a, 0xa6, 0x10, 0x10, 0x34, 0x05, 0xad, 0xc8, 0x57, 0xa3, 0x34, 0x02, 0xec]
+const PHONE: [u8; 6] = [1, 2, 3, 4, 5, 6]
+
+fn private_address(part: u8) -> [u8; 6] {
+    let prand: [u8; 3] = [0x53, 0x22, part]
+    let hash = ble.crypto.ah(ble.crypto.reversed16(PHONE_IRK), prand)
+    [hash[2], hash[1], hash[0], prand[2], prand[1], prand[0]]
+}
+
+fn event_packet(code: u8, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x04, code, data.len().to_u8()]
+    out.push_bytes(data)
+    out
+}
+
+/// Answers each command as the controller does, and keeps what the host sends.
+fn Central.settle(mut c: Central) {
+    loop {
+        let packets = c.host.take_packets()
+        let heard = false
+        while c.tap.len() == 0 || c.tap[0].has_room() {
+            let .Some(event) = c.host.next_event() else { break }
+            if c.tap.len() == 1 { c.tap[0].handle(mut c.host, event, c.now) }
+            c.events.push(event)
+            heard = true
+        }
+        // The link may have commands of its own after an event.
+        if packets.len() == 0 && !(heard && c.tap.len() == 1) { break }
+        for p in packets {
+            if p[0] == 0x02 {
+                let data: Vec<u8> = []
+                data.push_bytes(p.view_of()[9..p.len()])
+                c.heard.push((p[7].to_u16(), data))
+                c.host.receive([0x04, 0x13, 5, 1, p[1], 0, 1, 0], 0)
+            } else {
+                let opcode = p[1].to_u16() | (p[2].to_u16() << 8)
+                let answer: Vec<u8> = [1, p[1], p[2], 0]
+                if opcode == 0x2018 {
+                    for i in 0..8u8 { answer.push(i + 1) }
+                } else if opcode == 0x2002 {
+                    answer.push_bytes([251, 0, 12])
+                } else if opcode == 0x2003 {
+                    answer.push_bytes([0x20, 0, 0, 0, 0, 0, 0, 0])
+                } else if opcode == 0x1405 {
+                    answer.push_bytes([1, 0, 0xc4])
+                }
+                c.commands.push(p.clone())
+                c.host.receive(event_packet(0x0e, answer.view_of()).view_of(), 0)
+            }
+        }
+    }
+}
+
+fn Central.new() -> Central {
+    let c = Central { host: Host.new(BOARD), address: private_address(0x41) }
+    c.host.start()
+    c.settle()
+    c
+}
+
+fn Central.connect(mut c: Central, address: [u8; 6]) {
+    c.address = address
+    c.host.advertise(false)
+    c.settle()
+    let data: Vec<u8> = [1, 0, 1, 0, 1, 1]
+    data.push_bytes(address)
+    data.push_bytes([24, 0, 0, 0, 200, 0, 0])
+    c.host.receive(event_packet(0x3e, data.view_of()).view_of(), 0)
+    c.settle()
+}
+
+fn Central.send(mut c: Central, cid: u16, payload: [u8]) {
+    let p: Vec<u8> = [0x02, 1, 0x20]
+    let total = payload.len() + 4
+    p.push(total.to_u8())
+    p.push((total >> 8).to_u8())
+    p.push(payload.len().to_u8())
+    p.push(0)
+    p.push(cid.to_u8())
+    p.push(0)
+    p.push_bytes(payload)
+    c.heard.clear()
+    c.events.clear()
+    c.host.receive(p.view_of(), 0)
+    c.settle()
+    // The application takes its writes at once.
+    for i in 0..c.events.len() {
+        if c.events[i] is .Write { .. } { c.host.accept_write() }
+    }
+    c.settle()
+}
+
+/// The payload of the host's answer on `cid`, empty without one.
+fn Central.answer(c: Central, cid: u16, code: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..c.heard.len() {
+        if c.heard[i].0 == cid && c.heard[i].1[0] == code {
+            out.clear()
+            out.push_bytes(c.heard[i].1.view_of())
+        }
+    }
+    out
+}
+
+fn Central.passkey(c: Central) -> Option<u32> {
+    for i in 0..c.events.len() {
+        if c.events[i] is .PassKeyDisplay(code) { return .Some(code) }
+    }
+    .None
+}
+
+fn Central.paired(c: Central) -> Option<flash.bond.Bond> {
+    for i in 0..c.events.len() {
+        if c.events[i] is .Paired { bond, .. } { return bond }
+    }
+    .None
+}
+
+fn Central.disconnect(mut c: Central) {
+    c.events.clear()
+    c.host.receive([0x04, 0x05, 4, 0, 1, 0, 0x13], 0)
+    c.settle()
+}
+
+fn Central.encrypt(mut c: Central) {
+    c.events.clear()
+    c.host.receive(event_packet(0x3e, [5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).view_of(), 0)
+    c.settle()
+    c.host.receive([0x04, 0x08, 4, 0, 1, 0, 1], 0)
+    c.settle()
+}
+
+priv fn swapped(v: [u8; 16]) -> [u8; 16] { ble.crypto.reversed16(v) }
+
+priv fn payload(code: u8, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [code]
+    out.push_bytes(data)
+    out
+}
+
+priv fn sixteen(data: Vec<u8>) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    if data.len() == 17 {
+        for i in 0..16u64 { out[i] = data[1 + i] }
+    }
+    out
+}
+
+/// Pairs with the code that the board shows, as a phone does, and gives its identity.
+fn Central.pair(mut c: Central) -> bool {
+    let secret: [u8; 32] = [9; 32]
+    let public = ble.crypto.public_key(secret)
+    c.send(6, [1, 4, 0, 0x2d, 16, 0x0f, 0x0f])
+    let response = c.answer(6, 2)
+    if response.len() != 7 { return false }
+    let mine: Vec<u8> = [0x0c]
+    for i in 0..32u64 { mine.push(public[31 - i]) }
+    for i in 0..32u64 { mine.push(public[63 - i]) }
+    c.send(6, mine.view_of())
+    let theirs = c.answer(6, 0x0c)
+    if theirs.len() != 65 { return false }
+    let peer: [u8; 64] = [0; 64]
+    for i in 0..32u64 {
+        peer[i] = theirs[32 - i]
+        peer[32 + i] = theirs[64 - i]
+    }
+    let .Some(shared) = ble.crypto.shared_key(secret, peer) else { return false }
+    let .Some(code) = c.passkey() else { return false }
+    let x: [u8; 32] = [0; 32]
+    let px: [u8; 32] = [0; 32]
+    for i in 0..32u64 {
+        x[i] = public[i]
+        px[i] = peer[i]
+    }
+    let na: [u8; 16] = [0; 16]
+    let nb: [u8; 16] = [0; 16]
+    for round in 0..20u32 {
+        na = [0x10; 16]
+        na[15] = round.to_u8()
+        let z: u8 = 0x80 | ((code >> round) & 1).to_u8()
+        c.send(6, payload(3, swapped(ble.crypto.f4(x, px, na, z))).view_of())
+        let confirm = swapped(sixteen(c.answer(6, 3)))
+        c.send(6, payload(4, swapped(na)).view_of())
+        nb = swapped(sixteen(c.answer(6, 4)))
+        if !ble.crypto.equal(ble.crypto.f4(px, x, nb, z), confirm) { return false }
+    }
+    let r: [u8; 16] = [0; 16]
+    for i in 0..4u64 { r[15 - i] = (code >> (8 * i.to_u32())).to_u8() }
+    let a = ble.smp.check_address(1, c.address)
+    let b = ble.smp.check_address(1, BOARD)
+    let keys = ble.crypto.f5(shared, na, nb, a, b)
+    c.send(6, payload(0x0d, swapped(ble.crypto.f6(keys.mac, na, nb, r, [0x2d, 0, 4], a, b))).view_of())
+    let check = swapped(sixteen(c.answer(6, 0x0d)))
+    let expected = ble.crypto.f6(keys.mac, nb, na, r, [response[3], response[2], response[1]], b, a)
+    if !ble.crypto.equal(check, expected) { return false }
+    c.encrypt()
+    c.send(6, payload(8, PHONE_IRK).view_of())
+    let identity: Vec<u8> = [9, 0]
+    identity.push_bytes(PHONE)
+    c.send(6, identity.view_of())
+    true
+}
+
+fn is(got: Vec<u8>, want: [u8]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..want.len() {
+        if got[i] != want[i] { return false }
+    }
+    true
+}
+
+test "ble a simulated phone discovers, pairs, writes, is notified, leaves and comes back" {
+    let c = Central.new()
+    c.connect(private_address(0x41))
+    assert !c.host.authenticated()
+    c.host.set_bondable(true)
+    c.send(4, [0x02, 0x05, 0x02])
+    assert is(c.answer(4, 0x03), [0x03, 247, 0])
+    // Discovery: the services, the characteristics, then the descriptors.
+    c.send(4, [0x10, 1, 0, 0xff, 0xff, 0, 0x28])
+    assert is(c.answer(4, 0x11), [0x11, 6, 1, 0, 5, 0, 0, 0x18, 6, 0, 6, 0, 1, 0x18])
+    c.send(4, [0x10, 7, 0, 0xff, 0xff, 0, 0x28])
+    assert c.answer(4, 0x11).len() == 22
+    c.send(4, [0x08, 7, 0, 0xff, 0xff, 3, 0x28])
+    assert c.answer(4, 0x09).len() == 2 + 4 * 21
+    c.send(4, [0x04, 10, 0, 10, 0])
+    assert is(c.answer(4, 0x05), [0x05, 1, 10, 0, 2, 0x29])
+    // Nothing of the badge's is written before the pairing.
+    c.send(4, [0x12, 13, 0, 1, 0])
+    assert is(c.answer(4, 0x01), [0x01, 0x12, 13, 0, 0x05])
+    assert c.pair()
+    assert c.host.authenticated()
+    let .Some(bond) = c.paired() else {
+        assert false
+        return
+    }
+    assert bond.kind == 0 && bond.address[0] == 1 && bond.address[5] == 6
+    c.send(4, [0x0a, 3, 0])
+    assert c.answer(4, 0x0b).len() == 7
+    c.send(4, [0x12, 13, 0, 1, 0])
+    assert is(c.answer(4, 0x13), [0x13])
+    c.send(4, [0x12, 15, 0, 0xc0, 1, 2])
+    assert is(c.answer(4, 0x13), [0x13])
+    c.heard.clear()
+    assert c.host.notify(ble.gatt.TO_PHONE, [0xc0, 7], 0) == .Sent
+    c.settle()
+    assert is(c.answer(4, 0x1b), [0x1b, 12, 0, 0xc0, 7])
+    c.disconnect()
+    assert !c.host.authenticated()
+    assert c.host.notify(ble.gatt.TO_PHONE, [1], 0) == .Failed
+    // Back with another private address, after a restart of the badge with the stored pairing.
+    let again = Central.new()
+    again.host.add_bond(flash.bond.Bond.decode(flash.bond.Bond.encode(bond)))
+    again.connect(private_address(0x42))
+    let known = false
+    for i in 0..again.events.len() {
+        if again.events[i] is .Connected { kind, address } { known = kind == 0 && address[0] == 1 }
+    }
+    assert known
+    assert again.host.request_security(0)
+    again.heard.clear()
+    again.settle()
+    again.encrypt()
+    assert again.host.authenticated()
+    again.send(4, [0x12, 13, 0, 1, 0])
+    again.send(4, [0x12, 15, 0, 0xc0, 9])
+    again.heard.clear()
+    assert again.host.notify(ble.gatt.TO_PHONE, [2], 0) == .Sent
+    again.settle()
+    assert is(again.answer(4, 0x1b), [0x1b, 12, 0, 2])
+}
+
+test "ble a silent pairing is given up after 30 s, without a word" {
+    let c = Central.new()
+    c.connect(private_address(0x41))
+    c.send(6, [1, 4, 0, 0x2d, 16, 0x0f, 0x0f])
+    c.heard.clear()
+    c.host.poll(29_999)
+    c.host.poll(30_000)
+    c.settle()
+    assert c.heard.len() == 0
+    c.send(6, [1, 4, 0, 0x2d, 16, 0x0f, 0x0f])
+    assert c.heard.len() == 0
+}
+
+test "ble a notification finds no memory once nine packets wait for the controller" {
+    let c = Central.new()
+    c.connect(private_address(0x41))
+    c.host.set_bondable(true)
+    assert c.pair()
+    c.send(4, [0x12, 13, 0, 1, 0])
+    // The controller keeps its twelve buffers: nothing comes back.
+    for _ in 0..21 { assert c.host.notify(ble.gatt.TO_PHONE, [1], 0) == .Sent }
+    assert c.host.notify(ble.gatt.TO_PHONE, [1], 0) == .NoMemory
+}
+
+/// A packet of every length, filled from a counter.
+priv fn noise(length: u64, salt: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..length { out.push(((i * 31 + salt * 7 + length) % 256).to_u8()) }
+    out
+}
+
+test "ble hostile lengths and formats never stop the host" {
+    let c = Central.new()
+    c.connect(private_address(0x41))
+    for length in 0..80u64 {
+        for opcode in 0..48u8 {
+            let pdu: Vec<u8> = [opcode]
+            pdu.push_bytes(noise(length % 24, opcode.to_u64()).view_of())
+            c.send(4, pdu.view_of())
+        }
+        c.send(5, noise(length, 3).view_of())
+    }
+    for code in 0..16u8 {
+        for length in 0..70u64 {
+            let pdu: Vec<u8> = [code]
+            pdu.push_bytes(noise(length, 5).view_of())
+            c.send(6, pdu.view_of())
+            // A broken pairing closes the link: take another.
+            c.disconnect()
+            c.connect(private_address(0x41))
+        }
+    }
+    for length in 0..40u64 {
+        for kind in 2..5u8 {
+            let packet: Vec<u8> = [kind]
+            packet.push_bytes(noise(length, kind.to_u64()).view_of())
+            c.host.receive(packet.view_of(), 0)
+            for code in [0x05u8, 0x08, 0x0e, 0x0f, 0x13, 0x30, 0x3e] {
+                c.host.receive(event_packet(code, noise(length, code.to_u64()).view_of()).view_of(), 0)
+            }
+        }
+        c.settle()
+    }
+    // Still a working host.
+    c.disconnect()
+    c.connect(private_address(0x41))
+    c.send(4, [0x02, 100, 0])
+    assert is(c.answer(4, 0x03), [0x03, 100, 0])
+}
+
+/// A controller that says nothing.
+layer Unplugged: ble.Hci {
+    fn send(packet: [u8]) {}
+    fn receive(mut into: Vec<u8>) -> bool { false }
+}
+
+test "ble one pass of the host task with a silent controller" {
+    provide { Unplugged } {
+        let host = Host.new(BOARD)
+        host.start()
+        drive(mut host, 0)
+        assert host.take_packets().len() == 0
+    }
+}
+
+/// A known phone, encrypted and subscribed.
+fn Central.known() -> Central {
+    let c = Central.new()
+    c.host.add_bond(flash.bond.Bond { ltk: [7; 16], kind: 0, address: PHONE, irk: .Some(PHONE_IRK) })
+    c.connect(private_address(0x41))
+    c.encrypt()
+    c.send(4, [0x12, 13, 0, 1, 0])
+    c
+}
+
+test "ble an MTU of a few bytes cuts the answers and never stops the host" {
+    let c = Central.known()
+    for mtu in 0..8u8 {
+        c.send(4, [0x02, mtu, 0])
+        for start in 0..19u8 {
+            for opcode in [0x04u8, 0x06, 0x08, 0x10, 0x0a, 0x0c, 0x20, 0x12] {
+                let pdu: Vec<u8> = [opcode, start, 0]
+                if opcode != 0x0a && opcode != 0x12 { pdu.push_bytes([0xff, 0xff]) }
+                if opcode == 0x06 || opcode == 0x10 { pdu.push_bytes([0, 0x28]) }
+                if opcode == 0x08 { pdu.push_bytes([3, 0x28]) }
+                c.send(4, pdu.view_of())
+                for i in 0..c.heard.len() {
+                    assert c.heard[i].1.len() <= (if mtu == 0 { 23 } else { mtu.to_u64() })
+                }
+            }
+        }
+        c.send(4, [0x12, 13, 0, 1, 0])
+        c.heard.clear()
+        assert c.host.notify(ble.gatt.TO_PHONE, [1, 2, 3, 4, 5], 0) == .Sent
+    }
+}
+
+test "ble a link whose encryption is switched off reads and writes nothing more" {
+    let c = Central.known()
+    assert c.host.authenticated()
+    // Encryption Change, a success that says "off".
+    c.host.receive([0x04, 0x08, 4, 0, 1, 0, 0], 0)
+    assert !c.host.authenticated()
+    c.send(4, [0x12, 15, 0, 0xc0, 1])
+    assert is(c.answer(4, 0x01), [0x01, 0x12, 15, 0, 0x05])
+    assert c.host.notify(ble.gatt.TO_PHONE, [1], 0) == .Failed
+}
+
+test "ble no pairing without the controller's randomness" {
+    let c = Central { host: Host.new(BOARD), address: PHONE }
+    c.connect(private_address(0x41))
+    c.send(6, [1, 4, 0, 0x2d, 16, 0x0f, 0x0f])
+    assert is(c.answer(6, 0x05), [0x05, 0x08])
+}
+
+test "ble a phone that asks without taking the answers costs a bounded memory" {
+    let c = Central.known()
+    for _ in 0..500 { c.host.receive([0x02, 1, 0x20, 7, 0, 3, 0, 4, 0, 0x0a, 3, 0], 0) }
+    assert c.host.queue.len() <= QUEUE + REPLIES
+    // Writes that the application does not take.
+    let d = Central.known()
+    for _ in 0..500 { d.host.receive([0x02, 1, 0x20, 8, 0, 4, 0, 4, 0, 0x52, 15, 0, 1], 0) }
+    assert d.host.writes.len() == REPLIES && d.host.events.len() == REPLIES
+}
+
+test "ble random packets of a phone and of a controller never stop the host" {
+    let rng = ble.crypto.Rng.new([3; 32])
+    let c = Central.known()
+    for turn in 0..30_000u64 {
+        let word = rng.next()
+        let length = (word >> 8).to_u64() % (if word % 16 == 0 { 250 } else { 24 })
+        let body: Vec<u8> = []
+        while body.len() < length {
+            // Small values reach the handles, the codes and the lengths more often.
+            let v = rng.next()
+            body.push(if v % 2 == 0 { (v >> 8).to_u8() } else { (v >> 8).to_u8() % 24 })
+        }
+        let choice = (word >> 24) % 8
+        if choice < 5 {
+            let cid: u8 = if choice < 3 { 4 } else { choice.to_u8() + 2 }
+            c.send(cid.to_u16(), body.view_of())
+        } else if choice == 5 {
+            let packet: Vec<u8> = [0x02, 1, if word % 2 == 0 { 0x10 } else { 0x20 }, length.to_u8(), 0]
+            packet.push_bytes(body.view_of())
+            c.host.receive(packet.view_of(), turn)
+        } else {
+            let codes: [u8; 8] = [0x05, 0x08, 0x0e, 0x0f, 0x13, 0x30, 0x3e, 0x3e]
+            c.host.receive(event_packet(codes[(word % 8).to_u64()], body.view_of()).view_of(), turn)
+            c.host.poll(turn * 10)
+            let _ = c.host.pass_key_cancel()
+        }
+        let _ = c.host.notify(ble.gatt.TO_PHONE, body.view_of(), turn)
+        c.settle()
+        assert c.host.queue.len() <= QUEUE + REPLIES && c.host.writes.len() <= REPLIES
+        if turn % 40 == 0 {
+            c.disconnect()
+            c.connect(private_address(0x41))
+        }
+    }
+}
+
+test "the host is on the air once the controller took the whole advertising" {
+    let c = Central { host: Host.new(BOARD), address: private_address(1) }
+    assert !c.host.on_air()
+    c.host.start()
+    c.settle()
+    assert !c.host.on_air()
+    c.host.advertise(false)
+    assert !c.host.on_air()
+    c.settle()
+    assert c.host.on_air()
+    c.host.stop_advertising()
+    assert !c.host.on_air()
+}

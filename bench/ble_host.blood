@@ -1,0 +1,142 @@
+/// Reader of `bench/cases/ble-host`: replays the exchanges of the original host.
+namespace bench.ble_host
+
+/// The application of the recording: what it keeps and what it answers.
+priv struct App {
+    host: ble.Host
+    bond: Option<[u8; 40]> = .None
+    connected: bool = false
+    now_ms: u64 = 0
+}
+
+pub fn run(_subject: str, c: bench.case.Case) -> Option<str> {
+    let app = App { host: ble.Host.new([0x11, 0x22, 0x33, 0x44, 0x55, 0xc6]) }
+    for i in 0..c.steps.len() {
+        let events: Vec<str> = []
+        apply(mut app, c.steps[i].action, mut events)
+        take_events(mut app, mut events)
+        let got = state(app.host.take_packets(), move events)
+        if bench.case.step_diff(i, c.steps[i], got) is .Some(d) { return .Some(d) }
+    }
+    .None
+}
+
+priv fn strings(move items: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for item in move items { out.push(.Str(item)) }
+    std.json.Value.List { items: out.items }
+}
+
+priv fn state(packets: Vec<Vec<u8>>, move events: Vec<str>) -> std.json.Value {
+    let tx: Vec<str> = []
+    for p in packets { tx.push(bench.case.hex(p.view_of())) }
+    let got = std.json.object()
+    got.push("tx", strings(move tx))
+    got.push("events", strings(move events))
+    got.finish()
+}
+
+priv fn text(value: std.json.Value, key: str) -> str {
+    let found = bench.case.member(value, key)
+    found.as_str().unwrap_or("").clone()
+}
+
+priv fn bytes(value: std.json.Value, key: str) -> Vec<u8> {
+    bench.case.unhex(text(value, key)) ?? []
+}
+
+priv fn flag(value: std.json.Value, key: str) -> bool {
+    bench.case.member(value, key).encode() == "true"
+}
+
+priv fn number(value: std.json.Value, key: str) -> u64 {
+    bench.case.member(value, key).as_u64() ?? 0
+}
+
+priv fn forty(data: Vec<u8>) -> Option<[u8; 40]> {
+    if data.len() != 40 { return .None }
+    let out: [u8; 40] = [0; 40]
+    for i in 0..40u64 { out[i] = data[i] }
+    .Some(out)
+}
+
+priv fn apply(mut app: App, action: std.json.Value, mut events: Vec<str>) {
+    if bench.case.member(action, "rx").as_str().is_some() {
+        let packet = bytes(action, "rx")
+        app.host.receive(packet.view_of(), app.now_ms)
+        return
+    }
+    let name = text(action, "app")
+    if name == "start" {
+        app.host.start()
+    } else if name == "advance" {
+        app.now_ms += number(action, "ms")
+        app.host.poll(app.now_ms)
+    } else if name == "bond" {
+        app.bond = forty(bytes(action, "bond"))
+    } else if name == "advertise" {
+        if app.connected { return }
+        app.host.remove_bonds()
+        if app.bond is .Some(kept) { app.host.add_bond(flash.bond.Bond.decode(kept)) }
+        app.host.advertise(flag(action, "rest"))
+    } else if name == "stop_advertising" {
+        app.host.stop_advertising()
+    } else if name == "bondable" {
+        app.host.set_bondable(flag(action, "value"))
+    } else if name == "request_security" {
+        events.push("request_security:${app.host.request_security(app.now_ms)}")
+    } else if name == "pass_key_cancel" {
+        events.push("pass_key_cancel:${app.host.pass_key_cancel()}")
+    } else if name == "disconnect" {
+        app.host.disconnect()
+    } else if name == "notify" {
+        let handle = if text(action, "to") == "voice" { ble.gatt.VOICE } else { ble.gatt.TO_PHONE }
+        let data = bytes(action, "data")
+        events.push(match app.host.notify(handle, data.view_of(), app.now_ms) {
+            .Sent => "notify:ok"
+            .NoMemory => "notify:no_memory"
+            .Failed => "notify:failed"
+        })
+    } else if name == "conn_params" {
+        events.push("conn_params:${app.host.update_connection_params(number(action, "ms"))}")
+    } else if name == "data_length" {
+        app.host.update_data_length()
+    } else if name == "rssi" {
+        app.host.read_rssi()
+    }
+}
+
+priv fn take_events(mut app: App, mut events: Vec<str>) {
+    while app.host.next_event() is .Some(event) {
+        match move event {
+            .Connected { kind, address } => {
+                app.connected = true
+                events.push("connected:$kind:${bench.case.hex(address)}")
+            }
+            .Disconnected(reason) => {
+                app.connected = false
+                events.push("disconnected:$reason")
+            }
+            .Params { interval_us, latency, timeout_ms } => events.push("params:$interval_us:$latency:$timeout_ms")
+            .PassKeyDisplay(code) => events.push("pass_key_display:$code")
+            .Paired { authenticated, bond } => {
+                let level = if authenticated { "authenticated" } else { "encrypted" }
+                let kept: Option<[u8; 40]> = if bond is .Some(b) { .Some(flash.bond.Bond.encode(b)) } else { .None }
+                if kept is .Some(k) {
+                    if authenticated { app.bond = .Some(k) }
+                    events.push("paired:$level:${bench.case.hex(k)}")
+                } else {
+                    events.push("paired:$level:-")
+                }
+            }
+            .PairingFailed => events.push("pairing_failed")
+            .Write { handle, request, data } => {
+                events.push("write:$handle:${bench.case.hex(data.view_of())}")
+                if handle == ble.gatt.SPEAKER { app.host.ignore_write() } else { app.host.accept_write() }
+            }
+            .DataLength(ok) => events.push("data_length:$ok")
+            .Rssi(value) => events.push(if value is .Some(v) { "rssi:$v" } else { "rssi:failed" })
+            .AdvertisingFailed => events.push("advertising:failed")
+        }
+    }
+}

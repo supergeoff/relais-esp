@@ -1,0 +1,544 @@
+namespace sim.phone
+
+/// Everything the phone says up to `until`, one poll every 100 ms.
+fn hear(mut phone: FakePhone, from: u64, until: u64) -> Vec<badge.messages.FromPhone> {
+    let heard: Vec<badge.messages.FromPhone> = []
+    let now = from
+    while now <= until {
+        while phone.poll(now) is .Some(message) { heard.push(message) }
+        now += 100
+    }
+    heard
+}
+
+fn linked() -> FakePhone {
+    let phone = FakePhone.new(0)
+    let _ = hear(mut phone, 0, 300)
+    phone
+}
+
+fn ask(mut phone: FakePhone, now: u64, turn: u32) {
+    phone.send(now, .Start(turn))
+    phone.send(now, .Send(turn))
+}
+
+fn count(heard: Vec<badge.messages.FromPhone>, wanted: badge.messages.FromPhone -> bool) -> u64 {
+    let n: u64 = 0
+    for message in heard {
+        if wanted(message) { n += 1 }
+    }
+    n
+}
+
+fn any(heard: Vec<badge.messages.FromPhone>, wanted: badge.messages.FromPhone -> bool) -> bool {
+    count(heard, wanted) > 0
+}
+
+fn contains(heard: Vec<badge.messages.FromPhone>, wanted: badge.messages.FromPhone) -> bool {
+    for message in heard {
+        if message == wanted { return true }
+    }
+    false
+}
+
+/// The message `back` places from the end, 0 for the last.
+fn from_end(heard: Vec<badge.messages.FromPhone>, back: u64) -> badge.messages.FromPhone {
+    heard[heard.len() - 1 - back].clone()
+}
+
+/// The last list of conversations heard, empty when there is none.
+fn listed(heard: Vec<badge.messages.FromPhone>) -> Vec<badge.messages.Conversation> {
+    let found: Vec<badge.messages.Conversation> = []
+    for message in heard {
+        if message is .Conversations(list) { found = list.clone() }
+    }
+    found
+}
+
+fn leaves(message: badge.messages.FromPhone) -> bool {
+    message is .Current { id: .None, .. }
+}
+
+fn left(heard: Vec<badge.messages.FromPhone>) -> bool {
+    any(heard, { m => leaves(m) })
+}
+
+fn speaks(message: badge.messages.FromPhone) -> bool {
+    message is .Speaking(_, _)
+}
+
+fn answered(message: badge.messages.FromPhone, turn: u32) -> bool {
+    match message {
+        .Answer { turn: found, .. } => found == turn
+        _ => false
+    }
+}
+
+fn understood(message: badge.messages.FromPhone, turn: u32) -> bool {
+    match message {
+        .Understood(found, _) => found == turn
+        _ => false
+    }
+}
+
+fn messages(mut phone: FakePhone, now: u64) -> Vec<badge.messages.Message> {
+    phone.send(now, .AskMessages)
+    let heard = hear(mut phone, now, now)
+    match from_end(heard, 0) {
+        .Messages(list) => list.clone()
+        _ => []
+    }
+}
+
+test "the_link_comes_up_with_the_data" {
+    let phone = FakePhone.new(0)
+    assert hear(mut phone, 0, 200).is_empty()
+    let heard = hear(mut phone, 300, 300)
+    assert heard.len() == 4
+    assert heard[0] == .Link(true)
+    assert heard[1] is .Phone { can_replay: false, .. }
+    assert heard[2] is .Current { id: .Some(_), .. }
+    if heard[2] is .Current { title, .. } { assert title == "Dîner avec des courgettes" }
+    assert listed(heard).len() == 10
+}
+
+test "discreet_never_speaks" {
+    let phone = linked()
+    phone.output(300, false, false)
+    ask(mut phone, 400, 1)
+    let heard = hear(mut phone, 400, 4_000)
+    phone.send(4_000, .Mute(9))
+    for message in hear(mut phone, 4_000, 30_000) { heard.push(message.clone()) }
+    assert any(heard, { m => m is .Answer { .. } })
+    assert any(heard, { m => m is .Phone { can_replay: true, .. } })
+    assert !any(heard, { m => speaks(m) })
+    assert phone.voice() == DISCREET
+}
+
+test "the_voice_lasts_and_the_call_closes_after_it" {
+    let phone = linked()
+    ask(mut phone, 1_000, 1)
+    let heard = hear(mut phone, 1_000, 4_000)
+    assert contains(heard, .Speaking(1, true))
+    assert phone.voice() == SAYS
+    assert !contains(hear(mut phone, 4_100, 18_900), .Speaking(1, false))
+    assert contains(hear(mut phone, 19_000, 19_000), .Speaking(1, false))
+    assert !contains(hear(mut phone, 19_100, 38_900), .CallClosed(1))
+    assert contains(hear(mut phone, 39_000, 39_000), .CallClosed(1))
+}
+
+test "switching_to_discreet_cuts_the_voice" {
+    let phone = linked()
+    ask(mut phone, 1_000, 1)
+    let _ = hear(mut phone, 1_000, 5_000)
+    phone.output(5_000, false, false)
+    assert contains(hear(mut phone, 5_000, 5_000), .Speaking(1, false))
+    phone.send(6_000, .Replay)
+    assert contains(hear(mut phone, 6_000, 6_000), .Speaking(1, true))
+    assert contains(hear(mut phone, 6_100, 21_000), .Speaking(1, false))
+}
+
+test "discard_and_select_close_the_call_at_once" {
+    let phone = linked()
+    phone.send(400, .Start(1))
+    assert hear(mut phone, 400, 30_000).is_empty()
+    phone.send(30_000, .Discard(1))
+    let closed = hear(mut phone, 30_000, 30_000)
+    assert closed.len() == 1 && closed[0] == .CallClosed(1)
+
+    ask(mut phone, 31_000, 2)
+    phone.send(31_100, .Select("c2"))
+    let heard = hear(mut phone, 31_100, 31_100)
+    assert contains(heard, .CallClosed(2))
+    assert heard[0] is .Current { id: .Some(_), .. }
+    if heard[0] is .Current { id: .Some(id), .. } { assert id == "c2" }
+    assert heard[1] is .Messages(_)
+    if heard[1] is .Messages(list) { assert !list.is_empty() }
+}
+
+test "held_messages_leave_when_the_link_returns_except_discarded_ones" {
+    let phone = linked()
+    phone.fault(400, 1)
+    let cut = hear(mut phone, 400, 400)
+    assert cut.len() == 1 && cut[0] == .Link(false)
+    ask(mut phone, 500, 1)
+    phone.send(600, .Discard(1))
+    ask(mut phone, 700, 2)
+    assert hear(mut phone, 700, 9_000).is_empty()
+    phone.fault(9_000, 0)
+    let heard = hear(mut phone, 9_000, 13_000)
+    assert heard[0] == .Link(true)
+    assert any(heard, { m => understood(m, 2) })
+    assert !any(heard, { m => understood(m, 1) || answered(m, 1) })
+}
+
+test "a_new_conversation_is_listed_once_understood" {
+    let phone = linked()
+    phone.send(400, .NewConversation)
+    let heard = hear(mut phone, 400, 400)
+    assert heard.len() == 1 && leaves(heard[0])
+    ask(mut phone, 500, 1)
+    assert listed(hear(mut phone, 500, 1_400)).is_empty()
+    let next = hear(mut phone, 1_500, 1_500)
+    let list = listed(next)
+    assert list.len() == 10
+    let wanted = badge.messages.FromPhone.Current { id: .Some(list[0].id.clone()), title: list[0].title.clone() }
+    assert contains(next, wanted)
+}
+
+test "an_exchange_moves_its_conversation_first" {
+    let phone = linked()
+    phone.send(400, .Select("c3"))
+    ask(mut phone, 500, 1)
+    let heard = hear(mut phone, 500, 4_000)
+    assert listed(heard)[0].id == "c3"
+    phone.send(4_000, .AskMessages)
+    let after = hear(mut phone, 4_000, 4_000)
+    assert after.len() == 1 && after[0] is .Messages(_)
+    if after[0] is .Messages(list) {
+        assert list.len() <= 6
+        assert list[list.len() - 2].mine
+    }
+}
+
+test "a_new_request_replaces_the_previous_one" {
+    let phone = linked()
+    ask(mut phone, 1_000, 1)
+    ask(mut phone, 1_500, 2)
+    let heard = hear(mut phone, 1_500, 6_000)
+    assert !any(heard, { m => understood(m, 1) })
+    assert any(heard, { m => answered(m, 2) })
+}
+
+test "mute_ahead_of_the_answer" {
+    let phone = linked()
+    ask(mut phone, 1_000, 1)
+    phone.send(1_100, .Mute(1))
+    let heard = hear(mut phone, 1_100, 6_000)
+    assert !any(heard, { m => speaks(m) })
+    assert phone.voice() == CUT
+}
+
+fn chars_in(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+test "a_long_answer_is_cut_between_words" {
+    let phone = linked()
+    let texts: Vec<str> = []
+    let cuts: Vec<bool> = []
+    for turn in 1..4 {
+        let now = turn * 10_000
+        ask(mut phone, now, turn.to_u32())
+        for message in hear(mut phone, now, now + 4_000) {
+            if message is .Answer { text, cut, .. } {
+                texts.push(text.clone())
+                cuts.push(cut)
+            }
+        }
+    }
+    assert texts.len() == 3
+    assert texts[0] != texts[1]
+    let whole: str = ANSWERS_SAID[2].clone()
+    assert cuts[2] && !cuts[0]
+    assert chars_in(texts[2]) <= LIMIT
+    assert whole.starts_with(texts[2])
+    assert whole.byte(texts[2].len()) == ' ' || whole.byte(texts[2].len()) == '\n'
+}
+
+test "faults_fail_the_turn" {
+    let cases: Vec<(u8, badge.messages.Failure)> = [
+        (2, .NoNetwork),
+        (4, .VoiceUnavailable),
+        (5, .NotUnderstood),
+        (6, .ModelFailed),
+        (7, .SessionExpired),
+    ]
+    for case in cases {
+        let phone = linked()
+        phone.fault(400, case.0)
+        ask(mut phone, 500, 1)
+        let heard = hear(mut phone, 500, 6_000)
+        assert contains(heard, .Failed(1, case.1))
+        assert !any(heard, { m => m is .Answer { .. } })
+    }
+}
+
+test "a_cut_bluetooth_link_returns_on_its_own" {
+    let phone = linked()
+    phone.fault(400, 3)
+    ask(mut phone, 1_000, 1)
+    let heard = hear(mut phone, 1_000, 4_000)
+    assert any(heard, { m => understood(m, 1) })
+    assert from_end(heard, 0) == .Link(false)
+    assert hear(mut phone, 4_100, 8_900).is_empty()
+    assert hear(mut phone, 9_000, 9_000)[0] == .Link(true)
+}
+
+test "removing_the_cut_restores_the_link_at_once" {
+    let phone = linked()
+    phone.fault(400, 3)
+    ask(mut phone, 1_000, 1)
+    let _ = hear(mut phone, 1_000, 4_000)
+    phone.fault(4_100, 0)
+    assert hear(mut phone, 4_100, 4_100)[0] == .Link(true)
+}
+
+test "forgetting_pairs_again" {
+    let phone = linked()
+    phone.send(1_000, .ForgetPhone)
+    let heard = hear(mut phone, 1_000, 5_900)
+    assert heard.len() == 1 && heard[0] is .PairingCode(.Some(_))
+    if heard[0] is .PairingCode(.Some(code)) { assert code >= 100_000 && code <= 999_999 }
+    let paired = hear(mut phone, 6_000, 6_000)
+    assert paired[0] == .PairingCode(.None) && paired[1] == .Link(true)
+    assert !listed(paired).is_empty()
+}
+
+test "a_voice_cut_by_a_lost_link_ends_when_the_link_returns" {
+    let phone = linked()
+    ask(mut phone, 1_000, 1)
+    let _ = hear(mut phone, 1_000, 5_000)
+    phone.fault(5_000, 1)
+    let cut = hear(mut phone, 5_000, 5_000)
+    assert cut.len() == 1 && cut[0] == .Link(false)
+    phone.fault(6_000, 0)
+    let back = hear(mut phone, 6_000, 6_000)
+    assert back[0] == .Link(true) && back[1] == .Speaking(1, false)
+    // Told once only.
+    phone.fault(7_000, 1)
+    phone.fault(7_100, 0)
+    let heard = hear(mut phone, 7_100, 40_000)
+    assert !any(heard, { m => speaks(m) })
+    // Nothing of the lost call remains.
+    assert !contains(heard, .CallClosed(1))
+    assert left(hear(mut phone, 40_100, 700_000))
+}
+
+test "a_failed_exchange_keeps_its_question" {
+    let codes: Vec<u8> = [BLUETOOTH, MODEL, APPROVAL]
+    for code in codes {
+        let phone = linked()
+        phone.send(400, .NewConversation)
+        phone.fault(400, code)
+        ask(mut phone, 500, 1)
+        let _ = hear(mut phone, 500, 12_000)
+        let list = messages(mut phone, 12_000)
+        assert list.len() == 1 && list[0].mine
+    }
+}
+
+test "a_question_is_written_then_its_answer" {
+    let phone = linked()
+    phone.send(400, .Select("c2"))
+    let before = messages(mut phone, 400).len()
+    ask(mut phone, 500, 1)
+    let question: str = ""
+    for message in hear(mut phone, 500, 1_500) {
+        if message is .Understood(1, said_now) { question = said_now.clone() }
+    }
+    assert question.ends_with("?")
+    let asked = messages(mut phone, 1_500)
+    assert asked.len() == before + 1
+    assert asked[asked.len() - 1] == said(true, question)
+    let _ = hear(mut phone, 1_600, 3_500)
+    let answered_list = messages(mut phone, 3_500)
+    assert answered_list.len() == before + 2
+    assert answered_list[before] == said(true, question)
+    assert !answered_list[before + 1].mine
+}
+
+test "the_model_failure_is_said" {
+    let phone = linked()
+    phone.fault(400, MODEL)
+    ask(mut phone, 1_000, 1)
+    let heard = hear(mut phone, 1_000, 4_000)
+    assert from_end(heard, 1) == .Failed(1, .ModelFailed)
+    assert from_end(heard, 0) == .Speaking(1, true)
+    assert phone.voice() == FAILED
+    assert hear(mut phone, 4_100, 6_900).is_empty()
+    let over = hear(mut phone, 7_000, 7_000)
+    assert over.len() == 1 && over[0] == .Speaking(1, false)
+}
+
+test "a_discreet_or_muted_failure_is_not_said" {
+    for discreet in [true, false] {
+        let phone = linked()
+        phone.output(400, !discreet, false)
+        phone.fault(400, MODEL)
+        ask(mut phone, 1_000, 1)
+        if !discreet { phone.send(1_100, .Mute(1)) }
+        let heard = hear(mut phone, 1_100, 9_000)
+        assert contains(heard, .Failed(1, .ModelFailed))
+        assert !any(heard, { m => speaks(m) })
+    }
+}
+
+test "nothing_leaves_before_the_link" {
+    let phone = FakePhone.new(0)
+    phone.send(0, .NewConversation)
+    phone.fault(0, NO_NETWORK)
+    assert hear(mut phone, 0, 200).is_empty()
+    assert left(hear(mut phone, 300, 300))
+}
+
+test "choosing_the_cut_again_does_not_restore_the_link" {
+    let phone = linked()
+    phone.fault(400, BLUETOOTH)
+    ask(mut phone, 1_000, 1)
+    let _ = hear(mut phone, 1_000, 4_000)
+    phone.fault(4_100, BLUETOOTH)
+    assert hear(mut phone, 4_100, 8_900).is_empty()
+}
+
+test "the_last_fault_of_the_list_asks_for_approval_and_beyond_is_none" {
+    let phone = linked()
+    phone.fault(400, APPROVAL)
+    ask(mut phone, 500, 1)
+    assert contains(hear(mut phone, 500, 4_000), .Approval(1))
+    phone.fault(4_000, APPROVAL + 1)
+    ask(mut phone, 5_000, 2)
+    let heard = hear(mut phone, 5_000, 9_000)
+    assert any(heard, { m => answered(m, 2) })
+}
+
+test "the_note_of_a_discreet_answer_goes_with_the_earphones" {
+    let phone = linked()
+    phone.output(400, false, false)
+    ask(mut phone, 500, 1)
+    let _ = hear(mut phone, 500, 4_000)
+    assert phone.voice() == DISCREET
+    phone.output(4_000, true, false)
+    assert phone.voice() == ""
+    phone.send(4_000, .Replay)
+    phone.output(4_100, false, true)
+    assert phone.voice() == SAYS
+}
+
+test "a_new_phrase_or_a_discarded_one_keeps_the_other_held_messages" {
+    for discard in [false, true] {
+        let phone = linked()
+        phone.fault(400, UNREACHABLE)
+        phone.send(500, .NewConversation)
+        ask(mut phone, 600, 1)
+        if discard { phone.send(700, .Discard(1)) }
+        phone.fault(800, NONE)
+        let heard = hear(mut phone, 800, 4_000)
+        assert left(heard)
+        assert any(heard, { m => understood(m, 1) }) == !discard
+    }
+}
+
+test "a_new_take_keeps_the_awaited_answer_quiet" {
+    let phone = linked()
+    ask(mut phone, 1_000, 1)
+    phone.send(1_100, .Start(2))
+    // Dropping the new take leaves the previous request under way.
+    phone.send(1_200, .Discard(2))
+    let heard = hear(mut phone, 1_200, 6_000)
+    assert any(heard, { m => answered(m, 1) })
+    assert !any(heard, { m => speaks(m) })
+}
+
+test "a_choice_during_the_work_keeps_the_answer_in_its_conversation" {
+    let phone = linked()
+    ask(mut phone, 1_000, 1)
+    let _ = hear(mut phone, 1_000, 2_000)
+    phone.send(2_000, .Select("c2"))
+    let heard = hear(mut phone, 2_000, 6_000)
+    assert !any(heard, { m => m is .Answer { .. } })
+}
+
+test "muting_another_turn_leaves_the_voice" {
+    let phone = linked()
+    ask(mut phone, 1_000, 1)
+    let _ = hear(mut phone, 1_000, 5_000)
+    phone.send(5_000, .Mute(9))
+    assert phone.voice() == SAYS
+    phone.send(5_000, .Mute(1))
+    assert phone.voice() == CUT
+}
+
+test "an_unused_conversation_is_left_after_ten_minutes_exactly" {
+    // The count starts with the first link, at 300 ms.
+    let phone = linked()
+    assert hear(mut phone, 400, 600_200).is_empty()
+    assert left(hear(mut phone, 600_300, 600_300))
+}
+
+test "the_ten_minutes_count_from_the_answer" {
+    let phone = linked()
+    ask(mut phone, 100_000, 1)
+    let _ = hear(mut phone, 100_000, 140_000)
+    assert !left(hear(mut phone, 140_100, 702_900))
+    assert left(hear(mut phone, 703_000, 703_000))
+}
+
+test "a_dropped_take_does_not_hold_the_conversation" {
+    let phone = linked()
+    phone.send(400, .Start(1))
+    phone.send(500, .Discard(1))
+    assert left(hear(mut phone, 500, 600_300))
+}
+
+test "the_conversation_is_not_left_under_a_voice_or_a_request" {
+    let phone = linked()
+    phone.output(400, false, false)
+    ask(mut phone, 500, 1)
+    // Answered at 3.5 s; the call closes 20 s later.
+    let _ = hear(mut phone, 500, 30_000)
+    phone.send(599_000, .Replay)
+    assert !left(hear(mut phone, 599_000, 613_900))
+
+    // A request without a call, just before the ten minutes are over.
+    let other = linked()
+    other.send(600_000, .Send(1))
+    assert !left(hear(mut other, 600_000, 600_900))
+}
+
+test "every_new_conversation_has_its_own_identifier" {
+    let phone = linked()
+    let ids: Vec<str> = []
+    for turn in 1..3 {
+        let now = turn * 10_000
+        phone.send(now, .NewConversation)
+        ask(mut phone, now, turn.to_u32())
+        let heard = hear(mut phone, now, now + 4_000)
+        ids.push(listed(heard)[0].id.clone())
+    }
+    assert ids[0] != ids[1]
+}
+
+test "the_listed_conversations_keep_their_titles" {
+    let phone = linked()
+    phone.send(400, .Select("c2"))
+    let heard = hear(mut phone, 400, 400)
+    assert heard[0] is .Current { .. }
+    if heard[0] is .Current { title, .. } { assert title == LISTING[1][0] }
+}
+
+test "a_text_is_shortened_between_words" {
+    let text = "un été très chaud"
+    let whole = shorten(text, 17)
+    assert whole.0 == text && !whole.1
+    let sixteen = shorten(text, 16)
+    assert sixteen.0 == "un été très" && sixteen.1
+    // The word that ends exactly at the limit stays.
+    let exact = shorten(text, 11)
+    assert exact.0 == "un été très" && exact.1
+    let ten = shorten(text, 10)
+    assert ten.0 == "un été" && ten.1
+    // A single word longer than the limit is cut inside.
+    let one = shorten(text, 1)
+    assert one.0 == "u" && one.1
+    // Any white space separates words: no-break, thin no-break, ideographic, line separator.
+    for blank in ["\u{a0}", "\u{202f}", "\u{3000}", "\u{2028}", "\t"] {
+        let spaced = shorten("né$blank${blank}à Paris", 4)
+        assert spaced.0 == "né" && spaced.1
+    }
+    // A zero-width space is not white space.
+    let joined = shorten("né\u{200b}à Paris", 3)
+    assert joined.0 == "né\u{200b}" && joined.1
+}

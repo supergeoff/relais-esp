@@ -1,0 +1,502 @@
+//! Version 1 of the badge's Bluetooth format. Mirrors `relay/link/Wire.kt` of the phone.
+namespace badge.wire
+
+/// Version of the format, told in `hello`.
+pub const VERSION: u32 = 1
+
+/// A longer message is dropped.
+pub const MAX_MESSAGE: u64 = 32_768
+
+priv const FIRST: u8 = 0x80
+priv const LAST: u8 = 0x40
+priv const NUMBER: u8 = 0x3f
+/// The header byte and the 3 bytes of the ATT notification or write.
+priv const OVERHEAD: u64 = 4
+pub const HEADER_BYTES: u64 = 9
+pub const FRAME_BYTES: u64 = 169
+
+/// The lists that the badge shows are bounded.
+priv const LISTED: u64 = 10
+priv const SHOWN_MESSAGES: u64 = 6
+/// An alert with more is ignored: a cut list would hide an answer.
+priv const CHOICES: u64 = 12
+
+/// Cuts `message` for a link of this `mtu`. The cut is on bytes, possibly inside a character.
+pub fn fragments(message: str, mtu: u64) -> Vec<Vec<u8>> {
+    let bytes: [u8] = message
+    let room = if mtu > OVERHEAD { mtu - OVERHEAD } else { 1 }
+    let count = bytes.len() / room + (if bytes.len() % room > 0 { 1 } else { 0 })
+    let out: Vec<Vec<u8>> = Vec.with_capacity(count)
+    for n in 0..count {
+        let from = n * room
+        let to = if from + room < bytes.len() { from + room } else { bytes.len() }
+        let header: u8 = n.to_u8() & NUMBER
+        if n == 0 { header |= FIRST }
+        if n + 1 == count { header |= LAST }
+        let fragment: Vec<u8> = Vec.with_capacity(1 + to - from)
+        fragment.push(header)
+        fragment.push_bytes(bytes[from..to])
+        out.push(fragment)
+    }
+    out
+}
+
+/// Puts fragments back together. A broken sequence drops the message under way, nothing else.
+pub struct Reassembly {
+    priv message: Vec<u8>
+    /// The number of the next fragment, `None` when no message is under way.
+    priv next: Option<u8>
+}
+
+pub fn Reassembly.new() -> Reassembly {
+    Reassembly { message: [], next: .None }
+}
+
+/// The message that this fragment completes.
+pub fn Reassembly.add(mut r: Reassembly, fragment: [u8]) -> Option<str> {
+    if fragment.len() < 2 {
+        r.next = .None
+        return .None
+    }
+    let header = fragment[0]
+    let number = header & NUMBER
+    if (header & FIRST) != 0 {
+        r.message.clear()
+        r.next = .Some(number)
+    }
+    let length = r.message.len() + fragment.len() - 1
+    if r.next != .Some(number) || length > MAX_MESSAGE {
+        // The board has little memory: a dropped message gives its own back.
+        r.message = []
+        r.next = .None
+        return .None
+    }
+    if length > r.message.cap() {
+        // Doubles as a vector does, without going past the largest message.
+        let double = 2 * r.message.cap()
+        let room = if length > double { length } else { double }
+        let room = if room < MAX_MESSAGE { room } else { MAX_MESSAGE }
+        r.message.reserve(room - r.message.len())
+    }
+    r.message.push_bytes(fragment[1..])
+    if (header & LAST) == 0 {
+        r.next = .Some((number + 1) & NUMBER)
+        return .None
+    }
+    r.next = .None
+    // The text keeps these bytes: a copy would take the room of the message twice.
+    let text: Option<str> = try std.mem.take(mut r.message).into_str()
+    text
+}
+
+/// The bytes reserved for the message under way.
+pub fn Reassembly.capacity(r: Reassembly) -> u64 {
+    r.message.cap()
+}
+
+/// 20 ms of the microphone, with the codec state from before the block.
+pub fn voice_frame(turn: u32, seq: u16, state: badge.adpcm.Adpcm, data: [u8; 160]) -> [u8; 169] {
+    let frame: [u8; 169] = [0; 169]
+    for i in 0..4 { frame[i] = (turn >> (8 * i.to_u32())).to_u8() }
+    frame[4] = seq.to_u8()
+    frame[5] = (seq >> 8).to_u8()
+    let predictor = state.predictor.to_u16()
+    frame[6] = predictor.to_u8()
+    frame[7] = (predictor >> 8).to_u8()
+    frame[8] = state.index
+    for i in 0..160 { frame[HEADER_BYTES + i] = data[i] }
+    frame
+}
+
+/// A frame of the answer's voice, laid out as `voice_frame` writes one.
+pub struct SpeakerFrame {
+    pub stream: u32
+    pub seq: u16
+    /// `None` in the frame without sound, which stops its stream.
+    pub sound: Option<(badge.adpcm.Adpcm, [u8; 160])>
+}
+
+/// `None` for another length than a header alone or a whole frame.
+pub fn speaker_frame(frame: [u8]) -> Option<SpeakerFrame> {
+    if frame.len() != HEADER_BYTES && frame.len() != FRAME_BYTES { return .None }
+    let stream = frame[0].to_u32() | (frame[1].to_u32() << 8) | (frame[2].to_u32() << 16)
+        | (frame[3].to_u32() << 24)
+    let seq = frame[4].to_u16() | (frame[5].to_u16() << 8)
+    let predictor = (frame[6].to_u16() | (frame[7].to_u16() << 8)).to_i16()
+    let state = badge.adpcm.Adpcm { predictor, index: frame[8] }
+    let sound: Option<(badge.adpcm.Adpcm, [u8; 160])> = .None
+    if frame.len() == FRAME_BYTES {
+        let data: [u8; 160] = [0; 160]
+        for i in 0..160 { data[i] = frame[HEADER_BYTES + i] }
+        sound = .Some((state, data))
+    }
+    .Some(SpeakerFrame { stream, seq, sound })
+}
+
+/// A string as JSON writes it, quotes included.
+priv fn quoted(text: str) -> str {
+    std.json.encode(text)
+}
+
+/// What the badge says first on a link. `session` changes at each start of the badge.
+pub fn encode_hello(session: str) -> str {
+    "{\"session\":${quoted(session)},\"type\":\"hello\",\"version\":$VERSION}"
+}
+
+/// The keys of each object are sorted, as the original wrote them.
+pub fn encode(message: badge.messages.ToPhone) -> str {
+    match message {
+        .Start(turn) => "{\"turn\":$turn,\"type\":\"start\"}"
+        .Send(turn) => "{\"turn\":$turn,\"type\":\"send\"}"
+        .Discard(turn) => "{\"turn\":$turn,\"type\":\"discard\"}"
+        .Mute(turn) => "{\"turn\":$turn,\"type\":\"mute\"}"
+        .Replay => "{\"type\":\"replay\"}"
+        .Select(id) => "{\"id\":${quoted(id)},\"type\":\"select\"}"
+        .NewConversation => "{\"type\":\"new_conversation\"}"
+        .AskMessages => "{\"type\":\"ask_messages\"}"
+        .ForgetPhone => "{\"type\":\"forget_phone\"}"
+        .Battery(percent) => "{\"percent\":$percent,\"type\":\"battery\"}"
+        .AlertReceived(id) => "{\"id\":${quoted(id)},\"type\":\"alert_received\"}"
+        .OpenAlert(id) => "{\"id\":${quoted(id)},\"type\":\"open_alert\"}"
+        .Choose { id, question, choice } => "{\"choice\":$choice,\"id\":${quoted(id)},\"question\":$question,\"type\":\"choose\"}"
+        .Decide { id, allow } => "{\"allow\":$allow,\"id\":${quoted(id)},\"type\":\"decide\"}"
+        .Dictate { turn, id, question } => "{\"id\":${quoted(id)},\"question\":$question,\"turn\":$turn,\"type\":\"dictate\"}"
+        .Awake(on) => "{\"on\":$on,\"type\":\"awake\"}"
+    }
+}
+
+/// The nesting the original's reader refused, from this depth on.
+priv const TOO_DEEP: u64 = 128
+
+priv fn hex4(bytes: [u8], at: u64) -> Option<u32> {
+    if at + 4 > bytes.len() { return .None }
+    let value: u32 = 0
+    for i in at..at + 4 {
+        let .Some(digit) = badge.digits.hex_digit(bytes[i]) else { return .None }
+        value = value * 16 + digit.to_u32()
+    }
+    .Some(value)
+}
+
+/// What the original's reader refused and `std.json` accepts: a lone surrogate, or too deep a
+/// nesting. Malformed text is left to `std.json`.
+priv fn refused(bytes: [u8]) -> bool {
+    let depth: u64 = 0
+    let quoted = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        if quoted {
+            if c == '"' { quoted = false }
+            if c == '\\' {
+                i += 1
+                if i < bytes.len() && bytes[i] == 'u' {
+                    let unit = hex4(bytes, i + 1) ?? 0
+                    if unit >= 0xdc00 && unit <= 0xdfff { return true }
+                    if unit >= 0xd800 && unit <= 0xdbff {
+                        if i + 6 >= bytes.len() || bytes[i + 5] != '\\' || bytes[i + 6] != 'u' { return true }
+                        let low = hex4(bytes, i + 7) ?? 0
+                        if low < 0xdc00 || low > 0xdfff { return true }
+                        i += 6
+                    }
+                    i += 4
+                }
+            }
+        } else if c == '"' {
+            quoted = true
+        } else if c == '[' || c == '{' {
+            depth += 1
+            if depth >= TOO_DEEP { return true }
+        } else if (c == ']' || c == '}') && depth > 0 {
+            depth -= 1
+        }
+        i += 1
+    }
+    false
+}
+
+/// A number past the range of the original's reader, such as `1e400`, anywhere in `value`.
+priv fn out_of_range(value: std.json.Value) -> bool {
+    match value {
+        .Number { .. } => value.as_f64().is_none()
+        .List { items } => {
+            for i in 0..items.len() {
+                if out_of_range(items.get(i)) { return true }
+            }
+            false
+        }
+        .Object { values, .. } => {
+            for i in 0..values.len() {
+                if out_of_range(values.get(i)) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn parse(text: str) -> Option<std.json.Value> {
+    if refused(text) { return .None }
+    let value: Option<std.json.Value> = try std.json.Value.parse(text)
+    let .Some(read) = value else { return .None }
+    if out_of_range(read) { return .None }
+    .Some(read)
+}
+
+/// The version of the phone, when `text` is its `hello`.
+pub fn decode_hello(text: str) -> Option<u32> {
+    let .Some(value) = parse(text) else { return .None }
+    let .Some(kind) = string(value, "type") else { return .None }
+    if kind != "hello" { return .None }
+    number(value, "version")
+}
+
+priv fn string(value: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    found.as_str()
+}
+
+priv fn boolean(value: std.json.Value, key: str) -> Option<bool> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    found.as_bool()
+}
+
+priv fn unsigned(value: std.json.Value, key: str, max: u64) -> Option<u64> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    let .Some(n) = found.as_u64() else { return .None }
+    if n > max { return .None }
+    .Some(n)
+}
+
+priv fn number(value: std.json.Value, key: str) -> Option<u32> {
+    let .Some(n) = unsigned(value, key, 4294967295) else { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn byte(value: std.json.Value, key: str) -> Option<u8> {
+    let .Some(n) = unsigned(value, key, 255) else { return .None }
+    .Some(n.to_u8())
+}
+
+priv fn absent(value: std.json.Value, key: str) -> bool {
+    match value.get_view(key) {
+        .Some(found) => found.is_null()
+        .None => true
+    }
+}
+
+/// The first `max` elements of the list `items`, each read by `read`.
+priv fn items<T>(value: std.json.Value, max: u64, read: std.json.Value -> Option<T>) -> Option<Vec<T>> {
+    let .Some(list) = value.get_view("items") else { return .None }
+    elements(list, max, read)
+}
+
+priv fn elements<T>(list: std.json.Value, max: u64, read: std.json.Value -> Option<T>) -> Option<Vec<T>> {
+    if !list.is_array() { return .None }
+    let count = if list.len() < max { list.len() } else { max }
+    let out: Vec<T> = Vec.with_capacity(count)
+    for i in 0..count {
+        let .Some(element) = list.at_view(i) else { return .None }
+        let .Some(one) = read(element) else { return .None }
+        out.push(move one)
+    }
+    .Some(out)
+}
+
+/// As `elements`, but a longer list is not read.
+priv fn all<T>(value: std.json.Value, key: str, max: u64, read: std.json.Value -> Option<T>) -> Option<Vec<T>> {
+    let .Some(list) = value.get_view(key) else { return .None }
+    if !list.is_array() || list.len() > max { return .None }
+    elements(list, max, read)
+}
+
+priv fn conversation(value: std.json.Value) -> Option<badge.messages.Conversation> {
+    let .Some(id) = string(value, "id") else { return .None }
+    let .Some(title) = string(value, "title") else { return .None }
+    let .Some(when) = string(value, "when") else { return .None }
+    .Some(badge.messages.Conversation { id, title, when })
+}
+
+priv fn said(value: std.json.Value) -> Option<badge.messages.Message> {
+    let .Some(mine) = boolean(value, "mine") else { return .None }
+    let .Some(text) = string(value, "text") else { return .None }
+    .Some(badge.messages.Message { mine, text })
+}
+
+priv fn failure(name: str) -> Option<badge.messages.Failure> {
+    match name {
+        "phone_missing" => .Some(.PhoneMissing)
+        "no_network" => .Some(.NoNetwork)
+        "link_lost" => .Some(.LinkLost)
+        "voice_unavailable" => .Some(.VoiceUnavailable)
+        "not_understood" => .Some(.NotUnderstood)
+        "model_failed" => .Some(.ModelFailed)
+        "session_expired" => .Some(.SessionExpired)
+        _ => .None
+    }
+}
+
+priv fn choice(value: std.json.Value) -> Option<badge.messages.Choice> {
+    let .Some(label) = string(value, "label") else { return .None }
+    let .Some(detail) = string(value, "detail") else { return .None }
+    .Some(badge.messages.Choice { label, detail })
+}
+
+priv fn ask(value: std.json.Value) -> Option<badge.messages.Ask> {
+    let .Some(kind) = string(value, "kind") else { return .None }
+    match kind {
+        "question" => {
+            let .Some(index) = byte(value, "index") else { return .None }
+            let .Some(count) = byte(value, "count") else { return .None }
+            let .Some(text) = string(value, "text") else { return .None }
+            let .Some(choices) = all(value, "choices", CHOICES, choice) else { return .None }
+            let .Some(other) = boolean(value, "other") else { return .None }
+            .Some(.Question { index, count, text, choices, other })
+        }
+        "permission" => {
+            let .Some(tool) = string(value, "tool") else { return .None }
+            let .Some(text) = string(value, "text") else { return .None }
+            let .Some(cut) = boolean(value, "cut") else { return .None }
+            .Some(.Permission { tool, text, cut })
+        }
+        "message" => {
+            let .Some(chat) = string(value, "chat") else { return .None }
+            let .Some(text) = string(value, "text") else { return .None }
+            .Some(.Message { chat, text })
+        }
+        _ => .None
+    }
+}
+
+priv fn line_kind(name: str) -> Option<badge.messages.Kind> {
+    match name {
+        "question" => .Some(.Question)
+        "permission" => .Some(.Permission)
+        "message" => .Some(.Message)
+        _ => .None
+    }
+}
+
+priv fn waiting(value: std.json.Value) -> Option<badge.messages.Waiting> {
+    let .Some(id) = string(value, "id") else { return .None }
+    let .Some(name) = string(value, "kind") else { return .None }
+    let .Some(kind) = line_kind(name) else { return .None }
+    let .Some(title) = string(value, "title") else { return .None }
+    let .Some(text) = string(value, "text") else { return .None }
+    .Some(badge.messages.Waiting { id, kind, title, text })
+}
+
+priv fn outcome(name: str) -> Option<badge.messages.Outcome> {
+    match name {
+        "sent" => .Some(.Sent)
+        "allowed" => .Some(.Allowed)
+        "refused" => .Some(.Refused)
+        "already_handled" => .Some(.AlreadyHandled)
+        "choose" => .Some(.Choose)
+        "not_understood" => .Some(.NotUnderstood)
+        "no_network" => .Some(.NoNetwork)
+        "session_expired" => .Some(.SessionExpired)
+        "failed" => .Some(.Failed)
+        _ => .None
+    }
+}
+
+/// `None` for anything that is not a well-formed message for the badge.
+pub fn decode(text: str) -> Option<badge.messages.FromPhone> {
+    let .Some(value) = parse(text) else { return .None }
+    let .Some(kind) = string(value, "type") else { return .None }
+    match kind {
+        "link" => {
+            let .Some(on) = boolean(value, "on") else { return .None }
+            .Some(.Link(on))
+        }
+        "phone" => {
+            let .Some(name) = string(value, "name") else { return .None }
+            let .Some(can_replay) = boolean(value, "can_replay") else { return .None }
+            .Some(.Phone { name, can_replay })
+        }
+        "current" => {
+            let id: Option<str> = .None
+            if !absent(value, "id") {
+                let .Some(found) = string(value, "id") else { return .None }
+                id = .Some(found)
+            }
+            let .Some(title) = string(value, "title") else { return .None }
+            .Some(.Current { id, title })
+        }
+        "conversations" => {
+            let .Some(list) = items(value, LISTED, conversation) else { return .None }
+            .Some(.Conversations(list))
+        }
+        "messages" => {
+            let .Some(list) = items(value, SHOWN_MESSAGES, said) else { return .None }
+            .Some(.Messages(list))
+        }
+        "understood" => {
+            let .Some(turn) = number(value, "turn") else { return .None }
+            let .Some(said) = string(value, "text") else { return .None }
+            .Some(.Understood(turn, said))
+        }
+        "answer" => {
+            let .Some(turn) = number(value, "turn") else { return .None }
+            let .Some(said) = string(value, "text") else { return .None }
+            let .Some(cut) = boolean(value, "cut") else { return .None }
+            .Some(.Answer { turn, text: said, cut })
+        }
+        "speaking" => {
+            let .Some(turn) = number(value, "turn") else { return .None }
+            let .Some(on) = boolean(value, "on") else { return .None }
+            .Some(.Speaking(turn, on))
+        }
+        "approval" => {
+            let .Some(turn) = number(value, "turn") else { return .None }
+            .Some(.Approval(turn))
+        }
+        "failed" => {
+            let .Some(turn) = number(value, "turn") else { return .None }
+            let .Some(name) = string(value, "failure") else { return .None }
+            let .Some(why) = failure(name) else { return .None }
+            .Some(.Failed(turn, why))
+        }
+        "call_closed" => {
+            let .Some(turn) = number(value, "turn") else { return .None }
+            .Some(.CallClosed(turn))
+        }
+        "pairing_code" => {
+            let code: Option<u32> = .None
+            if !absent(value, "code") {
+                let .Some(found) = number(value, "code") else { return .None }
+                code = .Some(found)
+            }
+            .Some(.PairingCode(code))
+        }
+        "settings" => {
+            let .Some(beep) = boolean(value, "beep") else { return .None }
+            .Some(.Settings { beep })
+        }
+        "alert" => {
+            let .Some(id) = string(value, "id") else { return .None }
+            let .Some(title) = string(value, "title") else { return .None }
+            let .Some(sound) = boolean(value, "sound") else { return .None }
+            let .Some(wanted) = value.get_view("ask") else { return .None }
+            let .Some(asked) = ask(wanted) else { return .None }
+            .Some(.Alert(badge.messages.Alert { id, title, sound, ask: asked }))
+        }
+        "alert_gone" => {
+            let .Some(id) = string(value, "id") else { return .None }
+            .Some(.AlertGone(id))
+        }
+        "waiting" => {
+            let .Some(list) = all(value, "items", LISTED, waiting) else { return .None }
+            let .Some(count) = unsigned(value, "count", 65535) else { return .None }
+            .Some(.Waiting { items: list, count: count.to_u16() })
+        }
+        "alert_result" => {
+            let .Some(id) = string(value, "id") else { return .None }
+            let .Some(name) = string(value, "outcome") else { return .None }
+            let .Some(how) = outcome(name) else { return .None }
+            .Some(.AlertResult(id, how))
+        }
+        _ => .None
+    }
+}

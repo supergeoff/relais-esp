@@ -1,0 +1,347 @@
+//! The badge's GATT table, with the handles that bonded phones keep, and the attribute server as
+//! trouble-host 0.8.0 answers it (its odd error codes included).
+namespace ble.gatt
+
+pub const VOICE: u16 = 9
+pub const VOICE_CCCD: u16 = 10
+pub const TO_PHONE: u16 = 12
+pub const TO_PHONE_CCCD: u16 = 13
+pub const TO_BADGE: u16 = 15
+pub const SPEAKER: u16 = 17
+const LAST: u16 = 17
+
+const READ_NOT_PERMITTED: u8 = 0x02
+const WRITE_NOT_PERMITTED: u8 = 0x03
+const INVALID_PDU: u8 = 0x04
+const INSUFFICIENT_AUTHENTICATION: u8 = 0x05
+const NOT_SUPPORTED: u8 = 0x06
+const INVALID_OFFSET: u8 = 0x07
+const INVALID_HANDLE: u8 = 0x01
+const NOT_FOUND: u8 = 0x0a
+const INVALID_LENGTH: u8 = 0x0d
+
+/// The Relais UUIDs differ by their thirteenth byte on the air.
+priv fn relais(number: u8) -> Vec<u8> {
+    let uuid: [u8; 16] = [0x40, 0x8a, 0x1e, 0x7c, 0x2b, 0x3f, 0x0a, 0x9d, 0x55, 0x4c, 0x0e, 0x5b, number, 0x00, 0x1d, 0x6f]
+    let out: Vec<u8> = []
+    out.push_bytes(uuid)
+    out
+}
+
+priv fn pair(value: u16) -> Vec<u8> { [value.to_u8(), (value >> 8).to_u8()] }
+
+pub fn relais_service() -> Vec<u8> { relais(1) }
+
+priv fn exists(handle: u16) -> bool { handle >= 1 && handle <= LAST }
+
+priv fn is_cccd(handle: u16) -> bool { handle == VOICE_CCCD || handle == TO_PHONE_CCCD }
+
+/// The attribute type, 2 or 16 bytes.
+priv fn kind(handle: u16) -> Vec<u8> {
+    match handle {
+        1 | 6 | 7 => pair(0x2800)
+        2 | 4 | 8 | 11 | 14 | 16 => pair(0x2803)
+        3 => pair(0x2a00)
+        5 => pair(0x2a01)
+        9 => relais(2)
+        12 => relais(3)
+        15 => relais(4)
+        17 => relais(5)
+        _ => pair(0x2902)
+    }
+}
+
+priv fn declaration(properties: u8, handle: u16, uuid: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [properties, handle.to_u8(), (handle >> 8).to_u8()]
+    out.push_bytes(uuid.view_of())
+    out
+}
+
+/// The value of a readable attribute; the others are never read.
+priv fn value(handle: u16, cccd: Option<[u16; 2]>) -> Vec<u8> {
+    match handle {
+        1 => pair(0x1800)
+        2 => declaration(0x02, 3, pair(0x2a00))
+        3 => {
+            let name: Vec<u8> = []
+            name.push_bytes(std.bytes.of_str("RELAIS").view_of())
+            name
+        }
+        4 => declaration(0x02, 5, pair(0x2a01))
+        5 => [0, 0]
+        6 => pair(0x1801)
+        7 => relais(1)
+        8 => declaration(0x10, VOICE, relais(2))
+        11 => declaration(0x10, TO_PHONE, relais(3))
+        14 => declaration(0x08, TO_BADGE, relais(4))
+        16 => declaration(0x04, SPEAKER, relais(5))
+        VOICE_CCCD => pair(if cccd is .Some(c) { c[0] } else { 0 })
+        TO_PHONE_CCCD => pair(if cccd is .Some(c) { c[1] } else { 0 })
+        _ => []
+    }
+}
+
+/// The error of a read, 0 when it is allowed.
+priv fn read_error(handle: u16, cccd: Option<[u16; 2]>) -> u8 {
+    if !exists(handle) { return INVALID_HANDLE }
+    if is_cccd(handle) && cccd is .None { return NOT_FOUND }
+    if handle == VOICE || handle == TO_PHONE || handle == TO_BADGE || handle == SPEAKER { READ_NOT_PERMITTED } else { 0 }
+}
+
+priv fn write_error(handle: u16, authenticated: bool) -> u8 {
+    if !exists(handle) { return INVALID_HANDLE }
+    if !is_cccd(handle) && handle != TO_BADGE && handle != SPEAKER { return WRITE_NOT_PERMITTED }
+    if authenticated { 0 } else { INSUFFICIENT_AUTHENTICATION }
+}
+
+/// Whether the subscriptions of `handle` may be notified to this link.
+pub fn may_notify(cccd: u16, authenticated: bool) -> bool { write_error(cccd, authenticated) == 0 }
+
+/// A permitted write, which the application takes before it is processed.
+pub struct Write {
+    /// Whether the phone waits for a response.
+    pub request: bool
+    pub handle: u16
+    pub data: Vec<u8>
+}
+
+pub enum Outcome {
+    Silent
+    Reply(Vec<u8>)
+    Written(Write)
+}
+
+/// An answer of the attribute server, which writes at most `limit` bytes: none when an error does
+/// not fit in the tiny MTU that the phone asked for.
+priv fn fitting(limit: u64, move reply: Vec<u8>) -> Option<Vec<u8>> {
+    if reply.len() <= limit { .Some(reply) } else { .None }
+}
+
+priv fn answer(limit: u64, move reply: Vec<u8>) -> Outcome {
+    if fitting(limit, move reply) is .Some(pdu) { .Reply(pdu) } else { .Silent }
+}
+
+/// A refusal decided before the attribute server, cut to the MTU.
+priv fn refused(limit: u64, request: u8, handle: u16, code: u8) -> Outcome {
+    let pdu = error(request, handle, code)
+    pdu.truncate(limit)
+    .Reply(pdu)
+}
+
+priv fn error(request: u8, handle: u16, code: u8) -> Vec<u8> {
+    [0x01, request, handle.to_u8(), (handle >> 8).to_u8(), code]
+}
+
+priv fn word(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() | (data[at + 1].to_u16() << 8)
+}
+
+priv fn tail(data: [u8], from: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(data[from..data.len()])
+    out
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// The last handle of the service group that holds `handle`.
+priv fn group_end(handle: u16) -> u16 {
+    if handle < 6 { 5 } else if handle == 6 { 6 } else { 0xffff }
+}
+
+/// Appends at most `room` bytes of `value`.
+priv fn push_cut(mut out: Vec<u8>, value: Vec<u8>, from: u64, room: u64) {
+    let left = value.len() - from
+    let n = if left < room { left } else { room }
+    out.push_bytes(value.view_of()[from..from + n])
+}
+
+/// Read By Type (`grouped` false) and Read By Group Type.
+priv fn read_by(opcode: u8, start: u16, end: u16, wanted: [u8], grouped: bool, limit: u64, cccd: Option<[u16; 2]>) -> Vec<u8> {
+    // The original names the Read By Type request in both.
+    if start > end || start == 0 { return error(0x08, start, INVALID_HANDLE) }
+    let head: u64 = if grouped { 4 } else { 2 }
+    let room = if limit < 2 { 0 } else { limit - 2 }
+    let body: Vec<u8> = []
+    let length: Option<u64> = .None
+    let last = start
+    let failure: u8 = NOT_FOUND
+    let handle = start
+    while handle <= LAST && handle <= end {
+        if same(kind(handle).view_of(), wanted) {
+            last = handle
+            if body.len() + head > room {
+                failure = INVALID_PDU
+                break
+            }
+            let code = read_error(handle, cccd)
+            if code != 0 {
+                if length is .None { failure = code }
+                break
+            }
+            let bytes = value(handle, cccd)
+            let space = room - body.len() - head
+            let n = if bytes.len() < space { bytes.len() } else { space }
+            if length is .Some(first) && first != n { break }
+            body.push(handle.to_u8())
+            body.push((handle >> 8).to_u8())
+            if grouped {
+                let group = group_end(handle)
+                body.push(group.to_u8())
+                body.push((group >> 8).to_u8())
+            }
+            push_cut(mut body, bytes, 0, n)
+            length = .Some(n)
+            if room - body.len() < n + head { break }
+        }
+        handle += 1
+    }
+    let .Some(n) = length else { return error(opcode, last, failure) }
+    let out: Vec<u8> = [opcode + 1, (head + n).to_u8()]
+    out.push_bytes(body.view_of())
+    out
+}
+
+priv fn find_information(start: u16, end: u16, limit: u64) -> Vec<u8> {
+    if start > end || start == 0 { return error(0x08, start, INVALID_HANDLE) }
+    let out: Vec<u8> = [0x05, 0]
+    let width: u64 = 0
+    let handle = start
+    while handle <= LAST {
+        if handle <= end {
+            let uuid = kind(handle)
+            if width == 0 {
+                width = uuid.len()
+                out[1] = if width == 2 { 1 } else { 2 }
+            }
+            if uuid.len() != width || out.len() + 2 + width > limit { break }
+            out.push(handle.to_u8())
+            out.push((handle >> 8).to_u8())
+            out.push_bytes(uuid.view_of())
+        }
+        handle += 1
+    }
+    if out.len() == 2 { return error(0x04, start, NOT_FOUND) }
+    out
+}
+
+priv fn find_by_type_value(start: u16, end: u16, wanted: u16, looked: [u8], limit: u64) -> Vec<u8> {
+    if start > end || start == 0 { return error(0x08, start, INVALID_HANDLE) }
+    let out: Vec<u8> = [0x07]
+    let kinds = pair(wanted)
+    let handle = start
+    while handle <= LAST && handle <= end {
+        if same(kind(handle).view_of(), kinds.view_of()) && !is_cccd(handle) && same(value(handle, .None).view_of(), looked) {
+            if out.len() + 4 > limit { break }
+            let group = group_end(handle)
+            out.push(handle.to_u8())
+            out.push((handle >> 8).to_u8())
+            out.push(group.to_u8())
+            out.push((group >> 8).to_u8())
+        }
+        handle += 1
+    }
+    if out.len() == 1 { return error(0x06, start, NOT_FOUND) }
+    out
+}
+
+priv fn read(opcode: u8, handle: u16, offset: u64, limit: u64, cccd: Option<[u16; 2]>) -> Outcome {
+    let code = read_error(handle, cccd)
+    if code == NOT_FOUND { return answer(limit, error(opcode, handle, code)) }
+    if code != 0 { return refused(limit, opcode, handle, code) }
+    let bytes = value(handle, cccd)
+    if offset > bytes.len() { return answer(limit, error(opcode, handle, INVALID_OFFSET)) }
+    let out: Vec<u8> = [opcode + 1]
+    push_cut(mut out, bytes, offset, limit - 1)
+    .Reply(out)
+}
+
+/// A request of the client, opcode first. `limit` is the MTU of the link, 1 to 247; `cccd`
+/// are its subscriptions, `None` when the server no longer finds them.
+pub fn request(pdu: [u8], limit: u64, authenticated: bool, cccd: Option<[u16; 2]>) -> Outcome {
+    if pdu.len() == 0 { return .Silent }
+    let opcode = pdu[0]
+    let data = pdu[1..pdu.len()]
+    let n = data.len()
+    // The original indexes past the end of a short request and stops: here it is one more
+    // unsupported request.
+    let short = match opcode {
+        0x02 | 0x0a => n < 2
+        0x04 | 0x0c | 0x16 => n < 4
+        0x06 => n < 6
+        0x08 => n != 6 && n != 20
+        0x10 => n != 6
+        0x12 | 0x52 => n < 2
+        0x18 => n < 1
+        0x20 => n < 2
+        _ => false
+    }
+    match opcode {
+        _ if short => unsupported(opcode)
+        0x12 | 0x52 => {
+            let handle = word(data, 0)
+            let code = write_error(handle, authenticated)
+            if code != 0 {
+                // Sent even for a Write Command, which has no response: as the original.
+                refused(limit, opcode, handle, code)
+            } else {
+                .Written(Write { request: opcode == 0x12, handle, data: tail(data, 2) })
+            }
+        }
+        0x04 => answer(limit, find_information(word(data, 0), word(data, 2), limit))
+        0x06 => answer(limit, find_by_type_value(word(data, 0), word(data, 2), word(data, 4), data[6..n], limit))
+        0x08 => answer(limit, read_by(0x08, word(data, 0), word(data, 2), data[4..n], false, limit, cccd))
+        0x10 => answer(limit, read_by(0x10, word(data, 0), word(data, 2), data[4..n], true, limit, cccd))
+        0x0a => read(0x0a, word(data, 0), 0, limit, cccd)
+        0x0c => read(0x0c, word(data, 0), word(data, 2).to_u64(), limit, cccd)
+        0x20 => {
+            for i in 0..n / 2 {
+                let code = read_error(word(data, 2 * i), cccd)
+                // The subscriptions of a phone that is not found are readable here.
+                if code != 0 && code != NOT_FOUND { return refused(limit, 0x20, 0, code) }
+            }
+            answer(limit, error(0x20, word(data, 0), NOT_FOUND))
+        }
+        0x16 => answer(limit, error(0x16, 0, NOT_SUPPORTED))
+        0x18 => answer(limit, error(0x18, 0, NOT_SUPPORTED))
+        _ => unsupported(opcode)
+    }
+}
+
+priv fn unsupported(opcode: u8) -> Outcome {
+    if (opcode & 0x40) == 0 { .Reply(error(opcode, 0, NOT_SUPPORTED)) } else { .Silent }
+}
+
+/// Processes a write that the application accepted; the reply, if the phone waits for one.
+/// The values are not kept: nothing reads them. `cccd` is updated.
+pub fn process(w: Write, limit: u64, mut cccd: Option<[u16; 2]>) -> Option<Vec<u8>> {
+    let code: u8 = if is_cccd(w.handle) {
+        if cccd is .Some(held) {
+            if w.data.len() > 2 {
+                INVALID_LENGTH
+            } else {
+                let c: [u16; 2] = held
+                let at: u64 = if w.handle == VOICE_CCCD { 0 } else { 1 }
+                let value = c[at]
+                if w.data.len() > 0 { value = (value & 0xff00) | w.data[0].to_u16() }
+                if w.data.len() > 1 { value = (value & 0x00ff) | (w.data[1].to_u16() << 8) }
+                c[at] = value
+                cccd = .Some(c)
+                0
+            }
+        } else {
+            NOT_FOUND
+        }
+    } else {
+        let capacity: u64 = if w.handle == TO_BADGE { 244 } else { 169 }
+        if w.data.len() > capacity { INVALID_LENGTH } else { 0 }
+    }
+    if !w.request { return .None }
+    fitting(limit, if code == 0 { [0x13] } else { error(0x12, w.handle, code) })
+}

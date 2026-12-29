@@ -1,0 +1,25 @@
+namespace tool
+
+const TABLE: str = "# Name, Type, SubType, Offset, Size, Flags\nnvs, data, nvs, 0x9000, 24K,\nota_0, app, ota_0, 0x20000, 0x400000,\nota_1, app, ota_1, 0x420000, 4M,\n"
+
+test "tool: the partition table is read with hexadecimal and suffixed sizes" {
+    let table = partition_table(TABLE)?
+    assert table.len() == 3
+    assert table[0].size == 24576
+    assert table[1].offset == 0x20000
+    assert table[2].size == 0x400000
+}
+
+test "tool: an image must fit both 4 MiB slots" {
+    let table = partition_table(TABLE)?
+    check_image_size(table, 0x400000)?
+    assert (try check_image_size(table, 0x400001)).is_err()
+    assert (try check_image_size([], 1)).is_err()
+}
+
+test "tool: overlapping or unreadable partitions are refused" {
+    assert (try partition_table("a, data, nvs, 0x1000, 0x2000,\nb, data, nvs, 0x2000, 0x1000,")).is_err()
+    assert (try partition_table("a, data, nvs, 0x1000, big,")).is_err()
+    assert (try partition_table("a, data, nvs, 0x, 1,")).is_err()
+    assert (try partition_table("a, data")).is_err()
+}

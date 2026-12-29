@@ -1,0 +1,310 @@
+namespace chip.wifi
+
+// La station Wi-Fi, comme esp-radio la conduit. Une seule tâche appelle ces fonctions ; les rappels des
+// bibliothèques ne lui parlent que par des files de taille fixe.
+
+pub const WIFI_MODE_NULL: u32 = 0
+const WIFI_MODE_STA: u32 = 1
+const STATION: u32 = 0
+pub const PS_NONE: u32 = 0
+pub const PS_MIN_MODEM: u32 = 1
+pub const AUTH_OPEN: u32 = 0
+const AUTH_WPA2_PSK: u32 = 3
+
+const MAGIC_INIT: u32 = 0x1f2f3f4f
+const INIT_BYTES: u32 = 172
+const EVENT_SLOTS: u32 = 16
+const EVENT_BYTES: u32 = 8
+const RX_SLOTS: u32 = 32
+const RX_BYTES: u32 = 12
+const EAPOL_SLOTS: u32 = 8
+/// Élément de la file des rappels WPA.
+pub const EAPOL_ITEM: u32 = 512
+const FRAME_MAX: u32 = 1600
+
+/// Autres mots de l'état partagé.
+pub const TX_BUFFER: u32 = 16
+pub const EAPOL_BUFFER: u32 = 17
+pub const IE_BUFFER: u32 = 18
+pub const SECURED: u32 = 19
+const CONFIG: u32 = 20
+/// Zone où la tâche reçoit les éléments des files.
+const TAKEN: u32 = 48
+
+/// `ESP_ERR_WIFI_PASSWORD` : à montrer comme un mot de passe refusé, pas comme une panne radio.
+pub const PASSWORD_REFUSED: u32 = 0x300b
+
+/// Une erreur `esp_err_t` des bibliothèques.
+pub struct RadioError {
+    pub code: u32
+    pub what: str
+}
+
+fn expect(code: u32, move what: str) fails { RadioError } {
+    if code != 0 { fail RadioError { code: code, what: what } }
+}
+
+@derive(Copy)
+pub struct Event {
+    /// `EVENT_*`.
+    pub kind: u32
+    /// Code 802.11 ou d'Espressif d'une déconnexion ; canal d'une connexion.
+    pub reason: u32
+    /// Signal en dBm à la déconnexion.
+    pub rssi: i32
+}
+
+pub struct AccessPoint {
+    pub ssid: Vec<u8>
+    pub bssid: [u8; 6]
+    pub channel: u32
+    /// dBm.
+    pub rssi: i32
+    /// `wifi_auth_mode_t` : 0 ouvert, 2 WPA, 3 WPA2, 4 WPA/WPA2, 6 WPA3, 7 WPA2/WPA3.
+    pub auth: u32
+}
+
+/// Octets de la RAM radio, mis à zéro.
+fn zeroed(len: u32) -> u32 needs { chip.Chip } {
+    let at = chip.kernel.calloc(len)
+    if at == 0 { chip.kernel.panic("pas de memoire radio") }
+    at
+}
+
+fn copy_in(at: u32, data: [u8]) needs { chip.Radio } {
+    for i in 0..data.len() { chip.Radio.store8(at + i.to_u32(), data[i].to_u32()) }
+}
+
+fn copy_out(mut into: Vec<u8>, at: u32, len: u32) needs { chip.Radio } {
+    into.clear()
+    for i in 0..len { into.push((chip.Radio.load8(at + i) & 255).to_u8()) }
+}
+
+/// `wifi_init_config_t` d'esp-radio, avec ses valeurs par défaut.
+fn init_config() -> u32 needs { chip.Chip, chip.Radio } {
+    // La bibliothèque garde le pointeur : la configuration reste en mémoire d'une initialisation à l'autre.
+    if peek(CONFIG) == 0 { poke(CONFIG, zeroed(INIT_BYTES)) }
+    let at = peek(CONFIG)
+    chip.Chip.write(at, chip.Radio.table(0))
+    chip.Chip.copy(at + 4, chip.Radio.table(2), 52)
+    // Tampons de réception et d'émission, gestion, agrégation.
+    let values: [u32; 18] = [10, 32, 1, 0, 32, 0, 5, 0, 0, 1, 1, 0, 0, 0, 6, 0, 752, 32]
+    for i in 0..18u32 { chip.Chip.write(at + 56 + i * 4, values[i.to_u64()]) }
+    // Capacités annoncées : WPA3 SAE et entreprise.
+    chip.Chip.write(at + 128, 0x81)
+    chip.Chip.write(at + 136, 1)
+    chip.Chip.write(at + 140, 7)
+    chip.Chip.write(at + 144, 3)
+    chip.Chip.write(at + 152, MAGIC_INIT)
+    at
+}
+
+/// Allume le modem et initialise la pile Wi-Fi.
+pub fn init() needs { chip.Chip, chip.Radio } fails { RadioError } {
+    if peek(INITIALISED) != 0 { return }
+    poke(EVENTS, chip.kernel.queue_new_outer(EVENT_SLOTS, EVENT_BYTES))
+    poke(RX, chip.kernel.queue_new_outer(RX_SLOTS, RX_BYTES))
+    poke(EAPOL, chip.kernel.queue_new_outer(EAPOL_SLOTS, EAPOL_ITEM))
+    poke(TX_BUFFER, zeroed(FRAME_MAX))
+    poke(EAPOL_BUFFER, zeroed(EAPOL_ITEM))
+    poke(IE_BUFFER, zeroed(IE_SLOTS * IE_SLOT))
+    if peek(EVENTS) == 0 || peek(RX) == 0 || peek(EAPOL) == 0 { chip.kernel.panic("pas de memoire radio") }
+    modem_power_up()
+    expect(chip.Radio.coex_adapter_register(chip.Radio.table(1)), "coexistence")?
+    let _ = chip.Radio.coex_pre_init()
+    expect(chip.Radio.coex_init(), "coexistence")?
+    expect(chip.Radio.init(init_config()), "esp_wifi_init")?
+    poke(INITIALISED, 1)
+    claim_sleep()
+    set_mode(WIFI_MODE_NULL, "mode nul")?
+    register_wpa()?
+    expect(chip.Radio.register_rx(STATION, chip.Radio.table(5)), "reception")?
+    // « 01 » : le monde, avec adoption du pays annoncé par le point d'accès (802.11d).
+    let country = zeroed(4)
+    copy_in(country, ['0', '1', ' ', 0u8])
+    expect(chip.Radio.set_country(country, 1), "pays")?
+    chip.kernel.free(country)
+    set_power_save(PS_NONE)?
+}
+
+fn station_config(ssid: [u8], password: [u8]) -> u32 needs { chip.Chip, chip.Radio } fails { RadioError } {
+    if ssid.len() > 32 { fail RadioError { code: 0x102, what: "nom trop long" } }
+    // 64 caractères : la clé en hexadécimal.
+    if password.len() > 64 { fail RadioError { code: PASSWORD_REFUSED, what: "mot de passe trop long" } }
+    let at = zeroed(256)
+    copy_in(at, ssid)
+    copy_in(at + 32, password)
+    // listen_interval, puis seuil de signal et de sécurité.
+    chip.Radio.store8(at + 108, 3)
+    chip.Radio.store8(at + 116, 157)
+    let open = password.is_empty()
+    chip.Chip.write(at + 120, if open { AUTH_OPEN } else { AUTH_WPA2_PSK })
+    chip.Chip.write(at + 128, 1)
+    chip.Chip.write(at + 136, 3)
+    chip.Radio.store8(at + 144, 1)
+    poke(SECURED, if open { 0 } else { 1 })
+    at
+}
+
+fn configure(ssid: [u8], password: [u8]) needs { chip.Chip, chip.Radio } fails { RadioError } {
+    let config = station_config(ssid, password)?
+    let code = chip.Radio.set_config(STATION, config)
+    chip.kernel.free(config)
+    expect(code, "configuration")?
+}
+
+/// Mode station et radio en marche.
+pub fn start() needs { chip.Chip, chip.Radio } fails { RadioError } {
+    set_mode(WIFI_MODE_STA, "mode station")?
+    let none: [u8; 1] = [0u8; 1]
+    configure(none[0..0], none[0..0])?
+    expect(chip.Radio.start(), "demarrage")?
+    expect(chip.Radio.set_inactive_time(STATION, 6), "inactivite")?
+    let params = zeroed(16)
+    chip.Chip.write(params + 8, 120)
+    let code = chip.Radio.set_scan_parameters(params)
+    chip.kernel.free(params)
+    expect(code, "parametres de recherche")?
+}
+
+/// Le prochain événement, en attendant au plus `timeout_ms`.
+pub fn next_event(timeout_ms: u32) -> Option<Event> needs { chip.Chip, chip.Radio } {
+    let queue = peek(EVENTS)
+    let item = chip.Radio.mem() + TAKEN * 4
+    if queue == 0 || !chip.kernel.queue_recv(queue, item, timeout_ms) { return .None }
+    let arg = chip.Chip.read(item + 4)
+    .Some(Event { kind: chip.Chip.read(item), reason: arg & 255, rssi: chip.sleep.signed(arg >> 8, 8) })
+}
+
+/// Attend un événement de genre `kind` et jette les autres ; faux après `timeout_ms`.
+pub fn wait_for(kind: u32, timeout_ms: u32) -> bool needs { chip.Chip, chip.Radio } {
+    let limit = chip.kernel.now_us() + timeout_ms.to_u64() * 1000
+    loop {
+        let now = chip.kernel.now_us()
+        if now >= limit { break false }
+        let left = ((limit - now) / 1000).to_u32() + 1
+        if next_event(left) is .Some(event) {
+            if event.kind == kind { break true }
+        }
+    }
+}
+
+/// `wifi_ap_record_t` : adresse 0, nom 6, canal 39, signal 44, sécurité 48.
+fn record(at: u32) -> AccessPoint needs { chip.Chip, chip.Radio } {
+    let ssid: Vec<u8> = []
+    for i in 0..32u32 {
+        let byte = chip.Radio.load8(at + 6 + i)
+        if byte == 0 { break }
+        ssid.push((byte & 255).to_u8())
+    }
+    let bssid: [u8; 6] = [0u8; 6]
+    for i in 0..6u32 { bssid[i.to_u64()] = (chip.Radio.load8(at + i) & 255).to_u8() }
+    AccessPoint {
+        ssid: ssid, bssid: bssid, channel: chip.Radio.load8(at + 39),
+        rssi: chip.sleep.signed(chip.Radio.load8(at + 44), 8), auth: chip.Chip.read(at + 48),
+    }
+}
+
+/// Recherche active sur tous les canaux, comme `ScanConfig` par défaut (10 à 20 ms par canal).
+pub fn scan(timeout_ms: u32) -> Vec<AccessPoint> needs { chip.Chip, chip.Radio } fails { RadioError } {
+    let config = zeroed(64)
+    chip.Chip.write(config + 16, 10)
+    chip.Chip.write(config + 20, 20)
+    let code = chip.Radio.scan_start(config, 0)
+    chip.kernel.free(config)
+    expect(code, "recherche")?
+    if !wait_for(EVENT_SCAN_DONE, timeout_ms) {
+        let _ = chip.Radio.scan_stop()
+        fail RadioError { code: 0x107, what: "recherche sans reponse" }
+    }
+    let at = zeroed(256)
+    chip.Radio.store8(at, 0)
+    let found: Vec<AccessPoint> = []
+    let counted = chip.Radio.scan_count(at)
+    let count = chip.Chip.read(at) & 0xffff
+    if counted == 0 {
+        for _ in 0..count {
+            if chip.Radio.scan_record(at) != 0 { break }
+            found.push(record(at))
+        }
+    }
+    let _ = chip.Radio.scan_clear()
+    chip.kernel.free(at)
+    expect(counted, "nombre de points d'acces")?
+    found
+}
+
+/// Demande l'association ; l'IE et la clé sont déjà prêts (`Station.join`).
+fn associate_with(ssid: [u8], password: [u8]) needs { chip.Chip, chip.Radio } fails { RadioError } {
+    configure(ssid, password)?
+    // Les événements d'une association précédente ne concernent pas celle-ci.
+    while next_event(0) is .Some(_) {}
+    expect(chip.Radio.connect(), "connexion")?
+}
+
+pub fn leave() needs { chip.Radio } fails { RadioError } {
+    expect(chip.Radio.disconnect(), "deconnexion")?
+}
+
+pub fn connected() -> bool needs { chip.Chip, chip.Radio } { peek(LINK) != 0 }
+
+/// Adresse de la station.
+pub fn station_mac() -> [u8; 6] needs { chip.Chip } {
+    let mac = interface_mac(0)
+    let out: [u8; 6] = [0u8; 6]
+    for i in 0..6u64 { out[i] = ((mac >> (40 - i * 8)) & 255).to_u8() }
+    out
+}
+
+/// Remet une trame Ethernet à la radio, qui la copie. Une trame refusée est perdue.
+pub fn transmit(frame: [u8]) -> bool needs { chip.Chip, chip.Radio } {
+    if peek(LINK) == 0 || frame.len() > FRAME_MAX.to_u64() { return false }
+    let buffer = peek(TX_BUFFER)
+    copy_in(buffer, frame)
+    chip.Radio.transmit(STATION, buffer, frame.len().to_u32()) == 0
+}
+
+/// Remplace `into` par la trame reçue suivante et rend son tampon à la radio ; faux s'il n'y en a pas.
+pub fn receive(mut into: Vec<u8>) -> bool needs { chip.Chip, chip.Radio } {
+    let queue = peek(RX)
+    let item = chip.Radio.mem() + TAKEN * 4
+    if queue == 0 || !chip.kernel.queue_recv(queue, item, 0) { return false }
+    let len = chip.Chip.read(item + 4)
+    copy_out(mut into, chip.Chip.read(item), if len > FRAME_MAX { 0 } else { len })
+    chip.Radio.free_rx(chip.Chip.read(item + 8))
+    true
+}
+
+fn drain() needs { chip.Chip, chip.Radio } {
+    let item = chip.Radio.mem() + TAKEN * 4
+    while chip.kernel.queue_recv(peek(RX), item, 0) { chip.Radio.free_rx(chip.Chip.read(item + 8)) }
+}
+
+pub fn stop() needs { chip.Chip, chip.Radio } fails { RadioError } {
+    expect(chip.Radio.stop(), "arret")?
+    poke(LINK, 0)
+    drain()
+}
+
+/// Rend la mémoire de la pile et éteint le modem. `init` peut suivre.
+pub fn deinit() needs { chip.Chip, chip.Radio } fails { RadioError } {
+    if peek(INITIALISED) == 0 { return }
+    let _ = chip.Radio.stop()
+    poke(LINK, 0)
+    drain()
+    chip.kernel.radio_closed(chip.kernel.WIFI)
+    expect(chip.Radio.deinit(), "fermeture")?
+    poke(SLEEP_LOCKS, 0)
+    let _ = chip.Radio.unregister_wpa()
+    chip.Radio.coex_disable()
+    chip.Radio.coex_deinit()
+    unroute()
+    modem_power_down()
+    for word in [EVENTS, RX, EAPOL] {
+        let queue = peek(word)
+        poke(word, 0)
+        chip.kernel.obj_delete(queue)
+    }
+    for word in [TX_BUFFER, EAPOL_BUFFER, IE_BUFFER] { chip.kernel.free(peek(word)) }
+    poke(INITIALISED, 0)
+}

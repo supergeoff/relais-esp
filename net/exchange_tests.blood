@@ -1,0 +1,72 @@
+namespace net.exchange
+
+fn typed() -> badge.network.Command {
+    let name = std.bytes.of_str("maison")
+    let secret = std.bytes.of_str("motdepasse12")
+    let .Some(credentials) = badge.credentials.Credentials.new(name.view_of(), secret.view_of()) else { return .Scan }
+    .Connect(credentials.clone(), .Wpa2)
+}
+
+test "exchange: the accepted command and the kept record reach the control task once" {
+    let screen = net.control.Mailbox { running: true }
+    let task = net.control.Mailbox { running: true }
+    let sent = Sent {}
+    let heard = Heard {}
+    assert orders(mut screen, mut sent, 0).is_none()
+    screen.on()
+    assert screen.request(typed())
+    screen.keep(badge.memory.Memory.default())
+    let .Some(bytes) = orders(mut screen, mut sent, SCREEN_READY) else { assert false; return }
+    assert bytes.len() <= ORDERS_BYTES
+    assert screen.command.is_none() && screen.busy && screen.keep.is_none() && !screen.due
+    obey(mut task, mut heard, bytes.view_of())
+    assert task.wanted && task.wish && task.busy && task.due && task.keep.is_some()
+    assert heard.ready == SCREEN_READY
+    match std.mem.take(mut task.command) {
+        .Some(.Connect(credentials, auth)) => {
+            assert auth == .Wpa2
+            assert std.bytes.eq(credentials.ssid(), std.bytes.of_str("maison").view_of())
+        }
+        _ => assert false
+    }
+    assert orders(mut screen, mut sent, SCREEN_READY).is_none()
+}
+
+test "exchange: an erase goes before the record kept after it, quiet and sleep are levels" {
+    let screen = net.control.Mailbox {}
+    let task = net.control.Mailbox {}
+    let sent = Sent {}
+    let heard = Heard {}
+    screen.erase_phone()
+    screen.keep(badge.memory.Memory.default())
+    screen.quiet = true
+    let .Some(first) = orders(mut screen, mut sent, 0) else { assert false; return }
+    obey(mut task, mut heard, first.view_of())
+    assert task.erase && task.keep.is_some() && task.quiet && !task.sleep
+    screen.sleep = true
+    let .Some(second) = orders(mut screen, mut sent, 0) else { assert false; return }
+    obey(mut task, mut heard, second.view_of())
+    assert task.sleep
+}
+
+test "exchange: the report keeps the state of a command not yet received" {
+    let screen = net.control.Mailbox { running: true }
+    let task = net.control.Mailbox { running: true, status: .Ready, available: .Some(badge.release.Version { major: 1, minor: 2, patch: 3 }) }
+    task.update = .Downloading(42)
+    task.boot = .Some(badge.network.BootInfo { version: badge.release.Version { major: 1, minor: 2, patch: 0 }, slot: 1, rolled_back: true, rejected: .None })
+    let .Some(network) = badge.networks.Network.new(std.bytes.of_str("maison").view_of(), -60, .Wpa3) else { assert false; return }
+    task.saved = .Some(network)
+    task.scan = .Some([network])
+    let sent = Sent {}
+    let heard = Heard {}
+    learn(mut screen, mut sent, report(mut task, mut heard).view_of())
+    assert screen.status == .Ready && screen.update == .Downloading(42)
+    assert screen.available == task.available && screen.boot == task.boot && screen.saved == task.saved
+    let .Some(found) = std.mem.take(mut screen.scan) else { assert false; return }
+    assert found.len() == 1 && found[0] == network
+    assert screen.request(.Scan)
+    let ordered = orders(mut screen, mut sent, 0)
+    assert ordered.is_some()
+    learn(mut screen, mut sent, report(mut task, mut heard).view_of())
+    assert screen.busy && screen.scan.is_none()
+}

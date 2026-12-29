@@ -1,0 +1,804 @@
+namespace badge.session
+
+/// What left, put back together.
+@derive(Eq)
+priv enum Sent {
+    Text(str)
+    /// Turn and number.
+    Voice(u32, u16)
+}
+
+priv fn text(message: badge.messages.ToPhone) -> Sent {
+    .Text(badge.wire.encode(message))
+}
+
+priv fn drain(mut s: Session) -> Vec<Sent> {
+    let reassembly = badge.wire.Reassembly.new()
+    let sent: Vec<Sent> = []
+    while s.next() is .Some(out) {
+        match out {
+            .Message(fragment) => {
+                if reassembly.add(fragment) is .Some(whole) { sent.push(.Text(whole.clone())) }
+            }
+            .Voice(frame) => {
+                let turn = frame[0].to_u32() | (frame[1].to_u32() << 8) | (frame[2].to_u32() << 16)
+                    | (frame[3].to_u32() << 24)
+                sent.push(.Voice(turn, frame[4].to_u16() | (frame[5].to_u16() << 8)))
+            }
+        }
+    }
+    sent
+}
+
+priv fn hello() -> Sent { .Text(badge.wire.encode_hello("abc")) }
+
+priv const PHONE_HELLO: str = "{\"type\":\"hello\",\"version\":1}"
+priv const PHONE_LINKED: str = "{\"type\":\"link\",\"on\":true}"
+
+priv fn linked() -> Session {
+    let s = Session.new("abc")
+    link(mut s)
+    s
+}
+
+/// As the screen thread does: the text is read, then applied.
+priv fn hear(mut s: Session, text: str) -> Vec<badge.messages.FromPhone> {
+    let .Some(incoming) = parse(text) else { return [] }
+    s.accept(move incoming)
+}
+
+priv fn link(mut s: Session) {
+    s.subscribed(247)
+    assert drain(mut s) == [hello()]
+    assert hear(mut s, PHONE_HELLO).is_empty()
+}
+
+priv fn heard_link(mut s: Session) {
+    assert hear(mut s, PHONE_LINKED) == [.Link(true)]
+}
+
+priv fn block(n: u8) -> VoiceBlock {
+    VoiceBlock { predictor: -2, index: 3, data: [n; 160] }
+}
+
+priv fn speak(mut s: Session, turn: u32, blocks: u64) {
+    for _ in 0..blocks { assert s.voice(turn, block(0)) }
+}
+
+test "session: nothing leaves before the hello of the phone" {
+    let s = Session.new("abc")
+    s.push(.Start(1))
+    speak(mut s, 1, 2)
+    assert s.next().is_none()
+    s.subscribed(247)
+    assert drain(mut s) == [hello()]
+    assert hear(mut s, PHONE_LINKED).is_empty()
+    assert drain(mut s).is_empty()
+    assert hear(mut s, PHONE_HELLO).is_empty()
+    assert drain(mut s) == [text(.Start(1)), .Voice(1, 0), .Voice(1, 1)]
+    assert hear(mut s, PHONE_LINKED) == [.Link(true)]
+}
+
+test "session: a message is cut for the link and read back" {
+    let s = Session.new("abc")
+    s.subscribed(23)
+    let fragments: u64 = 0
+    let reassembly = badge.wire.Reassembly.new()
+    let read: Option<str> = .None
+    while s.next() is .Some(.Message(fragment)) {
+        assert fragment.len() <= 23 - 3
+        fragments += 1
+        read = reassembly.add(fragment)
+    }
+    assert fragments > 1
+    assert read == .Some(badge.wire.encode_hello("abc"))
+    let got: Option<str> = .None
+    for fragment in badge.wire.fragments(PHONE_HELLO, 23) { got = s.received(fragment) }
+    assert got == .Some(PHONE_HELLO.clone())
+}
+
+test "session: voice of a take leaves between its start and its send" {
+    let s = linked()
+    s.push(.Start(1))
+    speak(mut s, 1, 300)
+    s.push(.Send(1))
+    assert !s.voice(1, block(0))
+    let expected: Vec<Sent> = [text(.Start(1))]
+    for n in 0..300 { expected.push(.Voice(1, n.to_u16())) }
+    expected.push(text(.Send(1)))
+    assert drain(mut s) == expected
+}
+
+test "session: the frame carries the state and the data" {
+    let s = linked()
+    s.push(.Start(7))
+    let _ = drain(mut s)
+    assert s.voice(7, block(9))
+    let state = badge.adpcm.Adpcm { predictor: -2, index: 3 }
+    let frame = badge.wire.voice_frame(7, 0, state, [9; 160])
+    assert s.next() == .Some(.Voice(frame))
+}
+
+test "session: the blocks of a closed take precede its send" {
+    let s = linked()
+    let capture = badge.capture.Capture.new(1)
+    s.push(.Start(1))
+    // One block and a half: the close of the microphone pads the second.
+    let stereo: Vec<u8> = Vec.filled(480 * 4, 0)
+    capture.add(stereo, { b => assert s.voice(1, b) })
+    capture.finish({ b => assert s.voice(1, b) })
+    s.push(.Send(1))
+    assert !s.voice(1, block(0))
+    assert drain(mut s) == [text(.Start(1)), .Voice(1, 0), .Voice(1, 1), text(.Send(1))]
+}
+
+priv fn decision(n: u64) -> badge.messages.ToPhone {
+    if n == 0 { .Decide { id: "a", allow: true } } else { .Choose { id: "a", question: 0, choice: 1 } }
+}
+
+priv fn dictate(turn: u32) -> badge.messages.ToPhone {
+    .Dictate { turn, id: "a", question: 0 }
+}
+
+test "session: a decision never waits for the next link" {
+    for n in 0..2 {
+        // Pushed with no link, or before the hello of the phone.
+        let s = Session.new("abc")
+        s.push(decision(n))
+        s.subscribed(247)
+        s.push(decision(n))
+        assert drain(mut s) == [hello()]
+        assert hear(mut s, PHONE_HELLO).is_empty()
+        assert drain(mut s).is_empty()
+        // Still queued when the link ends.
+        s.push(decision(n))
+        let _ = s.closed()
+        link(mut s)
+        assert drain(mut s).is_empty()
+        // Only part of its fragments had left.
+        let _ = s.closed()
+        s.subscribed(23)
+        let _ = drain(mut s)
+        let _ = hear(mut s, PHONE_HELLO)
+        s.push(decision(n))
+        assert s.next().is_some()
+        let _ = s.closed()
+        link(mut s)
+        assert drain(mut s).is_empty()
+        // The phone subscribes again without the end of the link being told.
+        s.push(decision(n))
+        link(mut s)
+        assert drain(mut s).is_empty()
+        // On a link it leaves at once.
+        s.push(decision(n))
+        assert drain(mut s) == [text(decision(n))]
+    }
+}
+
+test "session: a dictated take is lost with its link" {
+    // The whole phrase waits in the queue.
+    let s = linked()
+    s.push(dictate(1))
+    speak(mut s, 1, 2)
+    s.push(.Send(1))
+    assert s.closed() == .Some(1)
+    link(mut s)
+    assert drain(mut s).is_empty()
+    // Still open: it takes no more voice.
+    s.push(dictate(2))
+    assert s.closed() == .Some(2)
+    assert !s.voice(2, block(0))
+    s.push(.Send(2))
+    link(mut s)
+    assert drain(mut s).is_empty()
+    // Begun: the phone is told to drop it, as for another take.
+    s.push(dictate(3))
+    let _ = s.next()
+    assert s.closed() == .Some(3)
+    link(mut s)
+    assert drain(mut s) == [text(.Discard(3))]
+    // Sent whole on a known link, it is with the phone.
+    heard_link(mut s)
+    s.push(dictate(4))
+    s.push(.Send(4))
+    assert drain(mut s) == [text(dictate(4)), text(.Send(4))]
+    assert s.closed() == .None
+    // Two wait: both are dropped, and the latest is the lost one.
+    link(mut s)
+    s.push(dictate(5))
+    s.push(.Send(5))
+    s.push(dictate(6))
+    assert s.closed() == .Some(6)
+    link(mut s)
+    assert drain(mut s).is_empty()
+    // Asked with no link: it is not taken at all.
+    let _ = s.closed()
+    s.push(dictate(7))
+    assert !s.voice(7, block(0))
+    s.push(.Send(7))
+    link(mut s)
+    assert drain(mut s).is_empty()
+    // The phone subscribes again without the end of the link being told.
+    s.push(dictate(8))
+    speak(mut s, 8, 1)
+    s.push(.Send(8))
+    link(mut s)
+    assert drain(mut s).is_empty()
+}
+
+test "session: only the last awake waits" {
+    let s = Session.new("abc")
+    for on in [true, false, true] { s.push(.Awake(on)) }
+    link(mut s)
+    assert drain(mut s) == [text(.Awake(true))]
+}
+
+test "session: voice needs an open turn" {
+    let s = linked()
+    assert !s.voice(1, block(0))
+    s.push(.Start(1))
+    assert !s.voice(2, block(0))
+    s.push(.Discard(1))
+    assert !s.voice(1, block(0))
+}
+
+test "session: a take given up before the link sends nothing" {
+    let s = Session.new("abc")
+    s.push(.Start(1))
+    speak(mut s, 1, 200)
+    s.push(.Mute(1))
+    s.push(.Discard(1))
+    link(mut s)
+    assert drain(mut s).is_empty()
+    // Nor when it was already sent, as when the phone is found missing while waiting.
+    let _ = s.closed()
+    s.push(.Start(2))
+    speak(mut s, 2, 1)
+    s.push(.Send(2))
+    s.push(.Discard(2))
+    link(mut s)
+    assert drain(mut s).is_empty()
+}
+
+test "session: a discard after its start drops the waiting voice and is sent" {
+    let s = linked()
+    s.push(.Start(1))
+    speak(mut s, 1, 2)
+    assert s.next() is .Some(.Message(_))
+    s.push(.Discard(1))
+    assert drain(mut s) == [text(.Discard(1))]
+}
+
+test "session: a new conversation asked offline leaves before the next start" {
+    let s = Session.new("abc")
+    s.push(.NewConversation)
+    s.push(.Start(1))
+    link(mut s)
+    assert drain(mut s) == [text(.NewConversation), text(.Start(1))]
+}
+
+test "session: a lost link drops the take and starts again with hello" {
+    let s = linked()
+    s.push(.Start(1))
+    speak(mut s, 1, 3)
+    let _ = s.next()
+    let .Some(refused) = s.next() else {
+        assert false
+        return
+    }
+    s.unsent(move refused)
+    s.push(.Send(1))
+    let _ = s.closed()
+    assert s.next().is_none()
+    assert !s.voice(1, block(0))
+    // The badge learns of the loss after the session did.
+    s.push(.Discard(1))
+    s.push(.Send(1))
+    s.push(.NewConversation)
+    link(mut s)
+    assert drain(mut s) == [text(.Discard(1)), text(.NewConversation)]
+}
+
+test "session: a link dropped before the hellos keeps the take" {
+    let s = Session.new("abc")
+    s.push(.Start(1))
+    s.subscribed(247)
+    let _ = s.next()
+    let _ = s.closed()
+    link(mut s)
+    assert drain(mut s) == [text(.Start(1))]
+    // A hello left over from a closed link opens nothing.
+    let _ = s.closed()
+    assert hear(mut s, PHONE_HELLO).is_empty()
+    s.push(.NewConversation)
+    assert s.next().is_none()
+}
+
+test "session: a take whose start has not left survives the link" {
+    let s = linked()
+    s.push(.Start(1))
+    speak(mut s, 1, 1)
+    let _ = s.closed()
+    speak(mut s, 1, 1)
+    s.push(.Send(1))
+    link(mut s)
+    assert drain(mut s) == [text(.Start(1)), .Voice(1, 0), .Voice(1, 1), text(.Send(1))]
+}
+
+priv fn bonded() -> badge.state.Badge {
+    let bond: [u8; 40] = [0; 40]
+    badge.state.Badge.new(0, badge.memory.Memory { bond: .Some(bond), notes: badge.memory.Notes.default() })
+}
+
+/// What the screen thread does with the effects of the badge.
+priv fn pass(mut b: badge.state.Badge, mut s: Session) {
+    while b.take_effect() is .Some(effect) {
+        if effect is .Phone(message) { s.push(message.clone()) }
+    }
+}
+
+test "session: a take lost before the badge heard of the link is shown as lost" {
+    provide { badge.network.NoRadio } {
+        for sent_by_pwr in [false, true] {
+            let b = bonded()
+            let s = Session.new("abc")
+            b.button(0, .Pwr)
+            b.level(100, 0.5)
+            pass(mut b, mut s)
+            speak(mut s, 1, 3)
+            if sent_by_pwr {
+                b.button(200, .Pwr)
+                pass(mut b, mut s)
+            }
+            link(mut s)
+            // `Start` and some voice leave, then the link drops before its `Link(true)`.
+            let _ = s.next()
+            let _ = s.next()
+            assert s.closed() == .Some(1)
+            b.phone(300, .Failed(1, .LinkLost))
+            pass(mut b, mut s)
+            assert b.screen() == .Failure(.LinkLost)
+            link(mut s)
+            b.phone(1_000, .Link(true))
+            assert b.screen() == .Failure(.LinkLost)
+            // The phone frees its microphone, once, and hears nothing else of the take.
+            assert drain(mut s) == [text(.Discard(1))]
+        }
+    }
+}
+
+test "session: the discard of a lost take leaves first on the next link" {
+    let s = linked()
+    s.push(.Start(1))
+    let _ = s.next()
+    assert s.closed() == .Some(1)
+    s.push(.NewConversation)
+    s.push(.Discard(1))
+    link(mut s)
+    assert drain(mut s) == [text(.Discard(1)), text(.NewConversation)]
+    assert s.closed() == .None
+}
+
+test "session: a take fully sent is not lost with the link" {
+    let s = linked()
+    heard_link(mut s)
+    s.push(.Start(1))
+    s.push(.Send(1))
+    let _ = drain(mut s)
+    s.push(.Mute(1))
+    assert s.closed() == .None
+    // The badge gives up the answer: the phrase is with the phone already.
+    s.push(.Discard(1))
+    link(mut s)
+    assert drain(mut s) == [text(.Mute(1))]
+}
+
+test "session: a send cut by the link loses the take" {
+    let s = linked()
+    s.push(.Start(1))
+    let _ = drain(mut s)
+    s.subscribed(12)
+    let _ = drain(mut s)
+    assert hear(mut s, PHONE_HELLO).is_empty()
+    s.push(.Send(1))
+    let _ = s.next()
+    assert s.closed() == .Some(1)
+}
+
+test "session: one new conversation and one request of messages wait" {
+    let s = Session.new("abc")
+    for _ in 0..100 {
+        s.push(.NewConversation)
+        s.push(.AskMessages)
+    }
+    assert s.queue.len == 2
+    // One asked after a take still counts, and the take keeps its own.
+    s.push(.Start(1))
+    s.push(.Send(1))
+    s.push(.NewConversation)
+    s.push(.NewConversation)
+    link(mut s)
+    assert drain(mut s) == [text(.NewConversation), text(.AskMessages), text(.Start(1)), text(.Send(1)),
+        text(.NewConversation)]
+}
+
+test "session: the next phone is told the battery" {
+    let s = Session.new("abc")
+    s.battery(82)
+    s.push(.ForgetPhone)
+    link(mut s)
+    s.battery(82)
+    assert drain(mut s) == [text(.Battery(82))]
+}
+
+test "session: a phone forgotten offline is not told to the next one" {
+    let s = Session.new("abc")
+    s.push(.NewConversation)
+    s.push(.ForgetPhone)
+    link(mut s)
+    assert drain(mut s).is_empty()
+    s.push(.ForgetPhone)
+    assert drain(mut s) == [text(.ForgetPhone)]
+}
+
+test "session: a forget that did not leave is not told to the next phone" {
+    let s = linked()
+    s.push(.ForgetPhone)
+    let _ = s.closed()
+    link(mut s)
+    assert drain(mut s).is_empty()
+}
+
+test "session: a take handed over before the phone said linked is lost with the link" {
+    let s = linked()
+    s.push(.Start(1))
+    s.push(.Send(1))
+    let _ = drain(mut s)
+    assert s.closed() == .Some(1)
+    link(mut s)
+    assert drain(mut s) == [text(.Discard(1))]
+    // A take that the badge gave up needs nothing, and the word of an earlier link is stale.
+    heard_link(mut s)
+    let _ = s.closed()
+    link(mut s)
+    s.push(.Start(2))
+    let _ = s.next()
+    s.push(.Discard(2))
+    let _ = drain(mut s)
+    assert s.closed() == .None
+}
+
+test "session: a new conversation counts again after a chosen one" {
+    let s = Session.new("abc")
+    s.push(.NewConversation)
+    s.push(.Select("7"))
+    s.push(.NewConversation)
+    link(mut s)
+    assert drain(mut s) == [text(.NewConversation), text(.Select("7")), text(.NewConversation)]
+}
+
+test "session: a message of an earlier link is not applied to the new one" {
+    let s = linked()
+    let old = s.number()
+    let _ = s.closed()
+    s.subscribed(247)
+    let _ = drain(mut s)
+    s.push(.NewConversation)
+    let .Some(stale) = parse(PHONE_HELLO) else {
+        assert false
+        return
+    }
+    assert s.accept_from(old, move stale).is_empty()
+    assert drain(mut s).is_empty()
+    let new = s.number()
+    assert old != new
+    let .Some(fresh) = parse(PHONE_HELLO) else {
+        assert false
+        return
+    }
+    let _ = s.accept_from(new, move fresh)
+    assert drain(mut s) == [text(.NewConversation)]
+}
+
+test "session: nothing of a forgotten phone is applied and nothing of its take is kept" {
+    let s = linked()
+    s.push(.Start(1))
+    let _ = s.next()
+    s.push(.ForgetPhone)
+    assert hear(mut s, PHONE_LINKED).is_empty()
+    assert drain(mut s) == [text(.ForgetPhone)]
+    assert s.closed() == .None
+    link(mut s)
+    assert drain(mut s).is_empty()
+    heard_link(mut s)
+}
+
+test "session: drained once nothing can leave" {
+    let s = Session.new("abc")
+    s.push(.NewConversation)
+    assert s.drained()
+    s.subscribed(247)
+    assert !s.drained()
+    let _ = s.next()
+    assert s.drained()
+    let _ = hear(mut s, PHONE_HELLO)
+    assert !s.drained()
+    let .Some(out) = s.next() else {
+        assert false
+        return
+    }
+    s.unsent(move out)
+    assert !s.drained()
+    let _ = drain(mut s)
+    assert s.drained()
+}
+
+test "session: a lost link tells the badge the take before the link" {
+    assert closing(.Some(3)) == [.Failed(3, .LinkLost), .Link(false)]
+    assert closing(.None) == [.Link(false)]
+}
+
+test "session: the sequence restarts at each take and wraps" {
+    let s = linked()
+    s.push(.Start(1))
+    let _ = drain(mut s)
+    for n in 0..65537 {
+        speak(mut s, 1, 1)
+        assert drain(mut s) == [.Voice(1, n.to_u16())]
+    }
+    s.push(.Send(1))
+    s.push(.Start(2))
+    let _ = drain(mut s)
+    speak(mut s, 2, 1)
+    assert drain(mut s) == [.Voice(2, 0)]
+}
+
+test "session: a full reserve drops the oldest block and keeps the numbers" {
+    let s = Session.new("abc")
+    s.push(.Start(1))
+    speak(mut s, 1, RESERVE + 2)
+    s.push(.Send(1))
+    link(mut s)
+    let sent = drain(mut s)
+    assert sent.len() == RESERVE + 2
+    assert sent[0] == text(.Start(1))
+    assert sent[1] == .Voice(1, 2)
+    assert sent[RESERVE] == .Voice(1, RESERVE.to_u16() + 1)
+    assert sent[RESERVE + 1] == text(.Send(1))
+}
+
+test "session: another version gives the side to update and passes nothing" {
+    let versions: [(u32, badge.messages.Failure); 2] = [(2, .BadgeOutdated), (0, .PhoneOutdated)]
+    for pair in versions {
+        let s = Session.new("abc")
+        s.push(.NewConversation)
+        s.subscribed(247)
+        let _ = drain(mut s)
+        let hello = "{\"type\":\"hello\",\"version\":${pair.0}}"
+        assert hear(mut s, hello) == [.Incompatible(pair.1)]
+        assert hear(mut s, PHONE_LINKED).is_empty()
+        assert drain(mut s).is_empty()
+    }
+}
+
+test "session: a refused notification is sent again first" {
+    let s = linked()
+    s.push(.Start(1))
+    speak(mut s, 1, 2)
+    let .Some(refused) = s.next() else {
+        assert false
+        return
+    }
+    let again = refused.clone()
+    s.unsent(move refused)
+    assert s.next() == .Some(again)
+}
+
+test "session: the battery is sent once per value" {
+    let s = linked()
+    let steps: [(u8, bool); 4] = [(82, true), (82, false), (81, true), (81, false)]
+    for pair in steps {
+        s.battery(pair.0)
+        let expected: Vec<Sent> = []
+        if pair.1 { expected.push(text(.Battery(pair.0))) }
+        assert drain(mut s) == expected
+    }
+    s.battery(80)
+    s.battery(79)
+    s.battery(79)
+    // Only the latest value waits.
+    assert drain(mut s) == [text(.Battery(79))]
+    s.battery(79)
+    assert drain(mut s).is_empty()
+    // The next link is told again.
+    let _ = s.closed()
+    link(mut s)
+    s.battery(79)
+    assert drain(mut s) == [text(.Battery(79))]
+}
+
+test "session: a dropped message gives its memory back" {
+    let s = linked()
+    let long = "a".repeat(badge.wire.MAX_MESSAGE + 1)
+    for fragment in badge.wire.fragments(long, 247) { assert s.received(fragment).is_none() }
+    assert s.reassembly.capacity() == 0
+    let largest = "a".repeat(badge.wire.MAX_MESSAGE)
+    let cut = badge.wire.fragments(largest, 247)
+    let _ = cut.pop()?
+    for fragment in cut {
+        let _ = s.received(fragment)
+        assert s.reassembly.capacity() <= badge.wire.MAX_MESSAGE
+    }
+}
+
+test "session: an end of take half sent is lost with the link" {
+    let s = linked()
+    s.push(.Start(1))
+    let _ = drain(mut s)
+    s.subscribed(12)
+    let _ = drain(mut s)
+    assert hear(mut s, PHONE_HELLO).is_empty()
+    // The badge knows of this link: only the cut end tells the loss.
+    heard_link(mut s)
+    s.push(.Send(1))
+    let _ = s.next()
+    assert s.closed() == .Some(1)
+}
+
+/// Beyond the original's tests: the queue grows past its room and keeps its order.
+test "session: more messages than the room of the queue keep their order" {
+    let s = Session.new("abc")
+    s.push(.Start(1))
+    let _ = s.next()
+    speak(mut s, 1, RESERVE)
+    for turn in 0..40 { s.push(.Mute(turn.to_u32())) }
+    link(mut s)
+    let sent = drain(mut s)
+    assert sent.len() == 1 + RESERVE + 40
+    assert sent[0] == text(.Start(1))
+    assert sent[RESERVE + 40] == text(.Mute(39))
+}
+
+/// A step of a fixed pseudo-random suite.
+@overflow(wrap)
+priv fn draw(mut state: u32, below: u64) -> u64 {
+    state = state * 1_664_525 + 1_013_904_223
+    (state >> 8).to_u64() % below
+}
+
+priv fn numbered(n: u32) -> Item {
+    if n % 3 == 0 { return .Message { about: .Mute(n), text: "$n" } }
+    .Voice { turn: n, seq: n.to_u16(), block: block(n.to_u8()) }
+}
+
+/// The items keep their number, their text or their data, and the free slots are free.
+priv fn same(q: Queue, model: Vec<u32>) -> bool {
+    if q.len != model.len() { return false }
+    for rank in 0..q.slots.len() {
+        let at = q.slot(rank)
+        if rank >= q.len {
+            if !(q.slots[at] is .Free) { return false }
+            continue
+        }
+        let n = model[rank]
+        let good = match q.slots[at] {
+            .Message { about, text } => about == .Mute(n) && text == "$n"
+            .Voice { turn, seq, block: kept } => turn == n && seq == n.to_u16() && kept == block(n.to_u8())
+            .Free => false
+        }
+        if !good { return false }
+    }
+    true
+}
+
+/// Beyond the original's tests: the ring behaves as a plain list, whatever its room.
+test "session: the ring does as a list on random suites" {
+    let state: u32 = 7
+    for room in 1..10 {
+        let q = Queue.new(room)
+        let model: Vec<u32> = []
+        for n in 0u32..2_000 {
+            match draw(mut state, 10) {
+                0 | 1 | 2 | 3 => {
+                    q.push_back(numbered(n))
+                    model.push(n)
+                }
+                4 => {
+                    q.push_front(numbered(n))
+                    let longer: Vec<u32> = [n]
+                    for m in model { longer.push(m) }
+                    model = longer
+                }
+                5 | 6 | 7 => {
+                    let first: Option<u32> = .None
+                    if q.pop_front() is .Some(item) { first = item.turn() }
+                    let expected: Option<u32> = .None
+                    if model.len() > 0 { expected = .Some(model.remove(0)?) }
+                    assert first == expected
+                }
+                8 => if model.len() > 0 {
+                    let rank = draw(mut state, model.len())
+                    q.remove(rank)
+                    let _ = model.remove(rank)?
+                }
+                _ => {
+                    let out = draw(mut state, 5).to_u32()
+                    q.retain({ item => (item.turn() ?? 0) % 5 != out })
+                    model.retain({ m => m % 5 != out })
+                }
+            }
+            assert same(q, model)
+        }
+        q.clear()
+        assert same(q, [])
+    }
+}
+
+/// Beyond the original's tests: nothing that the phone writes stops the badge.
+test "session: hostile fragments and texts stop nothing" {
+    let s = linked()
+    let state: u32 = 11
+    for _ in 0..20_000 {
+        let fragment: Vec<u8> = []
+        for _ in 0..draw(mut state, 12) { fragment.push(draw(mut state, 256).to_u8()) }
+        if s.received(fragment) is .Some(whole) { let _ = hear(mut s, whole) }
+        assert s.reassembly.capacity() <= badge.wire.MAX_MESSAGE
+    }
+    // A character cut between fragments is whole again; a text that ends inside one is dropped.
+    assert s.received([0x80, 0xc3]).is_none()
+    assert s.received([0x41, 0xa9]) == .Some("é")
+    assert s.received([0xc0, 0xc3]).is_none()
+    // Without an end, the message stops at its limit.
+    assert s.received([0x80, 0x61]).is_none()
+    let piece: [u8; 245] = [0; 245]
+    for n in 1u64..1_000 {
+        piece[0] = (n % 64).to_u8()
+        assert s.received(piece).is_none()
+        assert s.reassembly.capacity() <= badge.wire.MAX_MESSAGE
+    }
+    for open in ["[", "{\"a\":", "{\"type\":\"link\",\"on\":["] {
+        let deep = open.repeat(badge.wire.MAX_MESSAGE / open.len())
+        assert hear(mut s, deep).is_empty()
+        assert hear(mut s, "{\"type\":\"link\",\"x\":$deep").is_empty()
+    }
+    for n in 0..PHONE_LINKED.len() { assert hear(mut s, PHONE_LINKED[0..n]).is_empty() }
+    heard_link(mut s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn voices(mut s: Session, block: VoiceBlock, count: u64) -> u64 {
+    let left: u64 = 0
+    for _ in 0..count {
+        if s.voice(1, block) && s.next() is .Some(out) {
+            s.unsent(move out)
+            if s.next() is .Some(.Voice(_)) { left += 1 }
+        }
+    }
+    left
+}
+
+@budget(max_heap_allocs: 0)
+priv fn keep(mut s: Session, block: VoiceBlock, count: u64) {
+    for _ in 0..count { let _ = s.voice(1, block) }
+}
+
+test "session: a block of voice allocates nothing" {
+    let s = linked()
+    s.push(.Start(1))
+    let _ = drain(mut s)
+    assert voices(mut s, block(1), 2_000) == 2_000
+    // Nor does one that takes the place of the oldest in a full reserve.
+    keep(mut s, block(1), 2 * RESERVE)
+    assert drain(mut s).len() == RESERVE
+}
+
+/// Beyond the original's tests, which find the queue empty: what waited already comes after.
+test "session: the discard of a lost take goes before what waited" {
+    let s = linked()
+    s.push(.Start(1))
+    let _ = s.next()
+    s.push(.NewConversation)
+    assert s.closed() == .Some(1)
+    link(mut s)
+    assert drain(mut s) == [text(.Discard(1)), text(.NewConversation)]
+}

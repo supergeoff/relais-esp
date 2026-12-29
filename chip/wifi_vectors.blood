@@ -1,0 +1,111 @@
+namespace chip.wifi
+
+// Vecteurs publiés, passés par les rappels crypto eux-mêmes, en RAM radio : appelé par `chip.wifitest` seul.
+
+/// Écrit la suite hexadécimale à `at` et rend sa longueur en octets.
+fn put_hex(at: u32, text: str) -> u32 needs { chip.Chip, chip.Radio } {
+    let digits = std.bytes.of_str(text)
+    let scratch = zeroed(digits.len().to_u32() + 1)
+    copy_in(scratch, digits.view_of())
+    let len = digits.len().to_u32() / 2
+    if hexstr2bin(scratch, at, len) != 0 { chip.kernel.panic("vecteur illisible") }
+    chip.kernel.free(scratch)
+    len
+}
+
+fn holds(at: u32, text: str) -> bool needs { chip.Chip, chip.Radio } {
+    let expected = zeroed(128)
+    let len = put_hex(expected, text)
+    let same = loop (i: u32 = 0) {
+        if i >= len { break true }
+        if chip.Radio.load8(at + i) != chip.Radio.load8(expected + i) { break false }
+        continue(i + 1)
+    }
+    chip.kernel.free(expected)
+    same
+}
+
+fn judge(ok: bool, name: str, mut wrong: u32) needs { chip.Chip } {
+    if ok { return }
+    wrong += 1
+    chip.kernel.say("wifi: vecteur faux : ")
+    chip.kernel.say(name)
+    chip.kernel.say("\n")
+}
+
+/// Nombre de vecteurs faux.
+pub fn crypto_vectors() -> u32 needs { chip.Chip, chip.Radio } {
+    let wrong: u32 = 0
+    let room = zeroed(1024)
+    let key = room
+    let data = room + 64
+    let iv = room + 256
+    let out = room + 320
+    let parts = room + 512
+    let lengths = room + 528
+
+    // FIPS 180-4 « abc », en deux morceaux.
+    let _ = put_hex(data, "616263")
+    chip.Chip.write(parts, data)
+    chip.Chip.write(parts + 4, data + 1)
+    chip.Chip.write(lengths, 1)
+    chip.Chip.write(lengths + 4, 2)
+    judge(c_sha256_vector(2, parts, lengths, out) == 0 && holds(out, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), "SHA-256", mut wrong)
+
+    // RFC 4231, cas 2.
+    let _ = put_hex(key, "4a656665")
+    let _ = put_hex(data, "7768617420646f2079612077616e7420666f72206e6f7468696e673f")
+    chip.Chip.write(parts + 4, data + 10)
+    chip.Chip.write(lengths, 10)
+    chip.Chip.write(lengths + 4, 18)
+    judge(c_hmac_sha256_vector(key, 4, 2, parts, lengths, out) == 0 && holds(out, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"), "HMAC-SHA-256", mut wrong)
+
+    // IEEE 802.11, annexe J : « password », « IEEE ».
+    let _ = put_hex(key, "70617373776f726400")
+    let _ = put_hex(data, "49454545")
+    judge(c_pbkdf2_sha1(key, data, 4, 4096, out, 32) == 0 && holds(out, "f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e"), "PBKDF2", mut wrong)
+
+    // RFC 3394, 4.1, puis un octet abîmé.
+    let _ = put_hex(key, "000102030405060708090a0b0c0d0e0f")
+    let _ = put_hex(data, "00112233445566778899aabbccddeeff")
+    judge(c_aes_wrap(key, 16, 2, data, out) == 0 && holds(out, "1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5"), "emballage", mut wrong)
+    judge(c_aes_unwrap(key, 16, 2, out, out + 64) == 0 && holds(out + 64, "00112233445566778899aabbccddeeff"), "deballage", mut wrong)
+    chip.Radio.store8(out + 5, chip.Radio.load8(out + 5) ^ 1)
+    judge(c_aes_unwrap(key, 16, 2, out, out + 64) == BAD, "deballage d'une cle abimee", mut wrong)
+
+    // NIST SP 800-38A, F.2.1 et F.2.2.
+    let _ = put_hex(key, "2b7e151628aed2a6abf7158809cf4f3c")
+    let _ = put_hex(iv, "000102030405060708090a0b0c0d0e0f")
+    let blocks = "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51"
+    let _ = put_hex(data, blocks)
+    judge(c_aes128_encrypt(key, iv, data, 32) == 0 && holds(data, "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2"), "AES-CBC", mut wrong)
+    judge(c_aes128_decrypt(key, iv, data, 32) == 0 && holds(data, blocks), "AES-CBC inverse", mut wrong)
+
+    // RFC 4493, exemple 3.
+    let _ = put_hex(data, "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411")
+    judge(c_omac1_aes128(key, data, 40, out) == 0 && holds(out, "dfa66747de9ae63030ca32611497c827"), "CMAC", mut wrong)
+
+    // GMAC : clés et IV du cas 4 de McGrew et Viega, sans texte, calculé aussi par OpenSSL.
+    let _ = put_hex(key, "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+    let _ = put_hex(iv, "cafebabefacedbaddecaf888")
+    let _ = put_hex(data, "feedfacedeadbeeffeedfacedeadbeefabaddad2")
+    judge(c_aes_gmac(key, 16, iv, 12, data, 20, out) == 0 && holds(out, "346434fd51d5cd0c5887ec63e39b907a"), "GMAC-128", mut wrong)
+    judge(c_aes_gmac(key, 32, iv, 12, data, 20, out) == 0 && holds(out, "9f6be07603c0b0bd1272854063e9c9ba"), "GMAC-256", mut wrong)
+
+    // IEEE 802.11, annexe J : la trame CCMP entière, puis un octet abîmé.
+    let _ = put_hex(key, "c97c1f67ce371185514a8a19f2bdd52f")
+    let _ = put_hex(data, "0848c32c0fd2e128a57c5030f1844408abaea5b8fcba80330000000000000000f8ba1a55d02f85ae967bb62fb6cda8eb7e78a050")
+    let _ = put_hex(iv, "b5039776e70c")
+    let sealed = c_ccmp_encrypt(key, data, 44, 24, iv, 0, out)
+    judge(sealed != 0 && chip.Chip.read(out) == 60 && holds(sealed + 24, "0ce70020769703b5f3d0a2fe9a3dbf2342a643e43246e80c3c04d0197845ce0b16f97623"), "CCMP", mut wrong)
+    if sealed != 0 {
+        let plain = c_ccmp_decrypt(key, sealed, sealed + 24, 36, out, 0)
+        judge(plain != 0 && chip.Chip.read(out) == 20 && holds(plain, "f8ba1a55d02f85ae967bb62fb6cda8eb7e78a050"), "CCMP inverse", mut wrong)
+        if plain != 0 { chip.kernel.free(plain) }
+        chip.Radio.store8(sealed + 40, chip.Radio.load8(sealed + 40) ^ 1)
+        judge(c_ccmp_decrypt(key, sealed, sealed + 24, 36, out, 0) == 0, "CCMP abime", mut wrong)
+        chip.kernel.free(sealed)
+    }
+    chip.kernel.free(room)
+    wrong
+}

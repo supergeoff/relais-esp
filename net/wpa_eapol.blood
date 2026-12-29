@@ -1,0 +1,336 @@
+namespace net.wpa
+
+// Trames EAPOL-Key, KDE et élément RSN, lus comme `wpa_common.c`.
+
+pub const EAPOL_HEADER: u64 = 4
+/// En-tête 802.1X et descripteur, avant les Key Data.
+pub const KEY_HEADER: u64 = 99
+const MIC_AT: u64 = 81
+
+pub const INFO_VERSION: u16 = 0x0007
+pub const INFO_PAIRWISE: u16 = 0x0008
+pub const INFO_INDEX: u16 = 0x0030
+pub const INFO_INSTALL: u16 = 0x0040
+pub const INFO_ACK: u16 = 0x0080
+pub const INFO_MIC: u16 = 0x0100
+pub const INFO_SECURE: u16 = 0x0200
+pub const INFO_ERROR: u16 = 0x0400
+pub const INFO_REQUEST: u16 = 0x0800
+pub const INFO_ENCRYPTED: u16 = 0x1000
+pub const INFO_SMK: u16 = 0x2000
+
+/// Bits de chiffrement de la bibliothèque.
+pub const CIPHER_NONE: u32 = 0x1
+pub const CIPHER_TKIP: u32 = 0x2
+pub const CIPHER_CCMP: u32 = 0x8
+pub const CIPHER_CMAC: u32 = 0x20
+pub const CIPHER_WEP40: u32 = 0x80
+pub const CIPHER_WEP104: u32 = 0x100
+pub const CIPHER_GMAC_128: u32 = 0x2000
+pub const CIPHER_GMAC_256: u32 = 0x4000
+pub const CIPHER_NO_GROUP: u32 = 0x8000
+
+/// Bits `WPA_KEY_MGMT_*`.
+pub const MGMT_IEEE8021X: u32 = 0x1
+pub const MGMT_PSK: u32 = 0x2
+pub const MGMT_IEEE8021X_SHA256: u32 = 0x80
+pub const MGMT_PSK_SHA256: u32 = 0x100
+
+pub const CAPABILITY_MFPC: u16 = 0x0080
+
+/// Un EAPOL-Key lu : `body` est la trame 802.1X, coupée à la longueur qu'elle annonce.
+pub struct KeyFrame {
+    pub info: u16
+    pub key_length: u16
+    pub replay: u64
+    pub nonce: [u8; 32]
+    pub iv: [u8; 16]
+    pub rsc: [u8; 8]
+    pub mic: [u8; 16]
+    pub data_len: u64
+    pub body: Vec<u8>
+}
+
+fn get64(d: [u8], at: u64) -> u64 { (net.ip.get32(d, at).to_u64() << 32) | net.ip.get32(d, at + 4).to_u64() }
+
+/// `None` pour tout ce que le demandeur ignore sans rien dire : trame courte, autre type, longueur fausse.
+pub fn parse_key_frame(frame: [u8]) -> Option<KeyFrame> {
+    if frame.len < KEY_HEADER || frame[1] != 3 { return .None }
+    let announced: u64 = net.ip.get16(frame, 2).to_u64()
+    if announced > frame.len - EAPOL_HEADER || announced < KEY_HEADER - EAPOL_HEADER { return .None }
+    if frame[4] != 254 && frame[4] != 2 { return .None }
+    let nonce: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { nonce[i] = frame[17 + i] }
+    let iv: [u8; 16] = [0u8; 16]
+    let mic: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        iv[i] = frame[49 + i]
+        mic[i] = frame[MIC_AT + i]
+    }
+    let rsc: [u8; 8] = [0u8; 8]
+    for i in 0..8u64 { rsc[i] = frame[65 + i] }
+    .Some(KeyFrame {
+        info: net.ip.get16(frame, 5),
+        key_length: net.ip.get16(frame, 7),
+        replay: get64(frame, 9),
+        nonce,
+        iv,
+        rsc,
+        mic,
+        data_len: net.ip.get16(frame, 97).to_u64(),
+        body: copied(frame[0..EAPOL_HEADER + announced]),
+    })
+}
+
+/// La trame avec son champ MIC à zéro, sur laquelle le MIC se calcule.
+pub fn without_mic(body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = copied(body)
+    for i in 0..16u64 { out[MIC_AT + i] = 0 }
+    out
+}
+
+/// MIC d'un descripteur de version 1 (HMAC-MD5), 2 (HMAC-SHA1) ou 3 (AES-CMAC).
+pub fn key_mic(kck: [u8; 16], version: u16, data: [u8]) -> [u8; 16] {
+    if version == 1 { return hmac_md5(kck, data) }
+    if version == 3 { return aes.cmac(kck, data) }
+    let digest = std.crypto.hmac_sha1(kck, data)
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { out[i] = digest[i] }
+    out
+}
+
+/// Une trame EAPOL-Key à émettre : descripteur RSN, IV, RSC et identifiant à zéro, MIC posé si `kck`.
+pub fn build_key_frame(info: u16, replay: u64, nonce: [u8; 32], data: [u8], kck: Option<[u8; 16]>) -> Vec<u8> {
+    let f: Vec<u8> = Vec.with_capacity<u8>(KEY_HEADER + data.len)
+    f.push(1)
+    f.push(3)
+    net.ip.put16(mut f, (KEY_HEADER - EAPOL_HEADER + data.len).to_u16())
+    f.push(2)
+    net.ip.put16(mut f, info)
+    net.ip.put16(mut f, 0)
+    net.ip.put32(mut f, (replay >> 32).to_u32())
+    net.ip.put32(mut f, (replay & 0xffff_ffff).to_u32())
+    net.ip.put(mut f, nonce)
+    for _ in 0..48u64 { f.push(0) }
+    net.ip.put16(mut f, data.len.to_u16())
+    net.ip.put(mut f, data)
+    if kck is .Some(key) {
+        let mic = key_mic(key, info & INFO_VERSION, f.view_of())
+        for i in 0..16u64 { f[MIC_AT + i] = mic[i] }
+    }
+    f
+}
+
+/// Les éléments des Key Data que le demandeur lit.
+pub struct Kde {
+    pub rsn_ie: Option<Vec<u8>> = .None
+    pub rsnxe: Option<Vec<u8>> = .None
+    pub wpa_ie: bool = false
+    /// Identifiant de clé, octet réservé, clé.
+    pub gtk: Option<Vec<u8>> = .None
+    /// Identifiant (2), IPN (6), clé.
+    pub igtk: Option<Vec<u8>> = .None
+    /// Un élément dépasse la fin.
+    pub broken: bool = false
+}
+
+fn selector(d: [u8], at: u64) -> u32 { net.ip.get32(d, at) }
+
+/// Lit l'élément vendeur de `ie` (identifiant et longueur compris). `false` arrête la lecture.
+fn vendor_kde(ie: [u8], mut out: Kde) -> bool {
+    if ie.len < 6 { return false }
+    let kind = selector(ie, 2)
+    let left: u64 = ie.len - 6
+    if left >= 2 && kind == 0x0050f201 && ie[6] == 1 && ie[7] == 0 {
+        out.wpa_ie = true
+        return true
+    }
+    if left >= 16 && kind == 0x000fac04 { return true }
+    if left > 2 && kind == 0x000fac01 {
+        out.gtk = .Some(copied(ie[6..ie.len]))
+        return true
+    }
+    if left >= 6 && kind == 0x000fac03 { return true }
+    if left > 2 && kind == 0x000fac09 {
+        out.igtk = .Some(copied(ie[6..ie.len]))
+        return true
+    }
+    if left >= 1 && kind == 0x506f9a20 { return true }
+    // Contournements WPA3 : lus, sans effet sans SAE.
+    kind == 0x506f9a29 || kind == 0x506f9a2a || kind == 0x506f9a2b
+}
+
+pub fn parse_kde(data: [u8]) -> Kde {
+    let out = Kde {}
+    loop (at: u64 = 0) {
+        if at + 1 >= data.len { break }
+        let len: u64 = data[at + 1].to_u64()
+        // Bourrage de la clé emballée.
+        if data[at] == 0xdd && len == 0 { break }
+        if at + 2 + len > data.len {
+            out.broken = true
+            break
+        }
+        let ie: [u8] = data[at..at + 2 + len]
+        if data[at] == 48 {
+            out.rsn_ie = .Some(copied(ie))
+        } else if data[at] == 244 {
+            out.rsnxe = .Some(copied(ie))
+        } else if data[at] == 0xdd && !vendor_kde(ie, mut out) {
+            break
+        }
+        continue(at + 2 + len)
+    }
+    out
+}
+
+/// Ce qu'annonce un élément RSN, avec les bits de la bibliothèque.
+@derive(Copy, Eq, Show)
+pub struct RsnInfo {
+    pub group: u32 = 0x8
+    pub pairwise: u32 = 0x8
+    pub key_mgmt: u32 = 0x1
+    pub capabilities: u16 = 0
+    pub pmkids: u16 = 0
+    pub mgmt_group: u32 = 0x20
+}
+
+/// Le code négatif de `wpa_parse_wpa_ie_rsn`.
+@derive(Copy)
+pub struct RsnError {
+    pub code: i32
+}
+
+fn rsn_cipher(suite: u32) -> u32 {
+    match suite {
+        0x000fac00 => CIPHER_NONE,
+        0x000fac01 => CIPHER_WEP40,
+        0x000fac02 => CIPHER_TKIP,
+        0x000fac04 => CIPHER_CCMP,
+        0x000fac05 => CIPHER_WEP104,
+        0x000fac06 => CIPHER_CMAC,
+        0x000fac07 => CIPHER_NO_GROUP,
+        0x000fac0b => CIPHER_GMAC_128,
+        0x000fac0c => CIPHER_GMAC_256,
+        _ => 0,
+    }
+}
+
+/// SAE n'est pas compilé dans la bibliothèque d'origine : ses AKM ne sont pas reconnus.
+fn rsn_akm(suite: u32) -> u32 {
+    match suite {
+        0x000fac01 => MGMT_IEEE8021X,
+        0x000fac02 => MGMT_PSK,
+        0x000fac05 => MGMT_IEEE8021X_SHA256,
+        0x000fac06 => MGMT_PSK_SHA256,
+        _ => 0,
+    }
+}
+
+pub fn mgmt_group_valid(cipher: u32) -> bool {
+    cipher == CIPHER_NO_GROUP || cipher == CIPHER_CMAC || cipher == CIPHER_GMAC_128 || cipher == CIPHER_GMAC_256
+}
+
+fn le16(d: [u8], at: u64) -> u16 { d[at].to_u16() | (d[at + 1].to_u16() << 8) }
+
+/// Lit un élément RSN entier (identifiant et longueur compris), ou sa forme vendeur « RSNE override ».
+pub fn parse_rsn(ie: [u8]) -> RsnInfo fails { RsnError } {
+    let out = RsnInfo {}
+    if ie.len < 4 { fail RsnError { code: -1 } }
+    let vendor = ie.len >= 8 && ie[1] >= 6 && ie[1].to_u64() == ie.len - 2 && selector(ie, 2) == 0x506f9a29
+        && le16(ie, 6) == 1
+    let start: u64 = if vendor {
+        8
+    } else {
+        if ie[0] != 48 || ie[1].to_u64() != ie.len - 2 || le16(ie, 2) != 1 { fail RsnError { code: -2 } }
+        4
+    }
+    let at: u64 = start
+    if ie.len - at >= 4 {
+        out.group = rsn_cipher(selector(ie, at))
+        at += 4
+    } else if ie.len > at {
+        fail RsnError { code: -3 }
+    }
+    if ie.len - at >= 2 {
+        let count: u64 = le16(ie, at).to_u64()
+        at += 2
+        if count == 0 || ie.len - at < count * 4 { fail RsnError { code: -4 } }
+        out.pairwise = 0
+        for i in 0..count { out.pairwise = out.pairwise | rsn_cipher(selector(ie, at + i * 4)) }
+        at += count * 4
+    } else if ie.len - at == 1 {
+        fail RsnError { code: -5 }
+    }
+    if ie.len - at >= 2 {
+        let count: u64 = le16(ie, at).to_u64()
+        at += 2
+        if count == 0 || ie.len - at < count * 4 { fail RsnError { code: -6 } }
+        out.key_mgmt = 0
+        for i in 0..count { out.key_mgmt = out.key_mgmt | rsn_akm(selector(ie, at + i * 4)) }
+        at += count * 4
+    } else if ie.len - at == 1 {
+        fail RsnError { code: -7 }
+    }
+    if ie.len - at >= 2 {
+        out.capabilities = le16(ie, at)
+        at += 2
+    }
+    if ie.len - at >= 2 {
+        let count: u64 = le16(ie, at).to_u64()
+        at += 2
+        if count > (ie.len - at) / 16 { fail RsnError { code: -9 } }
+        out.pmkids = count.to_u16()
+        at += count * 16
+    }
+    if ie.len - at >= 4 {
+        out.mgmt_group = rsn_cipher(selector(ie, at))
+        if !mgmt_group_valid(out.mgmt_group) { fail RsnError { code: -10 } }
+    }
+    out
+}
+
+/// L'élément RSN que la station annonce à l'association et répète dans le message 2. `mgmt` sans
+/// valeur : la protection des trames de gestion (802.11w) n'est pas en service.
+pub fn build_rsn_ie(akm: Akm, group: Cipher, mgmt: Option<MgmtCipher>) -> Vec<u8> {
+    let group_type: u32 = match group {
+        .Ccmp => 4,
+        .Tkip => 2,
+    }
+    let akm_type: u32 = match akm {
+        .Psk => 2,
+        .PskSha256 => 6,
+    }
+    let ie: Vec<u8> = Vec.with_capacity<u8>(28)
+    ie.push(48)
+    ie.push(0)
+    net.ip.put(mut ie, [1u8, 0])
+    net.ip.put32(mut ie, 0x000fac00 + group_type)
+    net.ip.put(mut ie, [1u8, 0])
+    net.ip.put32(mut ie, 0x000fac04)
+    net.ip.put(mut ie, [1u8, 0])
+    net.ip.put32(mut ie, 0x000fac00 + akm_type)
+    let capabilities: u16 = if mgmt.is_some() { CAPABILITY_MFPC } else { 0 }
+    ie.push(capabilities.to_u8())
+    ie.push(0)
+    if mgmt is .Some(cipher) {
+        let suite_type: u32 = match cipher {
+            .Cmac => 6,
+            .Gmac128 => 11,
+            .Gmac256 => 12,
+        }
+        net.ip.put(mut ie, [0u8, 0])
+        net.ip.put32(mut ie, 0x000fac00 + suite_type)
+    }
+    ie[1] = (ie.len() - 2).to_u8()
+    ie
+}
+
+/// L'élément réduit au chiffrement de groupe que `wpa_gen_wpa_ie` émet quand la balise annonce un
+/// compte de suites nul.
+pub fn build_short_rsn_ie(group: Cipher) -> Vec<u8> {
+    let ie = build_rsn_ie(.Psk, group, .None)
+    ie.truncate(8)
+    ie[1] = 6
+    ie
+}

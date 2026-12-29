@@ -1,0 +1,307 @@
+namespace sim.board
+
+fn board() -> SimBoard {
+    SimBoard.new(Saved.default(), 0)
+}
+
+// What the badge asks of the radio behind the board.
+fn request(b: SimBoard, move command: badge.network.Command) -> bool {
+    provide { SimRadio(b) } { badge.network.Radio.request(command) }
+}
+
+fn status(b: SimBoard) -> badge.net_state.Status {
+    provide { SimRadio(b) } { badge.network.Radio.status() }
+}
+
+fn update(b: SimBoard) -> badge.network.UpdateStatus {
+    provide { SimRadio(b) } { badge.network.Radio.update() }
+}
+
+fn available(b: SimBoard) -> Option<badge.release.Version> {
+    provide { SimRadio(b) } { badge.network.Radio.available() }
+}
+
+fn cancel(b: SimBoard) {
+    provide { SimRadio(b) } { badge.network.Radio.cancel() }
+}
+
+fn boot_info(b: SimBoard) -> badge.network.BootInfo {
+    provide { SimRadio(b) } { badge.network.Radio.boot_info() }
+}
+
+fn take_scan(b: SimBoard, mut out: [badge.networks.Network; 8]) -> Option<u64> {
+    provide { SimRadio(b) } { badge.network.Radio.take_scan(mut out) }
+}
+
+fn empty() -> [badge.networks.Network; 8] {
+    [badge.networks.Network.empty(); 8]
+}
+
+fn connect(b: SimBoard, ssid: str, password: str, auth: badge.networks.Auth) -> bool {
+    let typed = badge.credentials.Credentials.new(std.bytes.of_str(ssid).view_of(), std.bytes.of_str(password).view_of())
+    let .Some(credentials) = typed else { return false }
+    request(b, .Connect(credentials, auth))
+}
+
+fn saved_name(b: SimBoard) -> Option<str> {
+    match b.saved().network {
+        .Some(found) => {
+            for i in 0..3 {
+                let (name, _, _) = network(i)
+                if same(found.ssid(), name) { return .Some(name.clone()) }
+            }
+            .Some("?")
+        }
+        .None => .None
+    }
+}
+
+fn ready_on_demo(b: SimBoard, at: u64) {
+    assert connect(b, "demo", "", .Open)
+    // Joined, timed, and the automatic update check over.
+    b.advance(at + 2_700)
+    assert status(b) == .Ready
+}
+
+fn check_update(b: SimBoard, scenario: Scenario, at: u64) {
+    b.set_scenario(scenario)
+    assert request(b, .CheckUpdate)
+    b.advance(at + 1_000)
+}
+
+test "the_installed_version_is_the_version_of_the_firmware" {
+    let manifest = provide { std.sys.Host } { std.sys.Fs.read_text("board/package.blood")? }
+    assert manifest.contains("version: \"${START.text()}\"")
+}
+
+test "scan_lists_three_networks" {
+    let b = board()
+    assert request(b, .Scan)
+    b.advance(499)
+    let out = empty()
+    assert take_scan(b, mut out) == .None
+    b.advance(500)
+    assert take_scan(b, mut out) == .Some(3)
+    assert same(out[0].ssid(), "demo") && same(out[1].ssid(), "Voisin") && same(out[2].ssid(), "Bureau")
+    assert out[1].auth == .Wpa2
+    assert take_scan(b, mut out) == .None
+}
+
+test "open_network_gives_the_time" {
+    let b = board()
+    assert connect(b, "demo", "", .Open)
+    assert status(b) == .Connecting
+    b.advance(1_000)
+    assert status(b) == .Fetching
+    b.advance(1_699)
+    b.advance(1_700)
+    assert status(b) == .Ready
+}
+
+test "wrong_password_is_refused" {
+    let b = board()
+    assert connect(b, "Voisin", "wrongpass1", .Wpa2)
+    b.advance(1_000)
+    assert status(b) == .Failed(.Auth)
+    assert saved_name(b) == .None
+}
+
+test "right_password_saves_only_the_name" {
+    let b = board()
+    assert connect(b, "Voisin", "demo1234", .Wpa2)
+    b.advance(1_700)
+    assert status(b) == .Ready
+    // `Saved` holds a network name and no password at all.
+    assert saved_name(b) == .Some("Voisin")
+}
+
+test "forget_clears_the_network" {
+    let b = board()
+    ready_on_demo(b, 0)
+    assert request(b, .Forget)
+    assert status(b) == .Unconfigured
+    assert saved_name(b) == .None
+}
+
+test "restart_keeps_network_and_version" {
+    let b = board()
+    ready_on_demo(b, 0)
+    let saved = b.saved()
+    let again = SimBoard.new(saved, 0)
+    assert status(again) == .Connecting
+    again.advance(1_700)
+    assert status(again) == .Ready
+    assert again.saved() == saved
+    assert boot_info(again).version == START
+}
+
+test "download_progresses_to_a_restart" {
+    let b = board()
+    ready_on_demo(b, 0)
+    check_update(b, .NewVersion, 2_700)
+    assert update(b) == .Available(NEXT)
+    assert available(b) == .Some(NEXT)
+    assert request(b, .Install)
+    let start: u64 = 3_700
+    let last: u8 = 0
+    let seen_full = false
+    let at = start
+    while at < start + 11_500 {
+        b.advance(at)
+        if update(b) is .Downloading(percent) {
+            assert percent >= last
+            last = percent
+            if percent == 100 { seen_full = true }
+        }
+        at += 100
+    }
+    assert seen_full
+    assert !b.restart_due()
+    b.advance(start + 11_500)
+    assert update(b) == .Restarting
+    assert b.restart_due()
+    let saved = b.saved()
+    assert saved.version == NEXT && saved.slot == 1
+    assert !saved.rolled_back
+}
+
+test "failed_download_keeps_the_version" {
+    let b = board()
+    ready_on_demo(b, 0)
+    check_update(b, .DownloadFails, 2_700)
+    assert request(b, .Install)
+    b.advance(30_000)
+    assert update(b) is .Failed(_)
+    assert !b.restart_due()
+    assert b.saved().version == START
+    assert b.saved().slot == 0
+}
+
+test "rolled_back_install_is_rejected_next_time" {
+    let b = board()
+    ready_on_demo(b, 0)
+    check_update(b, .RolledBack, 2_700)
+    assert request(b, .Install)
+    b.advance(3_700 + 11_500)
+    assert b.restart_due()
+    let saved = b.saved()
+    assert saved.rolled_back
+    assert saved.rejected == .Some(NEXT)
+    assert saved.version == START && saved.slot == 0
+
+    let again = SimBoard.new(saved, 0)
+    again.advance(2_700)
+    assert status(again) == .Ready
+    check_update(again, .RolledBack, 2_700)
+    assert update(again) == .Rejected(NEXT)
+}
+
+test "long_gap_finishes_the_download" {
+    let b = board()
+    ready_on_demo(b, 0)
+    check_update(b, .NewVersion, 2_700)
+    assert request(b, .Install)
+    b.advance(3_700 + 60_000)
+    assert update(b) == .Restarting
+    assert b.restart_due()
+}
+
+test "a_check_that_offers_nothing_clears_available" {
+    let b = board()
+    ready_on_demo(b, 0)
+    check_update(b, .NewVersion, 2_700)
+    assert available(b) == .Some(NEXT)
+    check_update(b, .UpToDate, 3_700)
+    assert update(b) == .UpToDate
+    assert available(b) == .None
+}
+
+test "the_time_starts_an_automatic_check" {
+    let b = board()
+    b.set_scenario(.NewVersion)
+    assert connect(b, "demo", "", .Open)
+    b.advance(1_700)
+    assert update(b) == .Checking
+    assert !request(b, .CheckUpdate)
+    b.advance(2_699)
+    assert available(b) == .None
+    b.advance(2_700)
+    assert update(b) == .Available(NEXT)
+    assert available(b) == .Some(NEXT)
+}
+
+test "a_failed_join_retries_the_saved_network" {
+    let b = board()
+    ready_on_demo(b, 0)
+    assert connect(b, "Voisin", "wrongpass1", .Wpa2)
+    b.advance(3_700)
+    assert status(b) == .Failed(.Auth)
+    b.advance(3_700 + 29_999)
+    assert status(b) == .Failed(.Auth)
+    b.advance(3_700 + 30_000)
+    assert status(b) == .Connecting
+    b.advance(3_700 + 31_700)
+    assert status(b) == .Ready
+}
+
+test "a_scan_keeps_the_retry" {
+    let b = board()
+    ready_on_demo(b, 0)
+    assert connect(b, "Voisin", "wrongpass1", .Wpa2)
+    b.advance(3_700)
+    assert request(b, .Scan)
+    b.advance(3_700 + 60_000)
+    assert status(b) == .Ready
+}
+
+test "a_scan_running_when_the_retry_is_due_is_not_overwritten" {
+    let b = board()
+    ready_on_demo(b, 0)
+    assert connect(b, "Voisin", "wrongpass1", .Wpa2)
+    b.advance(3_700)
+    b.advance(3_700 + 29_800)
+    assert request(b, .Scan)
+    b.advance(3_700 + 30_000)
+    let out = empty()
+    assert take_scan(b, mut out) == .None
+    b.advance(3_700 + 60_000)
+    assert take_scan(b, mut out) == .Some(3)
+    assert status(b) == .Ready
+}
+
+test "connect_or_forget_cancels_the_retry" {
+    for forget in [false, true] {
+        let b = board()
+        ready_on_demo(b, 0)
+        assert connect(b, "Voisin", "wrongpass1", .Wpa2)
+        b.advance(3_700)
+        if forget {
+            assert request(b, .Forget)
+        } else {
+            assert connect(b, "Voisin", "wrongpass2", .Wpa2)
+        }
+        // The old retry was due at 33 700 ms, and a new attempt only fails at 4 700 ms.
+        b.advance(34_000)
+        let expected: badge.net_state.Status = if forget { .Unconfigured } else { .Failed(.Auth) }
+        assert status(b) == expected
+    }
+}
+
+test "a_typed_join_replaces_the_automatic_one" {
+    let saved = Saved.default()
+    saved.network = badge.networks.Network.new("demo", 0, .Open)
+    let b = SimBoard.new(saved, 0)
+    assert status(b) == .Connecting
+    assert connect(b, "Voisin", PASSWORD, .Wpa2)
+    b.advance(2_700)
+    assert saved_name(b) == .Some("Voisin")
+}
+
+test "a_cancelled_join_saves_nothing" {
+    let b = board()
+    assert connect(b, "demo", "", .Open)
+    cancel(b)
+    b.advance(2_700)
+    assert status(b) == .Unconfigured
+    assert saved_name(b) == .None
+}

@@ -1,0 +1,18 @@
+//! The checksum of the records kept in flash.
+namespace badge.persist_logic
+
+/// Offset basis of FNV-1a, 32 bits.
+priv const FNV_OFFSET: u32 = 0x811c9dc5
+
+/// Prime of FNV-1a, 32 bits.
+priv const FNV_PRIME: u32 = 0x01000193
+
+/// FNV-1a checksum of `data`, 32 bits.
+@overflow(wrap)
+pub fn checksum(data: [u8]) -> u32 {
+    let hash: u32 = FNV_OFFSET
+    for byte in data {
+        hash = (hash ^ byte.to_u32()) * FNV_PRIME
+    }
+    hash
+}

@@ -1,0 +1,194 @@
+//! Cleans the texts of the phone before the scene draws them.
+namespace badge.text
+
+/// Every character that the badge font embeds.
+pub const CHARSET: str = " !\"#$$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~àâäáãçéèêëíîïñóôöõúùûüÿœæÀÂÄÁÇÉÈÊËÍÎÏÑÓÔÖÚÙÛÜŸŒÆ«»‘’“”€£…°–—•·×÷±µ§²³"
+
+/// What stands for a title with nothing to show.
+priv const UNTITLED: str = "Sans titre"
+
+/// Keeps what the font can draw, drops the simple Markdown and joins the spaces.
+pub fn printable(text: str) -> str {
+    let out: str = ""
+    let blank = false
+    for raw in text.lines() {
+        let line = clean_line(raw)
+        if line.len() == 0 {
+            blank = out.len() > 0
+            continue
+        }
+        if out.len() > 0 { out.push("\n") }
+        if blank { out.push("\n") }
+        blank = false
+        out.push(line)
+    }
+    out
+}
+
+/// Every character and line break as received, for what must not be altered before it is
+/// allowed: a tab is four spaces, and what the font lacks is `?`. `false` in that last case.
+pub fn exact(text: str) -> (str, bool) {
+    let out: str = ""
+    let whole = true
+    let joined = text.replace("\r\n", "\n")
+    for c: u32 in joined.chars() {
+        if c == '\t' {
+            out.push("    ")
+        } else if c == '\n' || drawn(c) {
+            out.push_scalar(c)
+        } else {
+            whole = false
+            out.push("?")
+        }
+    }
+    (out, whole)
+}
+
+/// A title on one line, never empty.
+pub fn title(text: str) -> str {
+    let title = printable(text).replace("\n", " ")
+    if title.len() == 0 { UNTITLED.clone() } else { title }
+}
+
+priv fn drawn(c: u32) -> bool {
+    if c >= 32 && c <= 126 { return true }
+    for d: u32 in CHARSET.chars() {
+        if c == d { return true }
+    }
+    false
+}
+
+priv fn code_points(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c: u32 in text.chars() { out.push(c) }
+    out
+}
+
+/// Without the white space of Unicode at both ends, then without `#` and the space after them.
+priv fn strip_heading(line: str) -> str {
+    let points = code_points(line)
+    let from: u64 = 0
+    let to = points.len()
+    while from < to && is_space(points[from]) { from += 1 }
+    while to > from && is_space(points[to - 1]) { to -= 1 }
+    while from < to && points[from] == '#' { from += 1 }
+    while from < to && is_space(points[from]) { from += 1 }
+    let out: str = ""
+    for i in from..to { out.push_scalar(points[i]) }
+    out
+}
+
+priv fn is_space(c: u32) -> bool {
+    std.text.is_whitespace(std.text.Char.check(c) ?? std.text.Char(65533))
+}
+
+priv fn clean_line(raw: str) -> str {
+    let line = strip_heading(raw)
+    let bullet = ""
+    if line.starts_with("* ") {
+        bullet = "- "
+        line = line[2..line.len()].clone()
+    }
+    line = unlink(line).replace("**", "").replace("__", "")
+    line = spell(line)
+    line = drop_emphasis(line)
+    let kept: str = bullet.clone()
+    let word: str = ""
+    for c: u32 in line.chars() {
+        if is_space(c) {
+            keep_word(mut kept, bullet.len(), word)
+            word = ""
+        } else if drawable(c) is .Some(d) {
+            word.push_scalar(d)
+        }
+    }
+    keep_word(mut kept, bullet.len(), word)
+    kept
+}
+
+priv fn keep_word(mut kept: str, bullet: u64, word: str) {
+    if word.len() == 0 { return }
+    if kept.len() > bullet { kept.push(" ") }
+    kept.push(word)
+}
+
+priv fn drawable(c: u32) -> Option<u32> {
+    // → ⇒ ← and the other hyphens and minus signs.
+    if c == '`' { return .None }
+    if c == 8594 || c == 8658 || c == 8592 || c == 8208 || c == 8209 || c == 8722 { return .Some('-') }
+    if drawn(c) { .Some(c) } else { .None }
+}
+
+/// The signs the font lacks, written with those it has.
+priv fn spell(line: str) -> str {
+    let out: str = ""
+    for c: u32 in line.chars() {
+        if c == 8804 {
+            out.push("<=")
+        } else if c == 8805 {
+            out.push(">=")
+        } else if c == 8800 {
+            out.push("!=")
+        } else if c == 189 {
+            // "2½" is not "21/2".
+            if out.len() > 0 && out.byte(out.len() - 1) >= '0' && out.byte(out.len() - 1) <= '9' {
+                out.push(" ")
+            }
+            out.push("1/2")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+/// `[label](address)` becomes `label`.
+priv fn unlink(line: str) -> str {
+    let out: str = ""
+    let bytes: [u8] = line
+    let done: u64 = 0
+    while next_link(bytes, done) is .Some((open, middle, close)) {
+        out.push(line[done..open])
+        out.push(line[open + 1..middle])
+        done = close + 1
+    }
+    out.push(line[done..line.len()])
+    out
+}
+
+/// Where the `[`, the `](` and the `)` of the first link at or after `from` are.
+priv fn next_link(text: [u8], from: u64) -> Option<(u64, u64, u64)> {
+    let middle = from
+    while middle + 1 < text.len() && !(text[middle] == ']' && text[middle + 1] == '(') { middle += 1 }
+    if middle + 1 >= text.len() { return .None }
+    let open = middle
+    while open > from && text[open - 1] != '[' { open -= 1 }
+    if open == from { return .None }
+    let close = middle
+    while close < text.len() && text[close] != ')' { close += 1 }
+    if close == text.len() { return .None }
+    .Some((open - 1, middle, close))
+}
+
+/// An asterisk alone between two spaces, or between two digits, is a multiplication; any
+/// other one is emphasis.
+priv fn drop_emphasis(line: str) -> str {
+    let points = code_points(line)
+    let out: str = ""
+    for i in 0..points.len() {
+        let c = points[i]
+        if c != '*' || keeps(points, i) { out.push_scalar(c) }
+    }
+    out
+}
+
+priv fn keeps(points: Vec<u32>, i: u64) -> bool {
+    if i == 0 || i + 1 >= points.len() { return false }
+    let before = points[i - 1]
+    let after = points[i + 1]
+    is_space(before) && is_space(after) || is_digit(before) && is_digit(after)
+}
+
+priv fn is_digit(c: u32) -> bool {
+    c >= '0' && c <= '9'
+}

@@ -1,0 +1,62 @@
+namespace badge.networks
+
+priv fn network(ssid: str, rssi: i8, auth: Auth) -> Network {
+    let .Some(n) = Network.new(std.bytes.of_str(ssid), rssi, auth) else { assert false; return Network.empty() }
+    n
+}
+
+priv fn wpa2(ssid: str, rssi: i8) -> Network { network(ssid, rssi, .Wpa2) }
+
+priv fn is(n: Network, ssid: str, rssi: i8) -> bool {
+    n == wpa2(ssid, rssi)
+}
+
+test "badge-network rank orders and dedups" {
+    let found: [Network; 4] = [wpa2("b", -70), wpa2("a", -50), wpa2("b", -40), wpa2("c", -90)]
+    assert rank(mut found) == 3
+    assert is(found[0], "b", -40)
+    assert is(found[1], "a", -50)
+    assert is(found[2], "c", -90)
+}
+
+test "badge-network rank caps" {
+    let letters = "abcdefghijkl"
+    let rssi: [i8; 12] = [-80, -70, -60, -50, -40, -30, -20, -10, -5, -15, -25, -35]
+    let found: [Network; 12] = [Network.empty(); 12]
+    for i in 0..12 {
+        let name: view str = letters[i..i + 1]
+        found[i] = wpa2(name, rssi[i])
+    }
+    assert rank(mut found) == MAX_NETWORKS
+    // Strongest first.
+    assert is(found[0], "i", -5) && is(found[1], "h", -10) && is(found[2], "j", -15) && is(found[3], "g", -20)
+    assert is(found[4], "k", -25) && is(found[5], "f", -30) && is(found[6], "l", -35) && is(found[7], "e", -40)
+}
+
+test "badge-network rank empty" {
+    let found: Vec<Network> = []
+    assert rank(mut found.slice_mut(0, 0)) == 0
+}
+
+test "badge-network rank keeps first on tie" {
+    let found: [Network; 4] = [network("a", -50, .Open), network("c", -50, .Wpa3), wpa2("a", -50), wpa2("b", -50)]
+    assert rank(mut found) == 3
+    assert found[0] == network("a", -50, .Open)
+    assert found[1] == network("c", -50, .Wpa3)
+    assert found[2] == wpa2("b", -50)
+}
+
+test "badge-network rank drops empty" {
+    // Never reported, even with the strongest signal.
+    let found: [Network; 3] = [Network.empty(), wpa2("b", -60), Network.empty()]
+    assert rank(mut found) == 1
+    assert is(found[0], "b", -60)
+}
+
+test "badge-network new rejects" {
+    let long: Vec<u8> = Vec.filled<u8>(33, 'a')
+    assert Network.new([], -50, .Open).is_none()
+    assert Network.new(long.view_of(), -50, .Open).is_none()
+    assert Network.new(long.view_of()[0..32], -50, .Open).is_some()
+    assert Network.new(long.view_of()[0..1], -50, .Open).is_some()
+}

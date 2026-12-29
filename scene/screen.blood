@@ -1,0 +1,215 @@
+namespace scene
+
+// A screen as the scene fixes it: every element at its own position, then declared with `ui`,
+// whose frame gives back the list of rectangles and texts that the renderer draws.
+
+/// A rectangle: radii top-left, top-right, bottom-right, bottom-left; border inside.
+@derive(Copy)
+pub struct Panel {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub radius: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub fill: u32 = 0
+    pub border: f32 = 0.0
+    pub line: u32 = 0
+}
+
+/// A `Text` item: its string is laid out inside its rectangle.
+pub struct Label {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub text: str
+    /// Index in `Screen.styles`.
+    pub style: u64
+    pub color: u32
+}
+
+pub enum Item { Panel(Panel), Label(Label) }
+
+fn Item.top(item: Item) -> f32 {
+    match item {
+        .Panel(p) => p.y
+        .Label(l) => l.y
+    }
+}
+
+/// Whether an item of the scrolled area is seen in it, `offset` being the scroll.
+fn Item.shows(item: Item, area: Scroll, offset: f32) -> bool {
+    let top = item.top() + offset
+    let height = match item {
+        .Panel(p) => p.h
+        .Label(l) => l.h
+    }
+    // One pixel more, for what is rounded.
+    top < area.y + area.h + 1.0 && top + height > area.y - 1.0
+}
+
+fn lowered(item: Item, by: f32) -> Item {
+    match item {
+        .Panel(p) => .Panel(Panel { y: p.y + by, ..p })
+        .Label(l) => .Label(Label { y: l.y + by, ..l.clone() })
+    }
+}
+
+/// A touch area: a press and a release inside it make its call.
+pub struct Touchable {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub action: Action
+    /// It moves with the scrolled area and is only touched inside it.
+    pub scrolled: bool = false
+}
+
+/// The scrolled area of a screen. Its items and its touch areas are where they are on screen when
+/// nothing is scrolled; `Screen.offset` moves them.
+pub struct Scroll {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    /// The preferred height of the content.
+    pub content: f32
+    pub items: Vec<Item>
+}
+
+pub struct Screen {
+    pub background: u32
+    /// The fixed part of the page, under the scrolled area.
+    pub under: Vec<Item> = []
+    pub scroll: Option<Scroll> = .None
+    /// `content-y`, 0 or less: scrolling moves the layout and does not make it again.
+    pub offset: f32 = 0.0
+    /// What is drawn over the scrolled area.
+    pub over: Vec<Item> = []
+    pub areas: Vec<Touchable> = []
+    pub styles: Vec<TextStyle> = []
+    /// The round screen hides the corners of the square window: drawn last.
+    pub bezel: u32 = 0
+}
+
+pub fn Screen.style(mut s: Screen, style: TextStyle) -> u64 {
+    for i in 0..s.styles.len() {
+        if s.styles[i] == style { return i }
+    }
+    s.styles.push(style)
+    s.styles.len() - 1
+}
+
+pub fn Screen.scroll_max(s: Screen) -> f32 {
+    match s.scroll {
+        .Some(area) => std.f32.max(area.content - area.h, 0.0)
+        .None => 0.0
+    }
+}
+
+pub fn Screen.panel(mut s: Screen, panel: Panel) {
+    s.under.push(Item.Panel(panel))
+}
+
+pub fn Screen.label(mut s: Screen, x: f32, y: f32, w: f32, h: f32, text: str, style: TextStyle, color: u32) {
+    let index = s.style(style)
+    s.under.push(Item.Label(Label { x, y, w, h, text: text.clone(), style: index, color }))
+}
+
+/// `ui` is only asked for a frame: the scene handles the touches itself.
+@derive(Copy, Eq)
+pub enum Msg { None }
+
+fn ignore(mut _screen: Screen, move _msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { cmds }
+
+fn color(c: u32) -> ui.Color {
+    ui.Color.srgb((c >> 24).to_u8(), (c >> 16).to_u8(), (c >> 8).to_u8(), c.to_u8().to_f32() / 255.0)
+}
+
+fn fixed(w: f32, h: f32) -> ui.Box {
+    ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: h } }
+}
+
+fn at(x: f32, y: f32) -> ui.Box {
+    ui.Box { pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }
+}
+
+/// Declares one item of the scrolled area, whose top is at `y`. `ui` clamps a negative padding, but
+/// keeps the negative offset of a child that is taller than the parent it is justified to the end
+/// of. A whole number of pixels is taken off, so that no fraction is lost.
+fn place_scrolled(mut v: ui.View<Msg>, index: u64, item: Item, x: f32, y: f32) {
+    let top = item.top() - y
+    if top >= 0.0 {
+        place(mut v, index, item, x, y)
+        return
+    }
+    let above = (1.0 - top).to_i32().to_f32()
+    v.col_ix(index, ui.Box { justify: ui.Justify.End, ..fixed(SIZE.to_f32(), 0.0) }) { mut v =>
+        v.stack("above", fixed(SIZE.to_f32(), above)) { mut v => place(mut v, 0, item, x, y - above) }
+    }
+}
+
+/// Declares one item at `x`, `y` of its parent.
+fn place(mut v: ui.View<Msg>, index: u64, item: Item, x: f32, y: f32) {
+    match item {
+        .Panel(p) => {
+            let style = ui.Style {
+                bg: if p.fill & 255 == 0 { .None } else { .Some(color(p.fill)) }
+                border_w: p.border
+                border: if p.border > 0.0 { .Some(color(p.line)) } else { .None }
+                radii: .Some(ui.CornerRadii { tl: p.radius[0], tr: p.radius[1], br: p.radius[2], bl: p.radius[3] })
+            }
+            let id = v.style(style)
+            v.col_ix(index, at(p.x - x, p.y - y)) { mut v =>
+                v.rect("r", ui.Box { style: id, ..fixed(p.w, p.h) })
+            }
+        }
+        .Label(l) => {
+            // The face of a run is the only thing that comes back with it: it names the style.
+            let style = ui.Style {
+                color: .Some(color(l.color))
+                font: ui.Font { face: ui.FACE_USER + l.style.to_u8(), explicit_face: true, size_pt: 16.0 }
+            }
+            let id = v.style(style)
+            v.col_ix(index, at(l.x - x, l.y - y)) { mut v =>
+                v.text_box("t", l.text, ui.Sizing.Fixed { pt: l.w }, ui.Sizing.Fixed { pt: l.h }, id)
+            }
+        }
+    }
+}
+
+/// The scene, described with `ui`.
+pub fn view(screen: Screen, mut v: ui.View<Msg>) {
+    let side = SIZE.to_f32()
+    v.stack("scene", fixed(side, side)) { mut v =>
+        let next: u64 = 0
+        for item in screen.under {
+            place(mut v, next, item, 0.0, 0.0)
+            next += 1
+        }
+        if screen.scroll is .Some(area) {
+            let clip = v.style(ui.Style { clip_children: true })
+            v.col_ix(next, at(area.x, area.y)) { mut v =>
+                v.stack("clip", ui.Box { style: clip, ..fixed(area.w, area.h) }) { mut v =>
+                    for i in 0..area.items.len() {
+                        let item = area.items[i]
+                        if item.shows(area, screen.offset) { place_scrolled(mut v, i, item, area.x, area.y - screen.offset) }
+                    }
+                }
+            }
+            next += 1
+        }
+        for item in screen.over {
+            place(mut v, next, item, 0.0, 0.0)
+            next += 1
+        }
+        if screen.bezel != 0 {
+            // 706 px centered on the screen: 120 px beyond each side of it.
+            let ring = v.style(ui.Style { radius: 353.0, border_w: 120.0, border: .Some(color(screen.bezel)) })
+            v.col("bezel", ui.Box { justify: ui.Justify.Center, align: ui.Align.Center, ..fixed(side, side) }) { mut v =>
+                v.rect("r", ui.Box { style: ring, ..fixed(706.0, 706.0) })
+            }
+        }
+    }
+}

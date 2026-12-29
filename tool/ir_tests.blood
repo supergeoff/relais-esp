@@ -1,0 +1,76 @@
+namespace tool
+
+test "tool: the IR takes the Xtensa target and layout" {
+    let ir = adapt_ir("target datalayout = \"e-m:e-p:32:32\"\ntarget triple = \"wasm32-unknown-unknown\"")
+    assert ir == "$XTENSA_LAYOUT\n$XTENSA_TRIPLE\n"
+}
+
+test "tool: the IR loses the wasm attributes, private linkage and thread locals" {
+    assert adapt_line("attributes #0 = { nounwind \"target-cpu\"=\"generic\" \"target-features\"=\"+a,+b\" \"frame-pointer\"=\"all\" }") == "attributes #0 = { nounwind    }"
+    assert adapt_line("@.s = private unnamed_addr constant [1 x i8] c\"a\"") == "@.s = internal unnamed_addr constant [1 x i8] c\"a\""
+    assert adapt_line("define private i32 @f() {") == "define internal i32 @f() {"
+    assert adapt_line("@g = internal thread_local global i32 0") == "@g = internal global i32 0"
+    assert adapt_line("@g = external thread_local(localexec) global i32") == "@g = external global i32"
+    assert adapt_line("  %4 = tail call align 4 ptr @llvm.threadlocal.address.p0(ptr align 4 @STATE)") == "  %4 = getelementptr i8, ptr @STATE, i32 0"
+}
+
+test "tool: the inline work lists of the runtime are read through a pointer of the task" {
+    assert adapt_line("@__blood_dead_inline = private thread_local global [64 x { [3 x i64], ptr }] zeroinitializer, align 8") == "@chip_dead_list = external global ptr"
+    assert adapt_line("  %tls_inline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_inline)") == "  %tls_inline = load ptr, ptr @chip_clone_list, align 4"
+    assert adapt_line("  %tls_len = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_len)") == "  %tls_len = getelementptr i8, ptr @__blood_dead_len, i32 0"
+}
+
+fn refusal(text: str) -> str {
+    try { refuse_shared_state(text, task_state("SECTIONS {\n  .blood_task : {\n    *(.data.__blood_fail .bss.__blood_fail .bss.__blood_*deadline)\n    _blood_task_end = .;\n  }\n  .bss : { *(.bss .bss.*) }")?)? } catch { Error { message } => return message }
+    ""
+}
+
+test "tool: a new state shared by the tasks stops the build" {
+    assert refusal("@__blood_wasm_bump = private global i32 0, align 4\n@__blood_fail = hidden thread_local global i32 0") == ""
+    assert refusal("@__blood_argc = external hidden global i32\n@.s = private constant [9 x i8] c\"a global \", align 1") == ""
+    assert refusal("@__blood_sleep_deadline = private thread_local(localexec) global i64 0") == ""
+    assert refusal("@__blood_failed = private thread_local global i32 0").starts_with("@__blood_failed : ")
+    assert refusal("@deadline = private thread_local global i32 0").starts_with("@deadline : ")
+    assert refusal("@__blood_cache = internal global i32 0, align 4").starts_with("@__blood_cache : ")
+}
+
+test "tool: the heap of the runtime runs with the interrupts masked" {
+    let runtime = "\n@__blood_wasm_bins = private global [54 x i32] zeroinitializer\ndefine private noalias ptr @__blood_wasm_alloc(i32 %size, i32 %align) #0 {\nentry:\n}\ndefine private void @__blood_wasm_free(ptr %p) #0 {\nentry:\n}\ndefine hidden ptr @realloc(ptr %p, i32 %bytes) #0 {\nentry:\ninspect:\n  br i1 %too_big, label %oom, label %chk_fit\nsins:\n  ret ptr %p\ntn_split:\n  ret ptr %p\ntn_all:\n  ret ptr %p\next_done:\n  ret ptr %p\nin_place:\n  ret ptr %p\nmove_blk:\noom:\n  ret ptr null\n}\n"
+    let ir = lock_heap(runtime)?
+    assert ir.contains("$HOLD_HEAP  %p = call ptr @__blood_wasm_alloc_bare(i32 %size, i32 %align)\n$FREE_HEAP  ret ptr %p")
+    assert ir.contains("$HOLD_HEAP  call void @__blood_wasm_free_bare(ptr %p)\n$FREE_HEAP  ret void")
+    assert ir.contains("inspect:\n$HOLD_HEAP")
+    assert ir.contains("move_blk:\n${FREE_HEAP}too_large:\n$FREE_HEAP  br label %oom\noom:\n  ret ptr null")
+    assert ir.split(HOLD_HEAP).len() == 4 && ir.split(FREE_HEAP).len() == 10
+    assert lock_heap("define void @f() {\n}")? == "define void @f() {\n}"
+    // One more exit of realloc would leave with the interrupts masked.
+    let changed: Result<str, Error> = try { lock_heap(runtime.replace("in_place:\n", "in_place:\n  ret ptr %p\nother:\n"))? }
+    assert changed is .Err(_)
+}
+
+test "tool: a taken mutex stops the board instead of starting threads" {
+    let name = "blood$$std.sync.mutex_lock_slow_inner$$e6"
+    let ir = "define i8 @first() {\n  %x = call i8 @$name(i64 0)\n  ret i8 %x\n}\ndefine hidden fastcc i8 @$name(i64 %a) cold {\nentry:\n  %x = call i8 @pool()\n  ret i8 %x\n}\ndefine i8 @g() {\n  ret i8 0\n}\n"
+    let cut = drop_thread_pool(ir)
+    assert !cut.contains("@pool") && cut.contains("(i64 %a) cold {\n  call void @llvm.trap()\n  unreachable\n}\n")
+    assert cut.contains("declare void @llvm.trap()") && cut.contains("define i8 @g() {\n  ret i8 0")
+    let caller = "define i8 @g() {\n  %x = call i8 @$name(i64 0)\n  ret i8 %x\n}\n"
+    assert drop_thread_pool(caller) == caller
+}
+
+test "tool: the text of a constant is left alone" {
+    let text = "[36 x i8] c\"a private word, a thread_local word \", align 1"
+    assert adapt_line("@.s = private unnamed_addr constant $text") == "@.s = internal unnamed_addr constant $text"
+}
+
+test "tool: the pages and the heap base come from the firmware" {
+    assert adapt_line("declare i32 @llvm.wasm.memory.size.i32(i32 immarg) #3") == "declare i32 @board_heap_pages(i32)"
+    assert adapt_line("declare i32 @llvm.wasm.memory.grow.i32(i32, i32) #4") == "declare i32 @board_heap_grow(i32, i32)"
+    assert adapt_line("  %1 = call i32 @llvm.wasm.memory.grow.i32(i32 0, i32 %0)") == "  %1 = call i32 @board_heap_grow(i32 0, i32 %0)"
+    assert adapt_line("  ret ptr @__heap_base") == "  ret ptr @blood_heap"
+}
+
+test "tool: the memory functions of the runtime give way to the ROM" {
+    let ir = adapt_ir("declare void @llvm.threadlocal.address.p0(ptr)\ndefine ptr @memcpy(ptr %0, ptr %1, i32 %2) {\n  ret ptr %0\n}\ndefine void @f() {\n}")
+    assert ir == "declare ptr @memcpy(ptr, ptr, i32)\ndefine void @f() {\n}\n"
+}

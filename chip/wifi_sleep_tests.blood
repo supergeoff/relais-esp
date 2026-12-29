@@ -1,0 +1,10 @@
+namespace chip.wifi
+
+test "wifi sleep: only an idle station in power save lets the chip sleep" {
+    let idle = Rest { power_save: true, station_only: true, locks: 0, tsf_active: false }
+    assert idle.allows_sleep()
+    assert !Rest { power_save: false, ..idle }.allows_sleep()
+    assert !Rest { station_only: false, ..idle }.allows_sleep()
+    assert !Rest { locks: 1, ..idle }.allows_sleep()
+    assert !Rest { tsf_active: true, ..idle }.allows_sleep()
+}

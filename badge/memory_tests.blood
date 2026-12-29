@@ -1,0 +1,74 @@
+namespace badge.memory
+
+priv fn full() -> Memory {
+    let bond: [u8; 40] = [0; 40]
+    for i in 0..40u64 { bond[i] = i.to_u8() }
+    Memory { bond: .Some(bond), notes: Notes { phone_name: "Poco", beep: false, titles: ["Thé", "Café"] } }
+}
+
+priv fn repeat(s: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+priv fn reads(bytes: [u8], want: Memory) -> bool {
+    let .Some(got) = Memory.decode(bytes) else { return false }
+    got == want
+}
+
+test "flash-store everything comes back" {
+    for memory in [full(), Memory.default()] {
+        let bytes = memory.encode()
+        assert reads(bytes, memory)
+    }
+}
+
+test "flash-store a new badge beeps" {
+    assert Memory.default().notes.beep
+}
+
+test "flash-store a damaged record is not read" {
+    let bytes = full().encode()
+    for length in 0..bytes.len() {
+        assert Memory.decode(bytes[0..length]).is_none()
+    }
+    for at in 0..bytes.len() {
+        let altered = bytes.clone()
+        altered[at] = altered[at] ^ 1
+        assert Memory.decode(altered).is_none()
+    }
+}
+
+test "flash-store a long title is cut between characters" {
+    let memory = full()
+    memory.notes.titles = [repeat("é", 200)]
+    let read = Memory.decode(memory.encode()).unwrap_or(Memory.default())
+    assert read.notes.titles.len() == 1
+    assert read.notes.titles[0] == repeat("é", 60)
+}
+
+test "flash-store the largest record fits with ten titles" {
+    let memory = full()
+    memory.notes.phone_name = repeat("€", 200)
+    let titles: Vec<str> = []
+    for _ in 0..12 { titles.push(repeat("€", 200)) }
+    memory.notes.titles = titles
+    let bytes = memory.encode()
+    assert bytes.len() <= MAX_BYTES
+    let read = Memory.decode(bytes).unwrap_or(Memory.default())
+    assert read.notes.titles.len() == TITLES
+    assert read.notes.titles[9] == repeat("€", 60)
+    // Four bytes a character: the length in bytes bounds too.
+    let wide: Vec<str> = []
+    for _ in 0..10 { wide.push(repeat("🙂", 200)) }
+    memory.notes.titles = wide
+    assert memory.encode().len() <= MAX_BYTES
+}
+
+test "flash-store a record without a phone nor a beep comes back" {
+    let memory = full()
+    memory.bond = .None
+    memory.notes.beep = false
+    assert reads(memory.encode(), memory)
+}

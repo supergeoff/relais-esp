@@ -1,0 +1,44 @@
+//! The 40 bytes of the pairing kept in `badge.memory.Memory.bond`, as 1.2.0 wrote a
+//! `BondInformation` of trouble-host: all little-endian, and read back as authenticated.
+namespace flash.bond
+
+@derive(Copy, Eq)
+pub struct Bond {
+    pub ltk: [u8; 16]
+    /// Kind of the identity address.
+    pub kind: u8
+    pub address: [u8; 6]
+    /// Identity resolving key; an all-zero key is no key.
+    pub irk: Option<[u8; 16]>
+}
+
+pub fn Bond.encode(b: Bond) -> [u8; 40] {
+    let out: [u8; 40] = [0; 40]
+    for i in 0..16u64 { out[i] = b.ltk[i] }
+    out[16] = b.kind
+    for i in 0..6u64 { out[17 + i] = b.address[i] }
+    if b.irk is .Some(irk) {
+        out[23] = 1
+        for i in 0..16u64 { out[24 + i] = irk[i] }
+    }
+    out
+}
+
+pub fn Bond.decode(bytes: [u8; 40]) -> Bond {
+    let ltk: [u8; 16] = [0; 16]
+    for i in 0..16u64 { ltk[i] = bytes[i] }
+    let address: [u8; 6] = [0; 6]
+    for i in 0..6u64 { address[i] = bytes[17 + i] }
+    let irk: [u8; 16] = [0; 16]
+    let any: u8 = 0
+    for i in 0..16u64 {
+        irk[i] = bytes[24 + i]
+        any = any | irk[i]
+    }
+    Bond {
+        ltk
+        kind: bytes[16]
+        address
+        irk: if bytes[23] == 1 && any != 0 { .Some(irk) } else { .None }
+    }
+}

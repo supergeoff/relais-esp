@@ -1,0 +1,41 @@
+namespace chip.fulltest
+
+// Tout le firmware dans une image, liée quand l'entrée de la construction est `board.fulltest.main` :
+// alimentation, boutons, tactile, écran, scène, sons, Bluetooth, Wi-Fi, TLS et mise à jour, tous en
+// marche ensemble. Il prouve la taille et la mémoire de l'image finale.
+
+fn say_free(what: str) needs { chip.Chip } {
+    let free = chip.kernel.free_bytes()
+    chip.kernel.say("tout: ${what}, memoire libre ${free}\n")
+}
+
+/// Les tâches des pilotes, dans l'ordre du badge. L'état de la tâche du son.
+fn drivers() -> Option<u32> needs { chip.Chip } {
+    let .Some(gpio) = chip.gpio.open() else { return .None }
+    let .Some(bus) = chip.i2c.open() else { return .None }
+    let .Some(power) = chip.power.open(bus) else { return .None }
+    if chip.buttons.start(gpio).is_none() || chip.touch.start(bus, gpio).is_none() { return .None }
+    provide { chip.i2c.Bus.Live(bus), chip.power.Report.Live, chip.audio.Setup.Live } {
+        chip.power.codecs_supply()
+        chip.audio.init_codecs()
+    }
+    if !chip.power.start_gauge(power) || !chip.power.start_bus_task(power) { return .None }
+    // La veille légère couperait l'essai : sa tâche n'est pas lancée, seule sa pile est prise.
+    if chip.kernel.malloc(chip.power.STACK_BYTES + 1024) == 0 { return .None }
+    provide { chip.sleep.Soc.Live } { chip.i2s.amp_init() }
+    chip.audio.start()
+}
+
+pub fn run(letters: [u8]) needs { chip.Chip, chip.Radio, chip.btdm.Controller } {
+    say_free("depart")
+    let .Some(audio) = drivers() else {
+        say_free("ECHEC pilotes")
+        return
+    }
+    say_free("pilotes")
+    chip.bletest.start()
+    chip.updatetest.run(true)
+    chip.audiotest.spoken(audio, letters)
+    say_free("ecran et voix")
+    chip.bletest.serve()
+}

@@ -1,0 +1,139 @@
+//! Messages between the badge and the phone. A `u32` named `turn` is the number of a take of
+//! the microphone: an answer with an old number is ignored.
+namespace badge.messages
+
+@derive(Eq)
+pub enum ToPhone {
+    /// PWR opened the microphone.
+    Start(u32)
+    /// PWR closed it: send the phrase.
+    Send(u32)
+    /// Drop the phrase.
+    Discard(u32)
+    /// Cuts the voice, or mutes it ahead of time.
+    Mute(u32)
+    Replay
+    Select(str)
+    NewConversation
+    AskMessages
+    ForgetPhone
+    /// Charge in percent.
+    Battery(u8)
+    AlertReceived(str)
+    /// Asks for what a line of the waiting list holds.
+    OpenAlert(str)
+    /// Ranks from 0.
+    Choose { id: str, question: u8, choice: u8 }
+    Decide { id: str, allow: bool }
+    /// `Start` for a phrase that answers a question.
+    Dictate { turn: u32, id: str, question: u8 }
+    /// The badge leaves or joins its rest.
+    Awake(bool)
+}
+
+@derive(Eq)
+pub enum FromPhone {
+    Link(bool)
+    Phone { name: str, can_replay: bool }
+    Current { id: Option<str>, title: str }
+    /// Ten at most.
+    Conversations(Vec<Conversation>)
+    /// Six at most.
+    Messages(Vec<Message>)
+    Understood(u32, str)
+    Answer { turn: u32, text: str, cut: bool }
+    Speaking(u32, bool)
+    Approval(u32)
+    Failed(u32, Failure)
+    /// The call closed. The number is the one of the last `Start` the phone had received then,
+    /// so that the end of an old call does not close a newer one.
+    CallClosed(u32)
+    PairingCode(Option<u32>)
+    Settings { beep: bool }
+    Alert(Alert)
+    /// Handled elsewhere, or read.
+    AlertGone(str)
+    /// Ten at most; `count` is the total.
+    Waiting { items: Vec<Waiting>, count: u16 }
+    AlertResult(str, Outcome)
+    /// The hello of the phone has another version. `Session` makes it: it is never on the wire.
+    Incompatible(Failure)
+}
+
+@derive(Eq)
+pub struct Conversation {
+    pub id: str
+    pub title: str
+    pub when: str
+}
+
+@derive(Eq)
+pub struct Message {
+    pub mine: bool
+    pub text: str
+}
+
+@derive(Eq)
+pub struct Alert {
+    pub id: str
+    pub title: str
+    pub sound: bool
+    pub ask: Ask
+}
+
+@derive(Eq)
+pub enum Ask {
+    /// Twelve choices at most.
+    Question { index: u8, count: u8, text: str, choices: Vec<Choice>, other: bool }
+    Permission { tool: str, text: str, cut: bool }
+    Message { chat: str, text: str }
+}
+
+@derive(Eq)
+pub struct Choice {
+    pub label: str
+    pub detail: str
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Question
+    Permission
+    Message
+}
+
+@derive(Eq)
+pub struct Waiting {
+    pub id: str
+    pub kind: Kind
+    pub title: str
+    pub text: str
+}
+
+@derive(Copy, Eq)
+pub enum Outcome {
+    Sent
+    Allowed
+    Refused
+    AlreadyHandled
+    Choose
+    NotUnderstood
+    NoNetwork
+    SessionExpired
+    Failed
+}
+
+@derive(Copy, Eq)
+pub enum Failure {
+    PhoneMissing
+    NoNetwork
+    LinkLost
+    VoiceUnavailable
+    NotUnderstood
+    ModelFailed
+    SessionExpired
+    /// The phone speaks a newer version of the format.
+    BadgeOutdated
+    /// The phone speaks an older one.
+    PhoneOutdated
+}

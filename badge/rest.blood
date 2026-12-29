@@ -1,0 +1,53 @@
+//! How a sleeping badge rests: in light sleep, still reachable, or in deep sleep. No hardware.
+namespace badge.rest
+
+/// A bonded badge without a link for this long goes to deep sleep.
+pub const UNLINKED_LIMIT_MS: u64 = 600_000
+/// Connection interval asked while the badge rests.
+pub const REST_INTERVAL_MS: u32 = 500
+
+@derive(Copy, Eq)
+pub enum Rest {
+    Light
+    Deep
+}
+
+/// The sleep of a badge that has fallen asleep. `unlinked_ms` is `None` with a link.
+pub fn mode(bonded: bool, unlinked_ms: Option<u64>) -> Rest {
+    let recent = match unlinked_ms {
+        .Some(ms) => ms < UNLINKED_LIMIT_MS
+        .None => true
+    }
+    if bonded && recent { .Light } else { .Deep }
+}
+
+/// Whether the phone keeps the link close enough to `REST_INTERVAL_MS`.
+pub fn is_slow(interval_ms: u32) -> bool {
+    interval_ms >= 400 && interval_ms <= 600
+}
+
+/// Since when there is no link, on a clock that goes on through light sleep.
+pub struct LinkClock {
+    priv lost_ms: Option<u64>
+}
+
+pub fn LinkClock.new() -> LinkClock {
+    LinkClock { lost_ms: .None }
+}
+
+/// Takes the state of the link, and tells for how long it has been missing.
+pub fn LinkClock.observe(mut c: LinkClock, linked: bool, now_ms: u64) -> Option<u64> {
+    if linked {
+        c.lost_ms = .None
+    } else if c.lost_ms.is_none() {
+        c.lost_ms = .Some(now_ms)
+    }
+    let .Some(lost) = c.lost_ms else { return .None }
+    .Some(now_ms.saturating_sub(lost))
+}
+
+/// When the missing link will have lasted `UNLINKED_LIMIT_MS`.
+pub fn LinkClock.deadline_ms(c: LinkClock) -> Option<u64> {
+    let .Some(lost) = c.lost_ms else { return .None }
+    .Some(lost.saturating_add(UNLINKED_LIMIT_MS))
+}

@@ -1,0 +1,145 @@
+//! The phone of the badge page when it is the relay of the Mac. `sim.bridge` carries the JSON
+//! texts over its WebSocket, and the voice; this side keeps the messages and their order.
+namespace sim.relay
+
+/// What waits to be taken.
+enum Outgoing {
+    Badge(badge.messages.ToPhone)
+    /// Earphones and loudspeaker.
+    Output(bool, bool)
+}
+
+pub struct RelayPhone {
+    /// The socket is open.
+    open: bool = false
+    /// The relay has said `link` on it: only then do the messages of the badge leave.
+    linked: bool = false
+    /// The relay shows a pairing code.
+    pairing: bool = false
+    /// Messages for the badge.
+    inbox: std.VecDeque<badge.messages.FromPhone>
+    /// Messages for the relay, taken while the socket is open.
+    outbox: std.VecDeque<Outgoing>
+    /// Messages of the badge that wait for the link.
+    held: Vec<badge.messages.ToPhone> = []
+    /// Earphones and loudspeaker, said again each time the link comes up.
+    output: Option<(bool, bool)> = .None
+    /// Number of the last take of the badge.
+    turn: u32 = 0
+}
+
+pub fn RelayPhone.new() -> RelayPhone {
+    RelayPhone { inbox: std.VecDeque.new(), outbox: std.VecDeque.new() }
+}
+
+pub fn RelayPhone.send(mut p: RelayPhone, now_ms: u64, move message: badge.messages.ToPhone) {
+    match message {
+        .Start(turn) => { p.turn = turn }
+        .Dictate { turn, .. } => { p.turn = turn }
+        _ => {}
+    }
+    if p.linked { p.outbox.push_back(.Badge(message)) } else { hold(mut p.held, message) }
+}
+
+pub fn RelayPhone.poll(mut p: RelayPhone, now_ms: u64) -> Option<badge.messages.FromPhone> {
+    p.inbox.pop_front()
+}
+
+/// The socket opened and said hello, or was lost.
+pub fn RelayPhone.link(mut p: RelayPhone, open: bool) {
+    if open == p.open { return }
+    p.open = open
+    if open {
+        if p.output is .Some(output) { p.outbox.push_back(.Output(output.0, output.1)) }
+    } else {
+        p.unlink()
+        p.inbox.push_back(.Link(false))
+    }
+}
+
+/// What was not taken waits again, under the same rules.
+fn RelayPhone.unlink(mut p: RelayPhone) {
+    p.linked = false
+    // The output is not held: it is said again at each link.
+    while p.outbox.pop_front() is .Some(outgoing) {
+        match outgoing {
+            .Badge(message) => hold(mut p.held, message.clone())
+            .Output(_, _) => {}
+        }
+    }
+}
+
+/// A text of the relay. Tells whether it was a message for the badge.
+pub fn RelayPhone.receive(mut p: RelayPhone, text: str) -> bool {
+    let .Some(message) = badge.wire.decode(text) else { return false }
+    match message {
+        .Link(true) if !p.linked => p.relay_linked()
+        .Link(false) => {
+            p.unlink()
+            p.inbox.push_back(.Link(false))
+        }
+        .PairingCode(code) => {
+            p.pairing = code.is_some()
+            p.inbox.push_back(.PairingCode(code))
+        }
+        _ => p.inbox.push_back(message.clone())
+    }
+    true
+}
+
+fn RelayPhone.relay_linked(mut p: RelayPhone) {
+    p.linked = true
+    p.inbox.push_back(.Link(true))
+    // The end of a pairing may have been lost with the link: the badge would stay on it.
+    if p.pairing {
+        p.pairing = false
+        p.inbox.push_back(.PairingCode(.None))
+    }
+    let held = std.mem.replace(mut p.held, [])
+    for message in held { p.outbox.push_back(.Badge(message.clone())) }
+}
+
+/// The next text for the relay.
+pub fn RelayPhone.take(mut p: RelayPhone) -> Option<str> {
+    let .Some(outgoing) = p.outbox.pop_front() else { return .None }
+    .Some(match outgoing {
+        .Badge(message) => badge.wire.encode(message)
+        .Output(ear, speaker) => "{\"ear\":$ear,\"speaker\":$speaker,\"type\":\"output\"}"
+    })
+}
+
+pub fn RelayPhone.output(mut p: RelayPhone, ear: bool, speaker: bool) {
+    p.output = .Some((ear, speaker))
+    if p.open { p.outbox.push_back(.Output(ear, speaker)) }
+}
+
+/// The turn of the take under way, which numbers its voice.
+pub fn RelayPhone.turn(p: RelayPhone) -> u32 {
+    p.turn
+}
+
+/// Keeps a message for later, as both phones do. A discarded phrase never leaves.
+pub fn hold(mut held: Vec<badge.messages.ToPhone>, move message: badge.messages.ToPhone) {
+    match message {
+        // An answer to an alert leaves at once or not at all.
+        .Choose { .. } | .Decide { .. } | .Dictate { .. } => return
+        // A new phrase replaces the one that waits.
+        .Start(_) => held.retain({ h => !(h is .Start(_) | .Send(_)) })
+        .Discard(turn) => held.retain({ h =>
+            match h {
+                .Start(t) | .Send(t) => t != turn
+                _ => true
+            }
+        })
+        // The call that heard this phrase is lost, and the phrase with it.
+        .Send(turn) => {
+            let started = false
+            for h in held {
+                if h is .Start(t) && t == turn { started = true }
+            }
+            if !started { return }
+        }
+        _ => {}
+    }
+    held.push(message)
+}

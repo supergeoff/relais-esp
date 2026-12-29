@@ -1,0 +1,97 @@
+//! What the scene shows, by the names of the properties of `BadgeScene` (ui/badge.slint of the tag pre-blood), and
+//! what it reports back. The model writes it, the `scene` package draws it.
+namespace badge.screen
+
+@derive(Copy, Eq)
+pub enum Page {
+    Home, Listening, Working, Answer, Failure, Approval, Alert, Question, Permission, Pairing,
+    Conversations, Messages, Settings, Networks, Password, Update, Asleep
+}
+
+@derive(Copy, Eq)
+pub enum Fault {
+    PhoneMissing, NoNetwork, LinkLost, VoiceUnavailable, NotUnderstood, ModelFailed,
+    SessionExpired, BadgeOutdated, PhoneOutdated
+}
+
+@derive(Copy, Eq)
+pub enum Request { Question, Permission, Message }
+
+@derive(Eq)
+pub struct Row {
+    pub title: str
+    pub sub: str
+    pub selected: bool
+}
+
+@derive(Eq)
+pub struct Message {
+    pub mine: bool
+    pub text: str
+}
+
+@derive(Eq)
+pub struct State {
+    pub page: Page = Page.Home
+    pub fault: Fault = Fault.PhoneMissing
+    pub offline: bool = false
+    pub heading: str = ""
+    pub battery: str = ""
+    pub cancelled: bool = false
+    pub level: f32 = 0.0
+    pub elapsed: str = ""
+    pub question: str = ""
+    pub answer: str = ""
+    pub cut: bool = false
+    pub muted: bool = false
+    pub speaking: bool = false
+    pub discreet: bool = false
+    pub code: str = ""
+    pub phone: str = ""
+    pub conversations: Vec<Row> = []
+    pub messages: Vec<Message> = []
+    pub confirm: bool = false
+    pub wifi_row: str = ""
+    pub update_row: str = ""
+    pub networks: Vec<Row> = []
+    pub network_note: str = ""
+    pub can_forget: bool = false
+    pub network_name: str = ""
+    pub password: str = ""
+    pub password_shown: bool = false
+    pub password_note: str = ""
+    pub password_failed: bool = false
+    pub can_connect: bool = false
+    pub version: str = ""
+    pub headline: str = ""
+    pub detail: str = ""
+    pub failed: bool = false
+    pub percent: i32 = -1
+    pub action: i32 = 0
+    pub offers_networks: bool = false
+    pub awaited: str = ""
+    pub waiting: Vec<Row> = []
+    pub request: Request = Request.Question
+    pub request_title: str = ""
+    pub request_text: str = ""
+    pub progress: str = ""
+    pub choices: Vec<Row> = []
+    pub request_note: str = ""
+    pub locked: bool = false
+    pub allowable: bool = false
+    pub can_allow: bool = false
+    pub reading: bool = false
+    pub done_title: str = ""
+    pub done_text: str = ""
+    pub notice: str = ""
+    /// `content-y` of the scrolled area, 0 or less: the scene moves it.
+    pub scroll: f32 = 0.0
+}
+
+/// The callbacks of `BadgeScene`.
+@derive(Eq)
+pub enum Call {
+    Chosen(i32), Forget, Forgetting(bool), OpenWifi, OpenUpdate, OpenNetworks, Rescan,
+    Picked(i32), ForgetNetwork, Key(str), Erase, ToggleShown, Connect, Cancel, CheckUpdate,
+    Install, OpenWaiting, WaitingChosen(i32), PickedChoice(i32), Decided(bool), ReadAll
+}

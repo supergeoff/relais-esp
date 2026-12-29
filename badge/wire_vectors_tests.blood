@@ -1,0 +1,40 @@
+namespace badge.wire
+
+// The vectors of `bench/cases/vectors`, which the phone's Kotlin code also reads.
+
+priv const SHORT_MESSAGE: str = "7b2274797065223a227374617274222c227475726e223a337d"
+priv const SHORT_FRAGMENT1: str = "c07b2274797065223a227374617274222c227475726e223a337d"
+priv const LONG_MESSAGE: str = "7b2274797065223a22616e73776572222c227475726e223a332c2274657874223a222e2e2e566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e202e2e2e2e2e2e2e2e2e222c22637574223a66616c73657d"
+priv const LONG_FRAGMENT1: str = "807b2274797065223a22616e73776572222c227475726e223a332c2274657874223a222e2e2e566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3"
+priv const LONG_FRAGMENT2: str = "01a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3"
+priv const LONG_FRAGMENT3: str = "42a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e20566f696cc3a02c206c27c3a974c3a920c3a02063c3b474c3a92e202e2e2e2e2e2e2e2e2e222c22637574223a66616c73657d"
+priv const VOICE_FRAME: str = "0700000002012efb2a000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"
+
+priv const TO_BADGE: [str; 15] = [
+    r#"{"type":"alert","id":"a1","title":"Voyage à Lyon","sound":true,"ask":{"kind":"question","index":0,"count":2,"text":"Quel jour ?","choices":[{"label":"Lundi","detail":"Départ à 8 h"},{"label":"Mardi","detail":""}],"other":true}}"#,
+    r#"{"type":"alert","id":"a2","title":"Serveur","sound":false,"ask":{"kind":"permission","tool":"run_command","text":"command : echo **essai**\ndelay : 5","cut":false}}"#,
+    r#"{"type":"alert","id":"a3","title":"Recette","sound":true,"ask":{"kind":"message","chat":"c-3","text":"Voici la recette."}}"#,
+    r#"{"type":"alert_gone","id":"a1"}"#,
+    r#"{"type":"waiting","items":[{"id":"a1","kind":"question","title":"Voyage à Lyon","text":"Quel jour ?"},{"id":"a2","kind":"permission","title":"Serveur","text":"run_command"},{"id":"a3","kind":"message","title":"Recette","text":"Voici la recette."}],"count":12}"#,
+    r#"{"type":"waiting","items":[],"count":0}"#,
+    r#"{"type":"alert_result","id":"a1","outcome":"sent"}"#,
+    r#"{"type":"alert_result","id":"a2","outcome":"allowed"}"#,
+    r#"{"type":"alert_result","id":"a2","outcome":"refused"}"#,
+    r#"{"type":"alert_result","id":"a2","outcome":"already_handled"}"#,
+    r#"{"type":"alert_result","id":"a1","outcome":"choose"}"#,
+    r#"{"type":"alert_result","id":"a1","outcome":"not_understood"}"#,
+    r#"{"type":"alert_result","id":"a1","outcome":"no_network"}"#,
+    r#"{"type":"alert_result","id":"a1","outcome":"session_expired"}"#,
+    r#"{"type":"alert_result","id":"a1","outcome":"failed"}"#,
+]
+
+priv const TO_PHONE: [str; 8] = [
+    r#"{"type":"alert_received","id":"a1"}"#,
+    r#"{"type":"open_alert","id":"a1"}"#,
+    r#"{"type":"choose","id":"a1","question":1,"choice":2}"#,
+    r#"{"type":"decide","id":"a2","allow":true}"#,
+    r#"{"type":"decide","id":"a2","allow":false}"#,
+    r#"{"type":"dictate","turn":7,"id":"a1","question":0}"#,
+    r#"{"type":"awake","on":true}"#,
+    r#"{"type":"awake","on":false}"#,
+]

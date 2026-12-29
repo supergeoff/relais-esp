@@ -1,0 +1,826 @@
+namespace sim.runtime
+
+const FIRST: str = "Dîner avec des courgettes"
+const TEN_MINUTES: u64 = 600_000
+/// A line of the list under the one of the current conversation.
+const OTHER_LINE_Y: f32 = 330.0
+
+const NOTHING: i32 = -1
+
+/// The scene's surface. A cancelled touch also chooses the line `next` of the conversations, as
+/// the original tests call the scene's own callback where scrolling would outlast the work.
+layer Chooser(next: view std.cell.Cell<i32>): badge.app.Surface needs { sim.glass.Glass } {
+    fn advance(now_ms: u64, mut screen: badge.screen.State, mut calls: Vec<badge.screen.Call>) {
+        sim.glass.Glass.advance(now_ms, mut screen)
+    }
+    fn point(now_ms: u64, event: badge.touch.Event, mut screen: badge.screen.State, mut calls: Vec<badge.screen.Call>) {
+        sim.glass.Glass.point(now_ms, event, mut screen, mut calls)
+        let line = next.get()
+        if line != NOTHING && event is .Cancel {
+            next.set(NOTHING)
+            calls.push(.Chosen(line))
+        }
+    }
+    fn scroll_max(screen: badge.screen.State) -> f32 {
+        let shown = screen.clone()
+        sim.glass.Glass.scroll_max(mut shown)
+    }
+    fn permission_fits(screen: badge.screen.State) -> bool {
+        let shown = screen.clone()
+        sim.glass.Glass.permission_fits(mut shown)
+    }
+}
+
+struct Run {
+    r: Runtime
+    now: u64 = 0
+}
+
+fn Run.new() -> Run needs { badge.app.Surface, sim.glass.Glass } {
+    let s = Run { r: Runtime.new(0) }
+    s.run(500)
+    s
+}
+
+/// Turns of the loop, 50 ms apart.
+fn Run.run(mut s: Run, ms: u64) needs { badge.app.Surface, sim.glass.Glass } {
+    let end = s.now + ms
+    while s.now < end {
+        s.now += 50
+        let _ = s.r.frame(s.now)
+    }
+}
+
+fn Run.press(mut s: Run, boot: bool) {
+    s.r.press(boot)
+}
+
+fn Run.open_mic(mut s: Run) needs { badge.app.Surface, sim.glass.Glass } {
+    s.press(false)
+    s.run(100)
+    s.press(false)
+}
+
+fn Run.speak(mut s: Run) needs { badge.app.Surface, sim.glass.Glass } {
+    s.open_mic()
+    s.run(100)
+    s.r.level(0.5)
+    s.run(100)
+}
+
+fn Run.ask(mut s: Run) needs { badge.app.Surface, sim.glass.Glass } {
+    s.speak()
+    s.press(false)
+    s.run(100)
+}
+
+fn Run.status(s: Run) -> str {
+    s.r.status()
+}
+
+fn Run.swipe(mut s: Run, x0: f32, y0: f32, x1: f32, y1: f32) needs { badge.app.Surface, sim.glass.Glass } {
+    s.r.pointer(0, x0, y0)
+    s.run(50)
+    s.r.pointer(1, x1, y1)
+    s.run(50)
+    s.r.pointer(2, x1, y1)
+    s.run(100)
+}
+
+fn Run.tap(mut s: Run, x: f32, y: f32) needs { badge.app.Surface, sim.glass.Glass } {
+    s.r.pointer(0, x, y)
+    s.run(50)
+    s.r.pointer(2, x, y)
+    s.run(100)
+}
+
+/// The line `line` of the conversations, chosen without a finger.
+fn Run.choose(mut s: Run, next: std.cell.Cell<i32>, line: i32) needs { badge.app.Surface, sim.glass.Glass } {
+    next.set(line)
+    s.r.pointer(3, 0.0, 0.0)
+    s.run(100)
+}
+
+/// Taps from the bottom up, or from the top down, until `done`.
+fn Run.tap_until(mut s: Run, upwards: bool, done: Run -> bool) needs { badge.app.Surface, sim.glass.Glass } {
+    for step in 0..30u64 {
+        let offset = step.to_f32() * 12.0
+        s.tap(233.0, if upwards { 440.0 - offset } else { 80.0 + offset })
+        if done(s) { return }
+    }
+    assert false
+}
+
+/// Runs while the phone has nothing to say about an answer.
+fn Run.silent(mut s: Run, ms: u64) needs { badge.app.Surface, sim.glass.Glass } {
+    for _ in 0..ms / 50 {
+        s.run(50)
+        assert s.r.voice() == ""
+    }
+}
+
+/// The last messages of the current conversation, read on their screen.
+fn Run.messages(mut s: Run) -> Vec<str> needs { badge.app.Surface, sim.glass.Glass } {
+    // Wakes a sleeping badge, and does nothing on an awake one.
+    s.tap(233.0, 233.0)
+    // A long answer scrolls to its end before a swipe opens the messages.
+    for _ in 0..5 {
+        if s.status() != "Derniers messages" {
+            s.swipe(233.0, 340.0, 233.0, 120.0)
+            s.run(500)
+        }
+    }
+    assert s.status() == "Derniers messages"
+    let texts: Vec<str> = []
+    for row in s.r.app.screen.messages { texts.push(row.text.clone()) }
+    s.swipe(120.0, 233.0, 340.0, 233.0)
+    texts
+}
+
+fn Run.listed(s: Run) -> Vec<str> {
+    let titles: Vec<str> = []
+    for row in s.r.app.screen.conversations { titles.push(row.title.clone()) }
+    titles
+}
+
+fn Run.heading(s: Run) -> str {
+    s.r.app.screen.heading.clone()
+}
+
+fn Run.open_list(mut s: Run) needs { badge.app.Surface, sim.glass.Glass } {
+    s.swipe(340.0, 233.0, 120.0, 233.0)
+    assert s.status() == "Conversations"
+}
+
+/// Time that passes while the page does not draw.
+fn Run.jump(mut s: Run, ms: u64) needs { badge.app.Surface, sim.glass.Glass } {
+    s.now += ms
+    s.run(100)
+}
+
+fn same(got: Vec<str>, want: Vec<str>) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if got[i] != want[i] { return false }
+    }
+    true
+}
+
+fn black(image: [u8]) -> bool {
+    for i in 0..image.len() {
+        let want: u8 = if i % 4 == 3 { 255 } else { 0 }
+        if image[i] != want { return false }
+    }
+    true
+}
+
+fn chars(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) & 0xc0 != 0x80 { n += 1 }
+    }
+    n
+}
+
+const LINKED: str = "{\"type\":\"link\",\"on\":true}"
+
+fn said(text: Option<str>, word: str) -> bool {
+    match text {
+        .Some(found) => found.contains(word)
+        .None => false
+    }
+}
+
+fn Run.settled_tap(mut s: Run, x: f32, y: f32) needs { badge.app.Surface, sim.glass.Glass } {
+    s.run(600)
+    s.swipe(x, y, x, y)
+}
+
+test "a_question_and_its_answer" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        assert s.status() == "Accueil"
+        s.open_mic()
+        s.run(100)
+        assert s.status() == "Écoute"
+        assert s.r.take_beep()
+        assert !s.r.take_beep()
+        s.r.level(0.5)
+        s.press(false)
+        s.run(100)
+        assert s.status() == "Traitement"
+        s.run(1_000)
+        assert s.r.app.screen.question.contains("courgettes")
+        s.run(2_000)
+        assert s.status() == "Réponse"
+        assert s.r.app.screen.answer.contains("feta")
+        assert s.r.app.screen.speaking
+        assert s.r.voice() == "Le téléphone dit la réponse."
+        s.run(15_000)
+        assert !s.r.app.screen.speaking
+        assert s.r.voice() == ""
+    }
+}
+
+test "a_long_press_says_a_discreet_answer" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        s.r.output(false, false)
+        s.ask()
+        s.run(3_500)
+        assert !s.r.app.screen.speaking
+        assert s.r.app.screen.discreet
+        s.r.pointer(0, 233.0, 233.0)
+        s.run(1_000)
+        s.r.pointer(2, 233.0, 233.0)
+        s.run(100)
+        assert s.r.app.screen.speaking
+    }
+}
+
+test "a_swipe_opens_the_messages" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        s.swipe(233.0, 340.0, 233.0, 120.0)
+        assert s.status() == "Derniers messages"
+    }
+}
+
+test "a_sleeping_badge_sends_one_black_image" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        let blacks: u64 = 0
+        let last = false
+        let now: u64 = 600
+        while now < 20_000 {
+            if s.r.frame(now) {
+                last = black(s.r.image())
+                if last { blacks += 1 }
+            }
+            now += 50
+        }
+        assert s.status() == "Veille"
+        assert blacks == 1
+        assert last
+        s.press(true)
+        assert s.r.frame(20_050)
+        assert !black(s.r.image())
+    }
+}
+
+test "boot_drops_the_phrase" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        let before = s.messages()
+        s.speak()
+        s.press(true)
+        s.silent(5_000)
+        assert s.status() == "Accueil"
+        assert same(s.messages(), before)
+    }
+}
+
+test "an_abandoned_phrase_is_not_sent_when_the_phone_returns" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        let before = s.messages()
+        s.r.fault(1)
+        s.run(100)
+        s.ask()
+        s.run(10_500)
+        s.r.fault(0)
+        s.silent(25_000)
+        assert same(s.messages(), before)
+    }
+}
+
+test "a_second_phrase_replaces_the_held_one" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        let before = s.messages()
+        s.r.fault(1)
+        s.run(100)
+        s.ask()
+        s.run(1_000)
+        s.ask()
+        s.run(10_500)
+        s.r.fault(0)
+        s.silent(25_000)
+        assert same(s.messages(), before)
+    }
+}
+
+test "dropping_a_second_phrase_leaves_nothing_held" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        let before = s.messages()
+        s.r.fault(1)
+        s.run(100)
+        s.ask()
+        s.run(1_000)
+        s.speak()
+        s.press(true)
+        s.run(12_000)
+        s.r.fault(0)
+        s.silent(25_000)
+        assert same(s.messages(), before)
+    }
+}
+
+test "a_phrase_whose_call_was_lost_is_not_sent" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        let before = s.messages()
+        s.speak()
+        s.press(false)
+        s.r.fault(1)
+        s.run(3_000)
+        s.r.fault(0)
+        s.silent(40_000)
+        assert same(s.messages(), before)
+    }
+}
+
+test "a_new_conversation_closes_the_call" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        s.ask()
+        s.run(3_500)
+        s.press(true)
+        s.run(100)
+        s.press(true)
+        s.run(15_500)
+        assert s.status() == "Veille"
+    }
+}
+
+test "a_new_conversation_is_listed_once_understood" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        s.press(true)
+        s.ask()
+        s.run(500)
+        assert s.listed()[1] == FIRST
+        s.run(1_000)
+        assert s.listed()[1].starts_with("Qu'est-ce que je peux")
+        assert s.listed().len() == 11
+        assert s.heading() == s.listed()[1]
+    }
+}
+
+test "a_long_answer_is_cut" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        for long in [false, false, true] {
+            s.ask()
+            s.run(3_500)
+            assert s.r.app.screen.cut == long
+        }
+        assert chars(s.r.app.screen.answer) <= 1_200
+    }
+}
+
+test "choosing_during_the_work_keeps_the_old_answer_quiet" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        s.ask()
+        s.open_list()
+        s.tap(233.0, OTHER_LINE_Y)
+        assert s.status() == "Accueil"
+        assert s.heading() != FIRST
+        s.silent(10_000)
+        assert s.r.app.screen.answer == ""
+    }
+}
+
+test "a_conversation_pushed_out_of_the_list_keeps_its_exchanges" {
+    let next = std.cell.Cell.new<i32>(NOTHING)
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), Chooser(next) } {
+        let s = Run.new()
+        // The last line of the list, chosen while a new conversation is about to push it out.
+        let last = s.listed()[10].clone()
+        s.press(true)
+        s.ask()
+        s.open_list()
+        s.choose(next, 10)
+        assert s.heading() == last
+        s.run(2_000)
+        let before = s.messages()
+        s.ask()
+        s.run(3_500)
+        s.press(true)
+        s.run(100)
+        assert s.messages().len() == before.len() + 2
+    }
+}
+
+test "the_answer_can_be_said_after_a_lost_link" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        s.r.output(false, false)
+        s.ask()
+        s.run(3_500)
+        s.r.fault(1)
+        s.run(200)
+        s.r.fault(0)
+        s.run(200)
+        s.r.pointer(0, 233.0, 233.0)
+        s.run(1_000)
+        s.r.pointer(2, 233.0, 233.0)
+        s.run(100)
+        assert s.r.app.screen.speaking
+        s.r.output(false, false)
+        s.run(100)
+        // It was discreet already.
+        assert s.r.app.screen.speaking
+    }
+}
+
+test "boot_does_not_cut_a_voice_lost_with_the_link" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        s.ask()
+        s.run(3_500)
+        assert s.r.app.screen.speaking
+        s.r.fault(1)
+        s.run(200)
+        s.r.fault(0)
+        s.run(200)
+        assert !s.r.app.screen.speaking
+        s.press(true)
+        s.run(100)
+        assert s.status() == "Accueil"
+    }
+}
+
+test "forgetting_the_phone_pairs_it_again" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        s.swipe(233.0, 120.0, 233.0, 340.0)
+        assert s.status() == "Réglages"
+        // A single swipe: another one at the end would close the settings.
+        s.swipe(233.0, 380.0, 233.0, 80.0)
+        s.run(500)
+        s.tap_until(true, { run => run.r.app.screen.confirm })
+        s.tap_until(false, { run => run.status() == "Association" })
+        assert s.status() == "Association"
+        assert chars(s.r.app.screen.code) == 7
+        s.run(5_500)
+        assert s.status() == "Accueil"
+        assert s.listed().len() == 11
+    }
+}
+
+test "the_badge_sleeps_after_the_call_ends" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        s.ask()
+        // 3 s of work, 15 s of voice, 20 s of call, then 15 s.
+        s.run(3_000 + 15_000 + 20_000 + 13_000)
+        assert s.status() == "Réponse"
+        s.run(3_000)
+        assert s.status() == "Veille"
+    }
+}
+
+test "ten_minutes_after_the_start_the_conversation_is_left" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        s.jump(TEN_MINUTES - 1_000)
+        assert s.heading() == FIRST
+        s.jump(1_000)
+        assert s.heading() == "Nouvelle conversation"
+        assert s.status() == "Veille"
+    }
+}
+
+test "ten_minutes_count_from_the_last_exchange" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        s.jump(300_000)
+        s.tap(233.0, 233.0)
+        s.ask()
+        s.run(40_000)
+        s.jump(TEN_MINUTES - 60_000)
+        assert s.heading() == FIRST
+        s.jump(60_000)
+        assert s.heading() == "Nouvelle conversation"
+    }
+}
+
+test "ten_minutes_count_from_a_choice" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        s.jump(300_000)
+        s.tap(233.0, 233.0)
+        s.open_list()
+        s.tap(233.0, OTHER_LINE_Y)
+        let chosen = s.heading()
+        assert chosen != FIRST
+        s.jump(TEN_MINUTES - 2_000)
+        assert s.heading() == chosen
+        s.jump(2_000)
+        assert s.heading() == "Nouvelle conversation"
+    }
+}
+
+test "a_phrase_held_past_ten_minutes_starts_a_new_conversation" {
+    let next = std.cell.Cell.new<i32>(NOTHING)
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), Chooser(next) } {
+        let s = Run.new()
+        let before = s.messages()
+        s.r.fault(1)
+        s.run(100)
+        s.jump(TEN_MINUTES)
+        s.ask()
+        s.r.fault(0)
+        s.run(5_000)
+        assert s.listed()[1].starts_with("Qu'est-ce que je peux")
+        assert s.heading() == s.listed()[1]
+        assert s.listed()[2] == FIRST
+        // Back to the first conversation: it got nothing.
+        s.open_list()
+        s.choose(next, 2)
+        assert s.heading() == FIRST
+        assert same(s.messages(), before)
+    }
+}
+
+test "a_question_goes_through_the_relay" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        s.r.use_phone(true)
+        s.r.relay_link(true)
+        assert s.r.relay_receive(LINKED)
+        s.run(100)
+        assert s.r.relay_take() == .Some("{\"ear\":true,\"speaker\":false,\"type\":\"output\"}")
+        assert said(s.r.relay_take(), "awake")
+        s.ask()
+        assert s.r.relay_turn() == 1
+        assert said(s.r.relay_take(), "start")
+        assert said(s.r.relay_take(), "send")
+        let _ = s.r.relay_receive("{\"type\":\"answer\",\"turn\":1,\"text\":\"Oui.\",\"cut\":false}")
+        s.run(100)
+        assert s.status() == "Réponse"
+        // A simulated fault does not act on the relay.
+        s.r.fault(1)
+        s.run(100)
+        assert s.status() == "Réponse"
+        assert s.r.voice() == ""
+    }
+}
+
+test "another_phone_makes_a_new_badge_with_the_same_settings" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        s.r.power(12, true)
+        s.r.output(false, false)
+        s.ask()
+        s.r.use_phone(true)
+        s.run(100)
+        assert s.status() == "Accueil"
+        assert s.r.relay_turn() == 0
+        assert s.r.app.screen.battery.starts_with("12 %")
+        s.r.relay_link(true)
+        assert said(s.r.relay_take(), "\"ear\":false")
+        s.r.use_phone(false)
+        assert s.r.relay_take() == .None
+        // The discreet output holds on the fictitious phone too.
+        s.run(500)
+        s.ask()
+        s.run(3_500)
+        assert s.r.app.screen.discreet
+    }
+}
+
+test "a_take_survives_a_socket_lost_before_the_relay_is_linked" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        s.r.use_phone(true)
+        s.speak()
+        s.r.relay_link(true)
+        s.run(100)
+        // The page takes what may leave, and the socket closes before the relay says `link`.
+        while s.r.relay_take() is .Some(_) {}
+        s.r.relay_link(false)
+        s.run(100)
+        s.press(false)
+        s.run(100)
+        assert s.status() == "Traitement"
+        s.r.relay_link(true)
+        let _ = s.r.relay_receive(LINKED)
+        s.run(100)
+        let sent: Vec<str> = []
+        while s.r.relay_take() is .Some(text) { sent.push(text) }
+        assert sent.len() == 4
+        assert sent[1].contains("start") && sent[2].contains("send") && sent[3].contains("awake")
+    }
+}
+
+test "a_new_loop_is_off_usb_silent_and_without_a_turn" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        assert !s.r.take_beep()
+        assert s.r.relay_turn() == 0
+        s.r.use_phone(true)
+        s.run(100)
+        assert !s.r.app.screen.battery.contains("en charge")
+    }
+}
+
+test "a_finger_beyond_the_screen_stops_at_its_last_pixel" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        // From 386, the last pixel is 79 away: one short of a swipe.
+        s.swipe(386.0, 233.0, 1_000.0, 233.0)
+        assert s.status() == "Accueil"
+        s.swipe(385.0, 233.0, 1_000.0, 233.0)
+        assert s.status() == "Conversations"
+    }
+}
+
+test "a_network_joined_from_the_settings_brings_an_update_that_installs" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        s.swipe(233.0, 120.0, 233.0, 320.0)
+        s.swipe(233.0, 330.0, 233.0, 330.0)
+        assert s.status() == "Wi-Fi"
+        s.run(1_000)
+        // The first network of the simulated board is open.
+        s.swipe(233.0, 150.0, 233.0, 150.0)
+        s.run(4_000)
+        s.swipe(110.0, 233.0, 330.0, 233.0)
+        assert s.r.app.screen.wifi_row == "Connecté à demo"
+        s.swipe(233.0, 420.0, 233.0, 420.0)
+        assert s.status() == "Mise à jour"
+        assert s.r.app.screen.headline == "Version 1.4.0 disponible"
+        // « Installer ».
+        s.swipe(233.0, 320.0, 233.0, 320.0)
+        assert s.r.app.screen.headline.starts_with("Téléchargement")
+        s.run(13_000)
+        assert s.status() == "Accueil"
+        s.swipe(233.0, 120.0, 233.0, 320.0)
+        assert s.r.app.screen.update_row.starts_with("Version 1.4.0")
+    }
+}
+
+test "an_injected_question_is_opened_and_answered" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        s.r.alert(0)
+        s.run(200)
+        assert s.status() == "Alerte"
+        s.settled_tap(233.0, 233.0)
+        assert s.status() == "Question"
+        s.settled_tap(233.0, 330.0)
+        s.run(1_200)
+        assert s.r.app.screen.done_title == "Réponse envoyée"
+    }
+}
+
+test "a_dictated_answer_opens_the_microphone_and_is_sent" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        s.r.alert(0)
+        s.run(800)
+        s.speak()
+        assert s.status() == "Écoute"
+        assert s.r.take_beep()
+        s.press(false)
+        s.run(1_200)
+        assert s.r.app.screen.done_title == "Réponse envoyée"
+    }
+}
+
+test "every_fault_shows_its_screen" {
+    let faults: Vec<(u8, u64, str)> = [
+        (1, 10_500, "Téléphone injoignable"),
+        (2, 1_500, "Pas de réseau"),
+        (3, 3_500, "Bluetooth coupé"),
+        (4, 1_500, "Appel refusé"),
+        (5, 1_500, "Non compris"),
+        (6, 3_500, "Échec du modèle"),
+        (7, 1_500, "Session expirée"),
+        (8, 3_500, "Validation"),
+    ]
+    for case in faults {
+        let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+        provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+            let s = Run.new()
+            s.r.fault(case.0)
+            s.run(100)
+            s.ask()
+            s.run(case.1)
+            assert s.status() == case.2
+        }
+    }
+}
+
+test "a_first_frame_that_finds_the_badge_asleep_is_black" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let r = Runtime.new(0)
+        assert r.frame(60_000)
+        assert r.status() == "Veille"
+        assert black(r.image())
+    }
+}
+
+fn repeated(text: str, times: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() * times)
+    for _ in 0..times { out.push_str(text) }
+    out.to_str() ?? ""
+}
+
+/// Messages of the relay that no honest one sends.
+fn hostile() -> Vec<str> {
+    let long = repeated("é", 20_000)
+    let lines = repeated("a\\n", 3_000)
+    let row: str = "{\"id\":\"$long\",\"title\":\"$long\",\"when\":\"$long\"}"
+    let rows = repeated("$row,", 3)
+    let small = repeated("{\"id\":\"\",\"title\":\"\",\"when\":\"\"},", 5_000)
+    let choice = repeated("{\"label\":\"$lines\",\"detail\":\"\"},", 3)
+    [
+        repeated("[", 100_000),
+        repeated("{\"type\":", 100_000),
+        "{\"type\":\"\\ud800\"}",
+        "{\"type\":\"phone\",\"name\":\"\\ud800\",\"can_replay\":true}",
+        "{\"type\":\"phone\",\"name\":\"\\u0000\\u202e$long\",\"can_replay\":true}",
+        "{\"type\":\"speaking\",\"turn\":1e400,\"on\":true}",
+        "{\"type\":\"speaking\",\"turn\":99999999999999999999999,\"on\":true}",
+        "{\"type\":\"speaking\",\"turn\":4294967295,\"on\":true}",
+        "{\"type\":\"call_closed\",\"turn\":4294967295}",
+        "{\"type\":\"current\",\"id\":\"$long\",\"title\":\"$long\"}",
+        "{\"type\":\"conversations\",\"items\":[${rows}$row]}",
+        "{\"type\":\"conversations\",\"items\":[${small}{\"id\":\"\",\"title\":\"\",\"when\":\"\"}]}",
+        "{\"type\":\"messages\",\"items\":[{\"mine\":true,\"text\":\"$lines\"}]}",
+        "{\"type\":\"answer\",\"turn\":1,\"text\":\"$lines\",\"cut\":true}",
+        "{\"type\":\"pairing_code\",\"code\":4294967295}",
+        "{\"type\":\"pairing_code\",\"code\":null}",
+        "{\"type\":\"waiting\",\"count\":65535,\"items\":[]}",
+        "{\"type\":\"waiting\",\"count\":0,\"items\":[{\"id\":\"\",\"kind\":\"question\",\"title\":\"\",\"text\":\"$long\"}]}",
+        "{\"type\":\"alert\",\"id\":\"a\",\"title\":\"\",\"sound\":true,\"ask\":{\"kind\":\"question\",\"index\":255,\"count\":0,\"text\":\"\",\"choices\":[],\"other\":false}}",
+        "{\"type\":\"alert\",\"id\":\"b\",\"title\":\"$long\",\"sound\":true,\"ask\":{\"kind\":\"question\",\"index\":255,\"count\":255,\"text\":\"$long\",\"choices\":[$choice{\"label\":\"\",\"detail\":\"\"}],\"other\":true}}",
+        "{\"type\":\"alert\",\"id\":\"c\",\"title\":\"\",\"sound\":true,\"ask\":{\"kind\":\"permission\",\"tool\":\"$long\",\"text\":\"$lines\",\"cut\":false}}",
+        "{\"type\":\"alert_result\",\"id\":\"z\",\"outcome\":\"sent\"}",
+    ]
+}
+
+test "no_message_of_the_relay_stops_the_badge" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide { sim.glass.LiveGlass(data), sim.glass.GlassSurface } {
+        let s = Run.new()
+        s.r.use_phone(true)
+        s.r.relay_link(true)
+        assert s.r.relay_receive(LINKED)
+        s.run(100)
+        s.ask()
+        for text in hostile() {
+            let _ = s.r.relay_receive(text)
+            s.run(100)
+            // What the message shows is touched, scrolled and closed.
+            s.tap(233.0, 330.0)
+            s.swipe(233.0, 340.0, 233.0, 120.0)
+            s.swipe(340.0, 233.0, 120.0, 233.0)
+            s.press(true)
+            s.run(100)
+        }
+        // The badge still works.
+        while s.r.relay_take() is .Some(_) {}
+        s.r.use_phone(false)
+        s.run(500)
+        s.ask()
+        s.run(3_500)
+        assert s.status() == "Réponse"
+    }
+}

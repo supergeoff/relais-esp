@@ -1,0 +1,692 @@
+//! State of the badge: buttons, phone messages, microphone level and time in, effects out.
+namespace badge.state
+
+/// The microphone closes after this long without speech.
+pub const SILENCE_MS: u64 = 20_000
+/// A phone that is still unreachable this long after PWR is missing.
+pub const PHONE_TIMEOUT_MS: u64 = 10_000
+/// How long "Phrase annulée" stays.
+pub const CANCELLED_NOTE_MS: u64 = 3_000
+/// Level from which the microphone hears speech.
+pub const SPEECH_LEVEL: f32 = 0.05
+/// A speaker that still plays after this long no longer keeps the badge awake.
+pub const PLAYING_LIMIT_MS: u64 = 600_000
+
+/// Two presses of PWR at most this far apart open the microphone.
+pub const DOUBLE_MS: u64 = 500
+
+pub const NEW_CONVERSATION: str = "Nouvelle conversation"
+
+@derive(Copy, Eq)
+pub enum Button { Pwr, Boot }
+
+@derive(Eq)
+pub enum Effect {
+    Phone(badge.messages.ToPhone)
+    /// Unless the phone's settings turned the beep off.
+    Chime(badge.speaker.Chime)
+    /// Silences the badge's own speaker at once, without waiting for the phone.
+    Hush
+}
+
+@derive(Copy, Eq)
+pub enum Screen {
+    Home
+    Listening
+    Working
+    Answer
+    Failure(badge.messages.Failure)
+    Approval
+    Pairing
+    Conversations
+    Messages
+    Settings
+    Networks
+    Password
+    Update
+    /// An alert not yet touched.
+    Alert
+    Question
+    Permission
+    Asleep
+}
+
+/// What the scene draws.
+pub struct View {
+    /// The screen of the exchange, which goes on under a consulted one.
+    pub main: Screen
+    /// The conversation in use; `None` is a new one.
+    pub current: view Option<str>
+    pub can_replay: bool
+    pub title: view str
+    /// The phrase as the phone understood it.
+    pub heard: view str
+    pub text: view str
+    /// The answer goes on in the chat.
+    pub cut: bool
+    pub level: f32
+    pub listening_ms: u64
+    /// "Phrase annulée".
+    pub cancelled: bool
+    /// "Sans la voix".
+    pub muted: bool
+    pub speaking: bool
+    pub pairing_code: Option<u32>
+    pub phone_name: view str
+    /// The last list received, readable without the phone.
+    pub conversations: view Vec<badge.messages.Conversation>
+    pub messages: view Vec<badge.messages.Message>
+    /// "Hors ligne".
+    pub offline: bool
+    /// "Oublier le téléphone ?".
+    pub confirm_forget: bool
+    /// The alert on screen.
+    pub alert: Option<view badge.messages.Alert>
+    /// What became of its answer, or "".
+    pub alert_note: view str
+    /// An answer has left and its result is awaited.
+    pub alert_locked: bool
+    /// The requests that wait, blocks first.
+    pub waiting: view Vec<badge.messages.Waiting>
+    pub waiting_count: u16
+    /// Whether "Autoriser" is offered.
+    pub can_allow: bool
+    /// The permission on screen is whole and drawable.
+    pub allowable: bool
+    /// The answer is over: the label of the choice sent, or "".
+    pub answered: Option<view str>
+}
+
+pub struct Badge {
+    pub screen: Screen
+    pub effects: Vec<Effect> = []
+    pub last_turn: u32 = 0
+    /// The take of the call under way.
+    pub call_turn: u32 = 0
+    pub alerts: badge.alerts.Alerts
+    /// The turn whose messages still count.
+    pub turn: Option<u32> = .None
+    /// The last turn sent, whose voice may still start, even after a failure.
+    pub sent: Option<u32> = .None
+    /// The turn whose voice is being said, so that a button can cut it.
+    pub voice: Option<u32> = .None
+    /// The voice is heard now, as far as the badge knows: it keeps awake, unlike `voice`,
+    /// which stays after a lost link so that a button can still cut it.
+    pub saying: bool = false
+    /// The badge's own speaker plays, since this time. It may go on after `voice` has ended: the
+    /// badge still has a reserve to play.
+    pub playing: Option<u64> = .None
+    /// `playing` within its limit, for what has no clock.
+    pub speaker_busy: bool = false
+    /// Since when the speaker is on, chimes included, and whether that still holds the flash.
+    pub sounding_since: Option<u64> = .None
+    pub sounding: bool = false
+    pub linked: bool = false
+    /// The first press of PWR, which waits for the second.
+    pub pwr_ms: Option<u64> = .None
+    pub opened_ms: u64
+    pub speech_ms: u64
+    pub spoken: bool = false
+    pub level: f32 = 0.0
+    pub cancelled_until_ms: u64 = 0
+    pub muted: bool = false
+    /// PWR beeps, unless the phone's settings say otherwise.
+    pub beep: bool
+    pub title: str
+    pub current: Option<str> = .None
+    pub heard: str = ""
+    pub text: str = ""
+    pub cut: bool = false
+    pub pairing_code: Option<u32> = .None
+    /// The consulted screen, drawn over `screen`, which keeps going underneath.
+    pub browsing: Option<Screen> = .None
+    /// An answer arrived behind the consulted screen.
+    pub ready: bool = false
+    /// The Wi-Fi and update pages.
+    pub pages: badge.network.Pages
+    pub forgetting: bool = false
+    pub asleep: bool = false
+    pub usb: bool = false
+    /// From `Start` until the call closes.
+    pub call_open: bool = false
+    /// Last gesture, button, end of call or USB removal: sleep counts from it.
+    pub active_ms: u64
+    pub phone_name: str
+    pub can_replay: bool = false
+    pub conversations: Vec<badge.messages.Conversation>
+    pub messages: Vec<badge.messages.Message> = []
+    /// A phone is associated: without one, nothing can receive the voice.
+    pub paired: bool
+    /// Which side to update, until a phone links again.
+    pub outdated: Option<badge.messages.Failure> = .None
+    /// The notes as last given to the flash, and whether they may differ from them since.
+    pub saved: badge.memory.Notes
+    pub unsaved: bool = false
+}
+
+/// `memory` is what the flash kept.
+pub fn Badge.new(now_ms: u64, memory: badge.memory.Memory) -> Badge {
+    let paired = memory.bond.is_some()
+    // The list to read without the phone: a title alone cannot be chosen.
+    let listed: Vec<badge.messages.Conversation> = []
+    for title in memory.notes.titles {
+        listed.push(badge.messages.Conversation { id: "", title: title.clone(), when: "" })
+    }
+    Badge {
+        pages: badge.network.Pages.new(),
+        screen: if paired { .Home } else { .Pairing },
+        alerts: badge.alerts.Alerts.new(),
+        opened_ms: now_ms,
+        speech_ms: now_ms,
+        beep: memory.notes.beep,
+        title: NEW_CONVERSATION.clone(),
+        active_ms: now_ms,
+        phone_name: memory.notes.phone_name.clone(),
+        conversations: listed,
+        paired,
+        saved: memory.notes.clone(),
+    }
+}
+
+/// PWR woke the badge from the deep sleep: it was the first press, made as the clock started.
+pub fn Badge.woken_by_pwr(mut b: Badge) {
+    b.pwr_ms = .Some(0)
+}
+
+/// A phone is associated: said by the firmware once a pairing succeeded. Nothing else says
+/// it, since a message of a forgotten phone may arrive late.
+pub fn Badge.bonded(mut b: Badge, now_ms: u64) needs { badge.network.Radio } {
+    b.tick(now_ms)
+    b.paired = true
+    if b.screen == .Pairing && b.pairing_code.is_none() {
+        b.active_ms = now_ms
+        b.screen = .Home
+    }
+}
+
+/// The badge's own speaker starts or stops, as the firmware sees it at each turn.
+pub fn Badge.playing(mut b: Badge, now_ms: u64, on: bool) {
+    if on {
+        if b.playing.is_none() { b.playing = .Some(now_ms) }
+    } else if b.playing.is_some() {
+        b.playing = .None
+        b.active_ms = now_ms
+    }
+    b.hear_speaker(now_ms)
+}
+
+/// The speaker is on or off, chimes included, as the firmware sees it at each turn.
+pub fn Badge.sounding(mut b: Badge, now_ms: u64, on: bool) {
+    let since: u64 = b.sounding_since ?? now_ms
+    b.sounding_since = if on { .Some(since) } else { .None }
+    b.sounding = on && now_ms.saturating_sub(since) < PLAYING_LIMIT_MS
+}
+
+/// A voice is heard, or about to be: a button may cut it.
+pub fn Badge.speaks(b: Badge) -> bool {
+    b.voice.is_some() || b.playing.is_some()
+}
+
+/// No take, call nor sound: the flash may be written, which stops the processor for a moment
+/// and would make a hole in the sound.
+pub fn Badge.quiet(b: Badge) -> bool {
+    // The phone may close the call of a take while the microphone is still open.
+    !b.call_open && b.screen != .Listening && !b.sounding
+}
+
+/// What to write to the flash, when it changed. Never during a call nor a take.
+pub fn Badge.take_notes(mut b: Badge) -> Option<badge.memory.Notes> {
+    if !b.quiet() || !b.unsaved { return .None }
+    b.unsaved = false
+    let titles: Vec<str> = []
+    for i in 0..std.num.min(b.conversations.len(), badge.memory.TITLES) {
+        titles.push(badge.memory.cut(b.conversations[i].title))
+    }
+    let notes = badge.memory.Notes {
+        phone_name: badge.memory.cut(b.phone_name),
+        beep: b.beep,
+        titles,
+    }
+    if notes == b.saved { return .None }
+    b.saved = notes.clone()
+    .Some(notes)
+}
+
+/// A press as the hand made it, at `pressed_ms`, which may be earlier than `now_ms`. A single
+/// PWR closes an open microphone, and otherwise only lights the screen.
+pub fn Badge.press(mut b: Badge, now_ms: u64, pressed_ms: u64, button: Button) needs { badge.network.Radio } {
+    let double = match b.pwr_ms {
+        .Some(first) => pressed_ms.saturating_sub(first) <= DOUBLE_MS
+        .None => false
+    }
+    b.pwr_ms = .None
+    if button == .Boot || b.screen == .Listening || double {
+        b.button(now_ms, button)
+        return
+    }
+    b.pwr_ms = .Some(pressed_ms)
+    b.tick(now_ms)
+    b.active_ms = now_ms
+    if b.asleep {
+        b.wake(now_ms)
+        b.present_alert(now_ms)
+    }
+}
+
+/// What a button asks for: BOOT, PWR over an open microphone, or PWR pressed twice.
+pub fn Badge.button(mut b: Badge, now_ms: u64, button: Button) needs { badge.network.Radio } {
+    let was_listening = b.screen == .Listening
+    // BOOT drops an open take even on the frame where the silence would send it.
+    if !(was_listening && button == .Boot) { b.tick(now_ms) }
+    b.active_ms = now_ms
+    if b.installing() { return }
+    if button == .Boot && b.asleep {
+        b.wake(now_ms)
+    } else if !was_listening && b.alert_screen().is_some() {
+        b.alert_button(now_ms, button)
+    } else if button == .Boot {
+        if !b.forgetting { b.boot(now_ms) }
+    } else if b.screen == .Listening {
+        b.close_mic(now_ms)
+    } else if was_listening {
+        // This press was meant to close the microphone, which `tick` has just done.
+    } else if b.screen == .Pairing {
+        b.wake(now_ms)
+        b.cut_voice()
+    } else {
+        match b.outdated {
+            .Some(failure) => b.refuse(now_ms, failure)
+            .None => b.open_mic(now_ms)
+        }
+    }
+    // A dictated take that ends gives the question back at once.
+    b.present_alert(now_ms)
+}
+
+pub fn Badge.phone(mut b: Badge, now_ms: u64, move message: badge.messages.FromPhone) needs { badge.network.Radio } {
+    b.tick(now_ms)
+    b.hear(now_ms, message)
+    b.present_alert(now_ms)
+}
+
+priv fn Badge.hear(mut b: Badge, now_ms: u64, move message: badge.messages.FromPhone) needs { badge.network.Radio } {
+    let of_alert = message is .Alert(_) | .AlertGone(_) | .AlertResult(_, _)
+    // Still in flight when « Oublier » was confirmed: nothing of it is learned.
+    let of_bond = of_alert || message is .Phone { .. } | .Conversations(_) | .Current { .. } | .Messages(_) | .Waiting { .. }
+    if of_bond && !b.paired { return }
+    if of_alert {
+        b.alert_message(now_ms, message)
+        return
+    }
+    match message {
+        .Link(linked) => b.link(now_ms, linked)
+        .PairingCode(code) => b.pairing(now_ms, code)
+        .Incompatible(failure) => if b.paired { b.incompatible(now_ms, failure) }
+        .Speaking(turn, on) => b.speaking(now_ms, turn, on)
+        .CallClosed(turn) => if turn >= b.call_turn { b.call_closed(now_ms) }
+        _ => {}
+    }
+    if message is .Understood(_, _) | .Answer { .. } | .Approval(_) | .Failed(_, _) {
+        b.progress(now_ms, message)
+    } else {
+        b.learn(message)
+    }
+}
+
+/// What the phone knows: itself and the conversations.
+priv fn Badge.learn(mut b: Badge, move message: badge.messages.FromPhone) needs { badge.network.Radio } {
+    match move message {
+        .Phone { name, can_replay } => {
+            b.phone_name = name
+            b.can_replay = can_replay
+            b.unsaved = true
+        }
+        .Conversations(list) => {
+            b.conversations = list
+            b.unsaved = true
+        }
+        .Messages(list) => b.messages = list
+        .Current { id, title } => b.follow_conversation(id, title)
+        .Settings { beep } => {
+            b.beep = beep
+            b.unsaved = true
+        }
+        .Waiting { items, count } => b.list_waiting(items, count)
+        _ => {}
+    }
+}
+
+/// How the request of a turn goes. A message of an old turn is ignored.
+priv fn Badge.progress(mut b: Badge, now_ms: u64, move message: badge.messages.FromPhone) {
+    if b.under_dictation(now_ms, message) { return }
+    match move message {
+        .Understood(turn, heard) => if b.awaits(turn) { b.heard = heard }
+        .Answer { turn, text, cut } => if b.awaits(turn) {
+            b.active_ms = now_ms
+            b.answer(text, cut)
+        }
+        .Approval(turn) => if b.awaits(turn) {
+            b.active_ms = now_ms
+            b.screen = .Approval
+        }
+        .Failed(turn, failure) => {
+            if b.dictation_failed(turn, failure) {
+                b.active_ms = now_ms
+            } else if b.turn == .Some(turn) {
+                b.failed(now_ms, failure)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The voice of a turn starts or ends.
+priv fn Badge.speaking(mut b: Badge, now_ms: u64, turn: u32, on: bool) {
+    if on && b.sent == .Some(turn) {
+        b.voice = .Some(turn)
+        b.saying = true
+    } else if !on && b.voice == .Some(turn) {
+        let _ = b.drop_voice()
+        b.active_ms = now_ms
+    }
+}
+
+priv fn Badge.call_closed(mut b: Badge, now_ms: u64) {
+    let _ = b.drop_voice()
+    b.end_call(now_ms)
+}
+
+/// The phone tells which conversation is in use. When it leaves the one whose answer is
+/// shown, outside any exchange, the answer goes too: PWR would not go on with it.
+priv fn Badge.follow_conversation(mut b: Badge, move id: Option<str>, move title: str) needs { badge.network.Radio } {
+    // Naming a new conversation is not leaving it.
+    let left = b.current.is_some() && b.current != id
+    let idle = !b.speaks() && b.browsing.is_none()
+    if left && idle && b.screen == .Answer { b.start_over("") }
+    b.current = id
+    b.title = title
+}
+
+/// Microphone level, from 0.0 to 1.0.
+pub fn Badge.level(mut b: Badge, now_ms: u64, level: f32) needs { badge.network.Radio } {
+    b.tick(now_ms)
+    if b.screen != .Listening { return }
+    b.level = level
+    if level >= SPEECH_LEVEL {
+        b.spoken = true
+        b.speech_ms = now_ms
+    }
+}
+
+pub fn Badge.tick(mut b: Badge, now_ms: u64) needs { badge.network.Radio } {
+    let waiting = b.screen == .Listening || b.screen == .Working
+    if waiting && !b.linked && now_ms.saturating_sub(b.opened_ms) >= PHONE_TIMEOUT_MS {
+        b.discard()
+        b.fail(now_ms, .PhoneMissing)
+    } else if b.screen == .Listening && now_ms.saturating_sub(b.speech_ms) >= SILENCE_MS {
+        b.close_mic(now_ms)
+    }
+    b.follow_radio(now_ms)
+    b.hear_speaker(now_ms)
+    b.alert_tick(now_ms)
+    b.present_alert(now_ms)
+    b.sleep_when_due(now_ms)
+}
+
+pub fn Badge.take_effect(mut b: Badge) -> Option<Effect> {
+    if b.effects.len() == 0 { return .None }
+    (try b.effects.remove(0)).ok()
+}
+
+/// The visible screen.
+pub fn Badge.screen(b: Badge) -> Screen needs { badge.network.Radio } {
+    if b.asleep { return .Asleep }
+    let under: Screen = b.browsing ?? b.screen
+    b.alert_screen() ?? under
+}
+
+pub fn Badge.view(b: Badge, now_ms: u64) -> View needs { badge.network.Radio } {
+    let listening = b.screen == .Listening
+    let (alert, alert_note, alert_locked) = b.alert_view()
+    View {
+        alert,
+        alert_note,
+        alert_locked,
+        waiting: b.alerts.waiting,
+        waiting_count: b.alerts.count,
+        can_allow: b.can_allow(),
+        allowable: b.allowable(),
+        answered: b.answered_with(),
+        main: b.screen,
+        current: b.current,
+        can_replay: b.can_replay,
+        title: b.title,
+        heard: b.heard,
+        text: b.text,
+        cut: b.cut,
+        level: if listening { b.level } else { 0.0 },
+        listening_ms: if listening { now_ms.saturating_sub(b.opened_ms) } else { 0 },
+        cancelled: now_ms < b.cancelled_until_ms,
+        muted: b.muted,
+        speaking: b.speaks(),
+        pairing_code: b.pairing_code,
+        phone_name: b.phone_name,
+        conversations: b.conversations,
+        messages: b.messages,
+        offline: !b.linked,
+        confirm_forget: b.forgetting,
+    }
+}
+
+pub fn Badge.send(mut b: Badge, move message: badge.messages.ToPhone) {
+    b.effects.push(.Phone(message))
+}
+
+/// A message of this turn counts, once the microphone is closed.
+priv fn Badge.awaits(b: Badge, turn: u32) -> bool {
+    b.turn == .Some(turn) && b.screen != .Listening
+}
+
+/// Forgets the previous exchange: its messages no longer count.
+pub fn Badge.end_turn(mut b: Badge) {
+    b.turn = .None
+    b.muted = false
+    b.cancelled_until_ms = 0
+}
+
+pub fn Badge.open_mic(mut b: Badge, now_ms: u64) needs { badge.network.Radio } {
+    b.cut_voice()
+    b.sent = .None
+    b.end_turn()
+    let _ = b.rouse()
+    b.leave_browsing()
+    b.call_open = true
+    b.clear_exchange()
+    let turn = b.start_take(now_ms)
+    b.call_turn = turn
+    b.send(.Start(turn))
+}
+
+/// Opens the microphone on a new turn; the caller says to the phone what it is for.
+pub fn Badge.start_take(mut b: Badge, now_ms: u64) -> u32 {
+    b.last_turn += 1
+    b.turn = .Some(b.last_turn)
+    b.opened_ms = now_ms
+    b.speech_ms = now_ms
+    b.spoken = false
+    b.level = 0.0
+    b.screen = .Listening
+    b.chime(.Open)
+    b.last_turn
+}
+
+pub fn Badge.chime(mut b: Badge, chime: badge.speaker.Chime) {
+    if b.beep { b.effects.push(.Chime(chime)) }
+}
+
+priv fn Badge.close_mic(mut b: Badge, now_ms: u64) needs { badge.network.Radio } {
+    if b.close_dictation(now_ms, b.spoken) { return }
+    match b.turn {
+        .Some(turn) if b.spoken => {
+            b.send(.Send(turn))
+            b.sent = .Some(turn)
+            b.screen = .Working
+            b.chime(.Sent)
+        }
+        _ => {
+            b.discard()
+            b.chime(.Cancelled)
+            b.screen = .Home
+        }
+    }
+}
+
+priv fn Badge.discard(mut b: Badge) {
+    if b.turn is .Some(turn) { b.send(.Discard(turn)) }
+    b.sent = .None
+    b.end_turn()
+    // Without a phone there is no call, and nothing would ever close it.
+    b.call_open = b.call_open && b.linked
+}
+
+priv fn Badge.boot(mut b: Badge, now_ms: u64) needs { badge.network.Radio } {
+    if b.screen == .Pairing {
+        b.cut_voice()
+    } else if b.screen == .Listening {
+        if !b.cancel_dictation("") {
+            b.discard()
+            b.cancelled_until_ms = now_ms.saturating_add(CANCELLED_NOTE_MS)
+            b.screen = .Home
+        }
+        b.chime(.Cancelled)
+    } else if b.speaks() {
+        b.mute()
+    } else if b.screen == .Working {
+        if !b.muted { b.mute() }
+    } else {
+        b.new_conversation()
+    }
+}
+
+priv fn Badge.drop_voice(mut b: Badge) -> Option<u32> {
+    b.saying = false
+    let voice = b.voice
+    b.voice = .None
+    voice
+}
+
+pub fn Badge.cut_voice(mut b: Badge) {
+    if b.speaks() { b.effects.push(.Hush) }
+    if b.drop_voice() is .Some(turn) { b.send(.Mute(turn)) }
+}
+
+/// Cuts the voice being said, or else mutes the awaited one ahead of time.
+pub fn Badge.mute(mut b: Badge) {
+    // Even with nothing heard yet: the voice may be on its way.
+    b.effects.push(.Hush)
+    let said = b.drop_voice()
+    let target: Option<u32> = if said.is_some() { said } else { b.turn }
+    if target is .Some(turn) { b.send(.Mute(turn)) }
+    b.sent = .None
+    b.muted = b.turn.is_some()
+}
+
+pub fn Badge.new_conversation(mut b: Badge) needs { badge.network.Radio } {
+    b.start_over(NEW_CONVERSATION.clone())
+    b.send(.NewConversation)
+}
+
+/// Home on another conversation, with nothing of the previous one.
+pub fn Badge.start_over(mut b: Badge, move title: str) needs { badge.network.Radio } {
+    b.sent = .None
+    b.end_turn()
+    b.title = title
+    b.current = .None
+    b.clear_exchange()
+    b.messages.clear()
+    b.leave_browsing()
+    b.screen = .Home
+}
+
+pub fn Badge.clear_exchange(mut b: Badge) {
+    b.heard = ""
+    b.text = ""
+    b.cut = false
+}
+
+priv fn Badge.answer(mut b: Badge, move text: str, cut: bool) {
+    b.text = text
+    b.cut = cut
+    b.ready = b.browsing.is_some()
+    b.screen = .Answer
+}
+
+priv fn Badge.fail(mut b: Badge, now_ms: u64, failure: badge.messages.Failure) {
+    // Even without a call, the failure stays long enough to be read.
+    b.call_open = false
+    b.active_ms = now_ms
+    b.end_turn()
+    b.screen = .Failure(failure)
+}
+
+/// No phrase can leave until one side is updated, not even one that waits for the link.
+priv fn Badge.incompatible(mut b: Badge, now_ms: u64, failure: badge.messages.Failure) needs { badge.network.Radio } {
+    b.outdated = .Some(failure)
+    let _ = b.cancel_dictation("")
+    if b.screen == .Working { b.discard() }
+    b.leave_browsing()
+    b.failed(now_ms, failure)
+}
+
+/// PWR says again which side to update, instead of opening the microphone.
+priv fn Badge.refuse(mut b: Badge, now_ms: u64, failure: badge.messages.Failure) needs { badge.network.Radio } {
+    b.cut_voice()
+    let _ = b.rouse()
+    b.leave_browsing()
+    b.fail(now_ms, failure)
+}
+
+/// The phone gave up. An open microphone closes first.
+priv fn Badge.failed(mut b: Badge, now_ms: u64, failure: badge.messages.Failure) {
+    if b.screen == .Listening { b.discard() }
+    b.fail(now_ms, failure)
+}
+
+/// Losing the link ends the call. A link that was never there waits for the timeout in `tick`.
+priv fn Badge.link(mut b: Badge, now_ms: u64, linked: bool) {
+    let lost = b.linked && !linked
+    let found = !b.linked && linked
+    b.linked = linked
+    // The phone may have missed a change while the link was down.
+    if found { b.send(.Awake(!b.asleep)) }
+    if linked { b.outdated = .None }
+    if !lost { return }
+    b.alert_link_lost()
+    b.end_call(now_ms)
+    if b.saying {
+        b.saying = false
+        b.active_ms = now_ms
+    }
+    // A phrase announced as lost never leaves later. Its voice may still be cut, in case
+    // the phone had it all.
+    if b.screen == .Working && b.turn is .Some(turn) { b.send(.Discard(turn)) }
+    if b.screen == .Listening || b.screen == .Working || b.screen == .Approval {
+        b.failed(now_ms, .LinkLost)
+    }
+}
+
+priv fn Badge.pairing(mut b: Badge, now_ms: u64, code: Option<u32>) needs { badge.network.Radio } {
+    b.pairing_code = code
+    if code.is_some() {
+        let _ = b.cancel_dictation("")
+        if b.screen == .Listening { b.discard() }
+        b.end_turn()
+        b.end_call(now_ms)
+        let _ = b.rouse()
+        b.leave_browsing()
+        b.screen = .Pairing
+    } else if b.screen == .Pairing {
+        b.active_ms = now_ms
+        if b.paired { b.screen = .Home }
+    }
+}

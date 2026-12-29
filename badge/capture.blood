@@ -1,0 +1,281 @@
+//! The take of the microphone: the left channel of the I2S stream cut into the voice blocks, the
+//! level that tells speech from silence, and what to do about a microphone that went mute. No
+//! hardware.
+namespace badge.capture
+
+/// The gain from a block's RMS, as a part of full scale, to the level of the badge, whose speech
+/// starts at 0.05: an RMS of 102 in PCM units. Set on the board from the log of each take. The
+/// first value rests on the recordings of the ES7210 phase, at the same 18 dB: held takes peaked
+/// around 2 000, so speech is a few hundred, and the weaker microphone read 17 in a quiet room.
+pub const MIC_GAIN: f32 = 16.0
+/// Bytes of one stereo frame: the left sample, then the right one.
+priv const FRAME_BYTES: u64 = 4
+/// Samples silenced at the start, 10 ms: the clocks restart there, and a click would pass for
+/// speech.
+priv const POP_SAMPLES: u64 = 160
+/// Samples after the beep that count for no level, 150 ms: the room still rings with it, and that
+/// must not pass for speech, or a silent take would be sent. They are kept in the voice.
+priv const ECHO_SAMPLES: u64 = 2_400
+/// Blocks as loud as speech that a take needs before any counts as such: 80 ms in all, since a
+/// word said as the microphone opens loses the start to `ECHO_SAMPLES`. The click
+/// of a button or a knock lasts one to three blocks, a short « oui » ten and more. The logs of the
+/// board give peaks only: 174 to 319 thousandths for speech, 59 for a take without words.
+pub const SPEECH_BLOCKS: u32 = 4
+/// A microphone that gives nothing but zeros for this long is dead.
+pub const STALL_MS: u64 = 500
+/// A microphone that worked this long after its reopening may be reopened again.
+pub const REARM_MS: u64 = 5_000
+
+/// The level of the badge for a block of this RMS, a part of full scale.
+pub fn level(rms: f32) -> f32 {
+    let scaled = rms * MIC_GAIN
+    if scaled < 1.0 { scaled } else { 1.0 }
+}
+
+/// The original's square root: two Newton steps from a guess by the exponent, exact to 0.1%.
+/// Kept as it is, so that the levels are the same to the bit.
+priv fn sqrt(x: f32) -> f32 {
+    if x <= 0.0 { return 0.0 }
+    let root = std.f32.from_bits((x.to_bits() >> 1) + 0x1fbd_1df5)
+    for _ in 0..2 { root = 0.5 * (root + x / root) }
+    root
+}
+
+/// The samples of a block that count for its level: the silenced ones would make a constant
+/// offset pass for sound.
+@derive(Copy)
+priv struct Sound {
+    count: i64 = 0
+    sum: i64 = 0
+    squares: i64 = 0
+}
+
+priv fn Sound.add(mut s: Sound, sample: i16) {
+    let wide = sample.to_i64()
+    s.count += 1
+    s.sum += wide
+    s.squares += wide * wide
+}
+
+/// Their level, without their constant offset.
+priv fn Sound.level(s: Sound) -> f32 {
+    if s.count == 0 { return 0.0 }
+    // Exact in integers, then a part of full scale.
+    let spread = s.count * s.squares - s.sum * s.sum
+    let variance = spread.to_f32() / (s.count * s.count).to_f32()
+    badge.capture.level(sqrt(variance) / 32768.0)
+}
+
+priv fn larger(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// One take, from the opening of the microphone to its end.
+pub struct Capture {
+    priv turn: u32
+    priv codec: badge.adpcm.Adpcm
+    priv pcm: [i16; 320]
+    priv filled: u64
+    /// The bytes of a stereo frame that is not whole yet.
+    priv frame: [u8; 4]
+    priv framed: u64
+    /// Samples still to silence.
+    priv pop: u64
+    /// Samples still to keep out of the level.
+    priv echo: u64
+    /// Blocks of the take as loud as speech.
+    priv loud: u32
+    /// The loudest block since the last reading, and of the whole take.
+    priv peak: f32
+    priv loudest: f32
+    /// The loudest block of what `echo` kept out of the level.
+    priv echoed: f32
+    /// The quietest block with nothing silenced nor missing.
+    priv floor: Option<f32>
+    /// Of the block being filled: what counts for its level, and the echo of the beep.
+    priv sound: Sound
+    priv ring: Sound
+    /// A left sample that is not zero came since the last `heard`.
+    priv alive: bool
+}
+
+pub fn Capture.new(turn: u32) -> Capture {
+    Capture {
+        turn,
+        codec: badge.adpcm.Adpcm {},
+        pcm: [0; 320],
+        filled: 0,
+        frame: [0; 4],
+        framed: 0,
+        pop: POP_SAMPLES,
+        echo: 0,
+        loud: 0,
+        peak: 0.0,
+        loudest: 0.0,
+        echoed: 0.0,
+        floor: .None,
+        sound: Sound {},
+        ring: Sound {},
+        alive: false,
+    }
+}
+
+pub fn Capture.turn(c: Capture) -> u32 {
+    c.turn
+}
+
+/// The beep has just been played: its echo is no speech.
+pub fn Capture.after_beep(mut c: Capture) {
+    c.echo = ECHO_SAMPLES
+}
+
+/// The stream starts again: what was left of a frame is gone, and it clicks again. A DMA
+/// may stop in the middle of a frame, which would give the other microphone from then on.
+pub fn Capture.reopened(mut c: Capture) {
+    c.framed = 0
+    c.pop = POP_SAMPLES
+}
+
+/// Whether the kept microphone gave anything since the last call. The clocks are the board's
+/// own, so the stream goes on without it, all zeros, which the noise of a working one never
+/// stays.
+pub fn Capture.heard(mut c: Capture) -> bool {
+    let alive = c.alive
+    c.alive = false
+    alive
+}
+
+/// Takes a piece of the stereo stream, of any length, and gives each block that it completes.
+pub fn Capture.add(mut c: Capture, stereo: [u8], out: (badge.session.VoiceBlock) -> ()) {
+    for byte in stereo {
+        c.frame[c.framed] = byte
+        c.framed += 1
+        if c.framed < FRAME_BYTES { continue }
+        c.framed = 0
+        let left = (c.frame[0].to_u16() | (c.frame[1].to_u16() << 8)).to_i16()
+        if left != 0 { c.alive = true }
+        let popped = c.pop > 0
+        if popped { c.pop -= 1 }
+        c.pcm[c.filled] = if popped { 0 } else { left }
+        let echo = c.echo > 0
+        if echo { c.echo -= 1 }
+        if !popped {
+            if echo { c.ring.add(left) } else { c.sound.add(left) }
+        }
+        c.filled += 1
+        if c.filled == badge.adpcm.BLOCK_SAMPLES { out(c.block()) }
+    }
+}
+
+/// Gives what remains as a last block, padded with silence: the end of the last word may be
+/// in it, and it is 20 ms at most.
+pub fn Capture.finish(mut c: Capture, out: (badge.session.VoiceBlock) -> ()) {
+    if c.filled > 0 { out(c.block()) }
+}
+
+/// The loudest level since the last reading.
+pub fn Capture.peak(mut c: Capture) -> f32 {
+    let peak = c.peak
+    c.peak = 0.0
+    peak
+}
+
+/// The loudest level of the take, its noise floor, to set `MIC_GAIN`, and the loudest level
+/// right after the beep, which counts for neither.
+pub fn Capture.summary(c: Capture) -> (f32, f32, f32) {
+    (c.loudest, c.floor ?? 0.0, c.echoed)
+}
+
+/// Blocks of the take as loud as speech, for the log.
+pub fn Capture.loud(c: Capture) -> u32 {
+    c.loud
+}
+
+/// The samples gathered so far, as a block.
+priv fn Capture.block(mut c: Capture) -> badge.session.VoiceBlock {
+    let count = c.sound.count
+    let level = c.sound.level()
+    c.sound = Sound {}
+    c.echoed = larger(c.echoed, c.ring.level())
+    c.ring = Sound {}
+    if level >= badge.state.SPEECH_LEVEL { c.loud = c.loud.saturating_add(1) }
+    // A short noise must not pass for speech: until enough, the badge hears just under it.
+    let under = badge.state.SPEECH_LEVEL * 0.99
+    let heard = if c.loud < SPEECH_BLOCKS && level > under { under } else { level }
+    c.peak = larger(c.peak, heard)
+    c.loudest = larger(c.loudest, level)
+    if count == 320 {
+        let floor = c.floor ?? level
+        c.floor = .Some(if level < floor { level } else { floor })
+    }
+    for i in c.filled..badge.adpcm.BLOCK_SAMPLES { c.pcm[i] = 0 }
+    c.filled = 0
+    let before = c.codec
+    badge.session.VoiceBlock {
+        predictor: before.predictor,
+        index: before.index,
+        data: c.codec.encode(c.pcm),
+    }
+}
+
+/// What to do about a microphone that went mute.
+@derive(Copy, Eq)
+pub enum Stalled {
+    Reopen
+    /// It was reopened already: the take ends.
+    GiveUp
+}
+
+/// Watches that the microphone of one take keeps giving. The clock only goes forward.
+pub struct Watch {
+    priv heard_ms: u64
+    /// When it was reopened, until it has worked long enough since.
+    priv reopened_ms: Option<u64>
+}
+
+pub fn Watch.new(now_ms: u64) -> Watch {
+    Watch { heard_ms: now_ms, reopened_ms: .None }
+}
+
+pub fn Watch.heard(mut w: Watch, now_ms: u64) {
+    w.heard_ms = now_ms
+    if w.reopened_ms is .Some(reopened) && now_ms.saturating_sub(reopened) >= REARM_MS {
+        w.reopened_ms = .None
+    }
+}
+
+pub fn Watch.check(mut w: Watch, now_ms: u64) -> Option<Stalled> {
+    if now_ms.saturating_sub(w.heard_ms) < STALL_MS { return .None }
+    .Some(w.fail(now_ms))
+}
+
+/// The DMA ran full and stopped: there is nothing to wait for.
+pub fn Watch.overrun(mut w: Watch, now_ms: u64) -> Stalled {
+    w.fail(now_ms)
+}
+
+priv fn Watch.fail(mut w: Watch, now_ms: u64) -> Stalled {
+    w.heard_ms = now_ms
+    let again = w.reopened_ms.is_some()
+    w.reopened_ms = .Some(now_ms)
+    if again { .GiveUp } else { .Reopen }
+}
+
+/// Turns on the two microphones of the ES7210 at `gain`, through `write`.
+pub fn activate_pair<E>(gain: u8, write: ([u8; 2]) -> () fails E) fails E {
+    let pairs: [[u8; 2]; 12] = [
+        [0x01, 0x34], // CLOCK_OFF: 0x3f with the shared and MIC1/2 clocks enabled.
+        [0x06, 0x00],
+        [0x40, 0x43],
+        [0x43, gain],
+        [0x44, gain],
+        [0x45, gain],
+        [0x46, gain],
+        [0x4b, 0xff],
+        [0x4c, 0xff],
+        [0x4b, 0x00],
+        [0x43, 0x10 | gain],
+        [0x44, 0x10 | gain],
+    ]
+    for i in 0..12 { write(pairs[i])? }
+}

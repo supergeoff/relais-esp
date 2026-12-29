@@ -1,0 +1,149 @@
+namespace chip.screen
+
+// Les tests de vendor/esp-hal-co5300/host-tests/waveshare_1_75c.rs, puis les contrôles de région.
+
+/// Note chaque appel en une ligne de texte.
+priv layer Panel.Record: Panel needs { chip.Tape } {
+    fn command(register: u8, data: [u8]) -> bool {
+        let line = "C ${register.to_u64()}"
+        for b in data { line.push(" ${b.to_u64()}") }
+        chip.Tape.note(line)
+        true
+    }
+    fn pixels(register: u8, data: [u16]) -> bool {
+        let line = "P ${register.to_u64()} ${data.len()}"
+        if data.len() <= 4 {
+            for p in data { line.push(" ${p.to_u64()}") }
+        } else {
+            line.push(" ${data[0].to_u64()} ${data[data.len() - 1].to_u64()}")
+        }
+        chip.Tape.note(line)
+        true
+    }
+    fn reset(high: bool) { chip.Tape.note("R ${high}") }
+    fn delay_ms(ms: u32) { chip.Tape.note("D ${ms.to_u64()}") }
+    fn wait() -> bool { true }
+}
+
+priv fn assert_started(mut s: Screen, mut found: Vec<str>) needs { Panel } {
+    if (try s.init()) is .Err(e) { found.push(e.name()) }
+}
+
+priv fn refusal(sent: Result<(), ScreenError>) -> str {
+    match sent {
+        .Ok(_) => "ok",
+        .Err(e) => e.name(),
+    }
+}
+
+/// La suite attendue d'`init` : commandes en décimal (0x36 = 54, 0x2a = 42...).
+priv const INIT: str = "R false; D 10; R true; D 150; C 54 0; C 58 85; C 254 32; C 25 16; C 28 160; C 254 0; C 196 128; C 58 85; C 53 0; C 83 32; C 81 255; C 99 255; C 42 0 6 1 215; C 43 0 0 1 209; D 600; C 17; D 600; C 41"
+
+test "screen: init matches the Waveshare 1.75C BSP" {
+    provide { chip.Tape.Memory } {
+        let ok = provide { Panel.Record } {
+            let s = Screen.new()
+            try {
+                s.init()?
+                true
+            } catch { e => e != .Transfer && false }
+        }
+        assert ok
+        assert chip.Tape.holds(0, INIT)
+    }
+}
+
+test "screen: the window offsets the columns only" {
+    provide { chip.Tape.Memory } {
+        let ok = provide { Panel.Record } {
+            let s = Screen.new()
+            let data: [u16; 4] = [0xf800, 0x07e0, 0x001f, 0xffff]
+            try {
+                s.init()?
+                s.write_area(464, 6, 2, 2, data)?
+                true
+            } catch { e => e != .Transfer && false }
+        }
+        assert ok
+        assert chip.Tape.holds(22, "C 42 1 214 1 215; C 43 0 6 0 7; P 44 4 63488 2016 31 65535")
+    }
+}
+
+test "screen: a full frame goes in RAMWR then 106 RAMWRC" {
+    provide { chip.Tape.Memory } {
+        let data: Vec<u16> = []
+        for i in 0..217156u64 { data.push((i % 65521).to_u16()) }
+        let ok = provide { Panel.Record } {
+            let s = Screen.new()
+            try {
+                s.init()?
+                s.write_area(0, 0, WIDTH, HEIGHT, data)?
+                true
+            } catch { e => e != .Transfer && false }
+        }
+        assert ok
+        // RAMWR, puis 105 RAMWRC pleins et un dernier de 136 octets.
+    let expected = "C 42 0 6 1 215; C 43 0 0 1 209; P 44 2048 0 2047"
+    for n in 1..107u64 {
+        let pixels = if n == 106 { 68u64 } else { 2048u64 }
+        let first = n * 2048
+        expected.push("; P 60 ${pixels} ${first % 65521} ${(first + pixels - 1) % 65521}")
+    }
+    assert chip.Tape.holds(22, expected)
+    }
+}
+
+test "screen: a bad region is refused before any write" {
+    provide { chip.Tape.Memory } {
+        let four: [u16; 4] = [0; 4]
+        let errors = provide { Panel.Record } {
+            let s = Screen.new()
+            let found: Vec<str> = []
+            found.push(refusal(try s.write_area(0, 0, 2, 2, four)))
+            assert_started(mut s, mut found)
+            found.push(refusal(try s.write_area(0, 0, 0, 2, four)))
+            found.push(refusal(try s.write_area(1, 0, 2, 2, four)))
+            found.push(refusal(try s.write_area(466, 0, 2, 2, four)))
+            found.push(refusal(try s.write_area(0, 0, 4, 2, four)))
+            std.text.join(found, " ")
+        }
+        assert errors == "NotInitialized InvalidSize Unaligned OutOfBounds InvalidDataLength"
+        assert chip.Tape.holds(0, INIT)
+    }
+}
+
+test "screen: off, sleep, wake and brightness" {
+    provide { chip.Tape.Memory } {
+        let ok = provide { Panel.Record } {
+            let s = Screen.new()
+            try {
+                s.init()?
+                s.display_off()?
+                s.sleep_in()?
+                s.sleep_out()?
+                s.display_on()?
+                s.set_brightness(16)?
+                true
+            } catch { e => e != .Transfer && false }
+        }
+        assert ok
+        assert chip.Tape.holds(22, "C 40; C 16; D 120; C 17; D 120; C 41; C 81 16")
+    }
+}
+
+test "screen: rotation and mirrors give the MADCTL of the original" {
+    let o = Orientation.upright()
+    assert o.madctl() == 0
+    o.rotation = .Deg90
+    assert o.madctl() == 0xa0
+    o.rotation = .Deg180
+    assert o.madctl() == 0xc0
+    o.rotation = .Deg270
+    assert o.madctl() == 0x60
+    o.mirror_x = true
+    assert o.madctl() == 0xe0
+    o.rotation = .Deg0
+    o.mirror_y = true
+    o.bgr = true
+    assert o.madctl() == 0xc8
+}

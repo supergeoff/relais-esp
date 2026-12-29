@@ -1,0 +1,17 @@
+namespace chip.apptrial
+
+// L'essai de la mise à jour du badge dans l'émulateur (`tool update-test app-good`), lié seulement quand
+// l'entrée de la construction est `board.apptrial.main`. `chip.updatetest` en dit les conventions : la
+// racine d'essai en flash, le point d'accès, le serveur local.
+
+pub layer Local: chip.nettask.Trial needs { chip.Chip } {
+    fn trust(mut c: net.control.Control) {
+        let der = chip.updatetest.root()
+        if der.is_empty() { chip.kernel.panic("maj: pas de racine d'essai en flash") }
+        chip.updatetest.trust(mut c, der.view_of())
+    }
+    fn begin(mailbox: view std.sync.Mutex<net.control.Mailbox>) { chip.updatetest.join_test(mailbox) }
+    fn turn(mailbox: view std.sync.Mutex<net.control.Mailbox>) {
+        if (mailbox.with { mut m => chip.updatetest.install_offered(mut m) }) { chip.kernel.say("maj: installation demandee\n") }
+    }
+}

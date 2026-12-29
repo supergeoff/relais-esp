@@ -1,0 +1,205 @@
+namespace tool
+
+const XTENSA_LAYOUT: str = "target datalayout = \"e-m:e-p:32:32-v1:8:8-i64:64-i128:128-n32\""
+const XTENSA_TRIPLE: str = "target triple = \"xtensa-esp-unknown-elf\""
+
+/// The first 64 entries of the pending drops and clones, 2.5 KiB per task, that the runtime keeps in
+/// thread locals: each task has its own in PSRAM, behind these pointers of chip/boot.blood.
+const WORK_LISTS: [(str, str); 2] = [("@__blood_dead_inline", "@chip_dead_list"), ("@__blood_clone_inline", "@chip_clone_list")]
+
+/// The runtime state that all the tasks share, thread locals aside. The first five are the heap, which
+/// `lock_heap` guards. The root holds the counter of `std.sync.next_unique_id`, read by atomics, and
+/// the thread pool, which has no thread here. The others are never written after the start, or only by
+/// the trap that stops the chip.
+const SHARED_STATE: [str; 12] = [
+    "@__blood_wasm_start", "@__blood_wasm_bump", "@__blood_wasm_top_free", "@__blood_wasm_bmap", "@__blood_wasm_bins",
+    "@__blood_rt_root", "@__blood_last_trap", "@__blood_buf_empty", "@__blood_argc", "@__blood_argv", "@__blood_environ",
+    "@__blood_test_skip_hook",
+]
+
+/// The thread locals that the linker puts in the state of each task: the `.bss.` patterns of the
+/// `.blood_task` section of chip/app.ld, without that prefix.
+fn task_state(script: str) -> Vec<str> fails { Error } {
+    let missing = Error { message: "chip/app.ld : section .blood_task absente" }
+    let start = script.find("\n  .blood_task : {") catch { NotFound => fail missing }
+    let end = script.find_from("_blood_task_end", start) catch { NotFound => fail missing }
+    let patterns: Vec<str> = []
+    let section = script[start..end].clone()
+    let words = section.replace("(", " ").replace(")", " ")
+    for word in words.split(" ") {
+        if word.starts_with(".bss.") { patterns.push(word[5..].clone()) }
+    }
+    patterns
+}
+
+/// `name` against a linker pattern with at most one `*`.
+fn matches(name: str, pattern: str) -> bool {
+    let star = pattern.find("*") catch { NotFound => return name == pattern }
+    name.len() + 1 >= pattern.len() && name.starts_with(pattern[..star]) && name.ends_with(pattern[star + 1..])
+}
+
+/// Two tasks may preempt each other only while these lists are complete: a new global, or a thread
+/// local that the linker would leave out of `tasks`, the state of each task, stops the build.
+fn refuse_shared_state(text: str, tasks: Vec<str>) -> () fails { Error } {
+    for line in text.split("\n") {
+        if !line.starts_with("@") || line.starts_with("@llvm.") { continue }
+        let equals = line.find(" = ") catch { NotFound => continue }
+        let head = line[equals..line.find_from("\"", equals) catch { NotFound => line.len() }]
+        if !head.contains(" global ") || head.contains(" external ") { continue }
+        let name = line[..equals]
+        let known = false
+        if head.contains(" thread_local") {
+            for pattern in tasks { known = known || matches(name[1..], pattern) }
+            if known { continue }
+            fail Error { message: "$name : un état par tâche que la section .blood_task de chip/app.ld ne range pas" }
+        }
+        for shared in SHARED_STATE { known = known || shared == name }
+        if !known {
+            fail Error { message: "$name : un état partagé entre les tâches que tool/ir.blood ne connaît pas" }
+        }
+    }
+}
+
+const HOLD_HEAP: str = "  %held = call i32 asm sideeffect \"rsil $0, 3\", \"=r,~{memory}\"()\n"
+const FREE_HEAP: str = "  call void asm sideeffect \"wsr.ps $0\\0Arsync\", \"r,~{memory}\"(i32 %held)\n"
+
+/// The wasm runtime has one thread and no lock in its allocator. Each walk of the free lists runs with
+/// the interrupts masked, so that tasks can allocate while they preempt each other. The copy of a
+/// block that moves and the clearing of a new one stay outside.
+fn lock_heap(text: str) -> str fails { Error } {
+    if !text.contains("\n@__blood_wasm_bins = ") { return text.clone() }
+    let alloc = "define private noalias ptr @__blood_wasm_alloc(i32 %size, i32 %align) #0 {\n"
+    let free = "define private void @__blood_wasm_free(ptr %p) #0 {\n"
+    let out = replace_only(text, alloc,
+        "$alloc$HOLD_HEAP  %p = call ptr @__blood_wasm_alloc_bare(i32 %size, i32 %align)\n$FREE_HEAP  ret ptr %p\n}\ndefine private noalias ptr @__blood_wasm_alloc_bare(i32 %size, i32 %align) #0 {\n")?
+    out = replace_only(out, free,
+        "$free$HOLD_HEAP  call void @__blood_wasm_free_bare(ptr %p)\n$FREE_HEAP  ret void\n}\ndefine private void @__blood_wasm_free_bare(ptr %p) #0 {\n")?
+    let start = out.find("define hidden ptr @realloc(ptr %p, i32 %bytes) #0 {\n") catch { NotFound => fail unknown_heap("realloc") }
+    let end = out.find_from("\n}\n", start) catch { NotFound => fail unknown_heap("realloc") }
+    // In place under the lock; a block that moves goes through the two functions above.
+    let body = out[start..end].clone()
+    body = replace_only(body, "\ninspect:\n", "\ninspect:\n$HOLD_HEAP")?
+    body = replace_only(body, "\nmove_blk:\n", "\nmove_blk:\n$FREE_HEAP")?
+    body = replace_only(body, "br i1 %too_big, label %oom, label %chk_fit\n", "br i1 %too_big, label %too_large, label %chk_fit\n")?
+    body = replace_only(body, "\noom:\n", "\ntoo_large:\n$FREE_HEAP  br label %oom\noom:\n")?
+    body = body.replace("\n  ret ptr %p\n", "\n$FREE_HEAP  ret ptr %p\n")
+    if body.split(FREE_HEAP).len() != 8 { fail unknown_heap("les sorties de realloc") }
+    "${out[..start]}$body${out[end..]}"
+}
+
+fn unknown_heap(what: str) -> Error {
+    Error { message: "tas de Blood : $what a changé, relire lock_heap (tool/ir.blood)" }
+}
+
+/// `text` with its only `from` replaced: the runtime of another Blood release stops the build.
+fn replace_only(text: str, from: str, by: str) -> str fails { Error } {
+    if text.split(from).len() != 2 { fail unknown_heap(from.trim()) }
+    text.replace(from, by)
+}
+
+/// Waiting for a mutex that is taken starts the thread pool of `std.rt`, 76 KiB with no other way in.
+/// There is no thread here: each mutex of `std` belongs to one task, and a taken one would never be
+/// given back. The board stops there, and the linker drops the pool. Tasks share through `chip.kernel`.
+fn drop_thread_pool(text: str) -> str {
+    let from: u64 = 0
+    while from < text.len() {
+        let at = text.find_from(" @blood$$std.sync.mutex_lock_slow_inner$$", from) catch { NotFound => return text.clone() }
+        from = at + 1
+        let start = text[..at].rfind("\n") catch { NotFound => continue }
+        if !text[start + 1..at].starts_with("define ") { continue }
+        let open = text.find_from("{\n", at) catch { NotFound => return text.clone() }
+        let end = text.find_from("\n}\n", at) catch { NotFound => return text.clone() }
+        let trap = if text.contains("\ndeclare void @llvm.trap()") { "" } else { "declare void @llvm.trap()\n" }
+        return "${text[..open + 2]}  call void @llvm.trap()\n  unreachable${text[end..end + 3]}$trap${text[end + 3..]}"
+    }
+    text.clone()
+}
+
+/// Turns the LLVM IR Blood emits for wasm32 into IR for the ESP32-S3 (SPEC § 6, rules 2 and 3).
+fn adapt_ir(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 64)
+    let skipping = false
+    for line in text.split("\n") {
+        if skipping {
+            if line == "}" { skipping = false }
+            continue
+        }
+        if line.starts_with("declare") && line.contains("@llvm.threadlocal.address") { continue }
+        // These three would call themselves: the ROM ones are used instead.
+        if line.starts_with("define ") {
+            let rom = rom_memory_function(line)
+            if !rom.is_empty() {
+                out.push_str(rom)
+                out.push_byte('\n')
+                skipping = true
+                continue
+            }
+        }
+        out.push_str(adapt_line(line))
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+/// The declaration that replaces a definition of memcpy, memmove or memset, or nothing.
+fn rom_memory_function(line: str) -> str {
+    if line.contains("@memcpy(") { return "declare ptr @memcpy(ptr, ptr, i32)" }
+    if line.contains("@memmove(") { return "declare ptr @memmove(ptr, ptr, i32)" }
+    if line.contains("@memset(") { return "declare ptr @memset(ptr, i32, i32)" }
+    ""
+}
+
+fn adapt_line(line: str) -> str {
+    if line.starts_with("target datalayout") { return XTENSA_LAYOUT.clone() }
+    if line.starts_with("target triple") { return XTENSA_TRIPLE.clone() }
+    if line.contains("_inline") {
+        for (list, pointer) in WORK_LISTS {
+            if line.starts_with("$list =") { return "$pointer = external global ptr" }
+            if line.ends_with("@llvm.threadlocal.address.p0(ptr $list)") {
+                return "${line[..line.find(" = ") catch { NotFound => 0 }]} = load ptr, ptr $pointer, align 4"
+            }
+        }
+    }
+    if line.starts_with("declare i32 @llvm.wasm.memory.size.i32") { return "declare i32 @board_heap_pages(i32)" }
+    if line.starts_with("declare i32 @llvm.wasm.memory.grow.i32") { return "declare i32 @board_heap_grow(i32, i32)" }
+    let s = line.clone()
+    if s.contains("\"target-") || s.contains("\"frame-pointer\"") {
+        for key in ["\"target-features\"=\"", "\"target-cpu\"=\"", "\"frame-pointer\"=\""] { s = drop_attribute(s, key) }
+    }
+    if s.contains("@llvm.wasm.memory.") {
+        s = s.replace("@llvm.wasm.memory.size.i32", "@board_heap_pages").replace("@llvm.wasm.memory.grow.i32", "@board_heap_grow")
+    }
+    if s.contains("@__heap_base") { s = s.replace("@__heap_base", "@blood_heap") }
+    if s.starts_with("@") {
+        for mode in ["", "(localdynamic)", "(initialexec)", "(localexec)"] { s = replace_keyword(s, " thread_local$mode ", " ") }
+    }
+    if s.contains("@llvm.threadlocal.address.p0(") { s = direct_address(s) }
+    if s.starts_with("define private ") || (s.starts_with("@") && s.contains(" = private ")) { s = replace_keyword(s, " private ", " internal ") }
+    s
+}
+
+/// Replaces a keyword once, and never inside the text of a constant.
+fn replace_keyword(move s: str, word: str, by: str) -> str {
+    let at = s.find(word) catch { NotFound => return s }
+    let quote = s.find("\"") catch { NotFound => s.len() }
+    if at > quote { return s }
+    "${s[..at]}$by${s[at + word.len()..]}"
+}
+
+/// Removes `"name"="value"`; `key` is the text up to the opening quote of the value.
+fn drop_attribute(move s: str, key: str) -> str {
+    let at = s.find(key) catch { NotFound => return s }
+    let end = s.find_from("\"", at + key.len()) catch { NotFound => return s }
+    let out = s[..at].clone()
+    out.push(s[end + 1..])
+    out
+}
+
+/// Without threads, the address of a thread local is the address of its global.
+fn direct_address(move s: str) -> str {
+    let equals = s.find(" = ") catch { NotFound => return s }
+    let call = s.find("@llvm.threadlocal.address.p0(") catch { NotFound => return s }
+    let name = s.find_from("@", call + 1) catch { NotFound => return s }
+    let end = s.find_from(")", name) catch { NotFound => return s }
+    "${s[..equals]} = getelementptr i8, ptr ${s[name..end]}, i32 0"
+}

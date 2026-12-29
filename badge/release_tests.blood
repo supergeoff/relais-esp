@@ -1,0 +1,174 @@
+namespace badge.release
+
+priv const HASH: str = "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+
+priv const RELEASE: str = "{\n  \"url\": \"https://api.github.com/repos/supergeoff/relais-esp/releases/12345\",\n  \"tag_name\": \"v0.2.1\",\n  \"name\": \"board-esp 0.2.1\",\n  \"draft\": false,\n  \"prerelease\": false,\n  \"body\": \"Première release OTA.\",\n  \"assets\": [\n    {\n      \"url\": \"https://api.github.com/repos/supergeoff/relais-esp/releases/assets/1\",\n      \"name\": \"board-esp.sha256\",\n      \"size\": 98,\n      \"digest\": \"sha256:7232627c1343512de6cf217d8657538f1796dba7e0a4f4b149f699f6e6571b47\",\n      \"uploader\": { \"login\": \"supergeoff\", \"type\": \"User\" },\n      \"browser_download_url\": \"https://github.com/supergeoff/relais-esp/releases/download/v0.2.1/board-esp.sha256\"\n    },\n    {\n      \"url\": \"https://api.github.com/repos/supergeoff/relais-esp/releases/assets/2\",\n      \"name\": \"board-esp.bin\",\n      \"size\": 1234567,\n      \"digest\": \"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\",\n      \"uploader\": { \"login\": \"supergeoff\", \"type\": \"User\" },\n      \"browser_download_url\": \"https://github.com/supergeoff/relais-esp/releases/download/v0.2.1/board-esp.bin\"\n    }\n  ]\n}"
+
+priv fn release_of(json: str) -> Option<Release> {
+    (try parse_release(std.bytes.of_str(json).view_of())).ok()
+}
+
+priv fn error_of(json: str) -> Option<ReleaseError> {
+    (try parse_release(std.bytes.of_str(json).view_of())).err()
+}
+
+priv fn version(text: str) -> Option<Version> {
+    Version.parse(std.bytes.of_str(text).view_of())
+}
+
+priv fn v(major: u16, minor: u16, patch: u16) -> Option<Version> {
+    .Some(Version { major, minor, patch })
+}
+
+priv fn has_digest(release: Release) -> bool {
+    let expected: [u8; 32] = [
+        0x9f, 0x86, 0xd0, 0x81, 0x88, 0x4c, 0x7d, 0x65, 0x9a, 0x2f, 0xea, 0xa0, 0xc5, 0x5a, 0xd0, 0x15,
+        0xa3, 0xbf, 0x4f, 0x1b, 0x2b, 0x0b, 0x82, 0x2c, 0xd1, 0x5d, 0x6c, 0x15, 0xb0, 0xf0, 0x0a, 0x08,
+    ]
+    release.digest == expected
+}
+
+test "badge-network version parse" {
+    assert version("v0.2.1") == v(0, 2, 1)
+    assert version("0.2.1") == version("v0.2.1")
+    assert version("0.10.0") > version("0.9.9")
+    for text in ["0.2", "v0.2.1-rc1", "0..1", "0.70000.0"] { assert version(text).is_none() }
+    assert version("0.65535.0") == v(0, 65535, 0)
+}
+
+test "badge-network release parses" {
+    let .Some(release) = release_of(RELEASE) else { assert false; return }
+    assert v(0, 2, 1) == .Some(release.version)
+    assert release.size == 1_234_567
+    assert has_digest(release)
+}
+
+test "badge-network body text does not match" {
+    let .Some(release) = release_of("{\n  \"tag_name\": \"v0.2.1\",\n  \"body\": \"Ancien format : \\\"tag_name\\\":\\\"v9.9.9\\\", \\\"name\\\":\\\"board-esp.bin\\\",\\\"size\\\":1\",\n  \"assets\": [\n    {\"name\": \"board-esp.bin\", \"size\": 1234567, \"digest\": \"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"}\n  ]\n}") else { assert false; return }
+    assert release.version.patch == 1
+    assert release.size == 1_234_567
+}
+
+test "badge-network escaped strings" {
+    let .Some(release) = release_of("{\n  \"body\": \"Guillemets \\\"x\\\", antislash \\\\, \\u00e9 et fin \\\\\",\n  \"tag_name\": \"v0.2.1\",\n  \"assets\": [{\"name\": \"board-esp.bin\", \"size\": 7, \"digest\": \"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"}]\n}") else { assert false; return }
+    assert release.size == 7
+    assert has_digest(release)
+}
+
+test "badge-network digest accepts upper case" {
+    let .Some(release) = release_of("{\"tag_name\":\"v0.2.1\",\"assets\":[{\"name\":\"board-esp.bin\",\"size\":1,\"digest\":\"sha256:9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08\"}]}") else { assert false; return }
+    assert has_digest(release)
+}
+
+test "badge-network nesting is bounded" {
+    assert release_of("{\"tag_name\":\"v0.2.1\",\"x\":[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]],\"assets\":[{\"name\":\"board-esp.bin\",\"size\":1,\"digest\":\"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"}]}").is_some()
+    assert error_of("{\"tag_name\":\"v0.2.1\",\"x\":[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]],\"assets\":[{\"name\":\"board-esp.bin\",\"size\":1,\"digest\":\"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"}]}") == .Some(.Json)
+}
+
+priv fn with_parts(before: str, first: str) -> str {
+    "{\"tag_name\":\"v0.2.1\",${before}\"assets\":[${first}{\"name\":\"board-esp.bin\",\"size\":1,\"digest\":\"$HASH\"}]}"
+}
+
+priv fn repeated(part: str, times: u64) -> str {
+    let out: str = ""
+    for _ in 0..times { out.push(part) }
+    out
+}
+
+/// An array nested `levels` deep.
+priv fn arrays(levels: u64) -> str {
+    let open = repeated("[", levels)
+    let close = repeated("]", levels)
+    "$open$close"
+}
+
+priv fn entries(value: str) -> Vec<str> {
+    ["$value,", "{\"name\":$value},", "{\"size\":$value},", "{\"x\":$value},"]
+}
+
+priv fn objects(levels: u64) -> str {
+    let open = repeated("{\"a\":", levels - 1)
+    let close = repeated("}", levels - 1)
+    "{\"tag_name\":\"v0.2.1\",\"assets\":${open}{}${close}}"
+}
+
+test "badge-network skipped values keep the whole depth" {
+    // An entry that is not an object, and fields of an unexpected type or name, are skipped
+    // with the whole depth budget.
+    for first in entries(arrays(16)) { assert release_of(with_parts("", first)).is_some() }
+    for first in entries(arrays(17)) { assert error_of(with_parts("", first)) == .Some(.Json) }
+    // An `assets` member that is not an array is skipped the same way.
+    assert error_of(objects(16)) == .Some(.NoAsset)
+    assert error_of(objects(17)) == .Some(.Json)
+}
+
+test "badge-network release errors" {
+    assert error_of("{\"assets\":[{\"name\":\"board-esp.bin\",\"size\":1,\"digest\":\"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"}]}") == .Some(.NoTag)
+    assert error_of("{\"tag_name\":\"latest\",\"assets\":[{\"name\":\"board-esp.bin\",\"size\":1,\"digest\":\"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"}]}") == .Some(.NoTag)
+    assert error_of("{\"tag_name\":\"v0.2.1\",\"assets\":[{\"name\":\"board-esp.sha256\",\"size\":1,\"digest\":\"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"}]}") == .Some(.NoAsset)
+    assert error_of("{\"tag_name\":\"v0.2.1\",\"assets\":[{\"name\":\"board-esp.bin\",\"size\":1}]}") == .Some(.NoDigest)
+    assert error_of("{\"tag_name\":\"v0.2.1\",\"assets\":[{\"name\":\"board-esp.bin\",\"size\":1,\"digest\":null}]}") == .Some(.NoDigest)
+    assert error_of("{\"tag_name\":\"v0.2.1\",\"assets\":[{\"name\":\"board-esp.bin\",\"size\":1,\"digest\":\"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a0\"}]}") == .Some(.NoDigest)
+    assert error_of("{\"tag_name\":\"v0.2.1\",\"assets\":[{\"name\":\"board-esp.bin\",\"size\":1") == .Some(.Json)
+    assert error_of("{\"tag_name\":\"v0.2.1\",\"assets\":null}") == .Some(.NoAsset)
+    assert error_of("[]") == .Some(.Json)
+}
+
+test "badge-network entries without fields are skipped" {
+    let .Some(release) = release_of("{\"tag_name\":\"v0.2.1\",\"assets\":[3,{},{\"name\":\"board-esp.bin\",\"size\":7,\"digest\":\"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"}]}") else { assert false; return }
+    assert release.size == 7
+    assert error_of("{}") == .Some(.NoTag)
+}
+
+test "badge-network bytes after the object are refused" {
+    assert error_of("{\"tag_name\":\"v0.2.1\",\"assets\":[{\"name\":\"board-esp.bin\",\"size\":1,\"digest\":\"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"}]} x") == .Some(.Json)
+}
+
+test "badge-network version displays without v" {
+    let .Some(read) = version("v0.2.1") else { assert false; return }
+    assert read.text() == "0.2.1"
+}
+
+test "badge-network version with a fourth field is refused" {
+    assert version("0.2.1.4").is_none()
+}
+
+test "badge-network parse const agrees with parse" {
+    let valid = ["0.2.1", "v0.2.1", "0.0.0", "10.20.30", "0.65535.0", "65535.65535.65535"]
+    let invalid = ["", "v", "0.2", "0.2.1.4", "0..1", "0.2.1-rc1", "0.70000.0", "a.b.c", "v0.2.1 ", ".2.1", "0.2.", "vv0.2.1", "0.2.1é"]
+    for text in valid { assert parse_const(text).is_some() && parse_const(text) == version(text) }
+    for text in invalid { assert parse_const(text).is_none() && version(text).is_none() }
+}
+
+const CURRENT: Option<Version> = parse_const("v0.2.1")
+
+test "badge-network parse const runs at compile time" {
+    assert CURRENT == version("0.2.1")
+}
+
+test "badge-network leading zero is refused" {
+    for text in ["v0.02.1", "v00.2.1", "0.2.01", "00.0.0", "v0.2.001"] {
+        assert version(text).is_none() && parse_const(text).is_none()
+    }
+    // A single zero is a valid field, and so is a field that starts with another digit.
+    assert version("v0.0.0") == v(0, 0, 0)
+    assert parse_const("0.0.0") == v(0, 0, 0)
+    assert parse_const("0.10.0") == version("0.10.0")
+}
+
+/// Data from the Internet: whatever it holds, the reader answers and never traps.
+test "badge-network hostile release never traps" {
+    let whole = std.bytes.of_str(RELEASE)
+    for end in 0..whole.len() { let _ = try parse_release(whole.view_of()[0..end]) }
+    let changed = std.bytes.of_str(RELEASE)
+    for at in 0..changed.len() {
+        let kept = changed[at]
+        for byte in [0u8, '"', '\\', '{', '[', ']', '}', ',', ':', 0xff] {
+            changed[at] = byte
+            let _ = try parse_release(changed.view_of())
+        }
+        changed[at] = kept
+    }
+    let deep = Vec.filled<u8>(100_000, '[')
+    assert (try parse_release(deep.view_of())).is_err()
+}

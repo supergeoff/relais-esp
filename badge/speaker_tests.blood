@@ -1,0 +1,119 @@
+namespace badge.speaker
+
+priv fn sound(mut pcm: [i16; 320]) -> Next {
+    for i in 0..320 { pcm[i] = 32767 }
+    .Sound
+}
+
+priv fn loud(mut pcm: [i16; 320]) -> Next {
+    let _ = sound(mut pcm)
+    .Ready
+}
+
+priv fn over(mut _pcm: [i16; 320]) -> Next { .Over }
+
+priv fn wait(mut _pcm: [i16; 320]) -> Next { .Wait }
+
+/// The next block, or `None` at the end.
+priv fn next(mut speech: Speech, pull: (mut [i16; 320]) -> Next) -> Option<i16> {
+    let pcm: [i16; 320] = [7; 320]
+    if speech.next(mut pcm, pull) { .Some(pcm[0]) } else { .None }
+}
+
+priv fn awake() -> Speech {
+    let speech = Speech.new()
+    for _ in 0..LEAD_BLOCKS {
+        // `sound` would show in the block if the lead pulled.
+        assert next(mut speech, sound) == .Some(0)
+    }
+    speech
+}
+
+test "speaker: full scale peaks at the level of the beep" {
+    let pcm: [i16; 320] = [0; 320]
+    pcm[0] = 32767
+    pcm[1] = -32768
+    pcm[3] = 800
+    level(mut pcm)
+    assert pcm[0] == 4095 && pcm[1] == -4096 && pcm[2] == 0 && pcm[3] == 100
+}
+
+test "speaker: the voice comes after 220 ms of silence" {
+    assert LEAD_BLOCKS * 20 == 220
+    let speech = awake()
+    assert next(mut speech, sound) == .Some(4095)
+}
+
+test "speaker: it ends after a tail of silence" {
+    let speech = awake()
+    for _ in 0..TAIL_BLOCKS { assert next(mut speech, over) == .Some(0) }
+    assert next(mut speech, over) == .None
+}
+
+test "speaker: a voice that goes on during the tail needs no lead" {
+    for voice in [false, true] {
+        let speech = awake()
+        let _ = next(mut speech, over)
+        if voice {
+            let _ = next(mut speech, sound)
+            assert next(mut speech, sound) == .Some(4095)
+        } else {
+            let _ = next(mut speech, wait)
+        }
+        for _ in 0..TAIL_BLOCKS { assert next(mut speech, over) == .Some(0) }
+        assert next(mut speech, over) == .None
+    }
+}
+
+test "speaker: both slots of a frame hold the sample" {
+    let pcm: [i16; 320] = [0; 320]
+    pcm[1] = 0x1234
+    let bytes: [u8; 1280] = [7; 1280]
+    stereo(pcm, mut bytes)
+    let first: [u8; 8] = [0, 0, 0, 0, 0x34, 0x12, 0x34, 0x12]
+    for i in 0..8 { assert bytes[i] == first[i] }
+}
+
+test "speaker: a block at its level is left as it is" {
+    let speech = awake()
+    assert next(mut speech, loud) == .Some(32767)
+}
+
+priv fn file_of(chime: Chime) -> Vec<u8> needs { std.sys.Fs } {
+    let name = chime.file()
+    std.sys.Fs.read("badge/sounds/$name") ?? []
+}
+
+/// Blocks and peak of a chime.
+priv fn measure(chime: Chime) -> (u64, u16) needs { std.sys.Fs } {
+    let bytes = file_of(chime)
+    assert bytes.len() % 640 == 0
+    let pcm: [i16; 320] = [0; 320]
+    let index: u64 = 0
+    let peak: u16 = 0
+    while chime_block(bytes.view_of(), index, mut pcm) {
+        index += 1
+        for i in 0..320 {
+            let s = pcm[i].to_i32()
+            let size = (if s < 0 { -s } else { s }).to_u16()
+            if size > peak { peak = size }
+        }
+    }
+    (index, peak)
+}
+
+test "speaker: the chimes are whole blocks at the level of the voice" {
+    provide { std.sys.Host } {
+        assert measure(.Open) == (10, 4096)
+        assert measure(.Sent) == (30, 4096)
+        assert measure(.Cancelled) == (28, 4096)
+    }
+}
+
+test "speaker: the alert chime is whole blocks" {
+    // Under a second, at the level of the others, and its own sound.
+    provide { std.sys.Host } {
+        assert measure(.Alert) == (40, 4096)
+        assert file_of(.Alert) != file_of(.Sent)
+    }
+}

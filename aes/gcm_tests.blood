@@ -1,0 +1,101 @@
+namespace aes.gcm
+
+/// AES-GCM entier avec les quatre fonctions, dans l'ordre où `std.crypto` les appelle.
+fn sealed(key: [u8], nonce: [u8; 12], aad: [u8], plain: [u8]) -> Vec<u8> {
+    let expanded: [u8; 240] = [0u8; 240]
+    let rounds: u64 = if key.len == 16 { 10 } else { 14 }
+    if key.len == 16 {
+        let k: [u8; 16] = [0u8; 16]
+        for i in 0..16u64 { k[i] = key[i] }
+        let e = aes.expand(k)
+        for i in 0..176u64 { expanded[i] = e[i] }
+    } else {
+        let k: [u8; 32] = [0u8; 32]
+        for i in 0..32u64 { k[i] = key[i] }
+        expanded = aes.expand256(k)
+    }
+    let keys: [u8; 240] = [0u8; 240]
+    keep_keys(expanded, mut keys)
+    let zero: [u8; 256] = [0u8; 256]
+    encrypt(keys, rounds, mut zero)
+    let table: [u8; 16] = [0u8; 16]
+    keep_h(zero[0..16], mut table)
+    let out: Vec<u8> = []
+    let j0: [u8; 16] = [0u8; 16]
+    let batch: [u8; 256] = [0u8; 256]
+    // Le compteur 1 donne J0, les suivants le flux : la position 16 est le premier octet du texte.
+    for p in 0..plain.len + 16 {
+        if p % 256 == 0 {
+            for b in 0..16u64 {
+                for i in 0..12u64 { batch[b * 16 + i] = nonce[i] }
+                std.bytes.store_u32_be_slice(mut batch, b * 16 + 12, (p / 16 + b + 1).to_u32())
+            }
+            encrypt(keys, rounds, mut batch)
+        }
+        if p < 16 { j0[p] = batch[p] } else { out.push(plain[p - 16] ^ batch[p % 256]) }
+    }
+    let tag: [u8; 16] = [0u8; 16]
+    seal_tag(table, j0, aad, out.view_of(), mut tag)
+    for b in tag { out.push(b) }
+    out
+}
+
+fn hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let digit: fn(u8) -> u8 = { c => if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
+    for i in 0..text.len() / 2 { out.push(digit(text.byte(i * 2)) * 16 + digit(text.byte(i * 2 + 1))) }
+    out
+}
+
+fn vector(key: str, nonce: str, aad: str, plain: str, cipher: str, tag: str) -> bool {
+    let n: [u8; 12] = [0u8; 12]
+    let bytes = hex(nonce)
+    for i in 0..12u64 { n[i] = bytes[i] }
+    sealed(hex(key).view_of(), n, hex(aad).view_of(), hex(plain).view_of()) == hex("$cipher$tag")
+}
+
+const PLAIN: str = "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255"
+const AAD: str = "feedfacedeadbeeffeedfacedeadbeefabaddad2"
+
+test "GCM: the vectors 1 to 4 of the specification, AES-128" {
+    let zero = "00000000000000000000000000000000"
+    let key = "feffe9928665731c6d6a8f9467308308"
+    let nonce = "cafebabefacedbaddecaf888"
+    let cipher = "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985"
+    assert vector(zero, "000000000000000000000000", "", "", "", "58e2fccefa7e3061367f1d57a4e7455a")
+    assert vector(zero, "000000000000000000000000", "", zero, "0388dace60b6a392f328c2b971b2fe78", "ab6e47d42cec13bdf53a67b21257bddf")
+    assert vector(key, nonce, "", PLAIN, cipher, "4d5c2af327cd64a62cf35abd2ba6fab4")
+    assert vector(key, nonce, AAD, PLAIN[..120], cipher[..120], "5bc94fbc3221a5db94fae95ae7121a47")
+}
+
+test "GCM: the vectors 13 to 16 of the specification, AES-256" {
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    let key = "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308"
+    let nonce = "cafebabefacedbaddecaf888"
+    let cipher = "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad"
+    assert vector(zero, "000000000000000000000000", "", "", "", "530f8afbc74536b9a963b4f1c4cb738b")
+    assert vector(zero, "000000000000000000000000", "", zero[..32], "cea7403d4d606b6e074ec5d3baf39d18", "d0d1c8a799996bf0265b98b5d48ab919")
+    assert vector(key, nonce, "", PLAIN, cipher, "b094dac5d93471bdec1a502270e3cc6c")
+    assert vector(key, nonce, AAD, PLAIN[..120], cipher[..120], "76fc6ece0f4e1768cddf8853bb2d551b")
+}
+
+fn random(mut rng: std.rand.Rng, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    for _ in 0..len { out.push((rng.next() >> 32 & 255).to_u8()) }
+    out
+}
+
+test "GCM: 12 000 random messages give what std.crypto gives" {
+    let rng = std.rand.seeded(20261229)
+    for round in 0..12000u64 {
+        let key = random(mut rng, if round % 2 == 0 { 16 } else { 32 })
+        let nonce: [u8; 12] = [0u8; 12]
+        for i in 0..12u64 { nonce[i] = (rng.next() & 255).to_u8() }
+        let aad = random(mut rng, rng.next() % (if round % 100 == 0 { 600 } else { 40 }))
+        // One message in a hundred crosses the sizes where `std.crypto` changes its tables.
+        let plain = random(mut rng, rng.next() % (if round % 100 == 0 { 6000 } else { 200 }))
+        let expected = std.bytes.Bytes.new()
+        std.crypto.aes_gcm_seal(key.view_of(), nonce, aad.view_of(), plain.view_of(), mut expected)?
+        assert sealed(key.view_of(), nonce, aad.view_of(), plain.view_of()) == std.bytes.Bytes.into_vec(move expected)
+    }
+}

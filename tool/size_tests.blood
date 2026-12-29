@@ -1,0 +1,37 @@
+namespace tool
+
+const FAST_AND_SLOW: str = """
+    declare hidden void @drop(ptr) alwaysinline #0
+    define internal i32 @leaf(i32 %x) alwaysinline #0 {
+      ret i32 %x
+    }
+    define internal i32 @middle(i32 %x) alwaysinline #0 {
+      %1 = call i32 @leaf(i32 %x)
+      ret i32 %1
+    }
+    define hidden i32 @blood$$scene_scene.draw(i32 %x) align 64 #0 {
+      %1 = call i32 @middle(i32 zeroext(i32 1)) #1
+      %2 = call i32 @middle(i32 %x) noinline
+      %3 = call i32 %f(i32 %x)
+      ret i32 %1
+    }
+    define hidden i32 @blood$$std.crypto.f(i32 %x) align 64 #0 {
+      %1 = call i32 @middle(i32 %x)
+      call void @drop(ptr null)
+      ret i32 %1
+    }
+    """
+
+test "tool: the drawing keeps its inlining and the rest is compiled for size" {
+    let ir = size_ir(FAST_AND_SLOW)
+    assert ir.contains("declare hidden void @drop(ptr) #0\n")
+    assert ir.contains("define internal i32 @leaf(i32 %x) minsize optsize #0 {\n")
+    // What the drawing inlines inlines in turn.
+    assert ir.contains("  %1 = call i32 @leaf(i32 %x) alwaysinline\n")
+    assert ir.contains(r"define hidden i32 @blood$scene_scene.draw(i32 %x) align 64 #0 {")
+    assert ir.contains("  %1 = call i32 @middle(i32 zeroext(i32 1)) alwaysinline #1\n")
+    assert ir.contains("  %2 = call i32 @middle(i32 %x) noinline\n")
+    assert ir.contains("  %3 = call i32 %f(i32 %x)\n")
+    assert ir.contains(r"define hidden i32 @blood$std.crypto.f(i32 %x) minsize optsize #0 {")
+    assert ir.contains("  %1 = call i32 @middle(i32 %x)\n  call void @drop(ptr null)\n")
+}

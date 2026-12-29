@@ -1,0 +1,47 @@
+namespace chip.app
+
+/// Les pilotes aux adresses 1 (boutons) et 2 (tactile).
+priv layer Inputs.Fake(pressed: bool, touched: bool, ready: bool): Inputs {
+    fn pressed(buttons: u32) -> bool { buttons == 1 && pressed }
+    fn touched(touch: u32) -> bool { touch == 2 && touched }
+    fn touch_ready(touch: u32) -> bool { touch == 2 && ready }
+}
+
+priv const ALL: Board = Board { buttons: .Some(1), touch: .Some(2), power: .Some(3), audio: .Some(4) }
+
+test "app: a mute touch chip fails the self-test, though its task runs" {
+    provide { Inputs.Fake(false, false, false) } { assert touch_level(.Some(2)) == 0 }
+    provide { Inputs.Fake(false, false, true) } {
+        assert touch_level(.Some(2)) == net.exchange.TOUCH_READY
+        assert touch_level(.None) == 0
+    }
+}
+
+test "app: an input already queued ends the rest without a wait" {
+    // La file garde l'entrée dont une attente plus courte a pris le signal.
+    for (pressed, touched, notice) in [(true, false, false), (false, true, false), (false, false, true)] {
+        let waits = provide { Inputs.Fake(pressed, touched, false) } { input_waits(ALL, notice) }
+        assert waits && rest_ms(waits, .None, .None, 1000) == .None
+    }
+    let waits = provide { Inputs.Fake(false, false, true) } { input_waits(ALL, false) }
+    assert !waits && rest_ms(waits, .None, .None, 1000) == .Some(chip.power.IDLE_MS.to_u32())
+    // Un pilote absent n'a rien en file.
+    let bare = Board { buttons: .None, touch: .None, power: .None, audio: .None }
+    assert !(provide { Inputs.Fake(true, true, true) } { input_waits(bare, false) })
+}
+
+test "app: the rest waits for the nearest deadline" {
+    assert rest_ms(false, .Some(1500), .Some(1200), 1000) == .Some(200)
+    assert rest_ms(false, .Some(1100), .Some(1200), 1000) == .Some(100)
+    assert rest_ms(false, .Some(900), .None, 1000) == .Some(0)
+    assert rest_ms(false, .None, .Some(1300), 1000) == .Some(300)
+}
+
+test "app: the deep sleep needs its three drivers" {
+    assert ALL.sleepers() is .Some((3, queues)) && queues.buttons == 1 && queues.touch == 2
+    assert Board { buttons: .None, touch: .Some(2), power: .Some(3), audio: .Some(4) }.sleepers().is_none()
+    assert Board { buttons: .Some(1), touch: .None, power: .Some(3), audio: .Some(4) }.sleepers().is_none()
+    assert Board { buttons: .Some(1), touch: .Some(2), power: .None, audio: .Some(4) }.sleepers().is_none()
+    // Le son manque : le badge dort quand même.
+    assert Board { buttons: .Some(1), touch: .Some(2), power: .Some(3), audio: .None }.sleepers().is_some()
+}

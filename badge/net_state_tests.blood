@@ -1,0 +1,133 @@
+namespace badge.net_state
+
+priv fn goes(from: Phase, event: Event, to: Phase, effect: Option<Effect>) -> bool {
+    let (next, made) = from.next(event)
+    next == to && made == effect
+}
+
+priv fn connecting(screen: bool, saved: bool) -> Phase { .Connecting { screen, saved } }
+priv fn failed(failure: Failure, saved: bool) -> Phase { .Failed { failure, saved } }
+priv fn auto() -> Phase { connecting(false, true) }
+priv fn join_saved() -> Option<Effect> { .Some(.Connect { screen: false }) }
+priv fn join_typed() -> Option<Effect> { .Some(.Connect { screen: true }) }
+
+test "badge-network save only after ip" {
+    let attempt = connecting(true, false)
+    assert goes(.Unconfigured, .Command(.Connect), attempt, join_typed())
+    // A wrong password never writes the record.
+    assert goes(attempt, .AuthFailed, failed(.Auth, false), .None)
+    // The address is what allows the write, and the time request follows it.
+    assert goes(attempt, .IpUp, .Fetching, .Some(.Save))
+    assert goes(.Fetching, .Saved, .Fetching, .Some(.FetchTime))
+    // The automatic attempt never writes the record again.
+    assert goes(auto(), .IpUp, .Fetching, .Some(.FetchTime))
+}
+
+test "badge-network busy rejects command" {
+    assert goes(auto(), .Command(.Scan), auto(), .None)
+    assert goes(auto(), .Command(.Forget), auto(), .None)
+    assert goes(connecting(true, false), .Command(.Connect), connecting(true, false), .None)
+    // Between attempts and once connected, a scan is allowed and keeps the phase.
+    assert goes(failed(.Dhcp, true), .Command(.Scan), failed(.Dhcp, true), .Some(.Scan))
+    assert goes(.Ready, .Command(.Scan), .Ready, .Some(.Scan))
+}
+
+test "badge-network retry after failure" {
+    assert goes(connecting(true, true), .DhcpFailed, failed(.Dhcp, true), .Some(.RetryIn(30)))
+    // The timer starts the saved network again. Nothing was erased on the way.
+    assert goes(failed(.Dhcp, true), .Timer, auto(), join_saved())
+    // An automatic attempt that fails is retried too.
+    assert goes(auto(), .AuthFailed, failed(.Auth, true), .Some(.RetryIn(30)))
+    // Without a saved record, a failed attempt waits for the screen.
+    assert goes(connecting(true, false), .RadioFailed, failed(.Radio, false), .None)
+}
+
+test "badge-network forget disconnects" {
+    assert goes(.Ready, .Command(.Forget), .Unconfigured, .Some(.Erase))
+    assert goes(.Unconfigured, .Erased, .Unconfigured, .Some(.Disconnect))
+    // A retry armed before the erase does nothing afterwards.
+    assert goes(.Unconfigured, .Timer, .Unconfigured, .None)
+}
+
+test "badge-network boot reads record" {
+    assert goes(.Unconfigured, .Boot { saved: false }, .Unconfigured, .None)
+    assert goes(.Unconfigured, .Boot { saved: true }, auto(), join_saved())
+}
+
+test "badge-network lost link reconnects" {
+    assert goes(.Ready, .Lost, auto(), join_saved())
+    assert goes(.Unconfigured, .Lost, .Unconfigured, .None)
+}
+
+test "badge-network time failure keeps link" {
+    let phase = failed(.Time, true)
+    assert goes(.Fetching, .TimeFailed, phase, .Some(.RetryIn(30)))
+    // The retry asks for the time again and does not reconnect.
+    assert goes(phase, .Timer, .Fetching, .Some(.FetchTime))
+    // A link drop during the wait reconnects.
+    assert goes(phase, .Lost, auto(), join_saved())
+}
+
+test "badge-network time refreshes hourly" {
+    assert goes(.Fetching, .TimeOk, .Ready, .Some(.RefreshIn(3600)))
+    assert goes(.Ready, .Timer, .Fetching, .Some(.FetchTime))
+}
+
+test "badge-network timers keep their step" {
+    assert goes(failed(.Dhcp, true), .Timer, auto(), join_saved())
+    assert goes(.Ready, .Timer, .Fetching, .Some(.FetchTime))
+    assert goes(failed(.Time, true), .Timer, .Fetching, .Some(.FetchTime))
+}
+
+test "badge-network status line" {
+    let unconfigured: Phase = .Unconfigured
+    assert unconfigured.status() == .Unconfigured
+    assert auto().status() == .Connecting
+    let fetching: Phase = .Fetching
+    assert fetching.status() == .Fetching
+    let ready: Phase = .Ready
+    assert ready.status() == .Ready
+    assert failed(.Time, true).status() == .Failed(.Time)
+}
+
+test "badge-network a page joins when nothing else would" {
+    let unconfigured: Phase = .Unconfigured
+    assert unconfigured.joins_on_request()
+    // A typed network failed before any was saved; one may have been saved since.
+    assert failed(.Auth, false).joins_on_request()
+    assert !failed(.Auth, true).joins_on_request()
+    let ready: Phase = .Ready
+    assert !ready.joins_on_request()
+}
+
+test "badge-network a typed join replaces the automatic one" {
+    let typed = connecting(true, true)
+    assert auto().automatic_join()
+    assert !typed.automatic_join()
+    assert goes(auto(), .Command(.Connect), typed, join_typed())
+    assert goes(auto(), .Command(.Scan), auto(), .None)
+    assert goes(typed, .Command(.Connect), typed, .None)
+}
+
+test "badge-network a cancelled join goes back to the saved network" {
+    assert goes(connecting(true, true), .Cancelled, auto(), join_saved())
+    assert goes(connecting(true, false), .Cancelled, .Unconfigured, .None)
+    assert goes(.Ready, .Cancelled, .Ready, .None)
+}
+
+test "badge-network a rejoin joins the saved network again" {
+    let (phase, effect) = failed(.Auth, true).next(.Command(.Rejoin))
+    assert phase.automatic_join()
+    assert effect == join_saved()
+    assert goes(.Unconfigured, .Command(.Rejoin), .Unconfigured, .None)
+}
+
+test "badge-network a rejoin joins a saved network that the phase does not know" {
+    let unseen: Phase = .Unconfigured
+    for phase in [unseen, failed(.Auth, false)] {
+        let (next, effect) = phase.next(phase.rejoin_event(true))
+        assert next.automatic_join()
+        assert effect == join_saved()
+        assert goes(phase, phase.rejoin_event(false), phase, .None)
+    }
+}

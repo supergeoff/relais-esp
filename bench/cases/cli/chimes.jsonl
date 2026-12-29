@@ -1,0 +1,4 @@
+{"covers":["CLI-007"],"id":"open","in":{"script":"chimes.mjs"},"out":{"bytes":6400,"code":0,"file":"pcm/open.pcm","peak":4096,"sha256":"9357f23ccbbbee3fdc6aeb8dd6e9e8497617fe8c60625a00f4e6bb64a8ebf443"}}
+{"covers":["CLI-007"],"id":"sent","in":{"script":"chimes.mjs"},"out":{"bytes":19200,"code":0,"file":"pcm/sent.pcm","peak":4096,"sha256":"a23ec704046cbfe3e92ed1440df5ed9853d706e491d652e5579c9e172a80f22f"}}
+{"covers":["CLI-007"],"id":"cancelled","in":{"script":"chimes.mjs"},"out":{"bytes":17920,"code":0,"file":"pcm/cancelled.pcm","peak":4096,"sha256":"f26f7639e826faace1a8a43f4504bac0837683715ee96c2745ca68d22e9bf9d9"}}
+{"covers":["CLI-007"],"id":"alert","in":{"script":"chimes.mjs"},"out":{"bytes":25600,"code":0,"file":"pcm/alert.pcm","peak":4096,"sha256":"87eb8a583f626bf46b92f4d6f0126102389ef3d7d0c62532271cbf6cfb87f6fe"}}

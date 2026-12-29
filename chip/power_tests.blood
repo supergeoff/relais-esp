@@ -1,0 +1,93 @@
+namespace chip.power
+
+// L'IMU, les codecs et les décisions de la veille, sur un bus en mémoire.
+
+/// Répond `id` à l'identité de l'IMU à l'adresse donnée, refuse l'adresse `dead`, et rend pour les
+/// autres lectures le numéro du registre.
+priv layer chip.i2c.Bus.Board(imu: u8, dead: u8): chip.i2c.Bus needs { chip.Tape } {
+    fn write(address: u8, data: [u8]) fails { chip.i2c.I2cError } {
+        chip.Tape.note("w ${address.to_u64()} ${data[0].to_u64()} ${data[1].to_u64()}")
+        if address == dead { fail chip.i2c.I2cError.Nack }
+    }
+    fn read(address: u8, mut into: [u8]) fails { chip.i2c.I2cError } {
+        assert false
+    }
+    fn write_read(address: u8, data: [u8], mut into: [u8]) fails { chip.i2c.I2cError } {
+        chip.Tape.note("r ${address.to_u64()} ${data[0].to_u64()}")
+        if address == dead { fail chip.i2c.I2cError.Nack }
+        if address == 0x6b || address == 0x6a {
+            if address != imu { fail chip.i2c.I2cError.Nack }
+            into[0] = if data[0] == 0 { 5u8 } else { 0x60u8 }
+        } else {
+            into[0] = data[0]
+        }
+    }
+}
+
+priv layer Report.Tape: Report needs { chip.Tape } {
+    fn line(text: str) { chip.Tape.note(text) }
+}
+
+test "power: the IMU is stopped at either address, the oscillator last" {
+    provide { chip.Tape.Memory } {
+        provide { chip.i2c.Bus.Board(0x6a, 0) } {
+            assert (try chip.imu.stop()) == .Ok(true)
+            assert chip.Tape.holds(0, "r 107 0; r 106 0; w 106 8 0; r 106 2; w 106 2 97")
+        }
+    }
+    provide { chip.Tape.Memory } {
+        provide { chip.i2c.Bus.Board(0, 0) } {
+            assert (try chip.imu.stop()) == .Ok(false)
+        }
+    }
+}
+
+test "power: the codecs rest and come back last register first, their values read once" {
+    let saved = Codecs {}
+    provide { chip.Tape.Memory } {
+        provide { chip.i2c.Bus.Board(0, 0), Report.Tape } {
+            switch_codecs(mut saved, true)
+            assert chip.Tape.holds(0, "r 107 0; r 106 0; r 64 75; r 64 76; r 64 64; r 64 6; r 64 1; w 64 75 255; w 64 76 255; w 64 64 192; w 64 6 7; w 64 1 127; r 24 50; r 24 14; r 24 18; r 24 0; r 24 1; r 24 13; w 24 50 0; w 24 14 255; w 24 18 2; w 24 0 31; w 24 1 0; w 24 13 252")
+        }
+    }
+    provide { chip.Tape.Memory } {
+        provide { chip.i2c.Bus.Board(0, 0), Report.Tape } {
+            switch_codecs(mut saved, false)
+            assert chip.Tape.holds(0, "w 24 13 13; w 24 1 1; w 24 0 0; w 24 18 18; w 24 14 14; w 24 50 50; w 64 1 1; w 64 6 6; w 64 64 64; w 64 76 76; w 64 75 75; w 64 0 113; w 64 0 65")
+        }
+    }
+}
+
+test "power: a codec that does not answer is neither written nor restored" {
+    let saved = Codecs {}
+    provide { chip.Tape.Memory } {
+        provide { chip.i2c.Bus.Board(0, 0x40), Report.Tape } {
+            switch_codecs(mut saved, true)
+        }
+    }
+    assert saved.mics.is_none() && saved.speaker.is_some()
+}
+
+test "power: the deep sleep writes the rest of the codecs, ES7210 first" {
+    provide { chip.Tape.Memory } {
+        provide { chip.i2c.Bus.Board(0, 0x40), Report.Tape } {
+            power_down()
+            assert chip.Tape.holds(0, "r 107 0; r 106 0; Sleep: no IMU found at 0x6B or 0x6A; w 64 75 255; Sleep: ES7210 not at rest: AcknowledgeCheckFailed; w 24 50 0; w 24 14 255; w 24 18 2; w 24 0 31; w 24 1 0; w 24 13 252")
+        }
+    }
+}
+
+test "power: the pins rest high but PWR, the armed ones wait for the active level" {
+    assert at_rest((1u32 << 11) | 1) == [true, true, true]
+    assert at_rest(1u32 << 3) == [false, false, false]
+    assert deep_pins([true, false, true]) == chip.sleep.Pins { touch_high: .Some(false), pwr_high: .Some(true) }
+}
+
+test "power: without a battery the last charge stays" {
+    let t = chip.axp2101.Telemetry {
+        battery_percent: .None, charge_stage: .Done, aldo1_enabled: true,
+        aldo1_setpoint_mv: .None, usb_present: true, flow: .Standby,
+    }
+    assert merge(.Some(Reading { percent: .Some(40), usb: false }), t) == Reading { percent: .Some(40), usb: true }
+    assert merge(.None, t) == Reading { percent: .None, usb: true }
+}

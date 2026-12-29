@@ -1,0 +1,212 @@
+//! HTTP/1.1 response heads and chunked bodies, as the updater reads them from the socket. Every
+//! byte comes from the Internet: nothing here may trap.
+namespace badge.http
+
+/// Suffix of the host names that serve release assets. `asset_location` accepts only these hosts.
+priv const GITHUB_SUFFIX: str = ".githubusercontent.com"
+
+/// Scheme that `asset_location` requires.
+priv const HTTPS: str = "https://"
+
+/// Index of the first `\r\n` from `from`.
+priv fn find_crlf(text: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while at + 1 < text.len() {
+        if text[at] == '\r' && text[at + 1] == '\n' { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// Position just after the `\r\n\r\n` that ends a response head, or `None` while the head is
+/// incomplete.
+pub fn head_end(buf: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    while at + 3 < buf.len() {
+        if buf[at] == '\r' && buf[at + 1] == '\n' && buf[at + 2] == '\r' && buf[at + 3] == '\n' {
+            return .Some(at + 4)
+        }
+        at += 1
+    }
+    .None
+}
+
+/// Code of the status line, such as `302` for `HTTP/1.1 302 Found`.
+pub fn status(head: [u8]) -> Option<u16> {
+    let end: u64 = find_crlf(head, 0) ?? head.len()
+    let space: u64 = 0
+    while space < end && head[space] != ' ' { space += 1 }
+    if space < 5 || space == end || !same(head[0..5], "HTTP/") { return .None }
+    let from = space + 1
+    let to = from
+    while to < end && head[to] != ' ' { to += 1 }
+    if to - from != 3 { return .None }
+    let .Some(code) = badge.digits.number(head[from..to]) else { return .None }
+    .Some(code.to_u16())
+}
+
+priv fn same(bytes: [u8], text: str) -> bool {
+    if bytes.len() != text.len() { return false }
+    for i in 0..text.len() {
+        if bytes[i] != text.byte(i) { return false }
+    }
+    true
+}
+
+priv fn lower(byte: u8) -> u8 {
+    if byte >= 'A' && byte <= 'Z' { byte + 32 } else { byte }
+}
+
+priv fn same_ignoring_case(bytes: [u8], text: str) -> bool {
+    if bytes.len() != text.len() { return false }
+    for i in 0..text.len() {
+        if lower(bytes[i]) != lower(text.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_blank(byte: u8) -> bool {
+    byte == ' ' || byte == '\t' || byte == '\n' || byte == 0x0c || byte == '\r'
+}
+
+/// The bounds of `bytes[from..to]` without the ASCII blanks around it.
+priv fn trimmed(bytes: [u8], from: u64, to: u64) -> (u64, u64) {
+    let start = from
+    let end = to
+    while start < end && is_blank(bytes[start]) { start += 1 }
+    while end > start && is_blank(bytes[end - 1]) { end -= 1 }
+    (start, end)
+}
+
+/// Where the value of the first header named `name` lies in `head`.
+priv fn find_header(head: [u8], name: str) -> Option<(u64, u64)> {
+    let .Some(first) = find_crlf(head, 0) else { return .None }
+    let at = first + 2
+    while at < head.len() {
+        let end: u64 = find_crlf(head, at) ?? head.len()
+        if end == at { break }
+        let colon = at
+        while colon < end && head[colon] != ':' { colon += 1 }
+        if colon < end && same_ignoring_case(head[at..colon], name) {
+            return .Some(trimmed(head, colon + 1, end))
+        }
+        at = end + 2
+    }
+    .None
+}
+
+/// Value of the first header named `name`, with the name compared without case. Only the lines
+/// between the status line and the blank line are searched.
+pub fn header(head: [u8], name: str) -> Option<Vec<u8>> {
+    let .Some(found) = find_header(head, name) else { return .None }
+    let out = Vec.with_capacity<u8>(found.1 - found.0)
+    for i in found.0..found.1 { out.push(head[i]) }
+    .Some(out)
+}
+
+/// Value of `Content-Length`, when it is a decimal number that fits in a `u32`.
+pub fn content_length(head: [u8]) -> Option<u32> {
+    let .Some(found) = find_header(head, "Content-Length") else { return .None }
+    badge.digits.number(head[found.0..found.1])
+}
+
+/// True when the last coding of `Transfer-Encoding` is `chunked`.
+pub fn is_chunked(head: [u8]) -> bool {
+    let .Some(found) = find_header(head, "Transfer-Encoding") else { return false }
+    let from = found.1
+    while from > found.0 && head[from - 1] != ',' { from -= 1 }
+    let coding = trimmed(head, from, found.1)
+    same_ignoring_case(head[coding.0..coding.1], "chunked")
+}
+
+/// Decodes in place a chunked body, which `buf` holds in full, and returns the length of the
+/// decoded data, which then sits at the start of `buf`. Chunk extensions and trailers are skipped.
+/// Gives `None` when a chunk size is not hexadecimal, when a chunk is cut short, or when the
+/// body lacks its last chunk and the blank line after it.
+pub fn dechunk(mut buf: [u8]) -> Option<u64> {
+    let read: u64 = 0
+    let written: u64 = 0
+    loop {
+        let .Some(line_end) = find_crlf(buf, read) else { return .None }
+        let .Some(size) = chunk_size(buf[read..line_end]) else { return .None }
+        let data = line_end + 2
+        if size == 0 {
+            if !skip_trailers(buf, data) { return .None }
+            return .Some(written)
+        }
+        // A size past the buffer is refused before any sum, which it could overflow.
+        if size > buf.len() - data || buf.len() - data - size < 2 { return .None }
+        if buf[data + size] != '\r' || buf[data + size + 1] != '\n' { return .None }
+        // `written` never passes `data`, so this copy moves data toward the start of `buf`.
+        for i in 0..size { buf[written + i] = buf[data + i] }
+        read = data + size + 2
+        written += size
+    }
+}
+
+/// The size of a chunk in hexadecimal. The chunk extensions after a `;` are ignored.
+priv fn chunk_size(line: [u8]) -> Option<u64> {
+    let size: u64 = 0
+    let digits: u64 = 0
+    for byte in line {
+        if byte == ';' { break }
+        let .Some(digit) = badge.digits.hex_digit(byte) else { return .None }
+        if size > 0x0fff_ffff_ffff_ffff { return .None }
+        size = size * 16 + digit.to_u64()
+        digits += 1
+    }
+    if digits == 0 { .None } else { .Some(size) }
+}
+
+/// Whether the blank line that ends the body follows the trailer lines from `from`.
+priv fn skip_trailers(buf: [u8], from: u64) -> bool {
+    let at = from
+    loop {
+        let .Some(end) = find_crlf(buf, at) else { return false }
+        if end == at { return true }
+        at = end + 2
+    }
+}
+
+/// Host and path of an `https://` address whose host ends with `.githubusercontent.com`.
+pub struct Location {
+    pub host: Vec<u8>
+    pub path: Vec<u8>
+}
+
+/// The path starts with `/` and keeps its query string. A host with a port, a userinfo or any
+/// other byte outside letters, digits, `-` and `.` gives `None`, and so does a path with a
+/// control byte or a space.
+pub fn asset_location(value: [u8]) -> Option<Location> {
+    if value.len() < HTTPS.len() || !same_ignoring_case(value[0..HTTPS.len()], HTTPS) { return .None }
+    let slash = HTTPS.len()
+    while slash < value.len() && value[slash] != '/' { slash += 1 }
+    if slash == value.len() || !is_github_host(value[HTTPS.len()..slash]) { return .None }
+    for i in slash..value.len() {
+        if value[i] < 0x21 || value[i] > 0x7e { return .None }
+    }
+    let host = Vec.with_capacity<u8>(slash - HTTPS.len())
+    for i in HTTPS.len()..slash { host.push(value[i]) }
+    let path = Vec.with_capacity<u8>(value.len() - slash)
+    for i in slash..value.len() { path.push(value[i]) }
+    .Some(Location { host, path })
+}
+
+/// True for a host under `.githubusercontent.com` whose labels are all non-empty and whose bytes
+/// are letters, digits, `-` or `.`.
+priv fn is_github_host(host: [u8]) -> bool {
+    if host.len() < GITHUB_SUFFIX.len() { return false }
+    if !same_ignoring_case(host[host.len() - GITHUB_SUFFIX.len()..host.len()], GITHUB_SUFFIX) { return false }
+    let label: u64 = 0
+    for byte in host {
+        if byte == '.' {
+            if label == 0 { return false }
+            label = 0
+        } else if (lower(byte) >= 'a' && lower(byte) <= 'z') || (byte >= '0' && byte <= '9') || byte == '-' {
+            label += 1
+        } else {
+            return false
+        }
+    }
+    label > 0
+}

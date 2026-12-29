@@ -1,0 +1,37 @@
+namespace net
+
+/// The wire seen by the IP stack. The chip gives the Wi-Fi station, tests give a simulated cable.
+pub service Link {
+    fn mac() -> [u8; 6];
+    fn is_up() -> bool;
+    /// Hands one Ethernet frame to the radio. A refused frame is lost, as on any wire.
+    fn send(frame: [u8]);
+    /// Replaces `into` with the next received frame; false when none waits.
+    fn receive(mut into: Vec<u8>) -> bool;
+}
+
+/// Monotonic milliseconds since the boot.
+pub service Clock {
+    fn now_ms() -> u64;
+}
+
+/// Hardware randomness, for sequence numbers, ports and transaction identifiers.
+pub service Entropy {
+    fn random_u32() -> u32;
+}
+
+/// Frames read at one pass, so that a flood does not keep the other tasks waiting.
+const PUMP_FRAMES: u64 = 32
+
+/// One pass of the network task: link state, received frames, then timers and frames to send.
+pub fn drive(mut s: net.ip.Stack) needs { net.Link, net.Clock, net.Entropy } {
+    let now: u64 = net.Clock.now_ms()
+    s.set_link(net.Link.is_up(), now)
+    let frame: Vec<u8> = []
+    for _ in 0..PUMP_FRAMES {
+        if !net.Link.receive(mut frame) { break }
+        s.receive(frame, now)
+    }
+    let out: Vec<Vec<u8>> = s.poll(now)
+    for f in out { net.Link.send(f) }
+}

@@ -1,0 +1,57 @@
+namespace chip.wifi
+
+// La veille légère pendant que la station économise (`wifi/sleep.rs` d'esp-radio) : la bibliothèque
+// réveille la puce avant chaque balise par le compteur TSF, et refuse la veille qui la gênerait.
+
+/// Mots de l'état partagé : économie demandée, mode station seul, verrous tenus par la bibliothèque.
+const POWER_SAVE: u32 = 21
+const STATION_ONLY: u32 = 22
+pub const SLEEP_LOCKS: u32 = 23
+const CPU_MHZ: u32 = 240
+
+/// Ce que la station sait d'elle-même avant une veille.
+@derive(Copy)
+pub struct Rest {
+    pub power_save: bool
+    pub station_only: bool
+    pub locks: u32
+    /// La bibliothèque suit une balise en ce moment.
+    pub tsf_active: bool
+}
+
+pub fn Rest.allows_sleep(r: Rest) -> bool { r.power_save && r.station_only && r.locks == 0 && !r.tsf_active }
+
+/// Crochet d'entrée de la veille : `block` est décrit par les `HOOK_*` de `chip.sleep`.
+pub fn w_sleep_enter(block: u32) needs { chip.Chip, chip.Radio } {
+    if chip.Chip.read(block + chip.sleep.HOOK_DEEP) != 0 {
+        phy_deep_sleep()
+        return
+    }
+    let rest = Rest {
+        power_save: peek(POWER_SAVE) != 0, station_only: peek(STATION_ONLY) != 0, locks: peek(SLEEP_LOCKS),
+        tsf_active: chip.Radio.tsf_active() & 0xff != 0,
+    }
+    if rest.allows_sleep() {
+        // La bibliothèque réveille la puce avec cette avance sur la balise.
+        chip.Radio.wake_ahead(chip.Chip.read(block + chip.sleep.HOOK_WAKE_US))
+        chip.Chip.write(block + chip.sleep.HOOK_SOURCES, chip.sleep.SOURCE_WIFI)
+    } else {
+        chip.Chip.write(block + chip.sleep.HOOK_REJECT, 1)
+    }
+}
+
+/// Après `esp_wifi_init` : sans cet appel, la bibliothèque n'arme pas le réveil par les balises.
+fn claim_sleep() needs { chip.Chip, chip.Radio } {
+    let _ = chip.Radio.light_sleep_params(CPU_MHZ, CPU_MHZ)
+    chip.kernel.radio_opened(chip.kernel.WIFI, chip.Radio.table(7), 0)
+}
+
+fn set_mode(mode: u32, move what: str) needs { chip.Chip, chip.Radio } fails { RadioError } {
+    expect(chip.Radio.set_mode(mode), move what)?
+    poke(STATION_ONLY, if mode == WIFI_MODE_STA { 1 } else { 0 })
+}
+
+pub fn set_power_save(kind: u32) needs { chip.Chip, chip.Radio } fails { RadioError } {
+    expect(chip.Radio.set_ps(kind), "economie")?
+    poke(POWER_SAVE, if kind == PS_NONE { 0 } else { 1 })
+}

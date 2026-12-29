@@ -1,0 +1,111 @@
+//! What the badge's own speaker plays, block by block: silence while the speaker wakes, a chime
+//! or the voice of an answer at its level, then a tail. No hardware.
+namespace badge.speaker
+
+/// Blocks of silence before the voice, 220 ms: the speaker sounds only 180 to 185 ms after the
+/// amplifier is enabled, as measured for the beep.
+priv const LEAD_BLOCKS: u64 = 11
+/// Blocks of silence after the voice, 100 ms: more than the DMA holds, so that the last sound has
+/// left it when the amplifier goes off.
+priv const TAIL_BLOCKS: u64 = 5
+
+/// The chimes, a drop of water in a glass, made by `blood run tool.main -- chimes`: 16 bit mono at
+/// 16 kHz, whole blocks, already at the level of the voice.
+@derive(Copy, Eq)
+pub enum Chime {
+    /// You can talk.
+    Open
+    /// The phrase has left.
+    Sent
+    /// The take is dropped.
+    Cancelled
+    /// A request or an answer has arrived.
+    Alert
+}
+
+/// The file of `badge/sounds` that holds this chime. Blood cannot embed a file: whoever plays a
+/// chime brings its bytes, the firmware from its flash, the simulator and the tests from the file.
+pub fn Chime.file(chime: Chime) -> str {
+    match chime {
+        .Open => "open.pcm"
+        .Sent => "sent.pcm"
+        .Cancelled => "cancelled.pcm"
+        .Alert => "alert.pcm"
+    }
+}
+
+/// Fills `pcm` with the block `index` of the chime whose file holds `sound`. `false` past its end.
+pub fn chime_block(sound: [u8], index: u64, mut pcm: [i16; 320]) -> bool {
+    if index >= sound.len() / 640 { return false }
+    let from = index * 640
+    for i in 0..320 {
+        pcm[i] = (sound[from + 2 * i].to_u16() | (sound[from + 2 * i + 1].to_u16() << 8)).to_i16()
+    }
+    true
+}
+
+/// What the reserve gave for the next block.
+@derive(Copy, Eq)
+pub enum Next {
+    /// The buffer holds it.
+    Sound
+    /// The buffer holds it, at its level already, as a chime is.
+    Ready
+    /// Nothing yet: 20 ms of silence in its place.
+    Wait
+    /// Nothing more to play, unless more frames arrive.
+    Over
+}
+
+/// Scales a full scale input to a peak of 4,096, as the beep: level 3 of 4 before the codec. The
+/// board's own microphone saturated at the level above.
+priv fn level(mut pcm: [i16; 320]) {
+    for i in 0..320 { pcm[i] /= 8 }
+}
+
+/// Writes the block as the I2S takes it, the same sample in both slots.
+pub fn stereo(pcm: [i16; 320], mut bytes: [u8; 1280]) {
+    for i in 0..320 {
+        let sample = pcm[i].to_u16()
+        let low = sample.to_u8()
+        let high = (sample >> 8).to_u8()
+        bytes[4 * i] = low
+        bytes[4 * i + 1] = high
+        bytes[4 * i + 2] = low
+        bytes[4 * i + 3] = high
+    }
+}
+
+/// One run of the speaker, from the amplifier's rise to its fall.
+pub struct Speech {
+    priv lead: u64
+    /// Blocks of the tail already given.
+    priv tail: u64
+}
+
+pub fn Speech.new() -> Speech {
+    Speech { lead: LEAD_BLOCKS, tail: 0 }
+}
+
+/// Fills `pcm` with the next 20 ms, taking them from `pull` once the lead is over. `false`
+/// once the tail is out: the amplifier may go off.
+pub fn Speech.next(mut s: Speech, mut pcm: [i16; 320], pull: (mut [i16; 320]) -> Next) -> bool {
+    let next: Next = .Wait
+    if s.lead > 0 {
+        s.lead -= 1
+    } else {
+        next = pull(mut pcm)
+    }
+    if next == .Over {
+        if s.tail == TAIL_BLOCKS { return false }
+        s.tail += 1
+    } else {
+        s.tail = 0
+    }
+    match next {
+        .Sound => level(mut pcm)
+        .Ready => {}
+        .Wait | .Over => { for i in 0..320 { pcm[i] = 0 } }
+    }
+    true
+}

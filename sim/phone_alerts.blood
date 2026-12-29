@@ -1,0 +1,368 @@
+//! The alerts of the fictitious phone: the requests that wait, and what becomes of an answer.
+namespace sim.phone
+
+/// How long an answer takes to reach the server.
+const RESOLVE_MS: u64 = 1_000
+
+/// The chat of the message alert, "Semis de printemps" in the list.
+const MESSAGE_CHAT: str = "c7"
+
+const MESSAGE: str = "Tu peux semer les tomates dès la mi-février, à l'intérieur et près d'une fenêtre."
+
+/// The history of that chat.
+fn message_history() -> Vec<badge.messages.Message> {
+    [
+        said(true, "Quand semer les tomates ?"),
+        said(false, "$MESSAGE Repique-les en pots quand elles ont deux vraies feuilles."),
+    ]
+}
+
+/// Questions, asked in turn.
+const QUESTIONS: [str; 3] = [
+    "Quel train veux-tu que je réserve pour samedi ?",
+    "Combien de nuits sur place ?",
+    "Faut-il réserver un hôtel ?",
+]
+
+/// The whole content, which fits on the screen.
+const PERMISSION: str = "À : camille@exemple.fr\nObjet : Horaires de samedi"
+/// A content that has to be scrolled. The cut permission shows it as the beginning of a longer one.
+const LONG_PERMISSION: str = "À : camille@exemple.fr\nObjet : Horaires de samedi\nMessage : Salut Camille, notre train arrive samedi à 11 h 52. Peux-tu venir nous chercher à la gare ?\nS'il pleut, prends le grand parapluie et attends-nous sous l'horloge, près de la sortie principale.\nÀ samedi !"
+
+fn choices(index: u8) -> Vec<badge.messages.Choice> {
+    match index {
+        0 => [
+            choice("Départ 8 h 12", "Direct, 3 h 40, 59 €"),
+            choice("Départ 10 h 46", "Un changement, 4 h 20, 38 €"),
+            choice("Aucun, on y va en voiture", "J'annule la recherche de train"),
+        ]
+        1 => [choice("Une nuit", "Retour dimanche soir"), choice("Deux nuits", "Retour lundi matin")]
+        _ => [choice("Oui, près du lac", "Environ 90 € la nuit"), choice("Non", "")]
+    }
+}
+
+fn choice(label: str, detail: str) -> badge.messages.Choice {
+    badge.messages.Choice { label: label.clone(), detail: detail.clone() }
+}
+
+@derive(Copy, Eq)
+enum What {
+    Question(u8)
+    Permission { cut: bool, long: bool }
+    Message
+}
+
+fn What.kind(w: What) -> badge.messages.Kind {
+    match w {
+        .Question(_) => .Question
+        .Permission { .. } => .Permission
+        .Message => .Message
+    }
+}
+
+struct Ticket {
+    id: str
+    what: What
+    /// The question that waits for its answer.
+    index: u8 = 0
+    /// Its alert has reached the badge.
+    delivered: bool
+}
+
+fn Ticket.title(t: Ticket) -> str {
+    match t.what {
+        .Question(_) => "Week-end à Annecy"
+        .Permission { .. } => "Mail à Camille"
+        .Message => "Semis de printemps"
+    }
+}
+
+fn Ticket.alert(t: Ticket, sound: bool) -> badge.messages.FromPhone {
+    let ask: badge.messages.Ask = match t.what {
+        .Question(count) => .Question {
+            index: t.index,
+            count,
+            text: QUESTIONS[t.index.to_u64()].clone(),
+            choices: choices(t.index),
+            other: true,
+        }
+        .Permission { cut, long } => .Permission {
+            tool: "Envoyer un e-mail",
+            text: if long { LONG_PERMISSION.clone() } else { PERMISSION.clone() },
+            cut,
+        }
+        .Message => .Message { chat: MESSAGE_CHAT.clone(), text: MESSAGE.clone() }
+    }
+    .Alert(badge.messages.Alert { id: t.id.clone(), title: t.title(), sound, ask })
+}
+
+fn Ticket.line(t: Ticket) -> badge.messages.Waiting {
+    let text: str = match t.what {
+        .Question(_) => QUESTIONS[t.index.to_u64()].clone()
+        .Permission { .. } => "Envoyer un e-mail"
+        .Message => MESSAGE.clone()
+    }
+    badge.messages.Waiting { id: t.id.clone(), kind: t.what.kind(), title: t.title(), text }
+}
+
+@derive(Copy, Eq)
+enum Reply {
+    Choice(u8)
+    Dictated(u8)
+    Decision(bool)
+}
+
+struct Due {
+    at_ms: u64
+    id: str
+    reply: Reply
+}
+
+struct Dictation {
+    turn: u32
+    id: str
+    question: u8
+}
+
+struct Alerts {
+    /// Oldest first.
+    requests: Vec<Ticket> = []
+    /// Answers on their way, with the time they arrive.
+    due: std.VecDeque<Due>
+    /// The take that answers a question.
+    dictation: Option<Dictation> = .None
+    made: u32 = 0
+}
+
+fn Alerts.new() -> Alerts {
+    Alerts { due: std.VecDeque.new() }
+}
+
+/// A button of the page: 0 question, 1 permission, 2 finished answer, 3 three questions,
+/// 4 cut permission, 5 the latest request is handled elsewhere, 6 long permission.
+pub fn FakePhone.alert(mut p: FakePhone, now_ms: u64, kind: u8) {
+    let what: What = match kind {
+        0 => .Question(1)
+        1 => .Permission { cut: false, long: false }
+        2 => .Message
+        3 => .Question(3)
+        4 => .Permission { cut: true, long: true }
+        5 => {
+            p.handled_elsewhere()
+            return
+        }
+        6 => .Permission { cut: false, long: true }
+        _ => return
+    }
+    p.active_ms = now_ms
+    // One request per conversation: the new one takes the place of the old one.
+    let replaced: Vec<str> = []
+    for request in p.alerts.requests {
+        if request.what.kind() == what.kind() { replaced.push(request.id.clone()) }
+    }
+    p.drop_requests(replaced)
+    p.alerts.made += 1
+    let request = Ticket { id: "a${p.alerts.made}", what, delivered: p.linked }
+    let alert = request.alert(true)
+    p.alerts.requests.push(request)
+    if p.linked {
+        p.outbox.push_back(alert)
+        p.send_waiting()
+    }
+}
+
+fn FakePhone.handled_elsewhere(mut p: FakePhone) {
+    let count = p.alerts.requests.len()
+    if count == 0 { return }
+    let gone: Vec<str> = [p.alerts.requests[count - 1].id.clone()]
+    p.drop_requests(gone)
+    p.send_waiting()
+}
+
+fn FakePhone.find_request(p: FakePhone, id: str) -> Option<u64> {
+    for i in 0..p.alerts.requests.len() {
+        if p.alerts.requests[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn FakePhone.drop_requests(mut p: FakePhone, ids: Vec<str>) {
+    for id in ids {
+        if p.find_request(id) is .Some(at) {
+            let _ = try p.alerts.requests.remove(at)
+            if p.linked { p.outbox.push_back(.AlertGone(id.clone())) }
+        }
+    }
+}
+
+/// Blocks first, the newest first.
+fn FakePhone.send_waiting(mut p: FakePhone) {
+    if !p.linked { return }
+    let items: Vec<badge.messages.Waiting> = []
+    let count = p.alerts.requests.len()
+    for messages in [false, true] {
+        for i in 0..count {
+            let request = p.alerts.requests[count - 1 - i]
+            if (request.what == .Message) == messages { items.push(request.line()) }
+        }
+    }
+    p.outbox.push_back(.Waiting { items, count: count.to_u16() })
+}
+
+/// The link is back: the list, then one alert for what arrived meanwhile, a request before a
+/// message and the newest first.
+fn FakePhone.send_alerts(mut p: FakePhone) {
+    if p.alerts.made == 0 { return }
+    p.send_waiting()
+    let first: Option<u64> = .None
+    for i in 0..p.alerts.requests.len() {
+        if p.alerts.requests[i].delivered { continue }
+        let better = match first {
+            .Some(at) => p.alerts.requests[i].what != .Message || p.alerts.requests[at].what == .Message
+            .None => true
+        }
+        if better { first = .Some(i) }
+    }
+    if first is .Some(at) { p.outbox.push_back(p.alerts.requests[at].alert(true)) }
+    for request in mut p.alerts.requests { request.delivered = true }
+}
+
+/// The answers on their way, and the take that records one, are lost.
+fn FakePhone.lose_answers(mut p: FakePhone) {
+    p.alerts.due.clear()
+    p.alerts.dictation = .None
+}
+
+fn FakePhone.dictate(mut p: FakePhone, now_ms: u64, turn: u32, move id: str, question: u8) {
+    p.start(now_ms, turn)
+    p.alerts.dictation = .Some(Dictation { turn, id, question })
+}
+
+fn FakePhone.open_request(mut p: FakePhone, move id: str) {
+    match p.find_request(id) {
+        .Some(at) => p.outbox.push_back(p.alerts.requests[at].alert(false))
+        .None => {
+            p.outbox.push_back(.AlertGone(id))
+            p.send_waiting()
+        }
+    }
+}
+
+fn FakePhone.answer_later(mut p: FakePhone, now_ms: u64, move id: str, reply: Reply) {
+    p.active_ms = now_ms
+    // As the real phone: a second touch on a request being resolved says nothing.
+    if !(reply is .Dictated(_)) {
+        for i in 0..p.alerts.due.len() {
+            if p.alerts.due.get(i) is .Some(waiting) && waiting.id == id { return }
+        }
+    }
+    p.alerts.due.push_back(Due { at_ms: now_ms + RESOLVE_MS, id, reply })
+}
+
+fn FakePhone.dictated_turn(p: FakePhone) -> Option<u32> {
+    match p.alerts.dictation {
+        .Some(dictation) => .Some(dictation.turn)
+        .None => .None
+    }
+}
+
+/// Whether the phrase of `turn` answers a question.
+fn FakePhone.send_dictation(mut p: FakePhone, now_ms: u64, turn: u32) -> bool {
+    if p.dictated_turn() != .Some(turn) { return false }
+    let .Some(dictation) = std.mem.replace(mut p.alerts.dictation, .None) else { return false }
+    p.listening = false
+    p.answer_later(now_ms, dictation.id.clone(), .Dictated(dictation.question))
+    true
+}
+
+fn FakePhone.discard_dictation(mut p: FakePhone, turn: u32) {
+    if p.dictated_turn() == .Some(turn) { p.alerts.dictation = .None }
+}
+
+/// The chat is read: its message waits no more.
+fn FakePhone.read_chat(mut p: FakePhone, chat: str) {
+    if chat != MESSAGE_CHAT { return }
+    let found = false
+    let at: u64 = 0
+    while at < p.alerts.requests.len() {
+        if p.alerts.requests[at].what == .Message {
+            let _ = try p.alerts.requests.remove(at)
+            found = true
+        } else {
+            at += 1
+        }
+    }
+    if found { p.send_waiting() }
+}
+
+fn FakePhone.answers_when_due(mut p: FakePhone, now_ms: u64) {
+    loop {
+        let ready = match p.alerts.due.front() {
+            .Some(first) => now_ms >= first.at_ms
+            .None => false
+        }
+        if !ready { break }
+        if p.alerts.due.pop_front() is .Some(answer) {
+            p.active_ms = now_ms
+            p.resolve(answer.id.clone(), answer.reply)
+        }
+    }
+}
+
+fn FakePhone.resolve(mut p: FakePhone, move id: str, reply: Reply) {
+    let .Some(at) = p.find_request(id) else {
+        p.outbox.push_back(.AlertResult(id, .AlreadyHandled))
+        return
+    }
+    let dictated = reply is .Dictated(_)
+    let failed: Option<badge.messages.Outcome> = match p.fault {
+        NO_NETWORK => .Some(.NoNetwork)
+        SESSION => .Some(.SessionExpired)
+        NOT_UNDERSTOOD if dictated => .Some(.NotUnderstood)
+        REFUSED if dictated => .Some(.Failed)
+        _ => .None
+    }
+    if failed is .Some(outcome) {
+        p.outbox.push_back(.AlertResult(id, outcome))
+        return
+    }
+    let what = p.alerts.requests[at].what
+    let index = p.alerts.requests[at].index
+    let outcome: badge.messages.Outcome = match what {
+        .Question(count) => {
+            let question: u8 = match reply {
+                // A choice for another question: the current one is shown again, without sound.
+                .Choice(q) => {
+                    if q != index {
+                        p.outbox.push_back(p.alerts.requests[at].alert(false))
+                        return
+                    }
+                    q
+                }
+                .Dictated(q) => q
+                .Decision(_) => return
+            }
+            if question != index {
+                .AlreadyHandled
+            } else if question + 1 < count {
+                p.alerts.requests[at].index += 1
+                p.outbox.push_back(p.alerts.requests[at].alert(false))
+                p.send_waiting()
+                return
+            } else {
+                .Sent
+            }
+        }
+        .Permission { cut, .. } => {
+            let .Decision(allow) = reply else { return }
+            if cut && allow { .Failed } else if allow { .Allowed } else { .Refused }
+        }
+        .Message => return
+    }
+    let settled = !(outcome is .Failed | .AlreadyHandled)
+    p.outbox.push_back(.AlertResult(id, outcome))
+    if settled {
+        let _ = try p.alerts.requests.remove(at)
+        p.send_waiting()
+    }
+}

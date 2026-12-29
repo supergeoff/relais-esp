@@ -1,0 +1,268 @@
+namespace chip.selftest
+
+// Programme d'essai du noyau : lié seulement quand l'entrée de la construction est `board.selftest.main`.
+// Il écrit dans le dernier secteur adressable, hors de toute partition, et rend son contenu à la fin.
+
+const DURATION_US: u64 = 60000000
+const PSRAM: u32 = 0x3d800000
+const PSRAM_WORDS: u32 = 2097152
+const FLASH_SECTOR: u32 = 0xfff000
+const SOFT_LEVEL3: u32 = 29
+
+// Bloc partagé en RAM interne (octets).
+const TICKS: u32 = 0
+const SENT: u32 = 4
+const HIGH_ERRORS: u32 = 8
+const TICK_SEM: u32 = 12
+const QUEUE: u32 = 16
+const MUTEX: u32 = 20
+const SHARED: u32 = 24
+const ITEM: u32 = 28
+const INTERRUPTS: u32 = 36
+const RADIO_ALLOCS: u32 = 40
+const PREEMPTED: u32 = 44
+const BYTES: u32 = 48
+
+fn bump(at: u32) needs { chip.Chip } { chip.Chip.write(at, chip.Chip.read(at) + 1) }
+
+fn line(name: str, value: u64) needs { chip.Chip } {
+    chip.kernel.say("essai: ")
+    chip.kernel.say(name)
+    chip.kernel.say(" ")
+    chip.kernel.say_num(value)
+    chip.kernel.say("\n")
+}
+
+fn check(ok: bool, what: str, mut errors: u64) needs { chip.Chip } {
+    if ok { return }
+    errors += 1
+    chip.kernel.say("essai: ECHEC ")
+    chip.kernel.say(what)
+    chip.kernel.say("\n")
+}
+
+/// Appels en profondeur : les fenêtres de registres débordent et reviennent sous préemption.
+fn fib(n: u32) -> u32 {
+    if n < 2 { return n }
+    fib(n - 1) + fib(n - 2)
+}
+
+/// Somme flottante exacte : des registres FPU perdus à la commutation la fausseraient.
+fn float_sum(n: u32) -> u32 {
+    loop (i: u32 = 0, a: f32 = 0.0, b: f32 = 0.0) {
+        if i >= n { break (a + b).to_u32() }
+        continue(i + 1, a + i.to_f32(), b + 0.5)
+    }
+}
+
+fn pattern(at: u32) -> u32 { at ^ 0xa5a55a5a }
+
+fn test_psram(mut errors: u64) needs { chip.Chip } {
+    for i in 0..PSRAM_WORDS { chip.Chip.write(PSRAM + i * 4, pattern(PSRAM + i * 4)) }
+    let bad = loop (i: u32 = 0, n: u32 = 0) {
+        if i >= PSRAM_WORDS { break n }
+        continue(i + 1, if chip.Chip.read(PSRAM + i * 4) == pattern(PSRAM + i * 4) { n } else { n + 1 })
+    }
+    check(bad == 0, "psram", mut errors)
+    line("psram mots verifies", PSRAM_WORDS.to_u64())
+}
+
+fn test_flash(mut errors: u64) needs { chip.Chip } {
+    let Some(saved) = chip.kernel.flash_read(FLASH_SECTOR, 4096) else {
+        check(false, "sauvegarde du secteur", mut errors)
+        return
+    }
+    let data: Vec<u8> = []
+    for i in 0..4096u64 { data.push(((i * 7 + 3) % 251).to_u8()) }
+    check(chip.kernel.flash_erase_sector(FLASH_SECTOR), "effacement", mut errors)
+    if chip.kernel.flash_read(FLASH_SECTOR, 16) is .Some(erased) {
+        check(erased[0] == 0xff && erased[15] == 0xff, "secteur efface", mut errors)
+    }
+    check(chip.kernel.flash_write(FLASH_SECTOR, data), "ecriture", mut errors)
+    if chip.kernel.flash_read(FLASH_SECTOR, 4096) is .Some(back) {
+        let same = loop (i: u64 = 0) {
+            if i >= 4096 { break true }
+            if back[i] != data[i] { break false }
+            continue(i + 1)
+        }
+        check(same, "relecture", mut errors)
+    } else {
+        check(false, "lecture", mut errors)
+    }
+    line("flash secteur relu, octets", 4096)
+    let restored = chip.kernel.flash_erase_sector(FLASH_SECTOR) && chip.kernel.flash_write(FLASH_SECTOR, saved)
+    check(restored && chip.kernel.flash_read(FLASH_SECTOR, 4096) == .Some(saved), "secteur rendu", mut errors)
+}
+
+/// Déplacements de pile après commutation, comme dans `ppTxFragmentProc` de libpp.
+fn test_movsp(mut errors: u64) needs { chip.Chip } {
+    let same = loop (n: u32 = 16) {
+        if n > 512 { break true }
+        if chip.Chip.movsp_probe(n) != n || fib(12) != 144 { break false }
+        continue(n + 16)
+    }
+    check(same, "movsp", mut errors)
+}
+
+fn test_primitives(mut errors: u64) needs { chip.Chip } {
+    let before = chip.kernel.free_bytes()
+    let m = chip.kernel.mutex_new(true)
+    check(chip.kernel.mutex_lock(m, 0) && chip.kernel.mutex_lock(m, 0), "mutex recursif", mut errors)
+    check(chip.kernel.mutex_unlock(m) && chip.kernel.mutex_unlock(m) && !chip.kernel.mutex_unlock(m), "mutex rendu", mut errors)
+    let s = chip.kernel.sem_new(1, 0)
+    let from = chip.kernel.now_us()
+    check(!chip.kernel.sem_take(s, 20), "semaphore vide", mut errors)
+    let waited = chip.kernel.now_us() - from
+    check(waited >= 20000 && waited < 22000, "echeance", mut errors)
+    check(chip.kernel.sem_give(s) && !chip.kernel.sem_give(s) && chip.kernel.sem_take(s, 0), "semaphore", mut errors)
+    let a = chip.kernel.calloc(100)
+    chip.Chip.write(a + 96, 77)
+    let b = chip.kernel.realloc(a, 5000)
+    check(b != 0 && chip.Chip.read(b + 96) == 77, "realloc", mut errors)
+    chip.kernel.free(b)
+    chip.kernel.obj_delete(s)
+    chip.kernel.obj_delete(m)
+    check(chip.kernel.free_bytes() == before, "tas rendu", mut errors)
+    let from = chip.kernel.now_us()
+    chip.kernel.sleep_us(2500)
+    let slept = chip.kernel.now_us() - from
+    check(slept >= 2500 && slept < 4000, "sommeil", mut errors)
+}
+
+/// Tâche prioritaire : réveillée par la minuterie, alloue dans le tas radio et envoie un message.
+pub fn high(b: u32) needs { chip.Chip } {
+    let sem = chip.Chip.read(b + TICK_SEM)
+    loop (n: u32 = 0) {
+        if !chip.kernel.sem_take(sem, 1000) { bump(b + HIGH_ERRORS) }
+        let len = 16 + (n % 13) * 40
+        let p = chip.kernel.malloc(len)
+        if p == 0 {
+            bump(b + HIGH_ERRORS)
+        } else {
+            chip.Chip.write(p, n)
+            chip.Chip.write(p + ((len - 4) & 0xfffffffc), n ^ 0xffffffff)
+            chip.kernel.yield_now()
+            if chip.Chip.read(p) != n || chip.Chip.read(p + ((len - 4) & 0xfffffffc)) != (n ^ 0xffffffff) { bump(b + HIGH_ERRORS) }
+            chip.kernel.free(p)
+            bump(b + RADIO_ALLOCS)
+        }
+        if fib(10) != 55 || float_sum(100) != 5000 || chip.Chip.context_probe(n ^ 0xffff) != 0 { bump(b + HIGH_ERRORS) }
+        chip.Chip.write(b + ITEM, n)
+        chip.Chip.write(b + ITEM + 4, n * 3)
+        if chip.kernel.queue_send(chip.Chip.read(b + QUEUE), b + ITEM, 1000) { bump(b + SENT) } else { bump(b + HIGH_ERRORS) }
+        let m = chip.Chip.read(b + MUTEX)
+        if chip.kernel.mutex_lock(m, 1000) {
+            bump(b + SHARED)
+            let _ = chip.kernel.mutex_unlock(m)
+        } else {
+            bump(b + HIGH_ERRORS)
+        }
+        if n == 0xffffffff { break }
+        continue(n + 1)
+    }
+}
+
+/// Rappel de la minuterie périodique.
+pub fn tick(b: u32) needs { chip.Chip } {
+    bump(b + TICKS)
+    let _ = chip.kernel.sem_give(chip.Chip.read(b + TICK_SEM))
+}
+
+/// Interruption logicielle de niveau 3.
+pub fn software_interrupt(b: u32) needs { chip.Chip } {
+    chip.Chip.ints_clear(1u32 << SOFT_LEVEL3)
+    bump(b + INTERRUPTS)
+}
+
+/// Allocations du tas de Blood, en PSRAM, relues après avoir été préemptées.
+fn churn(round: u64) -> bool {
+    let parts: Vec<str> = []
+    let count = 3 + round % 17 + (if round % 8 == 0 { 600 } else { 0 })
+    for i in 0..count { parts.push("morceau $i du tour $round, plus long qu'un texte court") }
+    let numbers: Vec<u64> = []
+    for i in 0..200 + round % 100 { numbers.push(i * round) }
+    let joined = std.text.join(parts, ";")
+    if fib(13) != 233 || float_sum(1000) != 500000 { return false }
+    let tail = "tour $round, plus long qu'un texte court"
+    joined.ends_with(tail) && numbers[numbers.len() - 1] == (numbers.len() - 1) * round
+}
+
+fn test_scheduler(mut errors: u64) needs { chip.Chip } {
+    let b = chip.kernel.calloc(BYTES)
+    chip.Chip.write(b + TICK_SEM, chip.kernel.sem_new(1000, 0))
+    chip.Chip.write(b + QUEUE, chip.kernel.queue_new(8, 8))
+    chip.Chip.write(b + MUTEX, chip.kernel.mutex_new(false))
+    chip.kernel.irq_register(SOFT_LEVEL3, chip.Chip.entry(10), b)
+    chip.Chip.ints_on(1u32 << SOFT_LEVEL3)
+    let task = chip.kernel.task_spawn(chip.Chip.entry(8), b, 5, 6144)
+    check(task != 0, "tache", mut errors)
+    let timer = chip.kernel.timer_new(chip.Chip.entry(9), b)
+    chip.kernel.timer_start(timer, 5000, true)
+    let buf = chip.kernel.calloc(8)
+    let start = chip.kernel.now_us()
+    let free_at_start = chip.kernel.free_bytes()
+    let (received, rounds, shared) = loop (received: u32 = 0, rounds: u64 = 0, shared: u32 = 0, shown: u64 = 0) {
+        let elapsed = chip.kernel.now_us() - start
+        if elapsed >= DURATION_US { break (received, rounds, shared) }
+        if elapsed / 10000000 > shown {
+            line("secondes", elapsed / 1000000)
+            continue(received, rounds, shared, elapsed / 10000000)
+        }
+        let got = chip.kernel.queue_recv(chip.Chip.read(b + QUEUE), buf, 100)
+        check(got, "file vide", mut errors)
+        if got { check(chip.Chip.read(buf) == received && chip.Chip.read(buf + 4) == received * 3, "ordre de la file", mut errors) }
+        let before = chip.kernel.task_runs(task)
+        check(churn(rounds), "tas Blood", mut errors)
+        check(chip.Chip.context_probe(received) == 0, "registres BR et MAC16", mut errors)
+        if chip.kernel.task_runs(task) != before { bump(b + PREEMPTED) }
+        chip.Chip.ints_set(1u32 << SOFT_LEVEL3)
+        let m = chip.Chip.read(b + MUTEX)
+        check(chip.kernel.mutex_lock(m, 1000), "mutex", mut errors)
+        chip.Chip.write(b + SHARED, chip.Chip.read(b + SHARED) + 1)
+        let _ = chip.kernel.mutex_unlock(m)
+        continue(if got { received + 1 } else { received }, rounds + 1, shared + 1, shown)
+    }
+    chip.kernel.timer_stop(timer)
+    check(chip.kernel.queue_len(chip.Chip.read(b + QUEUE)) <= 8, "longueur de file", mut errors)
+    // Les messages encore en route sont lus avant de supprimer la tâche.
+    let received = loop (received = received) {
+        if !chip.kernel.queue_recv(chip.Chip.read(b + QUEUE), buf, 20) { break received }
+        continue(received + 1)
+    }
+    let free_at_end = chip.kernel.free_bytes()
+    let ticks = chip.Chip.read(b + TICKS)
+    check(chip.Chip.read(b + HIGH_ERRORS) == 0, "tache prioritaire", mut errors)
+    check(ticks >= 11900, "minuterie", mut errors)
+    check(chip.Chip.read(b + SENT) == received && received > 0, "messages perdus", mut errors)
+    check(chip.Chip.read(b + SHARED) == shared + chip.Chip.read(b + SENT), "compteur sous mutex", mut errors)
+    check(chip.Chip.read(b + INTERRUPTS).to_u64() == rounds, "interruption niveau 3", mut errors)
+    line("duree ms", (chip.kernel.now_us() - start) / 1000)
+    line("minuterie", ticks.to_u64())
+    line("messages envoyes", chip.Chip.read(b + SENT).to_u64())
+    line("messages recus", received.to_u64())
+    line("tours Blood", rounds)
+    check(chip.Chip.read(b + PREEMPTED) > 0, "aucune preemption pendant le code Blood", mut errors)
+    line("tours Blood preemptes par la tache prioritaire", chip.Chip.read(b + PREEMPTED).to_u64())
+    line("allocations radio de la tache prioritaire", chip.Chip.read(b + RADIO_ALLOCS).to_u64())
+    line("interruptions niveau 3", chip.Chip.read(b + INTERRUPTS).to_u64())
+    line("erreurs de la tache prioritaire", chip.Chip.read(b + HIGH_ERRORS).to_u64())
+    line("commutations", chip.kernel.switches().to_u64())
+    line("entrees de la tache prioritaire", chip.kernel.task_runs(task).to_u64())
+    line("tas radio libre au debut", free_at_start.to_u64())
+    line("tas radio libre a la fin", free_at_end.to_u64())
+    chip.kernel.task_delete(task)
+}
+
+pub fn chip_selftest(unused: u32) needs { chip.Chip } {
+    let errors: u64 = unused.to_u64()
+    test_psram(mut errors)
+    test_flash(mut errors)
+    test_movsp(mut errors)
+    test_primitives(mut errors)
+    test_scheduler(mut errors)
+    line("erreurs", errors)
+    chip.kernel.say(if errors == 0 { "essai: REUSSI\n" } else { "essai: RATE\n" })
+    // Dernier essai : une exception doit donner son message puis un redémarrage.
+    chip.kernel.say("essai: lecture interdite voulue\n")
+    let _ = chip.Chip.read(0)
+}

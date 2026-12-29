@@ -1,0 +1,515 @@
+//! The Bluetooth link with RELAIS: advertising, who may pair, the life of one
+//! link, what leaves and what arrives. No hardware: the caller gives the host, the time in
+//! milliseconds and the pace, and turns this whenever something may have happened. What to say and
+//! in which order is the session's business.
+namespace ble
+
+/// What the badge learns from the link, in order.
+pub enum Notice {
+    /// The pairing code to show, or none to take it away.
+    Code(Option<u32>)
+    /// A pairing succeeded: what to keep.
+    Bonded(flash.bond.Bond)
+    /// A whole message of the phone, and the number of the link that carried it.
+    Text(u32, str)
+    /// The link ended, with the take that it lost.
+    Closed(Option<u32>)
+}
+
+/// Notices that wait for the badge; beyond, the phone's writes wait for their answer.
+pub const NOTICES: u64 = 8
+
+/// Longest drain of the session before a link is dropped.
+const DRAIN_LIMIT_MS: u64 = 2000
+/// Time for the stack to put the last notifications on the air.
+const FLUSH_MS: u64 = 200
+/// Time for the disconnection to leave.
+const DISCONNECT_MS: u64 = 100
+/// Time for a phone that is refused to fail its encryption and leave.
+const REFUSED_STAY_MS: u64 = 3000
+/// Wait before a notification that found no memory is tried again.
+const NOTIFY_RETRY_MS: u64 = 5
+/// Wait after an advertising that the controller refused.
+const ADVERTISE_RETRY_MS: u64 = 1000
+/// Interval of the link while the badge is awake.
+const FAST_INTERVAL_MS: u32 = 15
+/// Time a new link stays fast before a resting badge slows it, for the discovery and the
+/// encryption of the phone.
+const SETTLE_MS: u64 = 5000
+/// Time between two reads of the signal, awake and at rest.
+const RSSI_PERIOD_MS: u64 = 5000
+const RSSI_REST_MS: u64 = 60000
+/// Time for the controller to wake before the link is closed for the deep sleep.
+const CONTROLLER_WAKE_MS: u64 = 1100
+/// Time for the advertising to stop.
+const ADVERTISING_STOP_MS: u64 = 200
+
+/// The wait for what was said to leave: until the session is drained, then 200 ms, 2 s in all.
+@derive(Copy)
+pub struct Drain {
+    priv since: u64
+    priv drained: Option<u64> = .None
+}
+
+pub fn Drain.new(now_ms: u64) -> Drain { Drain { since: now_ms } }
+
+pub fn Drain.over(mut d: Drain, session: badge.session.Session, now_ms: u64) -> bool {
+    if now_ms - d.since >= DRAIN_LIMIT_MS { return true }
+    if d.drained.is_none() && session.drained() { d.drained = .Some(now_ms) }
+    if d.drained is .Some(at) { now_ms - at >= FLUSH_MS } else { false }
+}
+
+@derive(Copy)
+priv struct Serving {
+    since: u64
+    /// The start of the time the link has to get ready: it starts again when a code goes.
+    waiting_since: u64
+    code_shown: bool = false
+    /// Encrypted, authenticated and subscribed.
+    ready: bool = false
+    /// The phone wrote the CCCD on this link: the host keeps the subscription of a bonded phone from
+    /// one link to the next, before the phone listens again.
+    asked: bool = false
+    slow: bool = false
+    /// Whether the last read of the signal was already at rest.
+    rested: bool = false
+    signal_at: u64
+    paced: bool
+    retry_at: u64 = 0
+    rssi: Option<i8> = .None
+}
+
+@derive(Copy)
+priv enum Phase {
+    /// Nothing is on the air; advertising may start at this time.
+    Idle(u64)
+    Advertising(bool)
+    /// A phone that may not pair, left to fail its encryption until this time.
+    Refused(u64)
+    Serving(Serving)
+    /// The link is being cut: its end is waited for until `until`. `reason` is the controller's.
+    Ending { link: Serving, reason: Option<u8>, until: u64 }
+}
+
+pub struct Peripheral {
+    pub session: badge.session.Session
+    /// The voice of the answer, from the frames of the phone to the player.
+    pub playback: badge.playback.Playback
+    /// The pairing that the host is to know.
+    priv bond: Option<flash.bond.Bond>
+    priv notices: std.VecDeque<Notice> = std.VecDeque.new()
+    /// Lines for the journal, for the caller to print.
+    pub log: Vec<str> = []
+    priv phase: Phase = .Idle(0)
+    priv rest: bool = false
+    /// The bond or the stop changed: what is advertised is not true any more.
+    priv changed: bool = false
+    /// Set for good by `close`: nothing is advertised any more.
+    priv stopped: bool = false
+    priv connected: bool = false
+    priv came_up: bool = false
+    priv dropping: Option<Drain> = .None
+    priv interval_ms: u32 = 0
+    priv voice: bool = false
+}
+
+pub fn Peripheral.new(move session: badge.session.Session, bond: Option<flash.bond.Bond>) -> Peripheral {
+    Peripheral { session, playback: badge.playback.Playback.new(), bond }
+}
+
+/// Whether a phone that may pair is connected.
+pub fn Peripheral.linked(p: Peripheral) -> bool { p.connected }
+
+/// Whether a phone has connected since the last call.
+pub fn Peripheral.came_up(mut p: Peripheral) -> bool { std.mem.replace(mut p.came_up, false) }
+
+/// Connection interval in milliseconds, as the phone last set it, 0 without a link.
+pub fn Peripheral.interval_ms(p: Peripheral) -> u32 { p.interval_ms }
+
+pub fn Peripheral.next_notice(mut p: Peripheral) -> Option<Notice> { p.notices.pop_front() }
+
+/// Whether `next_notice` has something to give.
+pub fn Peripheral.has_notice(p: Peripheral) -> bool { p.notices.len() > 0 }
+
+/// Whether a frame of the voice arrived, or the reserve was emptied, since the last call.
+pub fn Peripheral.voice_signal(mut p: Peripheral) -> bool { std.mem.replace(mut p.voice, false) }
+
+/// Silences the answer that the phone is sending, as PWR or BOOT does.
+pub fn Peripheral.stop_voice(mut p: Peripheral, now_ms: u64) {
+    p.playback.stop(now_ms)
+    p.voice = true
+}
+
+/// The pace of the badge: a change starts the advertising again, or changes the link's interval.
+pub fn Peripheral.set_rest(mut p: Peripheral, rest: bool) { p.rest = rest }
+
+/// Empties the reserve and refuses the frames that the link still brings while it drains.
+priv fn Peripheral.close_voice(mut p: Peripheral) {
+    p.playback.close()
+    // Without a link, no end of link would open it again.
+    if !p.connected { p.playback.clear() }
+    p.voice = true
+}
+
+priv fn Peripheral.drop_link(mut p: Peripheral, now_ms: u64) {
+    p.dropping = if p.connected { .Some(Drain.new(now_ms)) } else { .None }
+}
+
+/// Sends what remains, 2 s at most, drops the link and stops advertising, for the sleep. It is
+/// done once `closing` is false.
+pub fn Peripheral.close(mut p: Peripheral, now_ms: u64) {
+    p.stopped = true
+    p.changed = true
+    p.close_voice()
+    p.drop_link(now_ms)
+}
+
+/// Sends what remains as `close` does, drops the link, then forgets the pairing: the next phone may
+/// pair. The caller erases it from the flash.
+pub fn Peripheral.forget(mut p: Peripheral, now_ms: u64) {
+    p.bond = .None
+    p.changed = true
+    p.close_voice()
+    p.drop_link(now_ms)
+}
+
+/// Whether `close` or `forget` still waits for the link to end, 2.2 s at most.
+pub fn Peripheral.closing(mut p: Peripheral, now_ms: u64) -> bool {
+    let .Some(drain) = p.dropping else { return false }
+    if !p.connected { return false }
+    if now_ms - drain.since < DRAIN_LIMIT_MS + DISCONNECT_MS + DISCONNECT_MS { return true }
+    p.log.push("WARN BLE: the link did not end in time")
+    p.dropping = .None
+    false
+}
+
+/// Makes the host know the pairing, and no other: the host adds one while a pairing is still under
+/// way, which may fail.
+/// The controller learns it once nothing is advertised any more: at the next connection.
+priv fn Peripheral.reconcile(p: Peripheral, mut h: ble.Host) {
+    h.remove_bonds()
+    if p.bond is .Some(bond) { h.add_bond(bond) }
+}
+
+/// After `close`, only the pairing remains to be told, once.
+priv fn Peripheral.may_advertise(p: Peripheral, h: ble.Host) -> bool {
+    if p.stopped { p.changed } else { !h.has_link() }
+}
+
+priv fn Peripheral.advertise(mut p: Peripheral, mut h: ble.Host) {
+    p.changed = false
+    p.reconcile(mut h)
+    if p.stopped {
+        p.phase = .Idle(0)
+        return
+    }
+    h.advertise(p.rest)
+    p.phase = .Advertising(p.rest)
+}
+
+priv fn Peripheral.ask_interval(mut p: Peripheral, mut h: ble.Host, ms: u32) {
+    if !h.update_connection_params(ms.to_u64()) { p.log.push("WARN BLE: interval refused") }
+}
+
+priv fn Peripheral.connect(mut p: Peripheral, mut h: ble.Host, kind: u8, address: [u8; 6], now_ms: u64) {
+    let known = if p.bond is .Some(bond) {
+        let mine = ble.smp.Identity { kind: bond.kind, address: bond.address, irk: bond.irk }
+        mine.matches(ble.smp.Identity { kind, address })
+    } else {
+        false
+    }
+    // The only connection is not kept for a phone that may not pair, nor for one accepted while a
+    // change or a stop was asked.
+    if p.changed || !badge.ble_logic.may_pair(p.bond.is_some(), known) {
+        p.log.push("INFO BLE: connection refused, known phone: $known")
+        if p.changed {
+            h.disconnect()
+            p.phase = .Idle(now_ms + DISCONNECT_MS)
+        } else {
+            h.set_bondable(false)
+            p.phase = .Refused(now_ms + REFUSED_STAY_MS)
+        }
+        return
+    }
+    p.dropping = .None
+    p.connected = true
+    p.came_up = true
+    p.log.push("INFO BLE: connected at ${now_ms / 1000} s, known phone: $known")
+    h.set_bondable(true)
+    // The known phone encrypts again. A phone that pairs starts by itself.
+    if known && !h.request_security(now_ms) { p.log.push("WARN BLE: the security request failed") }
+    p.ask_interval(mut h, FAST_INTERVAL_MS)
+    h.update_data_length()
+    p.phase = .Serving(Serving { since: now_ms, waiting_since: now_ms, signal_at: now_ms, paced: p.rest })
+}
+
+priv fn Peripheral.cut(mut p: Peripheral, mut h: ble.Host, link: Serving, reason: Option<u8>, now_ms: u64) {
+    h.disconnect()
+    p.phase = .Ending { link, reason, until: now_ms + DISCONNECT_MS }
+}
+
+priv fn Peripheral.refuse(mut p: Peripheral, mut h: ble.Host, link: Serving, now_ms: u64) {
+    p.log.push("WARN BLE: pairing or encryption refused")
+    p.cut(mut h, link, .None, now_ms)
+}
+
+/// Tells the badge the end of the link.
+priv fn Peripheral.finish(mut p: Peripheral, link: Serving, reason: Option<u8>, now_ms: u64) {
+    // After the link: frames may still arrive while it drains.
+    p.playback.clear()
+    p.voice = true
+    p.connected = false
+    p.interval_ms = 0
+    p.dropping = .None
+    let lost = p.session.closed()
+    if link.code_shown { p.notices.push_back(.Code(.None)) }
+    p.notices.push_back(.Closed(lost))
+    let secs = (now_ms - link.since) / 1000
+    p.log.push("INFO BLE: disconnected after $secs s, reason ${text_of(reason)}, last RSSI ${signal_of(link.rssi)} dBm")
+    p.phase = .Idle(now_ms)
+}
+
+priv fn text_of(reason: Option<u8>) -> str {
+    if reason is .Some(code) { "${code.to_u64()}" } else { "none" }
+}
+
+priv fn signal_of(rssi: Option<i8>) -> str {
+    if rssi is .Some(dbm) { "${dbm.to_i64()}" } else { "none" }
+}
+
+/// Whether the next event of the host may be taken: the events loop of the original waited for
+/// room in the badge's queue.
+pub fn Peripheral.has_room(p: Peripheral) -> bool { p.notices.len() < NOTICES }
+
+/// Takes one event of the host, while `has_room`.
+pub fn Peripheral.handle(mut p: Peripheral, mut h: ble.Host, event: ble.Event, now_ms: u64) {
+    match p.phase {
+        .Idle(_) | .Advertising(_) => match event {
+            .Connected { kind, address } => p.connect(mut h, kind, address, now_ms)
+            .AdvertisingFailed => {
+                p.log.push("WARN BLE: advertising failed")
+                p.phase = .Idle(now_ms + ADVERTISE_RETRY_MS)
+            }
+            // What the link that ends still says.
+            _ => {}
+        }
+        // Nothing it asks is shown nor accepted.
+        .Refused(_) => match event {
+            .Disconnected(_) => p.phase = .Idle(now_ms + DISCONNECT_MS)
+            .PassKeyDisplay(_) => { let _ = h.pass_key_cancel() }
+            .Write { .. } => h.ignore_write()
+            _ => {}
+        }
+        .Serving(link) => p.serve(mut h, link, event, now_ms)
+        .Ending { link, reason, .. } => {
+            if event is .Disconnected(code) && reason.is_none() { p.finish(link, .Some(code), now_ms) }
+        }
+    }
+}
+
+priv fn Peripheral.serve(mut p: Peripheral, mut h: ble.Host, held: Serving, event: ble.Event, now_ms: u64) {
+    let link: Serving = held
+    match event {
+        .Disconnected(reason) => {
+            p.cut(mut h, link, .Some(reason), now_ms)
+            return
+        }
+        .Params { interval_us, .. } => p.interval_ms = (interval_us / 1000).to_u32()
+        .PassKeyDisplay(key) => {
+            link.code_shown = true
+            p.notices.push_back(.Code(.Some(key)))
+        }
+        .Paired { authenticated, bond } => {
+            if !authenticated {
+                p.refuse(mut h, link, now_ms)
+                return
+            }
+            // Encrypting again with the stored pairing also ends here, without a bond.
+            if bond is .Some(made) {
+                p.bond = .Some(made)
+                p.notices.push_back(.Bonded(made))
+                p.log.push("INFO BLE: phone paired")
+            } else if p.bond.is_none() {
+                // A phone that keeps no pairing would never be known again.
+                p.refuse(mut h, link, now_ms)
+                return
+            }
+            if std.mem.replace(mut link.code_shown, false) {
+                link.waiting_since = now_ms
+                p.notices.push_back(.Code(.None))
+            }
+        }
+        .PairingFailed => {
+            p.refuse(mut h, link, now_ms)
+            return
+        }
+        .Write { handle, data, .. } => {
+            if handle == ble.gatt.TO_PHONE_CCCD { link.asked = true }
+            if handle == ble.gatt.SPEAKER {
+                // 50 frames come each second: they are only copied, and a write command has no reply.
+                p.playback.push(data.view_of(), now_ms)
+                p.voice = true
+                h.ignore_write()
+            } else {
+                // Before the reply, so that the phone waits for the screen.
+                if handle == ble.gatt.TO_BADGE && p.session.received(data.view_of()) is .Some(text) {
+                    p.notices.push_back(.Text(p.session.number(), text))
+                }
+                h.accept_write()
+            }
+        }
+        .DataLength(ok) => if !ok { p.log.push("WARN BLE: data length refused") }
+        .Rssi(rssi) => if rssi.is_some() { link.rssi = rssi }
+        .Connected { .. } | .AdvertisingFailed => {}
+    }
+    if !link.ready && link.asked && h.authenticated() && h.subscribed(ble.gatt.TO_PHONE) {
+        link.ready = true
+        p.session.subscribed(h.att_mtu())
+    }
+    p.phase = .Serving(link)
+}
+
+/// Sends what the session gives, while the host takes it.
+priv fn Peripheral.send(mut p: Peripheral, mut h: ble.Host, mut link: Serving, now_ms: u64) {
+    if now_ms < link.retry_at { return }
+    // Without room, the rest waits for the controller to take a packet.
+    while h.has_room() {
+        let .Some(out) = p.session.next() else { return }
+        let sent = match out {
+            .Message(fragment) => h.notify(ble.gatt.TO_PHONE, fragment.view_of(), now_ms)
+            .Voice(frame) => h.notify(ble.gatt.VOICE, frame, now_ms)
+        }
+        match sent {
+            .Sent => continue
+            .NoMemory => p.session.unsent(move out)
+            // The link is going: its end tells the session.
+            .Failed => p.log.push("WARN BLE: a notification failed")
+        }
+        link.retry_at = now_ms + NOTIFY_RETRY_MS
+        return
+    }
+}
+
+priv fn Peripheral.serve_time(mut p: Peripheral, mut h: ble.Host, held: Serving, now_ms: u64) {
+    let link: Serving = held
+    if p.rest != link.slow && !(p.rest && now_ms - link.since < SETTLE_MS) {
+        link.slow = p.rest
+        p.ask_interval(mut h, if p.rest { badge.rest.REST_INTERVAL_MS } else { FAST_INTERVAL_MS })
+    }
+    p.send(mut h, mut link, now_ms)
+    // A change of pace ends the nap of the reads.
+    if p.rest != link.paced || now_ms >= link.signal_at {
+        link.paced = p.rest
+        // At rest, each wake asks again for the slow interval that the link has left: RELAIS asks
+        // Android for a fast one at each connection.
+        if p.rest && link.rested && !badge.rest.is_slow(p.interval_ms) { p.ask_interval(mut h, badge.rest.REST_INTERVAL_MS) }
+        link.rested = p.rest
+        h.read_rssi()
+        link.signal_at = now_ms + (if p.rest { RSSI_REST_MS } else { RSSI_PERIOD_MS })
+    }
+    if badge.ble_logic.link_overdue(now_ms - link.waiting_since, link.ready, link.code_shown) {
+        p.log.push("WARN BLE: the link was not set up in time")
+        p.cut(mut h, link, .None, now_ms)
+        return
+    }
+    if p.dropping is .Some(waiting) {
+        let drain: Drain = waiting
+        let over = drain.over(p.session, now_ms)
+        p.dropping = .Some(drain)
+        if over {
+            p.cut(mut h, link, .None, now_ms)
+            return
+        }
+    }
+    p.phase = .Serving(link)
+}
+
+/// What time alone brings: the advertising, the link's limits, what leaves.
+pub fn Peripheral.tick(mut p: Peripheral, mut h: ble.Host, now_ms: u64) {
+    match p.phase {
+        .Idle(at) => if now_ms >= at && p.may_advertise(h) { p.advertise(mut h) }
+        .Advertising(rest) => if p.changed || rest != p.rest {
+            h.stop_advertising()
+            p.advertise(mut h)
+        }
+        .Refused(until) => if now_ms >= until || p.changed {
+            h.disconnect()
+            p.phase = .Idle(now_ms + DISCONNECT_MS)
+        }
+        .Serving(link) => p.serve_time(mut h, link, now_ms)
+        .Ending { link, reason, until } => if now_ms >= until { p.finish(link, reason, now_ms) }
+    }
+}
+
+/// The events that wait, then what time brings.
+pub fn Peripheral.work(mut p: Peripheral, mut h: ble.Host, now_ms: u64) {
+    while p.has_room() {
+        let .Some(event) = h.next_event() else { break }
+        p.handle(mut h, event, now_ms)
+    }
+    p.tick(mut h, now_ms)
+}
+
+/// One pass of the Bluetooth: the controller's packets, the link, then what is to send.
+pub fn Peripheral.turn(mut p: Peripheral, mut h: ble.Host, now_ms: u64) needs { ble.Hci } {
+    ble.drive(mut h, now_ms)
+    p.work(mut h, now_ms)
+    let out: Vec<Vec<u8>> = h.take_packets()
+    for packet in out { ble.Hci.send(packet.view_of()) }
+}
+
+priv fn Peripheral.serving_deadline(p: Peripheral, h: ble.Host, link: Serving, now_ms: u64) -> u64 {
+    let at = if p.rest == link.paced { link.signal_at } else { now_ms }
+    if p.rest != link.slow { at = std.num.min(at, if p.rest { link.since + SETTLE_MS } else { now_ms }) }
+    if !p.session.drained() && h.has_room() { at = std.num.min(at, link.retry_at) }
+    if !link.ready {
+        let limit = if link.code_shown { badge.ble_logic.PAIRING_LIMIT_MS } else { badge.ble_logic.SETUP_LIMIT_MS }
+        at = std.num.min(at, link.waiting_since + limit)
+    }
+    if p.dropping is .Some(drain) {
+        at = std.num.min(at, drain.since + DRAIN_LIMIT_MS)
+        if drain.drained is .Some(since) { at = std.num.min(at, since + FLUSH_MS) }
+    }
+    at
+}
+
+/// When to turn this again if nothing arrives, neither from the controller nor from the badge; none
+/// when only they can change something. To ask after a turn.
+pub fn Peripheral.deadline(p: Peripheral, h: ble.Host, now_ms: u64) -> Option<u64> {
+    let own: Option<u64> = match p.phase {
+        .Idle(at) => if p.may_advertise(h) { .Some(at) } else { .None }
+        .Advertising(rest) => if p.changed || rest != p.rest { .Some(now_ms) } else { .None }
+        .Refused(until) => .Some(if p.changed { now_ms } else { until })
+        .Serving(link) => .Some(p.serving_deadline(h, link, now_ms))
+        .Ending { until, .. } => .Some(until)
+    }
+    let .Some(mine) = own else { return h.deadline() }
+    let .Some(theirs) = h.deadline() else { return .Some(mine) }
+    .Some(std.num.min(mine, theirs))
+}
+
+/// The end of the Bluetooth ahead of the deep sleep: a resting controller gets 1.1 s to wake, the
+/// link is closed, then the advertising has 200 ms to stop. The caller holds the wake lock and the
+/// watchdog.
+@derive(Copy)
+pub struct Farewell {
+    priv close_at: u64
+    priv closed: bool = false
+    priv done_at: Option<u64> = .None
+}
+
+pub fn Farewell.new(resting: bool, now_ms: u64) -> Farewell {
+    Farewell { close_at: now_ms + (if resting { CONTROLLER_WAKE_MS } else { 0 }) }
+}
+
+/// True once the chip may sleep.
+pub fn Farewell.over(mut f: Farewell, mut p: Peripheral, now_ms: u64) -> bool {
+    if now_ms < f.close_at { return false }
+    if !f.closed {
+        f.closed = true
+        p.close(now_ms)
+    }
+    if p.closing(now_ms) { return false }
+    if f.done_at.is_none() { f.done_at = .Some(now_ms + ADVERTISING_STOP_MS) }
+    if f.done_at is .Some(at) { now_ms >= at } else { false }
+}

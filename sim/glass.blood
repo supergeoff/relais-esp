@@ -1,0 +1,188 @@
+//! The scene of the badge page: the `scene` package draws what `badge.app` writes, and takes
+//! the finger.
+namespace sim.glass
+
+const SIDE: u64 = 466
+const STRIDE: u64 = 466
+
+/// What the loop of the page asks of its scene.
+pub service Glass {
+    /// Each page has its own badge, thus its own scene: the next calls are for the one of `page`.
+    fn choose(page: u64);
+    /// Drops the scene of `page`, which left.
+    fn forget(page: u64);
+    /// A new scene, for a new badge.
+    fn reset();
+    fn advance(now_ms: u64, mut screen: badge.screen.State);
+    fn point(now_ms: u64, event: badge.touch.Event, mut screen: badge.screen.State, mut calls: Vec<badge.screen.Call>);
+    fn scroll_max(mut screen: badge.screen.State) -> f32;
+    fn permission_fits(mut screen: badge.screen.State) -> bool;
+    /// Draws `screen` into `rgba`, `SIDE` by `SIDE`, and tells whether it changed.
+    fn draw(mut screen: badge.screen.State, now_ms: u64, mut rgba: Vec<u8>) -> bool;
+    /// The next `draw` redraws everything.
+    fn invalidate();
+}
+
+struct Pane {
+    /// One scene, once `reset` has made it.
+    scenes: Vec<scene.Scene> = []
+    /// The frame as the board holds it, RGB565.
+    frame: Vec<u16>
+    full: bool = true
+}
+
+fn Pane.new() -> Pane {
+    let frame: Vec<u16> = Vec.with_capacity(SIDE * SIDE)
+    for _ in 0..SIDE * SIDE { frame.push(0) }
+    Pane { frame }
+}
+
+/// The scenes of the pages: the chosen one is taken out of the others.
+struct Shelf {
+    page: u64 = 0
+    pane: Pane
+    others: Map<u64, Pane>
+}
+
+fn Shelf.choose(mut s: Shelf, page: u64) {
+    if page == s.page { return }
+    let next = match s.others.remove(page) {
+        .Some(kept) => kept
+        .None => Pane.new()
+    }
+    s.others.insert(s.page, std.mem.replace(mut s.pane, next))
+    s.page = page
+}
+
+fn Shelf.forget(mut s: Shelf, page: u64) {
+    if page == s.page { s.choose(0) }
+    let _ = s.others.remove(page)
+}
+
+/// Whether `letters` is the letters file, `scene/lettres.bin`, which the glass needs.
+pub fn readable(letters: [u8]) -> bool {
+    scene.Letters.parse(letters).is_some()
+}
+
+/// The scene of `scene`, drawn with the letters file given.
+pub layer LiveGlass(letters: view Vec<u8>): Glass {
+    let shelf: std.sync.Shared<std.sync.Mutex<Shelf>> = std.sync.Shared.new_mutex<Shelf>(Shelf { pane: Pane.new(), others: Map.new() })
+
+    fn choose(page: u64) {
+        shelf.with_mutex { s => s.choose(page) }
+    }
+    fn forget(page: u64) {
+        shelf.with_mutex { s => s.forget(page) }
+    }
+    fn reset() {
+        shelf.with_mutex { s => s.pane.reset(letters.view_of()) }
+    }
+    fn advance(now_ms: u64, mut screen: badge.screen.State) {
+        shelf.with_mutex { s => s.pane.advance(letters.view_of(), now_ms, mut screen) }
+    }
+    fn point(now_ms: u64, event: badge.touch.Event, mut screen: badge.screen.State, mut calls: Vec<badge.screen.Call>) {
+        shelf.with_mutex { s => s.pane.point(letters.view_of(), now_ms, event, mut screen, mut calls) }
+    }
+    fn scroll_max(mut screen: badge.screen.State) -> f32 {
+        shelf.with_mutex { s => s.pane.scroll_max(letters.view_of(), mut screen) }
+    }
+    fn permission_fits(mut screen: badge.screen.State) -> bool {
+        shelf.with_mutex { s => s.pane.permission_fits(letters.view_of(), mut screen) }
+    }
+    fn draw(mut screen: badge.screen.State, now_ms: u64, mut rgba: Vec<u8>) -> bool {
+        shelf.with_mutex { s => s.pane.draw(letters.view_of(), mut screen, now_ms, mut rgba) }
+    }
+    fn invalidate() {
+        shelf.with_mutex { s => s.pane.full = true }
+    }
+}
+
+/// The scene as `badge.app` asks for it.
+pub layer GlassSurface: badge.app.Surface needs { Glass } {
+    fn advance(now_ms: u64, mut screen: badge.screen.State, mut calls: Vec<badge.screen.Call>) {
+        Glass.advance(now_ms, mut screen)
+    }
+    fn point(now_ms: u64, event: badge.touch.Event, mut screen: badge.screen.State, mut calls: Vec<badge.screen.Call>) {
+        Glass.point(now_ms, event, mut screen, mut calls)
+    }
+    fn scroll_max(screen: badge.screen.State) -> f32 {
+        let shown = screen.clone()
+        Glass.scroll_max(mut shown)
+    }
+    fn permission_fits(screen: badge.screen.State) -> bool {
+        let shown = screen.clone()
+        Glass.permission_fits(mut shown)
+    }
+}
+
+fn Pane.reset(mut p: Pane, letters: [u8]) {
+    p.scenes.clear()
+    if scene.Scene.new(letters) is .Some(made) { p.scenes.push(made) }
+    p.full = true
+}
+
+fn Pane.advance(mut p: Pane, letters: [u8], now_ms: u64, mut screen: badge.screen.State) {
+    for s in mut p.scenes { s.advance(mut screen, letters, now_ms) }
+}
+
+fn Pane.point(mut p: Pane, letters: [u8], now_ms: u64, event: badge.touch.Event, mut screen: badge.screen.State, mut calls: Vec<badge.screen.Call>) {
+    let given: scene.Touch = match event {
+        .Press(x, y) => .Press { x: x.to_f32(), y: y.to_f32() }
+        .Move(x, y) => .Move { x: x.to_f32(), y: y.to_f32() }
+        .Release(x, y) => .Release { x: x.to_f32(), y: y.to_f32() }
+        .Cancel => .Cancel
+    }
+    for s in mut p.scenes {
+        s.touch(mut screen, letters, given, now_ms)
+        calls.append_move(std.mem.take(mut s.calls))
+    }
+}
+
+fn Pane.scroll_max(mut p: Pane, letters: [u8], mut screen: badge.screen.State) -> f32 {
+    for s in mut p.scenes { return s.scroll_max(screen, letters) }
+    0.0
+}
+
+fn Pane.permission_fits(mut p: Pane, letters: [u8], mut screen: badge.screen.State) -> bool {
+    for s in mut p.scenes { return s.permission_fits(screen, letters) }
+    false
+}
+
+fn Pane.draw(mut p: Pane, letters: [u8], mut screen: badge.screen.State, now_ms: u64, mut rgba: Vec<u8>) -> bool {
+    let drawn = false
+    for s in mut p.scenes {
+        s.show(mut screen, letters, now_ms)
+        let areas: Vec<scene.Area> = []
+        if p.full { areas.push(scene.SCREEN) } else {
+            for area in s.dirty { areas.push(area) }
+        }
+        p.full = false
+        for area in areas {
+            let seen = area.meet(scene.SCREEN)
+            if seen.is_empty() { continue }
+            drawn = true
+            let x = seen.x.to_u64()
+            let y = seen.y.to_u64()
+            let at = y * STRIDE + x
+            let end = (y + seen.h.to_u64() - 1) * STRIDE + x + seen.w.to_u64()
+            s.draw(letters, seen, mut p.frame.items.slice_mut(at, end), STRIDE)
+            for row in y..y + seen.h.to_u64() {
+                for column in x..x + seen.w.to_u64() {
+                    expand(p.frame[row * STRIDE + column], (row * STRIDE + column) * 4, mut rgba)
+                }
+            }
+        }
+    }
+    drawn
+}
+
+/// RGB565 to RGBA, each component widened by repeating its high bits.
+fn expand(pixel: u16, at: u64, mut rgba: Vec<u8>) {
+    let r = (pixel >> 11).to_u8()
+    let g = ((pixel >> 5) & 63).to_u8()
+    let b = (pixel & 31).to_u8()
+    rgba[at] = (r << 3) | (r >> 2)
+    rgba[at + 1] = (g << 2) | (g >> 4)
+    rgba[at + 2] = (b << 3) | (b >> 2)
+    rgba[at + 3] = 255
+}

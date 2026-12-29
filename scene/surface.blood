@@ -1,0 +1,36 @@
+namespace scene
+
+/// The scene as the badge sees it. The badge moves the finger and the time through the layer
+/// (`Scene.step` is not called then), and the loop draws what changed: `Scene.show`, then
+/// `Scene.draw`.
+pub struct Host {
+    pub scene: Scene
+}
+
+pub fn Host.new(move scene: Scene) -> Host { Host { scene } }
+
+pub layer SceneSurface(host: view std.sync.Mutex<Host>, data: view [u8]): badge.app.Surface {
+    fn advance(now_ms: u64, mut screen: badge.screen.State, mut calls: Vec<badge.screen.Call>) {
+        std.sync.Mutex.with(host) { mut h =>
+            h.scene.advance(mut screen, data, now_ms)
+        }
+    }
+    fn point(now_ms: u64, event: badge.touch.Event, mut screen: badge.screen.State, mut calls: Vec<badge.screen.Call>) {
+        std.sync.Mutex.with(host) { mut h =>
+            let given: Touch = match event {
+                .Press(x, y) => .Press { x: x.to_f32(), y: y.to_f32() }
+                .Move(x, y) => .Move { x: x.to_f32(), y: y.to_f32() }
+                .Release(x, y) => .Release { x: x.to_f32(), y: y.to_f32() }
+                .Cancel => .Cancel
+            }
+            h.scene.touch(mut screen, data, given, now_ms)
+            calls.append_move(std.mem.take(mut h.scene.calls))
+        }
+    }
+    fn scroll_max(screen: badge.screen.State) -> f32 {
+        std.sync.Mutex.with(host) { mut h => h.scene.scroll_max(screen, data) }
+    }
+    fn permission_fits(screen: badge.screen.State) -> bool {
+        std.sync.Mutex.with(host) { mut h => h.scene.permission_fits(screen, data) }
+    }
+}

@@ -1,0 +1,278 @@
+namespace net.ip
+
+// A whole exchange over a wire that loses, repeats and reorders frames, against a peer written
+// here from the RFCs rather than from the client: ARP, DHCP, DNS and an echoing TCP server.
+
+const TOTAL: u64 = 1_048_576
+const SERVER_ISS: u32 = 0xFFFF_0000
+
+layer Seeded: net.Entropy {
+    // Close to the wrap of the sequence numbers, which the transfer then crosses.
+    fn random_u32() -> u32 { 0xFFF8_0000 }
+}
+
+struct Flight {
+    at: u64
+    to_server: bool
+    frame: Vec<u8>
+}
+
+struct Wire {
+    seed: u64
+    flights: Vec<Flight> = []
+    lost: u64 = 0
+    doubled: u64 = 0
+    late: u64 = 0
+}
+
+priv fn Wire.roll(mut w: Wire) -> u64 {
+    w.seed = w.seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1)
+    w.seed >> 33
+}
+
+/// 3 % lost, 3 % doubled, 10 % delayed past the frames that follow.
+priv fn Wire.carry(mut w: Wire, now: u64, to_server: bool, frame: [u8]) {
+    let fate: u64 = w.roll() % 100
+    if fate < 3 {
+        w.lost += 1
+        return
+    }
+    let copies: u64 = if fate < 6 { 2 } else { 1 }
+    w.doubled += copies - 1
+    for _ in 0..copies {
+        let delay: u64 = 2
+        if w.roll() % 10 == 0 {
+            delay += 1 + w.roll() % 20
+            w.late += 1
+        }
+        let f: Vec<u8> = []
+        put(mut f, frame)
+        w.flights.push(Flight { at: now + delay, to_server, frame: move f })
+    }
+}
+
+struct Server {
+    peer_port: u16 = 0
+    rcv: u32 = 0
+    /// Early segments by sequence number.
+    early: Vec<Run> = []
+    /// Everything received, which is also everything to send back.
+    got: Vec<u8> = []
+    acked: u64 = 0
+    sent: u64 = 0
+    open: bool = false
+    fin_in: bool = false
+    fin_out: bool = false
+    closed: bool = false
+    retry_at: u64 = 0
+    dups: u64 = 0
+}
+
+priv fn server_mac() -> [u8; 6] { [0x02, 0, 0, 0, 0, 0x02] }
+
+priv fn server_ip() -> u32 { ipv4(10, 0, 0, 1) }
+
+priv fn client_ip() -> u32 { ipv4(10, 0, 0, 9) }
+
+priv fn send_ip(mut w: Wire, now: u64, client: [u8; 6], proto: u8, dst: u32, payload: [u8]) {
+    let p: Vec<u8> = ip_packet(server_ip(), dst, proto, 0, payload)
+    w.carry(now, false, eth_frame(client, server_mac(), TYPE_IPV4, p))
+}
+
+priv fn Server.segment(v: Server, mut w: Wire, now: u64, client: [u8; 6], seq: u32, flags: u8, data: [u8]) {
+    let d: Vec<u8> = []
+    put(mut d, data)
+    let mss: u16 = if (flags & SYN) != 0 { 1200 } else { 0 }
+    let g: Segment = Segment { seq, ack: v.rcv, flags, window: 8192, mss, data: move d }
+    let t: Vec<u8> = tcp_bytes(server_ip(), client_ip(), 7, v.peer_port, g)
+    send_ip(mut w, now, client, PROTO_TCP, client_ip(), t)
+}
+
+/// Sends what the window of 6000 bytes allows, then the FIN.
+priv fn Server.pump(mut v: Server, mut w: Wire, now: u64, client: [u8; 6], window: u64) {
+    while v.sent < v.got.len() && v.sent - v.acked < window {
+        let n: u64 = v.got.len() - v.sent
+        if n > 1200 { n = 1200 }
+        if n > window - (v.sent - v.acked) { n = window - (v.sent - v.acked) }
+        v.segment(mut w, now, client, SERVER_ISS.wrapping_add(1 + v.sent.to_u32()), ACK, v.got.view_of()[v.sent..v.sent + n])
+        v.sent += n
+        v.retry_at = now + 300
+    }
+    if v.fin_in && v.sent == v.got.len() && !v.fin_out {
+        v.fin_out = true
+        v.segment(mut w, now, client, SERVER_ISS.wrapping_add(1 + v.sent.to_u32()), ACK | FIN, [])
+        v.retry_at = now + 300
+    }
+}
+
+priv fn Server.timer(mut v: Server, mut w: Wire, now: u64, client: [u8; 6]) {
+    if !v.open || v.closed || v.retry_at == 0 || now < v.retry_at { return }
+    v.sent = v.acked
+    v.fin_out = false
+    v.retry_at = now + 300
+    v.pump(mut w, now, client, 4096)
+}
+
+priv fn Server.tcp(mut v: Server, mut w: Wire, now: u64, client: [u8; 6], port: u16, g: Segment) {
+    if (g.flags & SYN) != 0 {
+        v.peer_port = port
+        v.rcv = g.seq.wrapping_add(1)
+        v.segment(mut w, now, client, SERVER_ISS, SYN | ACK, [])
+        return
+    }
+    let acked: u64 = g.ack.wrapping_sub(SERVER_ISS.wrapping_add(1)).to_u64()
+    v.open = true
+    if acked > v.acked && acked <= v.got.len() + 1 {
+        v.acked = if acked > v.got.len() { v.got.len() } else { acked }
+        if v.sent < v.acked { v.sent = v.acked }
+        v.dups = 0
+        v.retry_at = now + 300
+        if acked > v.got.len() && v.fin_in { v.closed = true }
+    } else if acked == v.acked && g.data.len() == 0 && v.sent > v.acked {
+        v.dups += 1
+        if v.dups == 3 { v.sent = v.acked }
+    }
+    if g.data.len() > 0 || (g.flags & FIN) != 0 {
+        let fin_seq: u32 = g.seq.wrapping_add(g.data.len().to_u32())
+        if g.data.len() > 0 && seq_lt(v.rcv, g.seq.wrapping_add(g.data.len().to_u32())) {
+            v.early.push(Run { seq: g.seq, data: g.data.clone() })
+        }
+        let moved: bool = true
+        while moved {
+            moved = false
+            let i: u64 = 0
+            while i < v.early.len() {
+                if !seq_le(v.early[i].seq, v.rcv) {
+                    i += 1
+                    continue
+                }
+                let .Ok(r) = try v.early.remove(i) else { break }
+                let skip: u64 = v.rcv.wrapping_sub(r.seq).to_u64()
+                if skip < r.data.len() {
+                    put(mut v.got, r.data[skip..r.data.len()])
+                    v.rcv = v.rcv.wrapping_add((r.data.len() - skip).to_u32())
+                    moved = true
+                }
+            }
+        }
+        if (g.flags & FIN) != 0 && fin_seq == v.rcv && !v.fin_in {
+            v.fin_in = true
+            v.rcv = v.rcv.wrapping_add(1)
+        }
+        v.segment(mut w, now, client, SERVER_ISS.wrapping_add(1 + v.sent.to_u32() + (if v.fin_out { 1 } else { 0 })), ACK, [])
+    }
+    v.pump(mut w, now, client, g.window.to_u64())
+}
+
+priv fn Server.frame(mut v: Server, mut w: Wire, now: u64, f: [u8]) {
+    let client: [u8; 6] = get_mac(f, 6)
+    if get16(f, 12) == TYPE_ARP {
+        if get16(f, 20) == 1 {
+            let reply: Vec<u8> = arp_packet(2, server_mac(), get32(f, 38), client, get32(f, 28))
+            w.carry(now, false, eth_frame(client, server_mac(), TYPE_ARP, reply))
+        }
+        return
+    }
+    let body: [u8] = f[34..14 + get16(f, 16).to_u64()]
+    if f[23] == PROTO_UDP {
+        let data: [u8] = body[8..body.len()]
+        if get16(body, 2) == DHCP_SERVER_PORT {
+            let kind: u8 = if data[242] == 1 { 2 } else { 5 }
+            let m: Vec<u8> = []
+            put(mut m, data[0..240])
+            m[0] = 2
+            m[16] = 10
+            m[19] = 9
+            let options: [u8; 34] = [
+                53, 1, kind, 54, 4, 10, 0, 0, 1, 1, 4, 255, 255, 255, 0,
+                3, 4, 10, 0, 0, 1, 6, 4, 10, 0, 0, 1, 51, 4, 0, 0, 14, 16, 255,
+            ]
+            put(mut m, options)
+            let u: Vec<u8> = udp_segment(server_ip(), IP_BROADCAST, 67, 68, m)
+            send_ip(mut w, now, client, PROTO_UDP, IP_BROADCAST, u)
+        } else {
+            let m: Vec<u8> = []
+            put(mut m, data)
+            m[2] = 0x81
+            m[3] = 0x80
+            m[7] = 1
+            let record: [u8; 16] = [0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0, 1]
+            put(mut m, record)
+            let u: Vec<u8> = udp_segment(server_ip(), client_ip(), 53, get16(body, 0), m)
+            send_ip(mut w, now, client, PROTO_UDP, client_ip(), u)
+        }
+    } else {
+        let parsed: Option<Segment> = tcp_parse(get32(f, 26), get32(f, 30), body)
+        let .Some(g) = move parsed else { return }
+        v.tcp(mut w, now, client, get16(body, 0), g)
+    }
+}
+
+priv fn pattern(i: u64) -> u8 { ((i * 7) ^ (i >> 8) ^ (i >> 16)).to_u8() }
+
+test "net 1 MiB goes and comes back intact through loss, doubles and reordering" {
+    provide { Seeded } {
+        let mac: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01]
+        let s: Stack = Stack.new(mac)
+        let w: Wire = Wire { seed: 20_261_228 }
+        let v: Server = Server {}
+        let now: u64 = 0
+        s.set_link(true, now)
+        let lookup: u32 = 0
+        let address: u32 = 0
+        let id: u32 = 0
+        let written: u64 = 0
+        let received: u64 = 0
+        let wrong: u64 = 0
+        let done: bool = false
+        let steps: u64 = 0
+        while !done && steps < 2_000_000 {
+            steps += 1
+            if lookup == 0 && s.config().is_some() { lookup = s.resolve("echo.test") ?? 0 }
+            if lookup != 0 && address == 0 {
+                match s.resolved(lookup) {
+                    .Done { address: a } => address = a,
+                    .Failed => lookup = 0,
+                    .Pending => {}
+                }
+            }
+            if address != 0 && id == 0 { id = s.open(address, 7) ?? 0 }
+            if id != 0 {
+                if written < TOTAL && (s.state(id) ?? .Closed) == .Established {
+                    let chunk: Vec<u8> = []
+                    let n: u64 = if TOTAL - written < 4096 { TOTAL - written } else { 4096 }
+                    for i in 0..n { chunk.push(pattern(written + i)) }
+                    written += s.write(id, chunk) ?? 0
+                    if written == TOTAL { let _ = try s.close(id) }
+                }
+                let got: Vec<u8> = []
+                let n: u64 = s.read(id, mut got, 4096) ?? 0
+                for i in 0..n {
+                    if got[i] != pattern(received + i) { wrong += 1 }
+                }
+                received += n
+                done = received == TOTAL && (s.at_eof(id) ?? false)
+            }
+            for f in s.poll(now) { w.carry(now, true, f) }
+            v.timer(mut w, now, mac)
+            let next: u64 = s.next_deadline(now) ?? now + 100
+            if v.retry_at > now && v.retry_at < next && !v.closed { next = v.retry_at }
+            for f in w.flights {
+                if f.at < next { next = f.at }
+            }
+            now = if next > now { next } else { now + 1 }
+            let i: u64 = 0
+            while i < w.flights.len() {
+                if w.flights[i].at > now {
+                    i += 1
+                    continue
+                }
+                let .Ok(f) = try w.flights.remove(i) else { break }
+                if f.to_server { v.frame(mut w, now, f.frame) } else { s.receive(f.frame, now) }
+            }
+        }
+        assert done && received == TOTAL && wrong == 0
+        assert v.got.len() == TOTAL && v.fin_in
+        assert w.lost > 20 && w.doubled > 20 && w.late > 100
+    }
+}

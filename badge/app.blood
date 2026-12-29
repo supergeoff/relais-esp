@@ -1,0 +1,832 @@
+//! Links the badge state to its scene: touches and buttons in, effects out. The scene is its
+//! `badge.screen.State`, written here, and the `Surface` service that draws and touches it.
+namespace badge.app
+
+/// A content this close to an end is at that end.
+const EDGE_PX: f32 = 3.0
+/// From this vertical distance, the scrolled area takes the finger from its lines.
+const DRAG_PX: u16 = 8
+
+/// What the `scene` package does for the badge.
+pub service Surface {
+    /// Moves what the time moves (a fling, a press held back). Callbacks go to `calls`.
+    fn advance(now_ms: u64, mut screen: badge.screen.State, mut calls: Vec<badge.screen.Call>);
+    /// One event of the finger, as a mouse: the pointer leaves after a release, and a cancel
+    /// is the pointer leaving. Callbacks go to `calls`. The event happens at `now_ms`: a fling
+    /// is where that time puts it, even before the turn's `advance`.
+    fn point(now_ms: u64, event: badge.touch.Event, mut screen: badge.screen.State, mut calls: Vec<badge.screen.Call>);
+    /// `scroll-max` of the layout of `screen`.
+    fn scroll_max(screen: badge.screen.State) -> f32;
+    /// `permission-fits` of the layout of `screen`.
+    fn permission_fits(screen: badge.screen.State) -> bool;
+}
+
+/// What the finger touches, from its press to its release.
+@derive(Copy)
+pub struct Press {
+    pub edge: badge.browse.ScrollEdge
+    pub scroll: f32
+    pub x: u16
+    pub y: u16
+    /// How far the finger went from where it pressed, and how far up or down it is now.
+    pub drift: u16 = 0
+    pub rise: u16 = 0
+    /// This press only stops a flung content.
+    pub stopping: bool
+    /// What is under the finger changed since the press.
+    pub stale: bool = false
+    pub held: bool = false
+}
+
+fn apart(a: u16, b: u16) -> u16 {
+    if a > b { a - b } else { b - a }
+}
+
+fn Press.follow(mut p: Press, x: u16, y: u16) {
+    p.rise = apart(p.y, y)
+    p.drift = std.num.max(std.num.max(p.drift, apart(p.x, x)), p.rise)
+}
+
+/// Whether this touch may no longer activate a line or a button.
+fn Press.inert(p: Press) -> bool {
+    p.stopping || p.stale
+}
+
+/// The gesture that counts: an inert touch neither taps nor holds.
+fn Press.counts(p: Press, gesture: Option<badge.gesture.Gesture>) -> Option<badge.gesture.Gesture> {
+    match gesture {
+        .Some(.Tap(_, _)) | .Some(.Hold(_, _)) if p.inert() => .None
+        _ => gesture
+    }
+}
+
+/// Whether the scene sees the release, which clicks what is under the finger unless the
+/// scrolled area has taken it.
+fn Press.releases(p: Press, gesture: Option<badge.gesture.Gesture>, scrolled: bool, page: badge.screen.Page) -> bool {
+    if p.stale { return false }
+    // A drag may fling again.
+    if p.stopping { return scrolled && p.rise > DRAG_PX }
+    // A long press says the answer again; anywhere else it is a slow tap.
+    let slow_tap = p.held && p.drift <= badge.gesture.STILL_PX && page != .Answer
+    scrolled || slow_tap || gesture is .Some(.Tap(_, _))
+}
+
+/// Whether the scrolled content moved by itself at the last turn of the loop. A turn, not a
+/// duration: a frame of the board lasts longer than any short window.
+@derive(Copy)
+pub struct Motion {
+    pub scroll: f32 = 0.0
+    pub observed_ms: u64 = 0
+    pub moving: bool = false
+}
+
+/// `step` comes several times per turn, at the same time: only the first one tells.
+fn Motion.observe(mut m: Motion, now_ms: u64, scroll: f32, touched: bool) {
+    if now_ms != m.observed_ms {
+        m.moving = !touched && scroll != m.scroll
+        m.scroll = scroll
+        m.observed_ms = now_ms
+    }
+}
+
+/// What a turn changed in the alert.
+@derive(Copy)
+pub struct RequestChange {
+    /// It is read from the top again.
+    pub renewed: bool = false
+    /// What is under the finger changed.
+    pub changed: bool = false
+    /// Only its title is new.
+    pub retitled: bool = false
+}
+
+/// What the scene draws now, to redraw and to scroll back only when it changes.
+pub struct Shown {
+    /// The screen, and whether "Oublier le téléphone ?" is over it.
+    pub screen: Option<(badge.state.Screen, bool)> = .None
+    pub answer: str = ""
+    pub current: Option<str> = .None
+    pub conversations: Vec<badge.messages.Conversation> = []
+    pub messages: Vec<badge.messages.Message> = []
+    pub waiting: Vec<badge.messages.Waiting> = []
+    pub networks: Vec<badge.network.Line> = []
+    pub request: RequestShown
+    /// Counts the new contents, so that the end of one is never read on another.
+    pub content: u32 = 0
+}
+
+/// What the scene shows of the alert.
+pub struct RequestShown {
+    pub alert: Option<(str, badge.messages.Ask)> = .None
+    pub title: str = ""
+    pub note: str = ""
+    pub locked: bool = false
+    pub done: bool = false
+}
+
+/// What a turn changed in the lists.
+@derive(Copy)
+pub struct Lists {
+    /// The visible one has another content.
+    pub renewed: bool = false
+    /// Lines were built again.
+    pub rebuilt: bool = false
+}
+
+pub struct BadgeApp {
+    /// The properties of the scene, which the `Surface` draws.
+    pub screen: badge.screen.State
+    pub badge: badge.state.Badge
+    pub recognizer: badge.gesture.Recognizer
+    /// The callbacks of the scene not yet applied.
+    pub calls: Vec<badge.screen.Call> = []
+    pub press: Option<Press> = .None
+    pub motion: Motion
+    /// The touch that woke the badge does nothing else, up to its release.
+    pub swallowing: bool = false
+    /// The charge in percent, once read.
+    pub battery: Option<u8> = .None
+    pub usb: bool = false
+    pub shown: Shown
+    /// Written over at each turn, so that its room is kept.
+    pub network: badge.network.NetworkView
+    /// The permission is read in its scrolled page.
+    pub reading: bool = false
+    /// The last content that the loop has drawn.
+    pub drawn: u32 = 0
+}
+
+/// Builds the scene and fills it.
+pub fn BadgeApp.new(now_ms: u64, memory: badge.memory.Memory) -> BadgeApp needs { badge.network.Radio } {
+    let app = BadgeApp {
+        screen: badge.screen.State {},
+        badge: badge.state.Badge.new(now_ms, memory),
+        recognizer: badge.gesture.Recognizer.new(),
+        motion: Motion {},
+        shown: Shown { request: RequestShown {} },
+        network: badge.network.NetworkView {},
+    }
+    app.sync(now_ms)
+    app
+}
+
+/// See `Badge.woken_by_pwr`.
+pub fn BadgeApp.woken_by_pwr(mut a: BadgeApp) {
+    a.badge.woken_by_pwr()
+}
+
+pub fn BadgeApp.touch(mut a: BadgeApp, now_ms: u64, event: badge.touch.Event) needs { badge.network.Radio, badge.app.Surface } {
+    if event is .Press(_, _) && a.wakes(now_ms) {
+        a.swallowing = true
+        let _ = a.recognizer.touch(now_ms, .Cancel)
+    }
+    if a.swallowing {
+        a.swallowing = !(event is .Release(_, _) || event is .Cancel)
+    } else {
+        a.follow(now_ms, event)
+    }
+    a.sync(now_ms)
+}
+
+/// Every press postpones sleep, and tells whether the badge was asleep.
+priv fn BadgeApp.wakes(mut a: BadgeApp, now_ms: u64) -> bool needs { badge.network.Radio } {
+    a.badge.tick(now_ms)
+    let slept = a.asleep()
+    a.badge.wake(now_ms)
+    slept
+}
+
+priv fn BadgeApp.follow(mut a: BadgeApp, now_ms: u64, event: badge.touch.Event) needs { badge.network.Radio, badge.app.Surface } {
+    match event {
+        .Press(x, y) => a.press = .Some(a.pressed(x, y))
+        .Move(x, y) | .Release(x, y) => {
+            if a.press is .Some(press) {
+                let next = press
+                next.follow(x, y)
+                a.press = .Some(next)
+            }
+        }
+        .Cancel => {}
+    }
+    let ends = event is .Release(_, _) || event is .Cancel
+    let recognized = a.recognizer.touch(now_ms, event)
+    let gesture: Option<badge.gesture.Gesture> = match a.press {
+        .Some(press) => press.counts(recognized)
+        .None => .None
+    }
+    a.point(now_ms, event, gesture)
+    a.apply(now_ms, gesture)
+    if ends {
+        a.press = .None
+        // What the finger moved is not a fling yet.
+        a.motion.scroll = a.screen.scroll
+    }
+}
+
+priv fn BadgeApp.pressed(a: BadgeApp, x: u16, y: u16) -> Press needs { badge.app.Surface } {
+    Press {
+        edge: a.scroll_edge(),
+        scroll: a.screen.scroll,
+        x,
+        y,
+        stopping: a.motion.moving,
+    }
+}
+
+/// Gives the event to the scene, a release that must activate nothing as a cancel.
+priv fn BadgeApp.point(mut a: BadgeApp, now_ms: u64, event: badge.touch.Event, gesture: Option<badge.gesture.Gesture>) needs { badge.app.Surface } {
+    let releases = match a.press {
+        .Some(press) => press.releases(gesture, press.scroll != a.screen.scroll, a.screen.page)
+        .None => false
+    }
+    let given: badge.touch.Event = match event {
+        .Release(_, _) if !releases => .Cancel
+        _ => event
+    }
+    badge.app.Surface.point(now_ms, given, mut a.screen, mut a.calls)
+}
+
+/// The gesture first, then what the scene reports.
+priv fn BadgeApp.apply(mut a: BadgeApp, now_ms: u64, gesture: Option<badge.gesture.Gesture>) needs { badge.network.Radio } {
+    if gesture is .Some(made) && a.press is .Some(press) {
+        a.badge.gesture(now_ms, made, press.edge)
+    }
+    // Taken whole: what `act` does never adds a call.
+    let calls = std.mem.replace(mut a.calls, [])
+    for call in calls { a.act(now_ms, call) }
+}
+
+priv fn BadgeApp.act(mut a: BadgeApp, now_ms: u64, call: badge.screen.Call) needs { badge.network.Radio } {
+    match call {
+        .Chosen(row) => a.badge.choose(now_ms, row.to_u64())
+        .Forget => a.badge.ask_forget(now_ms)
+        .Forgetting(yes) => a.badge.answer_forget(now_ms, yes)
+        .OpenWaiting => a.badge.open_list(now_ms)
+        .WaitingChosen(row) => a.badge.open_waiting(now_ms, row.to_u64())
+        .PickedChoice(row) => a.badge.pick_choice(now_ms, row.to_u64())
+        .Decided(allow) => a.badge.decide(now_ms, allow)
+        // The next `sync` shows the page.
+        .ReadAll => a.reading = true
+        .OpenWifi => a.badge.open_wifi(now_ms)
+        .OpenUpdate => a.badge.open_update(now_ms)
+        .OpenNetworks => a.badge.open_networks(now_ms)
+        .Rescan => a.badge.rescan(now_ms)
+        .Picked(row) => a.badge.pick(now_ms, row.to_u64())
+        .ForgetNetwork => a.badge.forget_network(now_ms)
+        .Key(text) => a.badge.key(now_ms, text)
+        .Erase => a.badge.erase(now_ms)
+        .ToggleShown => a.badge.toggle_shown(now_ms)
+        .Connect => a.badge.connect(now_ms)
+        .Cancel => a.badge.cancel(now_ms)
+        .CheckUpdate => a.badge.check_update(now_ms)
+        .Install => a.badge.install(now_ms)
+    }
+}
+
+priv fn BadgeApp.scroll_edge(a: BadgeApp) -> badge.browse.ScrollEdge needs { badge.app.Surface } {
+    let scrolled = -a.screen.scroll
+    badge.browse.ScrollEdge {
+        top: scrolled <= EDGE_PX,
+        bottom: scrolled >= badge.app.Surface.scroll_max(a.screen) - EDGE_PX,
+    }
+}
+
+/// See `Badge.open_alert`.
+pub fn BadgeApp.open_alert(mut a: BadgeApp, now_ms: u64) needs { badge.network.Radio } {
+    a.badge.open_alert(now_ms)
+    a.sync(now_ms)
+}
+
+/// See `Badge.pick_choice`.
+pub fn BadgeApp.pick_choice(mut a: BadgeApp, now_ms: u64, choice: u64) needs { badge.network.Radio } {
+    a.badge.pick_choice(now_ms, choice)
+    a.sync(now_ms)
+}
+
+/// See `Badge.decide`.
+pub fn BadgeApp.decide(mut a: BadgeApp, now_ms: u64, allow: bool) needs { badge.network.Radio } {
+    a.badge.decide(now_ms, allow)
+    a.sync(now_ms)
+}
+
+/// See `Badge.open_waiting`.
+pub fn BadgeApp.open_waiting(mut a: BadgeApp, now_ms: u64, row: u64) needs { badge.network.Radio } {
+    a.badge.open_waiting(now_ms, row)
+    a.sync(now_ms)
+}
+
+/// See `Badge.read_to_end`.
+pub fn BadgeApp.read_to_end(mut a: BadgeApp, now_ms: u64) needs { badge.network.Radio } {
+    a.badge.read_to_end(now_ms)
+    a.sync(now_ms)
+}
+
+/// See `Badge.press`.
+pub fn BadgeApp.press(mut a: BadgeApp, now_ms: u64, pressed_ms: u64, button: badge.state.Button) needs { badge.network.Radio } {
+    a.badge.press(now_ms, pressed_ms, button)
+    a.sync(now_ms)
+}
+
+pub fn BadgeApp.phone(mut a: BadgeApp, now_ms: u64, move message: badge.messages.FromPhone) needs { badge.network.Radio } {
+    a.badge.phone(now_ms, cleaned(message))
+    a.sync(now_ms)
+}
+
+/// A pairing with a phone succeeded. Without this call, the badge stays unpaired.
+pub fn BadgeApp.bonded(mut a: BadgeApp, now_ms: u64) needs { badge.network.Radio } {
+    a.badge.bonded(now_ms)
+    a.sync(now_ms)
+}
+
+/// No take nor call: the flash may be written.
+pub fn BadgeApp.quiet(a: BadgeApp) -> bool {
+    a.badge.quiet()
+}
+
+/// What the flash must now keep, when it changed. Never during a call nor a take.
+pub fn BadgeApp.take_notes(mut a: BadgeApp) -> Option<badge.memory.Notes> {
+    a.badge.take_notes()
+}
+
+pub fn BadgeApp.level(mut a: BadgeApp, now_ms: u64, level: f32) needs { badge.network.Radio } {
+    a.badge.level(now_ms, level)
+    a.sync(now_ms)
+}
+
+/// See `Badge.playing`. `step` draws what it changes.
+pub fn BadgeApp.playing(mut a: BadgeApp, now_ms: u64, on: bool) {
+    a.badge.playing(now_ms, on)
+}
+
+/// See `Badge.sounding`.
+pub fn BadgeApp.sounding(mut a: BadgeApp, now_ms: u64, on: bool) {
+    a.badge.sounding(now_ms, on)
+}
+
+pub fn BadgeApp.power(mut a: BadgeApp, now_ms: u64, percent: Option<u8>, usb: bool) needs { badge.network.Radio } {
+    a.battery = percent
+    a.usb = usb
+    a.badge.set_usb(now_ms, usb)
+    a.sync(now_ms)
+}
+
+/// One turn of the loop. Gives the effects one at a time, until `None`.
+pub fn BadgeApp.step(mut a: BadgeApp, now_ms: u64) -> Option<badge.state.Effect> needs { badge.network.Radio, badge.app.Surface } {
+    badge.app.Surface.advance(now_ms, mut a.screen, mut a.calls)
+    a.motion.observe(now_ms, a.screen.scroll, a.press.is_some())
+    a.badge.tick(now_ms)
+    a.hold(now_ms)
+    a.sync(now_ms)
+    a.watch_end(now_ms)
+    a.badge.take_effect()
+}
+
+priv fn BadgeApp.hold(mut a: BadgeApp, now_ms: u64) needs { badge.network.Radio } {
+    let .Some(gesture) = a.recognizer.tick(now_ms) else { return }
+    let .Some(press) = a.press else { return }
+    let next = press
+    next.held = true
+    a.press = .Some(next)
+    a.apply(now_ms, next.counts(.Some(gesture)))
+}
+
+/// The loop has drawn the scene: what it holds now is laid out.
+pub fn BadgeApp.drawn(mut a: BadgeApp) {
+    a.drawn = a.shown.content
+}
+
+/// Tells the badge once the end of a permission is on screen. A content counts once it has
+/// been drawn: a loop can step several times before that.
+priv fn BadgeApp.watch_end(mut a: BadgeApp, now_ms: u64) needs { badge.network.Radio, badge.app.Surface } {
+    if a.drawn != a.shown.content || a.screen.page != .Permission || a.screen.can_allow { return }
+    let end = if a.reading {
+        // The page never fits: no scroll to do means that it is not laid out.
+        badge.app.Surface.scroll_max(a.screen) > 0.0 && a.scroll_edge().bottom
+    } else {
+        badge.app.Surface.permission_fits(a.screen)
+    }
+    if end {
+        a.badge.read_to_end(now_ms)
+        a.sync(now_ms)
+    }
+}
+
+pub fn BadgeApp.asleep(a: BadgeApp) -> bool needs { badge.network.Radio } {
+    a.badge.screen() == .Asleep
+}
+
+/// Copies the view into the scene. What did not change is not copied: the loop comes here
+/// several times per turn.
+priv fn BadgeApp.sync(mut a: BadgeApp, now_ms: u64) needs { badge.network.Radio } {
+    let screen = a.badge.screen()
+    let ready = a.badge.answer_ready()
+    let view = a.badge.view(now_ms)
+    let asked = a.shown.request(view)
+    a.reading = a.reading && !asked.renewed && screen == .Permission
+    // Another page of the same request starts at its top too.
+    let turned = a.screen.reading != a.reading
+    let lists = a.shown.lists(mut a.screen, view)
+    let answered = a.shown.answer(mut a.screen, view.text)
+    let opened = a.shown.opens((screen, view.confirm_forget))
+    let renewed = lists.renewed || answered || opened || asked.renewed || turned
+    let notice = notice(screen, view, ready)
+    a.badge.write_network_view(mut a.network)
+    let relisted = screen == .Networks && a.shown.networks(mut a.screen, a.network.lines)
+    if a.press is .Some(press) && (renewed || asked.changed || lists.rebuilt || relisted || a.screen.notice != notice) {
+        let next = press
+        next.stale = true
+        a.press = .Some(next)
+    }
+    show_state(mut a.screen, screen, view)
+    show_texts(mut a.screen, view)
+    show_network(mut a.screen, a.network)
+    show_request(mut a.screen, view, opened || asked.renewed || asked.retitled)
+    a.screen.reading = a.reading
+    a.screen.battery = a.battery_text()
+    a.screen.notice = notice
+    if renewed { a.scroll_to_top() }
+}
+
+priv fn BadgeApp.scroll_to_top(mut a: BadgeApp) {
+    a.shown.content = a.shown.content.wrapping_add(1)
+    a.screen.scroll = 0.0
+    a.motion.scroll = 0.0
+}
+
+priv fn BadgeApp.battery_text(a: BadgeApp) -> str {
+    let .Some(percent) = a.battery else { return "" }
+    let charging = if a.usb { ", en charge" } else { "" }
+    "$percent %$charging"
+}
+
+/// Writes `value` over `kept`, whose room is kept, when it differs. Tells whether it did.
+fn put(mut kept: str, value: str) -> bool {
+    if kept == value { return false }
+    kept.clear()
+    kept.push(value)
+    true
+}
+
+/// What changed of the alert. A new content and a new note are read from the top.
+fn Shown.request(mut s: Shown, view: badge.state.View) -> RequestChange {
+    let change = RequestChange {}
+    let same = match view.alert {
+        .Some(alert) => match s.request.alert {
+            .Some(kept) => kept.0 == alert.id && kept.1 == alert.ask
+            .None => false
+        }
+        .None => s.request.alert.is_none()
+    }
+    if !same {
+        change.renewed = true
+        s.request.alert = match view.alert {
+            .Some(alert) => .Some((alert.id.clone(), alert.ask.clone()))
+            .None => .None
+        }
+    }
+    change.retitled = match view.alert {
+        .Some(alert) => put(mut s.request.title, alert.title)
+        .None => put(mut s.request.title, "")
+    }
+    let new_note = put(mut s.request.note, view.alert_note)
+    let done = view.answered.is_some()
+    change.renewed = change.renewed || (new_note && view.alert_note.len() > 0) || done != s.request.done
+    change.changed = new_note || view.alert_locked != s.request.locked || change.renewed
+    s.request.locked = view.alert_locked
+    s.request.done = done
+    change
+}
+
+/// Gives the scene new lists when they changed.
+fn Shown.lists(mut s: Shown, mut ui: badge.screen.State, view: badge.state.View) -> Lists {
+    let first = s.screen.is_none()
+    let lists = Lists {}
+    let listed = first || s.conversations != view.conversations
+    if listed || s.current != view.current {
+        // Another current conversation only marks another line.
+        lists.renewed = listed && ui.page == .Conversations
+        lists.rebuilt = true
+        s.conversations = view.conversations.to_owned()
+        s.current = view.current.to_owned()
+        ui.conversations = rows(s.conversations, s.current)
+    }
+    if first || s.messages != view.messages {
+        lists.renewed = lists.renewed || ui.page == .Messages
+        lists.rebuilt = true
+        s.messages = view.messages.to_owned()
+        ui.messages = bubbles(s.messages)
+    }
+    if first || s.waiting != view.waiting {
+        lists.renewed = lists.renewed || ui.page == .Conversations
+        lists.rebuilt = true
+        s.waiting = view.waiting.to_owned()
+        ui.waiting = waiting_rows(s.waiting)
+    }
+    lists
+}
+
+/// Takes the answer, and tells whether it is new on the visible page.
+fn Shown.answer(mut s: Shown, mut ui: badge.screen.State, text: str) -> bool {
+    if !put(mut s.answer, text) { return false }
+    let _ = put(mut ui.answer, text)
+    ui.page == .Answer
+}
+
+fn Shown.opens(mut s: Shown, screen: (badge.state.Screen, bool)) -> bool {
+    let same = match s.screen {
+        .Some(shown) => shown.0 == screen.0 && shown.1 == screen.1
+        .None => false
+    }
+    s.screen = .Some(screen)
+    !same
+}
+
+fn show_state(mut ui: badge.screen.State, screen: badge.state.Screen, view: badge.state.View) {
+    ui.page = page(screen)
+    if screen is .Failure(failure) { ui.fault = fault(failure) }
+    ui.offline = view.offline
+    ui.cancelled = view.cancelled
+    ui.level = view.level
+    ui.cut = view.cut
+    ui.muted = view.muted
+    ui.speaking = view.speaking
+    // A phone that can say the answer on demand stays silent until then.
+    ui.discreet = view.can_replay && !view.offline
+    ui.confirm = view.confirm_forget
+}
+
+const ZERO: std.text.Char = '0'
+
+fn show_texts(mut ui: badge.screen.State, view: badge.state.View) {
+    let _ = put(mut ui.heading, view.title)
+    let _ = put(mut ui.question, view.heard)
+    // Written over the last ones, whose room is kept.
+    let seconds = view.listening_ms / 1_000
+    ui.elapsed.clear()
+    ui.elapsed.push_u64(seconds / 60)
+    ui.elapsed.push(":")
+    ui.elapsed.push_u64_pad_start(seconds % 60, 2, ZERO)
+    ui.code.clear()
+    if view.pairing_code is .Some(code) {
+        ui.code.push_u64_pad_start((code / 1_000).to_u64(), 3, ZERO)
+        ui.code.push(" ")
+        ui.code.push_u64_pad_start((code % 1_000).to_u64(), 3, ZERO)
+    }
+    ui.phone.clear()
+    if view.phone_name.len() > 0 {
+        ui.phone.push(view.phone_name)
+        ui.phone.push(", ")
+    }
+    ui.phone.push(if view.offline { "hors ligne" } else { "connecté" })
+}
+
+/// Gives the scene a new list of networks, and tells whether it changed.
+fn Shown.networks(mut s: Shown, mut ui: badge.screen.State, lines: Vec<badge.network.Line>) -> bool {
+    if s.networks == lines { return false }
+    s.networks = lines.clone()
+    let rows: Vec<badge.screen.Row> = []
+    for line in s.networks {
+        rows.push(badge.screen.Row { title: line.name.clone(), sub: line.sub.clone(), selected: line.joined })
+    }
+    ui.networks = rows
+    true
+}
+
+fn show_network(mut ui: badge.screen.State, view: badge.network.NetworkView) {
+    let _ = put(mut ui.wifi_row, view.wifi_row)
+    let _ = put(mut ui.update_row, view.update_row)
+    let _ = put(mut ui.network_note, view.note)
+    ui.can_forget = view.can_forget
+    let _ = put(mut ui.network_name, view.ssid)
+    let _ = put(mut ui.password, view.password)
+    ui.password_shown = view.shown
+    let _ = put(mut ui.password_note, view.password_note)
+    ui.password_failed = view.password_failed
+    ui.can_connect = view.can_connect
+    let _ = put(mut ui.version, view.version)
+    let _ = put(mut ui.headline, view.headline)
+    let _ = put(mut ui.detail, view.detail)
+    ui.failed = view.failed
+    ui.percent = match view.percent {
+        .Some(percent) => percent.to_u32().to_i32()
+        .None => -1
+    }
+    ui.action = match view.action {
+        .None => 0
+        .Check => 1
+        .Install => 2
+        .Retry => 3
+    }
+    ui.offers_networks = view.offers_networks
+}
+
+fn show_request(mut ui: badge.screen.State, view: badge.state.View, fill: bool) {
+    ui.awaited = awaited(view.waiting_count)
+    ui.locked = view.alert_locked
+    ui.allowable = view.allowable
+    ui.can_allow = view.can_allow
+    match view.answered {
+        .Some(chosen) => show_done(mut ui, view, chosen)
+        .None => {
+            ui.done_title.clear()
+            ui.done_text.clear()
+        }
+    }
+    // Its place is in the page, not over it.
+    let _ = put(mut ui.request_note, view.alert_note)
+    // Its texts and rows are copied only when they or their page changed.
+    if fill && view.alert is .Some(alert) { show_ask(mut ui, alert) }
+}
+
+/// What the request says, on the page that shows it.
+fn show_ask(mut ui: badge.screen.State, alert: badge.messages.Alert) {
+    match alert.ask {
+        .Question { text, .. } => {
+            ui.request = .Question
+            ui.request_title = alert.title.clone()
+            ui.request_text = text.clone()
+        }
+        .Permission { tool, text, .. } => {
+            ui.request = .Permission
+            // Once opened, the tool is what the decision is about.
+            ui.request_title = if ui.page == .Permission { tool.clone() } else { alert.title.clone() }
+            ui.request_text = text.clone()
+        }
+        .Message { text, .. } => {
+            ui.request = .Message
+            ui.request_title = alert.title.clone()
+            ui.request_text = text.clone()
+        }
+    }
+    show_choices(mut ui, alert.ask)
+}
+
+fn show_choices(mut ui: badge.screen.State, ask: badge.messages.Ask) {
+    if ask is .Question { index, count, choices, .. } {
+        ui.progress = if count > 1 { "Question ${index.to_u16() + 1} sur $count" } else { "" }
+        let rows: Vec<badge.screen.Row> = []
+        for choice in choices {
+            rows.push(badge.screen.Row { title: choice.label.clone(), sub: choice.detail.clone(), selected: false })
+        }
+        ui.choices = rows
+    }
+}
+
+/// The title and the detail of the screen that closes a request.
+fn show_done(mut ui: badge.screen.State, view: badge.state.View, chosen: str) {
+    let _ = match view.alert_note {
+        "Autorisé" => put(mut ui.done_title, "Action autorisée")
+        "Refusé" => put(mut ui.done_title, "Action refusée")
+        note => put(mut ui.done_title, note)
+    }
+    let _ = match view.alert_note {
+        "Autorisé" | "Refusé" => match view.alert {
+            .Some(alert) => match alert.ask {
+                .Permission { tool, .. } => put(mut ui.done_text, tool)
+                _ => put(mut ui.done_text, "")
+            }
+            .None => put(mut ui.done_text, "")
+        }
+        "Déjà traité" => put(mut ui.done_text, "Tu as répondu depuis Open WebUI.")
+        "Réponse envoyée" => put(mut ui.done_text, chosen)
+        _ => put(mut ui.done_text, "")
+    }
+}
+
+fn awaited(count: u16) -> str {
+    if count == 0 { "" } else { "$count en attente" }
+}
+
+fn waiting_rows(waiting: Vec<badge.messages.Waiting>) -> Vec<badge.screen.Row> {
+    let out: Vec<badge.screen.Row> = []
+    for line in waiting {
+        let sub: str = match line.kind {
+            .Question => "Question en attente"
+            .Permission => "À autoriser"
+            .Message => "Nouveau message"
+        }
+        out.push(badge.screen.Row { title: line.title.clone(), sub, selected: false })
+    }
+    out
+}
+
+/// The pill over a consulted screen.
+fn notice(screen: badge.state.Screen, view: badge.state.View, ready: bool) -> str {
+    let consulted = match screen {
+        .Conversations | .Messages | .Settings | .Networks | .Update => true
+        _ => false
+    }
+    if !consulted || view.confirm_forget { return "" }
+    if ready { return "Réponse prête" }
+    if view.muted && view.main == .Working { "Sans la voix" } else { "" }
+}
+
+fn rows(conversations: Vec<badge.messages.Conversation>, current: Option<str>) -> Vec<badge.screen.Row> {
+    let out: Vec<badge.screen.Row> = []
+    out.push(badge.screen.Row { title: badge.state.NEW_CONVERSATION.clone(), sub: "", selected: current.is_none() })
+    for conversation in conversations {
+        let selected = current == .Some(conversation.id.clone())
+        let sub: str = if selected {
+            "Actuelle, ${std.text.lower(conversation.when)}"
+        } else {
+            conversation.when.clone()
+        }
+        out.push(badge.screen.Row { title: conversation.title.clone(), sub, selected })
+    }
+    out
+}
+
+fn bubbles(messages: Vec<badge.messages.Message>) -> Vec<badge.screen.Message> {
+    let out: Vec<badge.screen.Message> = []
+    for message in messages {
+        out.push(badge.screen.Message { mine: message.mine, text: message.text.clone() })
+    }
+    out
+}
+
+/// The texts of a message, made drawable.
+fn cleaned(move message: badge.messages.FromPhone) -> badge.messages.FromPhone {
+    match move message {
+        .Phone { name, can_replay } => .Phone { name: badge.text.printable(name), can_replay }
+        .Current { id, title } => .Current { id, title: badge.text.title(title) }
+        .Conversations(list) => {
+            let kept = list
+            for conversation in mut kept {
+                conversation.title = badge.text.title(conversation.title)
+                conversation.when = badge.text.printable(conversation.when)
+            }
+            .Conversations(kept)
+        }
+        .Messages(list) => {
+            let kept = list
+            for said in mut kept { said.text = badge.text.printable(said.text) }
+            .Messages(kept)
+        }
+        .Understood(turn, text) => .Understood(turn, badge.text.printable(text))
+        .Answer { turn, text, cut } => .Answer { turn, text: badge.text.printable(text), cut }
+        .Alert(alert) => .Alert(cleaned_alert(alert))
+        .Waiting { items, count } => {
+            let kept = items
+            for line in mut kept {
+                line.title = badge.text.title(line.title)
+                line.text = badge.text.printable(line.text)
+            }
+            .Waiting { items: kept, count }
+        }
+        other => other
+    }
+}
+
+/// A permission is left as it is: the badge shows it exactly, and must see what it cannot.
+fn cleaned_alert(move alert: badge.messages.Alert) -> badge.messages.Alert {
+    let badge.messages.Alert { id, title, sound, ask } = alert
+    let clean: badge.messages.Ask = match move ask {
+        .Question { index, count, text, choices, other } => {
+            let kept = choices
+            for choice in mut kept {
+                choice.label = badge.text.printable(choice.label)
+                choice.detail = badge.text.printable(choice.detail)
+            }
+            .Question { index, count, text: badge.text.printable(text), choices: kept, other }
+        }
+        .Message { chat, text } => .Message { chat, text: badge.text.printable(text) }
+        permission => permission
+    }
+    badge.messages.Alert { id, title: badge.text.title(title), sound, ask: clean }
+}
+
+fn page(screen: badge.state.Screen) -> badge.screen.Page {
+    match screen {
+        .Home => .Home
+        .Listening => .Listening
+        .Working => .Working
+        .Answer => .Answer
+        .Failure(_) => .Failure
+        .Approval => .Approval
+        .Pairing => .Pairing
+        .Conversations => .Conversations
+        .Messages => .Messages
+        .Settings => .Settings
+        .Networks => .Networks
+        .Password => .Password
+        .Update => .Update
+        .Alert => .Alert
+        .Question => .Question
+        .Permission => .Permission
+        .Asleep => .Asleep
+    }
+}
+
+fn fault(failure: badge.messages.Failure) -> badge.screen.Fault {
+    match failure {
+        .PhoneMissing => .PhoneMissing
+        .NoNetwork => .NoNetwork
+        .LinkLost => .LinkLost
+        .VoiceUnavailable => .VoiceUnavailable
+        .NotUnderstood => .NotUnderstood
+        .ModelFailed => .ModelFailed
+        .SessionExpired => .SessionExpired
+        .BadgeOutdated => .BadgeOutdated
+        .PhoneOutdated => .PhoneOutdated
+    }
+}

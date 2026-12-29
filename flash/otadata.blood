@@ -1,0 +1,194 @@
+//! `otadata` as `esp-bootloader-esp-idf` 0.7.0 reads and writes it: two entries of 32 bytes, one
+//! per sector (sequence, 20 label bytes, state, CRC of the sequence). Its bugs are kept: one bad
+//! entry refuses both, and sequences wrap.
+namespace flash.ota
+
+priv const SLOT_SIZE: u32 = 0x1000
+priv const ENTRY_BYTES: u32 = 32
+priv const UNINITIALIZED_SEQUENCE: u32 = 0xffff_ffff
+
+@derive(Copy, Eq, Show)
+pub enum OtaImageState {
+    New,
+    PendingVerify,
+    Valid,
+    Invalid,
+    Aborted,
+    Undefined,
+}
+
+priv fn state_of(value: u32) -> Option<OtaImageState> {
+    match value {
+        0 => .Some(.New)
+        1 => .Some(.PendingVerify)
+        2 => .Some(.Valid)
+        3 => .Some(.Invalid)
+        4 => .Some(.Aborted)
+        0xffff_ffff => .Some(.Undefined)
+        _ => .None
+    }
+}
+
+priv fn state_value(state: OtaImageState) -> u32 {
+    match state {
+        .New => 0
+        .PendingVerify => 1
+        .Valid => 2
+        .Invalid => 3
+        .Aborted => 4
+        .Undefined => 0xffff_ffff
+    }
+}
+
+/// `crc32_le(u32::MAX, data)` of the ROM: reflected CRC-32 from 0, inverted at the end.
+priv fn crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0
+    for byte in data {
+        crc = crc ^ byte.to_u32()
+        for _ in 0..8 {
+            let low = crc & 1 == 1
+            crc = crc >> 1
+            if low { crc = crc ^ 0xedb8_8320 }
+        }
+    }
+    crc ^ 0xffff_ffff
+}
+
+priv fn le32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn put32(mut b: Vec<u8>, at: u64, value: u32) {
+    for i in 0..4u64 { b[at + i] = (value >> (8 * i).to_u32()).to_u8() }
+}
+
+/// `otadata`, for a table of `ota_partition_count` application slots.
+@derive(Copy)
+pub struct Ota {
+    priv flash: flash.partitions.PartitionEntry
+    priv ota_partition_count: u32
+}
+
+pub fn Ota.new(entry: flash.partitions.PartitionEntry, ota_partition_count: u32) -> Ota
+    fails { flash.partitions.Error }
+{
+    if ota_partition_count == 0 || ota_partition_count > 16 {
+        fail flash.partitions.Error.InvalidArgument
+    }
+    if entry.len != 0x2000 || !entry.is_otadata() { fail flash.partitions.Error.InvalidPartition }
+    Ota { flash: entry, ota_partition_count }
+}
+
+/// The 32 bytes of the entry at `offset`, refused when its state or CRC is wrong.
+priv fn read_entry(o: Ota, offset: u32) -> Vec<u8>
+    needs { flash.Flash }
+    fails { flash.partitions.Error }
+{
+    let buffer = o.flash.read(offset, ENTRY_BYTES)?
+    let seq = le32(buffer, 0)
+    let state = le32(buffer, 24)
+    if seq == UNINITIALIZED_SEQUENCE && state == 0xffff_ffff { return buffer }
+    if state_of(state).is_none() || le32(buffer, 28) != crc32(buffer[0..4]) {
+        fail flash.partitions.Error.Invalid
+    }
+    buffer
+}
+
+priv fn write_slot(o: Ota, offset: u32, bytes: [u8])
+    needs { flash.Flash }
+    fails { flash.partitions.Error }
+{
+    o.flash.erase(offset, offset + SLOT_SIZE)?
+    o.flash.write(offset, bytes)?
+}
+
+priv fn slot_seq(o: Ota) -> (u32, u32) needs { flash.Flash } fails { flash.partitions.Error } {
+    let first = read_entry(o, 0)?
+    let second = read_entry(o, SLOT_SIZE)?
+    (le32(first, 0), le32(second, 0))
+}
+
+pub fn Ota.current_app_partition(o: Ota) -> flash.partitions.AppPartitionSubType
+    needs { flash.Flash }
+    fails { flash.partitions.Error }
+{
+    let (seq0, seq1) = slot_seq(o)?
+    if seq0 == UNINITIALIZED_SEQUENCE && seq1 == UNINITIALIZED_SEQUENCE { return .Factory }
+    let seq = if seq0 == UNINITIALIZED_SEQUENCE {
+        seq1
+    } else if seq1 == UNINITIALIZED_SEQUENCE || seq0 > seq1 {
+        seq0
+    } else {
+        std.num.max(seq0, seq1)
+    }
+    // Sequence 0, which a first selection of `ota_1` writes, wraps as the ROM bootloader does.
+    .Ota((seq.wrapping_sub(1) % o.ota_partition_count).to_u8())
+}
+
+/// The offset of the entry that rules: the highest sequence. `None` when both are blank.
+priv fn current_slot(o: Ota) -> Option<u32> needs { flash.Flash } fails { flash.partitions.Error } {
+    let (seq0, seq1) = slot_seq(o)?
+    if seq0 == UNINITIALIZED_SEQUENCE && seq1 == UNINITIALIZED_SEQUENCE { return .None }
+    if seq0 == UNINITIALIZED_SEQUENCE { return .Some(SLOT_SIZE) }
+    .Some(if seq1 == UNINITIALIZED_SEQUENCE || seq0 > seq1 { 0 } else { SLOT_SIZE })
+}
+
+pub fn Ota.set_current_app_partition(o: Ota, app: flash.partitions.AppPartitionSubType)
+    needs { flash.Flash }
+    fails { flash.partitions.Error }
+{
+    let index: u32 = 0
+    match app {
+        .Factory => {
+            let blank = Vec.filled<u8>(ENTRY_BYTES.to_u64(), 0xff)
+            write_slot(o, 0, blank)?
+            write_slot(o, SLOT_SIZE, blank)?
+            return
+        }
+        .Ota(n) => { index = n.to_u32() }
+        .Test => { fail flash.partitions.Error.InvalidArgument }
+    }
+    let count = o.ota_partition_count
+    if index >= count { fail flash.partitions.Error.InvalidArgument }
+    let current = o.current_app_partition()?
+    if current == app { return }
+    // The increment of the sequence that reaches `app`, the slot being sequence modulo the count.
+    let inc: u32 = if current is .Ota(n) { (index + count - n.to_u32()) % count } else { (index + 1 + count) % count }
+    // The entry that does not rule; the first when both are blank.
+    let slot: u32 = if current_slot(o)? is .Some(ruling) { SLOT_SIZE - ruling } else { 0 }
+    let (seq0, seq1) = slot_seq(o)?
+    let new_seq: u32 = if seq0 == UNINITIALIZED_SEQUENCE && seq1 == UNINITIALIZED_SEQUENCE {
+        inc
+    } else if seq0 == UNINITIALIZED_SEQUENCE {
+        seq1.wrapping_add(inc)
+    } else if seq1 == UNINITIALIZED_SEQUENCE {
+        seq0.wrapping_add(inc)
+    } else {
+        std.num.max(seq0, seq1).wrapping_add(inc)
+    }
+    let buffer = read_entry(o, slot)?
+    put32(mut buffer, 0, new_seq)
+    let check = crc32(buffer[0..4])
+    put32(mut buffer, 28, check)
+    write_slot(o, slot, buffer)?
+}
+
+pub fn Ota.set_current_ota_state(o: Ota, state: OtaImageState)
+    needs { flash.Flash }
+    fails { flash.partitions.Error }
+{
+    let .Some(offset) = current_slot(o)? else { fail flash.partitions.Error.InvalidState }
+    let buffer = read_entry(o, offset)?
+    put32(mut buffer, 24, state_value(state))
+    write_slot(o, offset, buffer)?
+}
+
+pub fn Ota.current_ota_state(o: Ota) -> OtaImageState
+    needs { flash.Flash }
+    fails { flash.partitions.Error }
+{
+    let .Some(offset) = current_slot(o)? else { fail flash.partitions.Error.InvalidState }
+    let buffer = read_entry(o, offset)?
+    // `read_entry` accepted the state.
+    state_of(le32(buffer, 24)) ?? OtaImageState.Undefined
+}

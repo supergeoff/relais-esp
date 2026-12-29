@@ -1,0 +1,35 @@
+namespace tool
+
+fn word(mut out: Vec<u8>, value: u32) { for i in 0..4u32 { out.push(((value >> (8 * i)) & 255).to_u8()) } }
+
+/// An ELF with the section names and one section of 16 bytes.
+fn small_elf(name: str, kind: u32, flags: u32) -> Vec<u8> {
+    let names = "\0$name\0"
+    let out: Vec<u8> = []
+    word(mut out, 0x464c457f)
+    out.push(1)
+    while out.len() < 32 { out.push(0) }
+    word(mut out, 52)
+    while out.len() < 46 { out.push(0) }
+    for b in [40u8, 0, 2, 0, 0, 0] { out.push(b) }
+    for field in [0u32, 3, 0, 0, 132, names.len().to_u32(), 0, 0, 0, 0] { word(mut out, field) }
+    for field in [1u32, kind, flags, 0, 0, 16, 0, 0, 0, 0] { word(mut out, field) }
+    for i in 0..names.len() { out.push(names.byte(i)) }
+    out
+}
+
+test "tool: a memory that nothing fills is refused" {
+    check_filled(small_elf(".blood_task", 1, 3).view_of())?
+    check_filled(small_elf(".bss", 8, 3).view_of())?
+    check_filled(small_elf(".debug", 8, 0).view_of())?
+    let left: Result<(), Error> = try { check_filled(small_elf(".blood_task", 8, 3).view_of())? }
+    assert left.is_err()
+    let short: Result<(), Error> = try { check_filled([0x7f, 0x45])? }
+    assert short.is_err()
+}
+
+test "tool: a badge that carries the update rehearsal is refused" {
+    check_no_rehearsal(small_elf(".text.chip.nettask", 1, 3).view_of())?
+    let trial: Result<(), Error> = try { check_no_rehearsal(small_elf(".text.chip.apptrial.Local", 1, 3).view_of())? }
+    assert trial.is_err()
+}

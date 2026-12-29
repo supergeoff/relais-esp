@@ -1,0 +1,618 @@
+//! Over-the-air update from the latest GitHub release of the project.
+//!
+//! `check` reads the latest release from the GitHub API. `install` downloads its firmware into the
+//! inactive OTA slot, selects that slot and restarts. At boot, `read_boot` reports what the
+//! bootloader left behind, and `confirm` writes the verdict of the self-test. While a self-test
+//! waits, the watchdog is armed, so that a firmware which stops before its verdict resets the board.
+namespace net.ota
+
+const API_HOST: str = "api.github.com"
+const API_PATH: str = "/repos/supergeoff/relais-esp/releases/latest"
+const WEB_HOST: str = "github.com"
+/// `Accept` header of the API calls.
+const JSON: str = "application/vnd.github+json"
+/// `Accept` header of the downloads.
+const ANY: str = "*/*"
+/// Longest API response that `check` keeps, head and body together.
+const API_BYTES: u64 = 65536
+/// Time allowed for an answer of github.com. The download itself has no total deadline.
+const REQUEST_TIMEOUT_MS: u64 = 30_000
+/// Time that the restart message stays on screen before the reset.
+const RESTART_DELAY_MS: u32 = 500
+/// Size of a flash sector, which is also the size of the buffer that a download fills.
+const CHUNK_BYTES: u64 = 4096
+/// Flash takes its writes in whole words.
+const WORD_BYTES: u64 = 4
+/// Head of an image that `read_boot` reads from a rolled-back slot.
+const IMAGE_HEAD_BYTES: u32 = 256
+/// Seconds that the watchdog allows a self-test beyond `VERIFY_SECS`. One chain of Wi-Fi steps can
+/// last about 100 s, so the watchdog only catches a hang.
+const WATCHDOG_MARGIN_SECS: u64 = 120
+
+/// What the updater asks of the board: the watchdog, the restart, and the screen.
+pub service Board {
+    /// Arms the watchdog; `false` when the board has none.
+    fn arm_watchdog(secs: u64) -> bool;
+    fn disarm_watchdog();
+    /// Restarts the board; on the chip it never returns.
+    fn restart();
+    fn sleep_ms(ms: u32);
+    fn publish(status: badge.network.UpdateStatus);
+}
+
+/// What an install ends with when it does not fail.
+@derive(Copy, Eq)
+pub enum Installed {
+    Restarting
+}
+
+/// The roots of the GitHub hosts, which change certificate authority on their own: each host may
+/// end its chain under Let's Encrypt or under Sectigo. `first` is the root of the chain seen last.
+pub fn github_roots(first: u64) -> net.https.Roots {
+    net.https.Roots {
+        anchors: [
+            net.https.Anchor.new("ISRG Root X1", net.certs.ISRG_X1),
+            net.https.Anchor.new("USERTrust ECC", net.certs.USERTRUST),
+            net.https.Anchor.new("ISRG Root X2", net.certs.ISRG_X2),
+            net.https.Anchor.new("Sectigo E46", net.certs.SECTIGO),
+            net.https.Anchor.new("ISRG Root YR", net.certs.ISRG_YR),
+        ],
+        first,
+    }
+}
+
+pub struct Updater {
+    pub status: badge.network.UpdateStatus
+    pub boot: badge.network.BootInfo
+    /// What `read_boot` found; `confirm` acts only on `PendingVerify`, and `install` refuses then.
+    pub report: badge.ota_logic.BootReport
+    pub api: net.https.Roots
+    pub web: net.https.Roots
+    pub asset: net.https.Roots
+}
+
+/// The version of this build.
+pub fn current() -> badge.release.Version {
+    badge.release.parse_const(net.VERSION) ?? badge.release.Version { major: 0, minor: 0, patch: 0 }
+}
+
+pub fn Updater.new() -> Updater {
+    Updater {
+        status: .Idle,
+        boot: badge.network.BootInfo { version: current(), slot: 0, rolled_back: false, rejected: .None },
+        report: .Normal,
+        api: github_roots(0),
+        web: github_roots(1),
+        asset: github_roots(0),
+    }
+}
+
+pub fn Updater.awaiting_verdict(u: Updater) -> bool { u.report == .PendingVerify }
+
+/// True when `version` is the release that the bootloader rolled back.
+pub fn Updater.is_rejected(u: Updater, version: badge.release.Version) -> bool {
+    u.boot.rejected == .Some(version)
+}
+
+priv fn set_status(mut u: Updater, status: badge.network.UpdateStatus) needs { Board } {
+    u.status = status
+    Board.publish(status)
+}
+
+/// Arms the watchdog for a self-test: with no verdict in time, the board resets and the bootloader
+/// selects the previous image, since this one is not confirmed.
+priv fn arm_self_test() needs { Board, net.Log } {
+    if Board.arm_watchdog(badge.ota_logic.VERIFY_SECS + WATCHDOG_MARGIN_SECS) {
+        net.Log.info("OTA: watchdog armed for the self-test")
+    } else {
+        net.Log.warn("OTA: no watchdog for the self-test")
+    }
+}
+
+/// Reads what the bootloader left at boot, and records the running version and slot. Call it once,
+/// before the self-test starts.
+pub fn Updater.read_boot(mut u: Updater) -> badge.ota_logic.BootReport needs { Slots, Board, net.Log } {
+    let booted: Option<flash.partitions.AppPartitionSubType> = try { Slots.booted()? } catch {
+        net.ota.SlotFault { name } => {
+            net.Log.warn("OTA: running partition unknown: $name")
+            .None
+        }
+    }
+    let selected: Option<flash.partitions.AppPartitionSubType> = .None
+    let report: badge.ota_logic.BootReport = .Normal
+    try {
+        Slots.open()?
+        selected = try { .Some(Slots.selected()?) } catch { net.ota.SlotFault { .. } => .None }
+        let state: badge.ota_logic.SlotState = try { Slots.state()? } catch { net.ota.SlotFault { .. } => .Blank }
+        let same = selected.is_some() && selected == booted
+        report = badge.ota_logic.boot_report(same, state)
+    } catch {
+        net.ota.SlotFault { name } => net.Log.warn("OTA: no OTA layout ($name), the boot is read as normal")
+    }
+    let rejected: Option<badge.release.Version> = .None
+    if report == .RolledBack {
+        if selected is .Some(slot) { rejected = rolled_back_version(slot) }
+    }
+    if report == .PendingVerify { arm_self_test() }
+    let slot: u8 = if booted == .Some(.Ota(0)) {
+        0
+    } else if booted == .Some(.Ota(1)) {
+        1
+    } else {
+        net.Log.warn("OTA: the running image is not in ota_0 or ota_1")
+        0
+    }
+    match report {
+        .PendingVerify => net.Log.info("OTA: ${current().text()} waits for its self-test")
+        .RolledBack => net.Log.warn("OTA: the bootloader rolled back a failed update")
+        .Normal => net.Log.info("OTA: ${current().text()} booted")
+    }
+    u.boot = badge.network.BootInfo { version: current(), slot, rolled_back: report == .RolledBack, rejected }
+    u.report = report
+    report
+}
+
+/// Version of the release that the rolled-back `slot` holds.
+priv fn rolled_back_version(slot: flash.partitions.AppPartitionSubType) -> Option<badge.release.Version>
+    needs { Slots, net.Log }
+{
+    let head: Vec<u8> = try { Slots.read_head(slot, IMAGE_HEAD_BYTES)? } catch {
+        net.ota.SlotFault { name } => {
+            net.Log.warn("OTA: rolled-back image unreadable: $name")
+            return .None
+        }
+    }
+    let .Some(found) = badge.ota_logic.app_version(head.view_of()) else {
+        net.Log.warn("OTA: rolled-back image has no readable version")
+        return .None
+    }
+    .Some(badge.release.Version { major: found.0, minor: found.1, patch: found.2 })
+}
+
+/// Writes the verdict of the self-test into the running slot. `false` when the write failed, so
+/// that the caller retries. An invalid verdict restarts the board whatever the write did.
+pub fn Updater.confirm(mut u: Updater, valid: bool) -> bool needs { Slots, Board, net.Log, net.Clock } {
+    if u.report != .PendingVerify {
+        net.Log.warn("OTA: no self-test waits for a verdict")
+        return true
+    }
+    let written = try {
+        Slots.open()?
+        Slots.set_state(if valid { .Valid } else { .Invalid })?
+        u.report = .Normal
+        if valid { Board.disarm_watchdog() }
+        net.Log.info("OTA: self-test verdict written (valid: $valid) after ${net.Clock.now_ms() / 1000} s")
+        true
+    } catch {
+        net.ota.SlotFault { name } => {
+            net.Log.error("OTA: verdict not written: $name")
+            false
+        }
+    }
+    if !valid {
+        net.Log.warn("OTA: self-test failed, restarting for the rollback")
+        Board.restart()
+    }
+    written
+}
+
+/// The names that the log gives the failures.
+priv fn failure_name(failure: badge.ota_logic.UpdateFailure) -> str {
+    match failure {
+        .NotReady => "NotReady"
+        .Network => "Network"
+        .Tls => "Tls"
+        .Http => "Http"
+        .Release => "Release"
+        .Image => "Image"
+        .Digest => "Digest"
+        .Flash => "Flash"
+    }
+}
+
+/// Failure of a request, when no sink caused it.
+priv fn failure(err: net.https.HttpsError) -> badge.ota_logic.UpdateFailure {
+    match err {
+        .Dns | .Connect | .Expired => .Network
+        .Tls => .Tls
+        .Http | .Sink => .Http
+    }
+}
+
+/// Reads the latest release, and publishes whether it is newer than the running firmware. The
+/// network time must be known, since the certificate dates depend on it.
+pub fn Updater.check(mut u: Updater, now: Option<u64>) -> badge.release.Release
+    needs { net.https.Dialer, Board, net.Clock, net.Log }
+    fails { badge.ota_logic.UpdateFailure }
+{
+    set_status(mut u, .Checking)
+    let release: badge.release.Release = try { fetch_latest(mut u, now)? } catch {
+        e => {
+            net.Log.warn("OTA: check failed: ${failure_name(e)}")
+            set_status(mut u, .Failed(e))
+            fail e
+        }
+    }
+    let version = release.version.text()
+    if u.is_rejected(release.version) {
+        net.Log.info("OTA: release $version was rolled back, not offered")
+        set_status(mut u, .Rejected(release.version))
+    } else if release.version > current() {
+        net.Log.info("OTA: release $version is available")
+        set_status(mut u, .Available(release.version))
+    } else {
+        net.Log.info("OTA: up to date at ${current().text()}")
+        set_status(mut u, .UpToDate)
+    }
+    release
+}
+
+priv fn require_clock(now: Option<u64>) needs { net.Log } fails { badge.ota_logic.UpdateFailure } {
+    if now.is_none() {
+        net.Log.warn("OTA: the network time is not known yet")
+        fail badge.ota_logic.UpdateFailure.NotReady
+    }
+}
+
+/// Reads the latest release from the API. A 404 means that the project has no release yet.
+priv fn fetch_latest(mut u: Updater, now: Option<u64>) -> badge.release.Release
+    needs { net.https.Dialer, net.Clock, net.Log }
+    fails { badge.ota_logic.UpdateFailure }
+{
+    require_clock(now)?
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(API_BYTES)
+    let deadline = net.Clock.now_ms() + REQUEST_TIMEOUT_MS
+    try {
+        net.https.get(API_HOST, std.bytes.of_str(API_PATH).view_of(), JSON, mut u.api, now, deadline) { _, data =>
+            let fits = data.len() <= API_BYTES - bytes.len()
+            if fits { for b in data { bytes.push(b) } }
+            fits
+        }?
+    } catch {
+        net.https.HttpsError.Sink => {
+            net.Log.warn("OTA: the API response is longer than $API_BYTES bytes")
+            fail badge.ota_logic.UpdateFailure.Release
+        }
+        net.https.HttpsError.Expired => {
+            net.Log.warn("OTA: no answer from the GitHub API within 30 s")
+            fail badge.ota_logic.UpdateFailure.Network
+        }
+        err => fail failure(err)
+    }
+    let .Some(end) = badge.http.head_end(bytes.view_of()) else { fail badge.ota_logic.UpdateFailure.Http }
+    let .Some(status) = badge.http.status(bytes.view_of()[0..end]) else { fail badge.ota_logic.UpdateFailure.Http }
+    if status == 404 {
+        net.Log.warn("OTA: the project has no release")
+        fail badge.ota_logic.UpdateFailure.Release
+    }
+    if status != 200 {
+        net.Log.warn("OTA: the GitHub API answered $status")
+        fail badge.ota_logic.UpdateFailure.Http
+    }
+    // Chunked coding wins over Content-Length, as RFC 9112 requires.
+    let total = bytes.len()
+    let len = total - end
+    if badge.http.is_chunked(bytes.view_of()[0..end]) {
+        let .Some(decoded) = badge.http.dechunk(mut bytes.slice_mut(end, total)) else {
+            net.Log.warn("OTA: malformed chunked response")
+            fail badge.ota_logic.UpdateFailure.Http
+        }
+        len = decoded
+    }
+    try { badge.release.parse_release(bytes.view_of()[end..end + len])? } catch {
+        e => {
+            net.Log.warn("OTA: release unreadable: ${release_error(e)}")
+            fail badge.ota_logic.UpdateFailure.Release
+        }
+    }
+}
+
+priv fn release_error(e: badge.release.ReleaseError) -> str {
+    match e {
+        .Json => "Json"
+        .NoTag => "NoTag"
+        .NoAsset => "NoAsset"
+        .NoDigest => "NoDigest"
+    }
+}
+
+/// Downloads the firmware of `release` into the inactive slot, selects that slot and restarts. On
+/// failure the running firmware and the flash map are unchanged.
+pub fn Updater.install(mut u: Updater, release: badge.release.Release, now: Option<u64>) -> Installed
+    needs { net.https.Dialer, Slots, Board, net.Clock, net.Log }
+    fails { badge.ota_logic.UpdateFailure }
+{
+    try { stage(mut u, release, now)? } catch {
+        e => {
+            net.Log.warn("OTA: install failed: ${failure_name(e)}")
+            set_status(mut u, .Failed(e))
+            fail e
+        }
+    }
+    set_status(mut u, .Restarting)
+    net.Log.info("OTA: release ${release.version.text()} selected, restarting")
+    Board.sleep_ms(RESTART_DELAY_MS)
+    Board.restart()
+    .Restarting
+}
+
+/// Downloads and checks the image, then selects the inactive slot and marks it `New`. The first
+/// write to the flash map is the selection, so every error before it leaves the map untouched.
+priv fn stage(mut u: Updater, release: badge.release.Release, now: Option<u64>)
+    needs { net.https.Dialer, Slots, Board, net.Clock, net.Log }
+    fails { badge.ota_logic.UpdateFailure }
+{
+    check_install(u, release, now)?
+    set_status(mut u, .Downloading(0))
+    let location = redirect(mut u, release.version, now)?
+    let .Some(found) = badge.http.asset_location(location.view_of()) else {
+        net.Log.warn("OTA: the redirect does not name a GitHub asset host")
+        fail badge.ota_logic.UpdateFailure.Http
+    }
+    // `asset_location` admits only letters, digits, `-` and `.` in the host.
+    let host: str = try { std.text.from_utf8_slice(found.host.view_of())? } catch {
+        std.Malformed { .. } => fail badge.ota_logic.UpdateFailure.Http
+    }
+    try { Slots.open()? } catch {
+        net.ota.SlotFault { name } => {
+            net.Log.error("OTA: partition table unusable: $name")
+            fail badge.ota_logic.UpdateFailure.Flash
+        }
+    }
+    let previous: Option<flash.partitions.AppPartitionSubType> = try { .Some(Slots.selected()?) } catch { net.ota.SlotFault { .. } => .None }
+    let next: (flash.partitions.AppPartitionSubType, u32) = try { Slots.next()? } catch {
+        net.ota.SlotFault { name } => {
+            net.Log.error("OTA: inactive slot unusable: $name")
+            fail badge.ota_logic.UpdateFailure.Flash
+        }
+    }
+    net.Log.info("OTA: downloading ${release.version.text()} into ${slot_name(next.0)}")
+    download_image(mut u, release, next.1, host, without_fragment(found.path.view_of()), now)?
+    select_slot(previous)?
+}
+
+/// Refuses an install that cannot run now.
+priv fn check_install(u: Updater, release: badge.release.Release, now: Option<u64>)
+    needs { net.Log }
+    fails { badge.ota_logic.UpdateFailure }
+{
+    if !badge.ota_logic.install_allowed(u.report) {
+        net.Log.warn("OTA: the running image waits for its self-test, no install before its verdict")
+        fail badge.ota_logic.UpdateFailure.NotReady
+    }
+    require_clock(now)?
+    if release.version <= current() {
+        net.Log.warn("OTA: release ${release.version.text()} is not newer than ${current().text()}")
+        fail badge.ota_logic.UpdateFailure.Release
+    }
+}
+
+/// The path without its `#` fragment, which never goes to the server.
+priv fn without_fragment(path: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in path {
+        if b == '#' { break }
+        out.push(b)
+    }
+    out
+}
+
+/// Asks github.com where the firmware of `version` lives: the `Location` of a 302.
+priv fn redirect(mut u: Updater, version: badge.release.Version, now: Option<u64>) -> Vec<u8>
+    needs { net.https.Dialer, net.Clock, net.Log }
+    fails { badge.ota_logic.UpdateFailure }
+{
+    let path: str = "/supergeoff/relais-esp/releases/download/v${version.text()}/${badge.release.ASSET}"
+    let status: Option<u16> = .None
+    let location: Option<Vec<u8>> = .None
+    let deadline = net.Clock.now_ms() + REQUEST_TIMEOUT_MS
+    try {
+        net.https.get(WEB_HOST, std.bytes.of_str(path).view_of(), ANY, mut u.web, now, deadline) { part, data =>
+            if part is .Head {
+                status = badge.http.status(data)
+                location = badge.http.header(data, "location")
+            }
+            true
+        }?
+    } catch {
+        net.https.HttpsError.Expired => {
+            net.Log.warn("OTA: no answer from github.com within 30 s")
+            fail badge.ota_logic.UpdateFailure.Network
+        }
+        err => fail failure(err)
+    }
+    if status != .Some(302) {
+        net.Log.warn("OTA: github.com answered ${code_text(status)}, expected 302")
+        fail badge.ota_logic.UpdateFailure.Http
+    }
+    let .Some(found) = location else {
+        net.Log.warn("OTA: the redirect has no Location")
+        fail badge.ota_logic.UpdateFailure.Http
+    }
+    found
+}
+
+priv fn code_text(status: Option<u16>) -> str {
+    match status {
+        .Some(code) => "Some($code)"
+        .None => "None"
+    }
+}
+
+/// The image being written, one sector at a time, hashed as it goes. The header is checked before
+/// the first write, so a refused image writes nothing.
+priv struct Download {
+    writer: badge.ota_logic.Writer
+    hash: std.crypto.Sha256
+    buffer: Vec<u8>
+    size: u32
+    capacity: u32
+    checked: bool = false
+    shown: u8 = 0
+    failure: Option<badge.ota_logic.UpdateFailure> = .None
+}
+
+/// Writes the buffer at the next offset of the image, then hashes it and publishes the share
+/// received.
+priv fn flush(mut d: Download, mut u: Updater) needs { Slots, Board, net.Log } fails { badge.ota_logic.UpdateFailure } {
+    let len = d.buffer.len()
+    if !d.checked {
+        try { badge.ota_logic.check_header(d.buffer.view_of(), d.size, d.capacity)? } catch {
+            e => {
+                net.Log.warn("OTA: image refused: ${image_error(e)}")
+                fail badge.ota_logic.UpdateFailure.Image
+            }
+        }
+        d.checked = true
+    }
+    let offset: u32 = try { d.writer.accept(len)? } catch {
+        _ => {
+            net.Log.warn("OTA: image longer than announced: TooLong")
+            fail badge.ota_logic.UpdateFailure.Image
+        }
+    }
+    try { Slots.erase(offset, offset + CHUNK_BYTES.to_u32())? } catch {
+        net.ota.SlotFault { name } => {
+            net.Log.error("OTA: erase failed: $name")
+            fail badge.ota_logic.UpdateFailure.Flash
+        }
+    }
+    d.hash.update(d.buffer.view_of())
+    // The padding of a last chunk is erased bits, so it changes nothing in the flash.
+    while d.buffer.len() % WORD_BYTES != 0 { d.buffer.push(0xFF) }
+    try { Slots.write(offset, d.buffer.view_of())? } catch {
+        net.ota.SlotFault { name } => {
+            net.Log.error("OTA: write failed: $name")
+            fail badge.ota_logic.UpdateFailure.Flash
+        }
+    }
+    d.buffer.clear()
+    let percent = d.writer.percent()
+    if percent != d.shown {
+        d.shown = percent
+        set_status(mut u, .Downloading(percent))
+    }
+}
+
+priv fn image_error(e: badge.ota_logic.ImageError) -> str {
+    match e {
+        .Magic => "Magic"
+        .Chip => "Chip"
+        .TooBig => "TooBig"
+        .Empty => "Empty"
+    }
+}
+
+priv fn take(mut d: Download, mut u: Updater, data: [u8]) -> bool needs { Slots, Board, net.Log } {
+    let at: u64 = 0
+    while at < data.len() {
+        let end = at + std.num.min(CHUNK_BYTES - d.buffer.len(), data.len() - at)
+        for i in at..end { d.buffer.push(data[i]) }
+        at = end
+        if d.buffer.len() == CHUNK_BYTES {
+            try { flush(mut d, mut u)? } catch {
+                e => {
+                    d.failure = .Some(e)
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Accepts only a 200 with exactly the announced length.
+priv fn take_head(mut d: Download, head: [u8]) -> bool needs { net.Log } {
+    let status = badge.http.status(head)
+    let length = badge.http.content_length(head)
+    if status == .Some(200) && !badge.http.is_chunked(head) && length == .Some(d.size) { return true }
+    let announced: str = match length {
+        .Some(n) => "Some($n)"
+        .None => "None"
+    }
+    net.Log.warn("OTA: asset answered ${code_text(status)} with length $announced, expected 200 with ${d.size}")
+    d.failure = .Some(.Http)
+    false
+}
+
+/// Downloads the image into the inactive slot, and checks its size and digest at the end.
+priv fn download_image(mut u: Updater, release: badge.release.Release, capacity: u32, host: str, path: Vec<u8>, now: Option<u64>)
+    needs { net.https.Dialer, Slots, Board, net.Clock, net.Log }
+    fails { badge.ota_logic.UpdateFailure }
+{
+    let started = net.Clock.now_ms()
+    let d: Download = Download {
+        writer: badge.ota_logic.Writer.new(release.size),
+        hash: std.crypto.Sha256.new(),
+        buffer: Vec.with_capacity<u8>(CHUNK_BYTES),
+        size: release.size,
+        capacity,
+    }
+    // The roots move out of `u` while the sink writes into it.
+    let roots = std.mem.replace(mut u.asset, github_roots(0))
+    let result: Result<(), net.https.HttpsError> = try {
+        net.https.get(host, path.view_of(), ANY, mut roots, now, net.https.FOREVER) { part, data =>
+            match part {
+                .Head => take_head(mut d, data)
+                .Body => take(mut d, mut u, data)
+            }
+        }?
+    }
+    u.asset = move roots
+    if result is .Err(err) {
+        if err == .Sink { fail d.failure ?? .Http }
+        fail failure(err)
+    }
+    if d.buffer.len() > 0 || !d.checked { flush(mut d, mut u)? }
+    set_status(mut u, .Verifying)
+    let Download { writer, hash, .. } = move d
+    let sum = hash.finish()
+    try { writer.finish(release.digest, sum)? } catch {
+        e => {
+            net.Log.warn("OTA: download refused: ${write_error(e)}")
+            fail if e == .Digest { badge.ota_logic.UpdateFailure.Digest } else { badge.ota_logic.UpdateFailure.Image }
+        }
+    }
+    net.Log.info("OTA: downloaded ${release.size} bytes in ${net.Clock.now_ms() - started} ms")
+}
+
+priv fn write_error(e: badge.ota_logic.WriteError) -> str {
+    match e {
+        .TooLong => "TooLong"
+        .TooShort => "TooShort"
+        .Digest => "Digest"
+    }
+}
+
+/// Selects the inactive slot for the next boot, then marks it `New`, so that the bootloader sends
+/// the image to its self-test. When the mark fails, `previous` is selected again.
+priv fn select_slot(previous: Option<flash.partitions.AppPartitionSubType>)
+    needs { Slots, net.Log }
+    fails { badge.ota_logic.UpdateFailure }
+{
+    try { Slots.activate_next()? } catch {
+        net.ota.SlotFault { name } => {
+            net.Log.error("OTA: slot selection failed: $name")
+            fail badge.ota_logic.UpdateFailure.Flash
+        }
+    }
+    // A reset between the two writes boots the new image without its self-test, so the mark
+    // follows at once.
+    try { Slots.set_state(.New)? } catch {
+        net.ota.SlotFault { name } => {
+            net.Log.error("OTA: image state not written: $name")
+            if previous is .Some(slot) {
+                try { Slots.select(slot)? } catch {
+                    net.ota.SlotFault { name } => net.Log.error("OTA: selection not reverted: $name")
+                }
+            }
+            fail badge.ota_logic.UpdateFailure.Flash
+        }
+    }
+}
+
+/// Arms the watchdog for the way to the deep sleep, so that a step that never ends resets the
+/// board. No image that waits for its self-test sleeps, so the watchdog is free.
+pub fn guard_sleep(secs: u64) needs { Board } {
+    let _ = Board.arm_watchdog(secs)
+}

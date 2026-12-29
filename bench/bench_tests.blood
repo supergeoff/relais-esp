@@ -1,0 +1,100 @@
+namespace bench
+
+test "bench hex goes both ways" {
+    let bytes = bench.case.unhex("00ff7a").unwrap_or([])
+    assert bench.case.hex(bytes.view_of()) == "00ff7a"
+    assert bench.case.unhex("0").is_none()
+    assert bench.case.unhex("0G").is_none()
+}
+
+test "bench fnv1a matches the original" {
+    assert bench.case.fnv1a(std.bytes.of_str("").view_of()) == 0x811c9dc5
+    assert bench.case.fnv1a(std.bytes.of_str("a").view_of()) == 0xe40c292c
+}
+
+test "bench diff gives the path of the first difference" {
+    let want = std.json.Value.parse("{\"a\":[1,{\"b\":\"x\"}],\"c\":null}")?
+    let same = std.json.Value.parse("{\"c\":null,\"a\":[1,{\"b\":\"x\"}]}")?
+    let other = std.json.Value.parse("{\"a\":[1,{\"b\":\"y\"}],\"c\":null}")?
+    let longer = std.json.Value.parse("{\"a\":[1,{\"b\":\"x\"},2],\"c\":null}")?
+    let missing = std.json.Value.parse("{\"a\":[1,{\"b\":\"x\"}]}")?
+    assert bench.case.diff(want, same).is_none()
+    assert bench.case.diff(want, other).unwrap_or("") == ".a[1].b : attendu \"x\", obtenu \"y\""
+    assert bench.case.diff(want, longer).unwrap_or("") == ".a : 3 éléments au lieu de 2"
+    assert bench.case.diff(want, missing).unwrap_or("") == ".c : absent"
+    assert bench.case.diff(missing, want).unwrap_or("") == ".c : en trop"
+}
+
+test "bench keeps the members of a view that changed" {
+    let last = std.json.Value.parse("{\"a\":1,\"b\":[2]}")?
+    let now = std.json.Value.parse("{\"a\":1,\"b\":[3],\"c\":null}")?
+    let want = std.json.Value.parse("{\"b\":[3],\"c\":null}")?
+    assert bench.case.diff(want, bench.case.changed(last, now)).is_none()
+    assert bench.case.changed(std.json.Value.Null, now) == now
+}
+
+test "bench reads both kinds of case" {
+    let .Some(plain) = bench.case.parse("{\"id\":\"a\",\"covers\":[\"BDG-012\"],\"in\":{\"n\":1},\"out\":{\"n\":2}}") else { assert false
+        return }
+    assert plain.id == "a"
+    assert plain.covers.len() == 1
+    assert bench.case.member(plain.output, "n").as_u64() == .Some(2)
+    let .Some(stepped) = bench.case.parse("{\"id\":\"b\",\"covers\":[],\"steps\":[{\"at\":5,\"do\":{},\"expect\":1}]}") else { assert false
+        return }
+    assert stepped.steps.len() == 1
+    let step = stepped.steps.get_view(0)
+    assert step.is_some()
+    assert bench.case.parse("{}").is_none()
+}
+
+test "bench counts a module without a reader as failures, and no case as a failure" {
+    // The host lends what a reader may need; the files stay in memory.
+    provide { std.sys.Host } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("cases/nothing")?
+        std.sys.write_text("cases/nothing/s.jsonl", "{\"id\":\"a\",\"covers\":[],\"in\":1,\"out\":1}")?
+        let report = replay("cases", "")
+        assert report.cases == 1
+        assert report.failures == 1
+        assert replay("cases", "other").cases == 0
+        assert replay("cases", "nothing/s").cases == 1
+    }
+    }
+}
+
+test "bench coverage reads the three styles of inventory and the board list" {
+    assert compulsory("- **BDG-001** [OBLIGATOIRE] x") == .Some("BDG-001")
+    assert compulsory("- **NET-002** [O] x") == .Some("NET-002")
+    assert compulsory("- **UI-003** OBLIGATOIRE : x") == .Some("UI-003")
+    assert compulsory("| HW-004 | x | y | OBLIGATOIRE |") == .Some("HW-004")
+    assert compulsory("- **BDG-005** [INTERNE] x").is_none()
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("inv")?
+        std.sys.Fs.make_dir_all("cases/m")?
+        std.sys.write_text("inv/a.md", "- **BDG-001** [OBLIGATOIRE] a\n- **BDG-002** [OBLIGATOIRE] b\n- **BDG-003** [OBLIGATOIRE] c\n- **CLI-028** [OBLIGATOIRE] d\n")?
+        std.sys.write_text("cases/m/s.jsonl", "{\"id\":\"a\",\"covers\":[\"BDG-001\"],\"in\":1,\"out\":1}")?
+        std.sys.write_text("carte.md", "Essai BDG-002 sur la carte.")?
+        let report = coverage("inv", "cases", "carte.md", [], "")
+        // CLI-028 is set aside with its reason: neither counted nor missing.
+        assert report.cases == 3
+        assert report.failures == 1
+        assert report.lines == ["non couvert : BDG-003", "écarté : CLI-028, reference-c est abandonné (SPEC § 1)"]
+    }
+}
+
+test "bench coverage counts what the walk of a browser proves, with its command" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("inv")?
+        std.sys.Fs.make_dir_all("cases")?
+        std.sys.write_text("inv/a.md", "- **WEB-001** OBLIGATOIRE : a\n- **WEB-002** OBLIGATOIRE : b\n- **WEB-003** OBLIGATOIRE : c\n")?
+        let proofs: Vec<bench.walk.Proof> = [
+            bench.walk.Proof { id: "WEB-001", checks: ["accueil", "titre"] },
+            // Nothing checks it: it stays uncovered.
+            bench.walk.Proof { id: "WEB-002", checks: [] },
+        ]
+        let report = coverage("inv", "cases", "carte.md", proofs.view_of(), "")
+        assert report.cases == 3
+        assert report.failures == 2
+        assert report.lines == ["prouvé par `blood run bench.walk.main` : WEB-001 (accueil, titre)", "non couvert : WEB-002", "non couvert : WEB-003"]
+    }
+}

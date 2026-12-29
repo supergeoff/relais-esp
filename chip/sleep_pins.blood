@@ -1,0 +1,186 @@
+namespace chip.sleep
+
+// Le réveil par les broches (`gpio/wakeup` d'esp-hal, version EXT1 de l'ESP32-S3) : les pads basse
+// consommation armés vont à EXT1 pour le niveau majoritaire, à EXT0 puis au réveil par pad pour les
+// autres. Le numéro basse consommation des pads 0 à 21 est celui du GPIO.
+
+pub const PIN_TOUCH: u32 = 11
+pub const PIN_BOOT: u32 = 0
+pub const PIN_PWR: u32 = 3
+
+const RTC_IO_STATUS: u32 = 0x60008418
+const RTC_IO_STATUS_CLEAR: u32 = 0x60008420
+const RTC_IO_PIN0: u32 = 0x60008428
+const RTC_IO_PAD0: u32 = 0x60008484
+const RTC_IO_EXT0: u32 = 0x600084dc
+const IOMUX_CLOCK: u32 = 0x60008904
+const IO_MUX_GPIO0: u32 = 0x60009004
+const GPIO_PIN0: u32 = 0x60004074
+const GPIO_OUT_SEL0: u32 = 0x60004554
+
+/// Les niveaux attendus : `None` pour une broche qui n'attend rien.
+@derive(Copy, Eq)
+pub struct Pins {
+    pub touch_high: Option<bool> = .None
+    pub boot_high: Option<bool> = .None
+    pub pwr_high: Option<bool> = .None
+}
+
+/// Le niveau qu'attend une broche, lu de son registre GPIO (interruption activée).
+pub fn pin_level(pin: u32) -> Option<bool> needs { Soc } {
+    let v = Soc.read(GPIO_PIN0 + pin * 4)
+    if v & (0x1fu32 << 13) == 0 { return .None }
+    match (v >> 7) & 7 {
+        5 | 1 => .Some(true),
+        4 | 2 => .Some(false),
+        _ => .None,
+    }
+}
+
+/// Les trois broches du badge telles que leurs tâches les attendent.
+pub fn listening_pins() -> Pins needs { Soc } {
+    Pins { touch_high: pin_level(PIN_TOUCH), boot_high: pin_level(PIN_BOOT), pwr_high: pin_level(PIN_PWR) }
+}
+
+/// Qui va où : masques de pads, et le niveau du groupe EXT1.
+@derive(Copy, Eq)
+pub struct Plan {
+    pub ext1: u32 = 0
+    pub ext1_high: bool = false
+    pub ext0: Option<(u32, bool)> = .None
+    pub per_pin: u32 = 0
+    pub per_pin_high: u32 = 0
+}
+
+/// La répartition d'esp-hal : le niveau majoritaire (à égalité, celui du plus petit GPIO) à EXT1,
+/// les autres, dans l'ordre des GPIO, à EXT0 puis au réveil par pad.
+pub fn plan(pins: Pins) -> Plan {
+    // Dans l'ordre des numéros de GPIO.
+    let list: [(u32, Option<bool>); 3] = [(PIN_BOOT, pins.boot_high), (PIN_PWR, pins.pwr_high), (PIN_TOUCH, pins.touch_high)]
+    let high = 0u32
+    let low = 0u32
+    let first: Option<bool> = .None
+    for (_, level) in list {
+        if level is .Some(l) {
+            if l { high = high + 1 } else { low = low + 1 }
+            if first.is_none() { first = .Some(l) }
+        }
+    }
+    let shared = if high > low { true } else if low > high { false } else { first ?? false }
+    let p = Plan {}
+    p.ext1_high = high + low > 0 && shared
+    for (pin, level) in list {
+        let .Some(l) = level else { continue }
+        if l == shared {
+            p.ext1 = p.ext1 | (1u32 << pin)
+        } else if p.ext0.is_none() {
+            p.ext0 = .Some((pin, l))
+        } else {
+            p.per_pin = p.per_pin | (1u32 << pin)
+            if l { p.per_pin_high = p.per_pin_high | (1u32 << pin) }
+        }
+    }
+    p
+}
+
+/// Ce que l'armement a fait : sources activées, pads pris, et ce qu'ils gardent sous tension.
+@derive(Copy, Eq)
+pub struct ArmedPins {
+    pub sources: u32 = 0
+    pub prepared: u32 = 0
+    pub leftover: bool = false
+    pub digital: bool = false
+}
+
+pub fn arm_pins(pins: Pins, deep: bool) -> ArmedPins needs { Soc } {
+    let p = plan(pins)
+    let prepared = p.ext1 | p.per_pin | (match p.ext0 { .Some((pin, _)) => 1u32 << pin, .None => 0u32 })
+    // En veille légère, toute broche qui attend garde les périphériques numériques.
+    let digital = !deep && prepared != 0
+    if prepared == 0 { return ArmedPins {} }
+    for lp in 0u32..22 { wake_level(lp, false, false) }
+    Soc.write(RTC_IO_STATUS_CLEAR, 0x3fffffu32 << 10)
+    let sources = SOURCE_GPIO
+    if p.ext0 is .Some((pin, high)) {
+        prepare_pad(pin, deep)
+        update(RTC_IO_EXT0, 0x1fu32 << 27, pin << 27)
+        assign(EXT_WAKEUP_CONF, 1u32 << 30, high)
+        sources = sources | SOURCE_EXT0
+    }
+    for pin in 0u32..22 {
+        if p.per_pin & (1u32 << pin) != 0 {
+            prepare_pad(pin, deep)
+            wake_level(pin, true, p.per_pin_high & (1u32 << pin) != 0)
+        }
+    }
+    for pin in 0u32..22 {
+        if p.ext1 & (1u32 << pin) != 0 { prepare_pad(pin, deep) }
+    }
+    set(EXT_WAKEUP1, 1u32 << 22)
+    update(EXT_WAKEUP1, 0x3fffff, p.ext1)
+    assign(EXT_WAKEUP_CONF, 1u32 << 31, p.ext1_high)
+    if p.ext1 != 0 { sources = sources | SOURCE_EXT1 }
+    ArmedPins { sources, prepared, leftover: p.ext0.is_some(), digital }
+}
+
+priv fn wake_level(lp: u32, wake: bool, high: bool) needs { Soc } {
+    update(RTC_IO_PIN0 + lp * 4, (1u32 << 10) | (7u32 << 7),
+        (if wake { 1u32 << 10 } else { 0 }) | ((if high { 5u32 } else { 4u32 }) << 7))
+}
+
+priv fn pad_config(lp: u32, mux: bool) needs { Soc } {
+    set(IOMUX_CLOCK, 1u32 << 31)
+    update(RTC_IO_PAD0 + lp * 4, (1u32 << 13) | (1u32 << 19) | (3u32 << 17), (1u32 << 13) | (if mux { 1u32 << 19 } else { 0 }))
+}
+
+/// Passe un pad au domaine RTC avec les rappels qu'il avait, et le tient en veille profonde.
+priv fn prepare_pad(lp: u32, deep: bool) needs { Soc } {
+    let mux = Soc.read(IO_MUX_GPIO0 + lp * 4)
+    assign(RTC_IO_PAD0 + lp * 4, 1u32 << 27, mux & (1u32 << 8) != 0)
+    assign(RTC_IO_PAD0 + lp * 4, 1u32 << 28, mux & (1u32 << 7) != 0)
+    pad_config(lp, true)
+    assign(PAD_HOLD, 1u32 << lp, deep)
+}
+
+/// Rend au domaine numérique les pads pris (crochet de sortie).
+pub fn release_pins(prepared: u32) needs { Soc } {
+    for lp in 0u32..22 {
+        if prepared & (1u32 << lp) != 0 {
+            clear(PAD_HOLD, 1u32 << lp)
+            pad_config(lp, false)
+        }
+    }
+}
+
+/// `isolate_pads_for_deep_sleep` : débranche les pads numériques non tenus, seulement quand le
+/// maintien automatique des pads est actif.
+pub fn isolate_pads() needs { Soc } {
+    let iso = Soc.read(DIG_ISO)
+    if iso & (1u32 << 14) != 0 || iso & (1u32 << 11) == 0 { return }
+    for gpio in 22u32..49 {
+        if Soc.read(DIG_PAD_HOLD) & (1u32 << (gpio - 21)) != 0 { continue }
+        Soc.write(GPIO_OUT_SEL0 + gpio * 4, 256)
+        update(IO_MUX_GPIO0 + gpio * 4, (7u32 << 12) | (7u32 << 7), 1u32 << 12)
+    }
+}
+
+/// Au démarrage après une veille profonde, lâche les pads de réveil (`wake_io_reset`).
+pub fn release_wake_pads() needs { Soc } {
+    let ext1 = Soc.read(EXT_WAKEUP1) & 0x3fffff
+    let ext0 = Soc.read(RTC_IO_EXT0) >> 27
+    let ext0_armed = (Soc.read(WAKEUP_STATE) >> 15) & SOURCE_EXT0 != 0
+    for lp in 0u32..22 {
+        if ext1 & (1u32 << lp) != 0 || (ext0_armed && ext0 == lp) || Soc.read(RTC_IO_PIN0 + lp * 4) & (1u32 << 10) != 0 {
+            clear(PAD_HOLD, 1u32 << lp)
+        }
+    }
+}
+
+/// Vrai si ce pad a mis fin à la veille.
+pub fn caused_wakeup(pin: u32) -> bool needs { Soc } {
+    let cause = Soc.read(WAKEUP_CAUSE)
+    let ext1 = cause & SOURCE_EXT1 != 0 && Soc.read(EXT_WAKEUP1_STATUS) & (1u32 << pin) != 0
+    let ext0 = cause & SOURCE_EXT0 != 0 && Soc.read(RTC_IO_EXT0) >> 27 == pin
+    let per_pin = cause & SOURCE_GPIO != 0 && (Soc.read(RTC_IO_STATUS) >> 10) & (1u32 << pin) != 0
+    ext1 || ext0 || per_pin
+}

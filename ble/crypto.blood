@@ -1,0 +1,187 @@
+//! The cryptographic toolbox of the Security Manager (Core specification, Vol 3, Part H, 2.2) and
+//! the random generator of trouble-host, ChaCha12 as rand_chacha 0.3 draws it. Keys and values are
+//! 16 bytes, most significant byte first. Not audited; the AES is not constant time.
+namespace ble.crypto
+
+/// Whether two 128-bit values are equal, in constant time.
+pub fn equal(a: [u8; 16], b: [u8; 16]) -> bool {
+    let differ: u8 = 0
+    for i in 0..16u64 { differ = differ | (a[i] ^ b[i]) }
+    differ == 0
+}
+
+/// The bytes of a value in the other order: the radio sends the least significant first.
+pub fn reversed16(v: [u8]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16u64 {
+        if i < v.len() { out[15 - i] = v[i] }
+    }
+    out
+}
+
+/// LE Secure Connections confirm value: `u` and `v` are x coordinates, most significant byte first.
+pub fn f4(u: [u8], v: [u8], x: [u8; 16], z: u8) -> [u8; 16] {
+    let m: Vec<u8> = Vec.with_capacity(65)
+    m.push_bytes(u)
+    m.push_bytes(v)
+    m.push(z)
+    aes.cmac(x, m.view_of())
+}
+
+/// The two keys of `f5`.
+@derive(Copy)
+pub struct Keys {
+    pub mac: [u8; 16]
+    pub ltk: [u8; 16]
+}
+
+/// Key generation: `a1` and `a2` are the addresses, their kind then the bytes most significant first.
+pub fn f5(dh: [u8; 32], n1: [u8; 16], n2: [u8; 16], a1: [u8; 7], a2: [u8; 7]) -> Keys {
+    let salt: [u8; 16] = [0x6c, 0x88, 0x83, 0x91, 0xaa, 0xf5, 0xa5, 0x38, 0x60, 0x37, 0x0b, 0xdb, 0x5a, 0x60, 0x83, 0xbe]
+    let t = aes.cmac(salt, dh)
+    let m: Vec<u8> = Vec.with_capacity(53)
+    m.push(0)
+    m.push_bytes(std.bytes.of_str("btle").view_of())
+    m.push_bytes(n1)
+    m.push_bytes(n2)
+    m.push_bytes(a1)
+    m.push_bytes(a2)
+    m.push(1)
+    m.push(0)
+    let mac = aes.cmac(t, m.view_of())
+    m[0] = 1
+    Keys { mac, ltk: aes.cmac(t, m.view_of()) }
+}
+
+/// DHKey check value; `io` is the authentication requirements, the OOB flag, the IO capability.
+pub fn f6(mac: [u8; 16], n1: [u8; 16], n2: [u8; 16], r: [u8; 16], io: [u8; 3], a1: [u8; 7], a2: [u8; 7]) -> [u8; 16] {
+    let m: Vec<u8> = Vec.with_capacity(65)
+    m.push_bytes(n1)
+    m.push_bytes(n2)
+    m.push_bytes(r)
+    m.push_bytes(io)
+    m.push_bytes(a1)
+    m.push_bytes(a2)
+    aes.cmac(mac, m.view_of())
+}
+
+/// Random address hash: the low 24 bits of `e(irk, padding || prand)`.
+pub fn ah(irk: [u8; 16], prand: [u8; 3]) -> [u8; 3] {
+    let block: [u8; 16] = [0; 16]
+    for i in 0..3u64 { block[13 + i] = prand[i] }
+    let out = aes.encrypt(aes.expand(irk), block)
+    [out[13], out[14], out[15]]
+}
+
+/// Whether a resolvable private address (least significant byte first) was made with `irk`
+/// (least significant byte first, as distributed and stored).
+pub fn resolves(irk: [u8; 16], address: [u8; 6]) -> bool {
+    if (address[5] & 0xc0) != 0x40 { return false }
+    let hash = ah(reversed16(irk), [address[5], address[4], address[3]])
+    hash[0] == address[2] && hash[1] == address[1] && hash[2] == address[0]
+}
+
+/// ChaCha12 keyed by a 32-byte seed, counter and stream from zero, read word by word.
+pub struct Rng {
+    priv key: [u32; 8]
+    priv counter: u64 = 0
+    priv block: [u32; 16] = [0; 16]
+    priv at: u64 = 16
+}
+
+pub fn Rng.new(seed: [u8; 32]) -> Rng {
+    let key: [u32; 8] = [0; 8]
+    for i in 0..32u64 { key[i / 4] = key[i / 4] | (seed[i].to_u32() << (8 * (i % 4).to_u32())) }
+    Rng { key }
+}
+
+priv fn quarter(mut s: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    s[a] = s[a].wrapping_add(s[b])
+    s[d] = std.u32.rotate_left(s[d] ^ s[a], 16)
+    s[c] = s[c].wrapping_add(s[d])
+    s[b] = std.u32.rotate_left(s[b] ^ s[c], 12)
+    s[a] = s[a].wrapping_add(s[b])
+    s[d] = std.u32.rotate_left(s[d] ^ s[a], 8)
+    s[c] = s[c].wrapping_add(s[d])
+    s[b] = std.u32.rotate_left(s[b] ^ s[c], 7)
+}
+
+priv fn Rng.refill(mut r: Rng) {
+    let start: [u32; 16] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574, r.key[0], r.key[1], r.key[2], r.key[3], r.key[4], r.key[5], r.key[6], r.key[7], r.counter.to_u32(), (r.counter >> 32).to_u32(), 0, 0]
+    let s = start
+    for _ in 0..6 {
+        quarter(mut s, 0, 4, 8, 12)
+        quarter(mut s, 1, 5, 9, 13)
+        quarter(mut s, 2, 6, 10, 14)
+        quarter(mut s, 3, 7, 11, 15)
+        quarter(mut s, 0, 5, 10, 15)
+        quarter(mut s, 1, 6, 11, 12)
+        quarter(mut s, 2, 7, 8, 13)
+        quarter(mut s, 3, 4, 9, 14)
+    }
+    for i in 0..16u64 { r.block[i] = s[i].wrapping_add(start[i]) }
+    r.counter = r.counter.wrapping_add(1)
+    r.at = 0
+}
+
+pub fn Rng.next(mut r: Rng) -> u32 {
+    if r.at >= 16 { r.refill() }
+    let word = r.block[r.at]
+    r.at += 1
+    word
+}
+
+/// Sixteen bytes, as `fill_bytes` gives them.
+pub fn Rng.bytes16(mut r: Rng) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..4u64 {
+        let word = r.next()
+        for k in 0..4u64 { out[4 * i + k] = (word >> (8 * k.to_u32())).to_u8() }
+    }
+    out
+}
+
+/// The private key: the first 32 random bytes that are a scalar of P-256, as p256 draws it.
+pub fn Rng.scalar(mut r: Rng) -> [u8; 32] {
+    loop {
+        let out: [u8; 32] = [0; 32]
+        for half in 0..2u64 {
+            let part = r.bytes16()
+            for i in 0..16u64 { out[16 * half + i] = part[i] }
+        }
+        if tls.p256_scalar_valid(out) { break out }
+    }
+}
+
+/// A pairing code from 0 to 999999, sampled as rand 0.8 samples an inclusive range.
+pub fn Rng.passkey(mut r: Rng) -> u32 {
+    let range: u64 = 1_000_000
+    let zone: u64 = 0xffff_ffff - (0x1_0000_0000 - range) % range
+    loop {
+        let product = r.next().to_u64() * range
+        if (product & 0xffff_ffff) <= zone { break (product >> 32).to_u32() }
+    }
+}
+
+/// The public key of `secret`: x then y, most significant byte first.
+pub fn public_key(secret: [u8; 32]) -> [u8; 64] {
+    let point = std.bytes.Bytes.new()
+    tls.p256_public(secret, mut point)
+    let out: [u8; 64] = [0; 64]
+    let bytes = point.view_of()
+    for i in 0..64u64 { out[i] = bytes[1 + i] }
+    out
+}
+
+/// ECDH with the peer's point (x then y), `None` for a point that is not on the curve.
+pub fn shared_key(secret: [u8; 32], peer: [u8; 64]) -> Option<[u8; 32]> {
+    let point: [u8; 65] = [0; 65]
+    point[0] = 4
+    for i in 0..64u64 { point[1 + i] = peer[i] }
+    try {
+        let shared = tls.p256_shared(secret, point)?
+        let out: [u8; 32] = shared.expose()
+        shared.wipe()
+        .Some(out)
+    } catch { tls.BadKeyShare { .. } => .None }
+}

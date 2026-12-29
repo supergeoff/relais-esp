@@ -1,0 +1,126 @@
+/// Reader of `bench/cases/emulator/tls.jsonl`: the whole badge, in the emulator, before a TLS 1.3 server
+/// (`tool.visited`). The bytes compared are those that the image puts on the wire: the `tls` package
+/// of this computer offers more, `tool/offer.blood` limits it in the image alone.
+namespace bench.tls_visits
+
+const FLASH: str = "build/sim/board.apptrial.main/flash.bin"
+
+/// Bytes taken one after the other. Past the end, `short` stays true.
+struct Reader {
+    data: Vec<u8>
+    at: u64 = 0
+    short: bool = false
+}
+
+fn Reader.new(data: [u8]) -> Reader { Reader { data: std.slice.to_vec(data) } }
+
+fn Reader.take(mut r: Reader, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in r.at..r.at + n { if i < r.data.len() { out.push(r.data[i]) } else { r.short = true } }
+    r.at += n
+    out
+}
+
+/// A length of `width` bytes, then as many bytes.
+fn Reader.sized(mut r: Reader, width: u64) -> Reader {
+    let n: u64 = 0
+    for b in r.take(width) { n = n * 256 + b.to_u64() }
+    let inner = Reader { data: r.take(n) }
+    inner.short = r.short
+    inner
+}
+
+fn Reader.left(r: Reader) -> bool { r.at < r.data.len() && !r.short }
+
+fn hex(bytes: Vec<u8>) -> str { bench.case.hex(bytes.view_of()) }
+
+/// What the first message of a connection offers, and the length of the first protected record when the
+/// handshake ended. Nothing for bytes that are not a whole ClientHello.
+fn offered(visit: tool.Visit) -> Option<std.json.Value> {
+    let wire = Reader.new(visit.said.view_of())
+    if hex(wire.take(3)) != "160301" { return .None }
+    let message = wire.sized(2)
+    if hex(message.take(1)) != "01" { return .None }
+    let r = message.sized(3)
+    let _ = r.take(34)
+    let _ = r.sized(1)
+    let suites = hex(r.sized(2).data)
+    let _ = r.sized(1)
+    let extensions = r.sized(2)
+    let name = "none"
+    let versions = "none"
+    let groups = "none"
+    let shares = "none"
+    let alpn = "none"
+    while extensions.left() {
+        let kind = hex(extensions.take(2))
+        let body = extensions.sized(2)
+        match kind {
+            "0000" => {
+                let _ = body.take(3)
+                name = body.sized(2).text()
+            }
+            "002b" => { versions = hex(body.sized(1).data) }
+            "000a" => { groups = hex(body.sized(2).data) }
+            "0010" => { alpn = hex(body.data) }
+            "0033" => {
+                let list = body.sized(2)
+                let found: Vec<str> = []
+                while list.left() {
+                    let group = hex(list.take(2))
+                    found.push("$group:${list.sized(2).data.len()}")
+                }
+                shares = std.text.join(found, " ")
+            }
+            _ => {}
+        }
+    }
+    if wire.short || message.short || r.short || extensions.short { return .None }
+    let out = std.json.object()
+    for (key, value) in [("suites", suites), ("name", name), ("versions", versions), ("groups", groups), ("shares", shares), ("alpn", alpn)] {
+        out.push(key.clone(), std.json.Value.Str(value.clone()))
+    }
+    let opened = !visit.path.is_empty()
+    if opened {
+        let kind = wire.take(1)
+        while hex(kind) == "14" && wire.left() {
+            let _ = wire.take(2)
+            let _ = wire.sized(2)
+            kind = wire.take(1)
+        }
+        let _ = wire.take(2)
+        out.push("finished", std.json.Value.from_u64(wire.sized(2).data.len()))
+    }
+    // The port where `tool.visited` listens: the network of the emulator gives it the connections
+    // that the badge opens to this port, and no other.
+    out.push("port", std.json.Value.from_u64(tool.HTTPS_PORT.to_u64()))
+    out.push("opened", std.json.Value.Bool(opened))
+    .Some(out.finish())
+}
+
+fn Reader.text(r: Reader) -> str { std.text.from_utf8_lossy(r.data.view_of()) }
+
+/// Days before or after `unix`.
+fn shifted(unix: u64, days: i64) -> u64 { (unix.to_i64() + days * 86_400).to_u64() }
+
+pub fn run(c: bench.case.Case) -> Option<str> needs { std.sys.Host } {
+    // The bench builds this image itself, unlike those of the other cases: nothing else needs it.
+    if bench.emulator.stale(FLASH).is_some() && !tool.trial_built() { return .Some("$FLASH ne se construit pas") }
+    let .Some(unix) = bench.case.member(c.input, "unix").as_u64() else { return .Some("heure illisible") }
+    let .Some(from) = bench.case.member(c.input, "from").as_i64() else { return .Some("début illisible") }
+    let .Some(to) = bench.case.member(c.input, "to").as_i64() else { return .Some("fin illisible") }
+    let trial = tool.Trial {
+        unix, from: shifted(unix, from), to: shifted(unix, to),
+        named: bench.case.member(c.input, "named").as_str() ?? "",
+        until: bench.case.member(c.input, "until").as_str() ?? "",
+    }
+    let .Some(visits) = tool.visited(trial) else { return .Some("la ligne attendue du journal n'est pas venue, ou le port 443 de cette machine n'est pas libre") }
+    let text = "["
+    for i in 0..visits.len() {
+        let .Some(seen) = offered(visits[i]) else { return .Some("connexion ${i + 1} : ClientHello tronqué ou absent") }
+        let comma = if i == 0 { "" } else { "," }
+        text = "$text$comma${seen.encode()}"
+    }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse("$text]")
+    bench.case.diff(c.output, parsed ?? std.json.Value.Null)
+}

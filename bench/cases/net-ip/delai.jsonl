@@ -1,0 +1,2 @@
+{"id":"jamais-acquitte","covers":["HW-175"],"in":{"limit_ms":10000,"write":[1000,600],"acks":[]},"out":{"closed_at":11000}}
+{"id":"acquitte-en-partie","covers":["HW-175"],"in":{"limit_ms":10000,"write":[1000,600],"acks":[[6000,536]]},"out":{"closed_at":16000}}

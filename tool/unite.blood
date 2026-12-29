@@ -1,0 +1,41 @@
+namespace tool
+
+/// The shards that define functions of the scene.
+fn draws(module: str) -> bool {
+    for line in module.split("\n") {
+        if line.starts_with("define ") && function_name(line).starts_with(r"blood$scene_") { return true }
+    }
+    false
+}
+
+/// Puts the shards of the scene in one module. Blood spreads the functions over its shards by the
+/// content of the whole image, and Clang inlines nothing from another module: the drawing loses up to
+/// 14 % when a small function of its inner loops falls in the wrong one.
+fn unite_scene(cache: str, out: str, modules: Vec<(str, str)>) -> Vec<(str, str)> needs { std.sys.Host } fails { Error, std.sys.IoError, std.Malformed } {
+    let kept: Vec<(str, str)> = []
+    let clang = "$cache/clang/bin/clang"
+    let work = "$out/scene"
+    remove_if_present(work)?
+    std.sys.Fs.make_dir_all(work)?
+    // ld.lld only links: the passes run once, on the whole, when the module is compiled.
+    let join = command("$cache/clang/bin/ld.lld", ["-r", "--lto-O0", "--plugin-opt=emit-llvm", "-o", "$work/scene.bc"], "")
+    let pending: Vec<std.sys.Command> = []
+    for module in modules {
+        if !draws(module.1) {
+            kept.push((module.0.clone(), module.1.clone()))
+            continue
+        }
+        let source = "$work/${module.0}"
+        std.sys.write_text(source, module.1)?
+        pending.push(command(clang, ["--target=xtensa-esp-elf", "-mcpu=esp32s3", "-O2", "-flto", "-Xclang", "-disable-llvm-passes", "-Wno-override-module", "-c", source.clone(), "-o", "$source.bc"], ""))
+        std.sys.arg(mut join, "$source.bc")
+    }
+    if pending.len() < 2 { return modules.clone() }
+    for result in std.sys.run_batch(pending, JOBS)? {
+        if !succeeded(result.status) { fail Error { message: "Clang, scene : ${result.stderr.trim()}" } }
+    }
+    exec(move join)?
+    exec(command(clang, ["--target=xtensa-esp-elf", "-mcpu=esp32s3", "-O2", "-Xclang", "-disable-llvm-passes", "-Wno-override-module", "-x", "ir", "-S", "-emit-llvm", "$work/scene.bc", "-o", "$work/scene.ll"], ""))?
+    kept.push(("scene.ll", std.sys.Fs.read_text("$work/scene.ll")?))
+    kept
+}

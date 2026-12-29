@@ -1,0 +1,18 @@
+namespace board
+
+// Les points d'entrée que le noyau et le démarrage appellent, dans toute image.
+
+@export("chip_isr") pub fn chip_isr(frame: u32, level: u32) -> u32 needs { chip.Chip } { chip.kernel.chip_isr(frame, level) }
+@export("chip_fatal_double") pub fn chip_fatal_double(depc: u32, cause: u32, addr: u32) needs { chip.Chip } { chip.kernel.chip_fatal_double(depc, cause, addr) }
+@export("chip_exit") pub fn chip_exit() needs { chip.Chip } { chip.kernel.chip_exit() }
+@export("chip_timer_task") pub fn chip_timer_task(unused: u32) needs { chip.Chip } { chip.kernel.chip_timer_task(unused) }
+@export("chip_start") pub fn chip_start() needs { chip.Chip } { chip.kernel.chip_start() }
+
+/// Le noyau, dans toute image.
+pub fn kernel_roots() needs { chip.Chip } {
+    chip_start()
+    let _ = chip_isr(0, 1)
+    chip_exit()
+    chip_timer_task(1)
+    chip_fatal_double(0, 0, 0)
+}

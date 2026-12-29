@@ -1,0 +1,42 @@
+namespace tool
+
+test "tool: a stored zip member is found by name" {
+    // One stored member "a" holding "hi".
+    let zip = std.bytes.Bytes.new()
+    zip.push_u32_le(0x04034b50)
+    for v in [20u16, 0, 0, 0, 0] { zip.push_u16_le(v) }
+    for v in [0u32, 2, 2] { zip.push_u32_le(v) }
+    zip.push_u16_le(1)
+    zip.push_u16_le(0)
+    zip.push_str("ahi")
+    let central: u64 = zip.len()
+    zip.push_u32_le(0x02014b50)
+    for v in [20u16, 20, 0, 0, 0, 0] { zip.push_u16_le(v) }
+    for v in [0u32, 2, 2] { zip.push_u32_le(v) }
+    for v in [1u16, 0, 0, 0, 0] { zip.push_u16_le(v) }
+    zip.push_u32_le(0)
+    zip.push_u32_le(0)
+    zip.push_str("a")
+    let size = zip.len() - central
+    zip.push_u32_le(0x06054b50)
+    for v in [0u16, 0, 1, 1] { zip.push_u16_le(v) }
+    zip.push_u32_le(size.to_u32())
+    zip.push_u32_le(central.to_u32())
+    zip.push_u16_le(0)
+    assert hex(unzip_member(zip.view_of(), "a")?) == "6869"
+    assert (try unzip_member(zip.view_of(), "b")).is_err()
+}
+
+test "tool: a deflated zip member is inflated" {
+    // Made with Python's zipfile: "espflash" holds "blood blood blood".
+    let zip = unhex("504b030414000000080000002100add6c5a20a0000001100000008000000657370666c6173684bcac9cf4f5148429000504b0102140314000000080000002100add6c5a20a00000011000000080000000000000000000000800100000000657370666c617368504b0506000000000100010036000000300000000000")
+    assert unzip_member(zip, "espflash")? == std.bytes.of_str("blood blood blood")
+}
+
+fn unhex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len() / 2 { out.push(digit(text.byte(i * 2)) * 16 + digit(text.byte(i * 2 + 1))) }
+    out
+}
+
+fn digit(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }

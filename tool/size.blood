@@ -1,0 +1,101 @@
+namespace tool
+
+/// What is compiled for speed: the drawing, the widgets under it, the kernel, the drivers, and the
+/// `aes` package, which decrypts each byte of an update. The rest is compiled for size, because `std`
+/// and `tls` unroll their cryptography for 128-bit vectors that this processor does not have, up to
+/// 200 KiB for one function.
+const FAST: [str; 4] = [r"blood$scene_", r"blood$ui", r"blood$chip_", r"blood$aes_"]
+
+fn is_fast(name: str) -> bool {
+    for prefix in FAST { if name.starts_with(prefix) { return true } }
+    false
+}
+
+/// The function that a line of IR defines, declares or calls, or nothing.
+fn function_name(line: str) -> str {
+    let open = line.find("(") catch { NotFound => return "" }
+    // The types of a result hold no parenthesis, and an indirect call has no `@` before its own.
+    let at = line.find("@") catch { NotFound => return "" }
+    if at > open { return "" }
+    line[at + 1..open].clone()
+}
+
+/// The position after the arguments of the call that `line` holds.
+fn arguments_end(line: str) -> u64 {
+    let depth: u64 = 0
+    let quoted = false
+    let bytes = std.bytes.of_str(line)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '"' { quoted = !quoted }
+        if quoted { continue }
+        if b == '(' { depth += 1 }
+        if b == ')' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+    }
+    bytes.len()
+}
+
+/// Compiles for size every function outside `FAST`. `alwaysinline` moves from the functions to the
+/// calls made by the fast ones and by what they inline: their code stays the same, and a slow caller
+/// shares one copy of what it calls.
+fn size_ir(text: str) -> str {
+    let lines = text.split("\n")
+    let inlined: Set<str> = Set.new<str>()
+    let defined: Map<str, u64> = Map.new<str, u64>()
+    let calls: Vec<Vec<str>> = []
+    let fast: Set<str> = Set.new<str>()
+    let waiting: Vec<str> = []
+    let inside = false
+    for line in lines {
+        let defines = line.starts_with("define ")
+        if defines || line.starts_with("declare ") {
+            let name = function_name(line)
+            let inline = line.contains(" alwaysinline")
+            if inline { let _ = inlined.insert(name.clone()) }
+            if defines {
+                if is_fast(name) && !inline && fast.insert(name.clone()) { waiting.push(name.clone()) }
+                defined.insert(name, calls.len())
+                calls.push([])
+                inside = true
+            }
+        } else if line == "}" { inside = false } else if inside && line.contains("call ") {
+            let callee = function_name(line)
+            if !callee.is_empty() { calls[calls.len() - 1].push(callee) }
+        }
+    }
+    while !waiting.is_empty() {
+        let name = waiting.pop() ?? ""
+        let .Some(index) = defined.lookup(name) else { continue }
+        for callee in calls[index] {
+            if inlined.contains(callee) && fast.insert(callee.clone()) { waiting.push(callee.clone()) }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + text.len() / 16)
+    let hot = false
+    for i in 0..lines.len() {
+        if i > 0 { out.push_byte('\n') }
+        let line = lines[i]
+        if line.starts_with("define ") {
+            let name = function_name(line)
+            hot = fast.contains(name)
+            let bare = line.replace(" alwaysinline", "")
+            out.push_str(if is_fast(name) { bare } else { for_size(bare) })
+        } else if line.starts_with("declare ") {
+            out.push_str(line.replace(" alwaysinline", ""))
+        } else if hot && line.contains("call ") && inlined.contains(function_name(line)) {
+            let end = arguments_end(line)
+            out.push_str(line[..end])
+            if !line[end..].contains("noinline") { out.push_str(" alwaysinline") }
+            out.push_str(line[end..])
+        } else {
+            out.push_str(line)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Marks a definition for size, without its alignment on a cache line.
+fn for_size(line: str) -> str { line.replace(" align 64 #", " #").replace(" #", " minsize optsize #") }

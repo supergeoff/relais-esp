@@ -1,0 +1,752 @@
+namespace badge.alerts
+
+priv fn drain(mut b: badge.state.Badge) -> Vec<badge.state.Effect> { badge.state.drain(mut b) }
+priv fn linked() -> badge.state.Badge needs { badge.network.Radio } { badge.state.linked() }
+priv fn working() -> badge.state.Badge needs { badge.network.Radio } { badge.state.working() }
+priv fn answered() -> badge.state.Badge needs { badge.network.Radio } { badge.state.answered() }
+
+priv fn question(index: u8) -> badge.messages.Ask {
+    .Question { index, count: 2, text: "Quand ?", choices: [badge.messages.Choice { label: "Demain", detail: "" }], other: true }
+}
+
+priv fn permission(text: str, cut: bool) -> badge.messages.Ask {
+    .Permission { tool: "run", text: text.clone(), cut }
+}
+
+priv fn message() -> badge.messages.Ask { .Message { chat: "c1", text: "Fini." } }
+
+priv fn alert(id: str, move ask: badge.messages.Ask) -> badge.messages.FromPhone {
+    .Alert(badge.messages.Alert { id: id.clone(), title: "Essai", sound: true, ask })
+}
+
+priv fn result(id: str, outcome: badge.messages.Outcome) -> badge.messages.FromPhone {
+    .AlertResult(id.clone(), outcome)
+}
+
+priv fn sent(move message: badge.messages.ToPhone) -> badge.state.Effect { .Phone(message) }
+priv fn received(id: str) -> badge.state.Effect { .Phone(.AlertReceived(id.clone())) }
+
+priv fn tap(mut b: badge.state.Badge, now: u64) needs { badge.network.Radio } {
+    b.gesture(now, .Tap(1, 1), badge.browse.ScrollEdge { top: true, bottom: true })
+}
+
+/// An alert shown at 1,000.
+priv fn alerted(move ask: badge.messages.Ask) -> badge.state.Badge needs { badge.network.Radio } {
+    let b = linked()
+    b.phone(1_000, alert("a", ask))
+    let _ = drain(mut b)
+    b
+}
+
+/// The same, opened at 2,000.
+priv fn opened(move ask: badge.messages.Ask) -> badge.state.Badge needs { badge.network.Radio } {
+    let b = alerted(ask)
+    tap(mut b, 2_000)
+    b
+}
+
+priv fn shown_id(b: badge.state.Badge) -> str needs { badge.network.Radio } {
+    match b.view(0).alert {
+        .Some(alert) => alert.id.clone()
+        .None => ""
+    }
+}
+
+priv fn note(b: badge.state.Badge) -> str needs { badge.network.Radio } { b.view(0).alert_note.to_owned() }
+priv fn locked(b: badge.state.Badge) -> bool needs { badge.network.Radio } { b.view(0).alert_locked }
+priv fn allowed(b: badge.state.Badge) -> bool needs { badge.network.Radio } { b.view(0).can_allow }
+
+priv fn shown_text(b: badge.state.Badge) -> str needs { badge.network.Radio } {
+    let .Some(alert) = b.view(0).alert else { return "no alert" }
+    match alert.ask {
+        .Permission { text, .. } => text.clone()
+        _ => "no permission"
+    }
+}
+
+priv fn working_approval() -> badge.state.Badge needs { badge.network.Radio } {
+    let b = working()
+    b.phone(300, .Approval(1))
+    let _ = drain(mut b)
+    b
+}
+
+priv fn dictating(move b: badge.state.Badge) -> badge.state.Badge needs { badge.network.Radio } {
+    let d = b
+    d.button(3_000, .Pwr)
+    assert d.screen() == .Listening
+    d
+}
+
+/// A question dictated from 3,000 and sent at 3,200.
+priv fn dictated_and_sent() -> badge.state.Badge needs { badge.network.Radio } {
+    let b = dictating(opened(question(0)))
+    b.level(3_100, 0.5)
+    b.button(3_200, .Pwr)
+    let _ = drain(mut b)
+    b
+}
+
+priv fn line(id: str, kind: badge.messages.Kind) -> badge.messages.Waiting {
+    badge.messages.Waiting { id: id.clone(), kind, title: "Essai", text: "" }
+}
+
+priv fn list_one(mut b: badge.state.Badge, kind: badge.messages.Kind) needs { badge.network.Radio } {
+    b.phone(1_100, .Waiting { items: [line("a", kind)], count: 1 })
+}
+
+priv fn list_ids(mut b: badge.state.Badge, now: u64, ids: [str], count: u16) needs { badge.network.Radio } {
+    let items: Vec<badge.messages.Waiting> = []
+    for id in ids { items.push(line(id, .Question)) }
+    b.phone(now, .Waiting { items, count })
+}
+
+priv fn asked(i: u64) -> badge.messages.Ask {
+    if i == 0 { question(0) } else if i == 1 { permission("x", false) } else { message() }
+}
+
+test "alerts: an alert wakes the badge" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.tick(badge.browse.SLEEP_MS)
+        assert b.screen() == .Asleep
+        assert drain(mut b) == [sent(.Awake(false))]
+        b.phone(100_000, alert("a", question(0)))
+        assert b.screen() == .Alert
+        assert drain(mut b) == [received("a"), sent(.Awake(true)), .Chime(.Alert)]
+    }
+}
+
+test "alerts: an alert waits for the end of an exchange" {
+    provide { badge.network.NoRadio } {
+        for i in 0..7 {
+            let b = if i == 1 { working() } else if i == 3 { answered() } else { linked() }
+            if i == 0 { b.button(0, .Pwr) }
+            if i == 2 { b.phone(0, .PairingCode(.Some(1))) }
+            if i == 3 { badge.state.speak(mut b) }
+            if i == 4 { b.browsing = .Some(.Networks) }
+            if i == 5 { b.browsing = .Some(.Password) }
+            if i == 6 { b.browsing = .Some(.Update) }
+            let before = b.screen()
+            let _ = drain(mut b)
+            b.phone(1_000, alert("a", question(0)))
+            assert b.screen() == before
+            assert drain(mut b) == [received("a")]
+        }
+
+        let s = answered()
+        badge.state.speak(mut s)
+        s.phone(400, alert("a", question(0)))
+        let _ = drain(mut s)
+        s.phone(500, .Speaking(1, false))
+        assert s.screen() == .Alert
+        assert drain(mut s) == [.Chime(.Alert)]
+
+        let w = working_approval()
+        w.phone(500, alert("a", question(0)))
+        assert w.screen() == .Alert
+    }
+}
+
+test "alerts: a block is not hidden by a message" {
+    provide { badge.network.NoRadio } {
+        let b = alerted(question(0))
+        b.phone(1_100, alert("m", message()))
+        assert shown_id(b) == "a"
+        b.phone(1_200, alert("p", permission("x", false)))
+        assert shown_id(b) == "p"
+        // The message waits behind the newer block.
+        b.button(1_800, .Boot)
+        b.tick(1_900)
+        assert shown_id(b) == "m"
+        // Waiting, a message does not replace a block either.
+        let o = opened(question(0))
+        o.phone(2_100, alert("p", permission("x", false)))
+        o.phone(2_200, alert("m", message()))
+        o.button(2_500, .Boot)
+        o.tick(2_600)
+        assert shown_id(o) == "p"
+    }
+}
+
+test "alerts: an open alert is not replaced" {
+    provide { badge.network.NoRadio } {
+        let b = opened(question(0))
+        b.phone(3_000, alert("b", question(0)))
+        assert b.screen() == .Question && shown_id(b) == "a"
+    }
+}
+
+test "alerts: a touch meant for the last screen does nothing" {
+    provide { badge.network.NoRadio } {
+        let b = alerted(permission("x", false))
+        tap(mut b, 1_000 + TOUCH_GUARD_MS - 1)
+        assert b.screen() == .Alert
+        tap(mut b, 1_000 + TOUCH_GUARD_MS)
+        assert b.screen() == .Permission
+        // The touch that opened chooses nothing.
+        b.read_to_end(1_500)
+        b.decide(1_600, true)
+        assert drain(mut b).len() == 0
+        // The next question of the request starts the guard again.
+        let q = opened(question(0))
+        q.pick_choice(3_000, 0)
+        let _ = drain(mut q)
+        q.phone(3_100, alert("a", question(1)))
+        q.pick_choice(3_200, 0)
+        assert drain(mut q) == [received("a")]
+        q.pick_choice(3_100 + TOUCH_GUARD_MS, 0)
+        assert drain(mut q).len() == 1
+    }
+}
+
+test "alerts: pwr never allows" {
+    provide { badge.network.NoRadio } {
+        for i in 0..2 {
+            let b = if i == 0 { alerted(permission("x", false)) } else { opened(permission("x", false)) }
+            let before = b.screen()
+            b.read_to_end(2_600)
+            b.button(3_000, .Pwr)
+            assert b.screen() == before
+            assert drain(mut b).len() == 0
+        }
+    }
+}
+
+test "alerts: pwr dictates to a question" {
+    provide { badge.network.NoRadio } {
+        let b = dictating(alerted(question(1)))
+        assert drain(mut b) == [.Chime(.Open), sent(.Dictate { turn: 1, id: "a", question: 1 })]
+        b.level(3_100, 0.5)
+        b.button(3_200, .Pwr)
+        assert b.screen() == .Question
+        assert b.view(3_200).alert_locked
+        assert drain(mut b) == [sent(.Send(1)), .Chime(.Sent)]
+        b.tick(3_200 + DICTATED_WAIT_MS - 1)
+        assert locked(b)
+        b.phone(62_000, result("a", .Sent))
+        assert note(b) == "Réponse envoyée"
+        b.tick(62_000 + RESULT_MS)
+        assert b.screen() == .Home
+
+        // BOOT and silence drop the phrase and give the question back.
+        for discard in [true, false] {
+            let d = dictating(opened(question(0)))
+            let _ = drain(mut d)
+            if discard { d.button(3_100, .Boot) } else { d.tick(3_000 + badge.state.SILENCE_MS) }
+            assert d.screen() == .Question
+            assert drain(mut d) == [sent(.Discard(1)), .Chime(.Cancelled)]
+        }
+    }
+}
+
+test "alerts: a dictated answer that fails keeps the question" {
+    provide { badge.network.NoRadio } {
+        for i in 0..4 {
+            let failure: badge.messages.Failure = if i == 0 { .NotUnderstood } else if i == 1 { .NoNetwork } else if i == 2 { .SessionExpired } else { .ModelFailed }
+            let text: str = if i == 0 { "Je n'ai pas compris" } else if i == 1 { "Pas de réseau" } else if i == 2 { "Reconnecte-toi sur le téléphone" } else { "L'envoi a échoué" }
+            let b = dictating(opened(question(0)))
+            b.level(3_100, 0.5)
+            b.button(3_200, .Pwr)
+            b.phone(3_300, .Failed(1, failure))
+            assert b.screen() == .Question && note(b) == text
+            assert !locked(b)
+        }
+        for spoken in [true, false] {
+            let b = dictating(opened(question(0)))
+            if spoken {
+                b.level(3_100, 0.5)
+                b.button(3_200, .Pwr)
+            }
+            let _ = drain(mut b)
+            b.phone(3_300, .Link(false))
+            assert b.screen() == .Question
+            assert note(b) == "Téléphone introuvable"
+            assert !locked(b)
+        }
+    }
+}
+
+test "alerts: dictating leaves the exchange as it was" {
+    provide { badge.network.NoRadio } {
+        let b = working_approval()
+        b.phone(500, alert("a", question(0)))
+        b.button(3_000, .Pwr)
+        b.level(3_100, 0.5)
+        b.button(3_200, .Pwr)
+        b.phone(3_300, result("a", .Sent))
+        b.tick(3_300 + RESULT_MS)
+        assert b.screen() == .Approval
+        // The call of the exchange still ends, whichever turn the phone names.
+        b.phone(7_000, .CallClosed(2))
+        b.tick(7_000 + badge.browse.SLEEP_MS)
+        assert b.screen() == .Asleep
+
+        // The voice of an answer whose take was dictated over still plays.
+        let a = answered()
+        a.phone(500, alert("a", question(0)))
+        a.button(3_000, .Pwr)
+        a.button(3_200, .Boot)
+        badge.state.speak(mut a)
+        assert a.view(3_200).speaking
+    }
+}
+
+test "alerts: pwr answers a message in its chat" {
+    provide { badge.network.NoRadio } {
+        let b = alerted(message())
+        b.button(2_000, .Pwr)
+        assert b.screen() == .Listening
+        assert b.current == .Some("c1")
+        assert drain(mut b) == [sent(.Select("c1")), .Chime(.Open), sent(.Start(1))]
+
+        // A touch shows the chat instead.
+        let o = opened(message())
+        assert o.screen() == .Messages
+        assert drain(mut o) == [sent(.Select("c1")), sent(.AskMessages)]
+        assert o.view(0).alert.is_none()
+    }
+}
+
+test "alerts: boot ignores and the list keeps it" {
+    provide { badge.network.NoRadio } {
+        let b = alerted(question(0))
+        let waiting = badge.messages.Waiting { id: "a", kind: .Question, title: "Essai", text: "Quand ?" }
+        b.phone(1_100, .Waiting { items: [waiting], count: 3 })
+        b.button(1_500, .Boot)
+        assert b.screen() == .Home
+        assert drain(mut b).len() == 0
+        assert b.alerts.waiting.len() == 1
+        assert b.view(0).waiting_count == 3
+        b.open_waiting(1_600, 0)
+        assert drain(mut b) == [sent(.OpenAlert("a"))]
+        b.phone(1_700, alert("a", question(0)))
+        assert b.screen() == .Question
+    }
+}
+
+test "alerts: a permission is shown exactly" {
+    provide { badge.network.NoRadio } {
+        let b = opened(permission("# a **b** __c__\r\n\td", false))
+        b.read_to_end(3_000)
+        assert shown_text(b) == "# a **b** __c__\n    d"
+        assert allowed(b)
+
+        let e = opened(permission("rm 🙂", false))
+        e.read_to_end(3_000)
+        assert shown_text(e) == "rm ?"
+        assert !allowed(e)
+        e.decide(3_000, true)
+        assert drain(mut e).len() == 0
+    }
+}
+
+test "alerts: allowing needs the whole text" {
+    provide { badge.network.NoRadio } {
+        let cut = opened(permission("x", true))
+        cut.read_to_end(3_000)
+        assert !allowed(cut)
+        let b = opened(permission("x", false))
+        b.decide(3_000, true)
+        assert drain(mut b).len() == 0
+        b.read_to_end(3_100)
+        b.decide(3_200, true)
+        assert drain(mut b) == [sent(.Decide { id: "a", allow: true })]
+        // Refusing needs nothing.
+        let r = opened(permission("x", true))
+        r.decide(3_000, false)
+        assert drain(mut r).len() == 1
+    }
+}
+
+test "alerts: one answer at a time" {
+    provide { badge.network.NoRadio } {
+        let b = opened(question(0))
+        b.pick_choice(3_000, 0)
+        b.pick_choice(3_000, 0)
+        b.button(3_100, .Pwr)
+        assert drain(mut b) == [sent(.Choose { id: "a", question: 0, choice: 0 })]
+    }
+}
+
+test "alerts: a silent phone gives the screen back" {
+    provide { badge.network.NoRadio } {
+        let b = opened(question(0))
+        b.pick_choice(3_000, 0)
+        b.tick(3_000 + CHOICE_WAIT_MS - 1)
+        assert locked(b)
+        b.tick(3_000 + CHOICE_WAIT_MS)
+        assert !locked(b)
+        assert note(b) == "L'envoi a échoué"
+        assert b.screen() == .Question
+    }
+}
+
+test "alerts: nothing leaves without a link" {
+    provide { badge.network.NoRadio } {
+        for i in 0..3 {
+            let b = alerted(asked(i))
+            b.phone(1_100, .Link(false))
+            tap(mut b, 2_000)
+            b.pick_choice(3_000, 0)
+            b.decide(3_000, false)
+            if b.screen() != .Permission { b.button(3_100, .Pwr) }
+            assert drain(mut b).len() == 0
+            assert note(b) == "Téléphone introuvable"
+        }
+    }
+}
+
+test "alerts: gone while answering" {
+    provide { badge.network.NoRadio } {
+        let b = opened(question(0))
+        b.phone(3_000, .AlertGone("a"))
+        assert b.screen() == .Home
+
+        let a = opened(question(0))
+        a.pick_choice(3_000, 0)
+        a.phone(3_100, .AlertGone("a"))
+        assert a.screen() == .Question
+        a.phone(3_200, result("a", .AlreadyHandled))
+        assert note(a) == "Déjà traité"
+        a.tick(3_200 + RESULT_MS)
+        assert a.screen() == .Home
+    }
+}
+
+test "alerts: the alert beep follows the setting" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.phone(0, .Settings { beep: false })
+        b.phone(1_000, alert("a", question(0)))
+        assert drain(mut b) == [received("a")]
+    }
+}
+
+test "alerts: it sleeps again after 30 seconds" {
+    provide { badge.network.NoRadio } {
+        let b = alerted(question(0))
+        b.tick(1_000 + ALERT_SLEEP_MS - 1)
+        assert b.screen() == .Alert
+        b.tick(1_000 + ALERT_SLEEP_MS)
+        assert b.screen() == .Asleep
+        assert drain(mut b) == [sent(.Awake(false))]
+        b.wake(40_000)
+        assert b.screen() == .Home
+    }
+}
+
+test "alerts: a message line opens its chat and leaves the list" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        list_one(mut b, .Message)
+        b.open_waiting(1_200, 0)
+        let _ = drain(mut b)
+        b.phone(1_300, alert("a", message()))
+        assert b.screen() == .Messages
+        assert b.view(0).waiting_count == 0
+        assert drain(mut b) == [received("a"), sent(.Select("c1")), sent(.AskMessages)]
+    }
+}
+
+test "alerts: choosing the chat closes its alert" {
+    provide { badge.network.NoRadio } {
+        let b = answered()
+        b.phone(0, .Conversations([badge.messages.Conversation { id: "c1", title: "Essai", when: "" }]))
+        list_one(mut b, .Message)
+        b.browsing = .Some(.Conversations)
+        // A voice is being said, so the alert waits behind the list.
+        badge.state.speak(mut b)
+        b.phone(1_200, alert("a", message()))
+        b.choose(1_200, 1)
+        b.tick(1_300)
+        assert b.screen() == .Home
+        assert b.view(0).waiting_count == 0
+    }
+}
+
+test "alerts: dictating leaves the consulted page" {
+    provide { badge.network.NoRadio } {
+        for i in 0..4 {
+            let page: badge.state.Screen = if i == 0 { .Conversations } else if i == 1 { .Messages } else { .Settings }
+            let b = linked()
+            b.browsing = .Some(page)
+            b.forgetting = i == 3
+            b.phone(1_000, alert("a", question(0)))
+            b.button(2_000, .Pwr)
+            assert b.screen() == .Listening
+            assert !b.view(2_000).confirm_forget
+        }
+    }
+}
+
+test "alerts: a button meant for the last screen does nothing" {
+    provide { badge.network.NoRadio } {
+        for i in 0..2 {
+            let button: badge.state.Button = if i == 0 { .Pwr } else { .Boot }
+            let b = alerted(question(0))
+            b.button(1_000 + TOUCH_GUARD_MS - 1, button)
+            assert b.screen() == .Alert && shown_id(b) == "a"
+            assert drain(mut b).len() == 0
+            // The next question, then a failure that brings it back.
+            let q = opened(question(0))
+            q.phone(3_000, alert("a", question(1)))
+            let _ = drain(mut q)
+            q.button(3_100, button)
+            assert q.screen() == .Question
+            assert drain(mut q).len() == 0
+            q.pick_choice(4_000, 0)
+            q.phone(5_000, result("a", .NoNetwork))
+            let _ = drain(mut q)
+            q.button(5_100, button)
+            assert q.screen() == .Question
+            assert drain(mut q).len() == 0
+        }
+    }
+}
+
+test "alerts: the note of an expired wait is seen" {
+    provide { badge.network.NoRadio } {
+        let b = dictated_and_sent()
+        let expired = 3_200 + DICTATED_WAIT_MS
+        b.tick(expired)
+        assert b.screen() == .Question && note(b) == "L'envoi a échoué"
+        b.tick(expired + ALERT_SLEEP_MS - 1)
+        assert b.screen() == .Question
+    }
+}
+
+test "alerts: an alert never seen wakes the badge after the one shown" {
+    provide { badge.network.NoRadio } {
+        let b = opened(question(0))
+        b.phone(2_100, alert("b", question(0)))
+        let _ = drain(mut b)
+        b.tick(2_100 + ALERT_SLEEP_MS)
+        assert b.screen() == .Asleep
+        b.tick(2_101 + ALERT_SLEEP_MS)
+        assert b.screen() == .Alert && shown_id(b) == "b"
+        assert drain(mut b) == [sent(.Awake(false)), sent(.Awake(true)), .Chime(.Alert)]
+    }
+}
+
+test "alerts: what comes under a dictation is kept" {
+    provide { badge.network.NoRadio } {
+        for i in 0..3 {
+            let message: badge.messages.FromPhone = if i == 0 { badge.state.answer(1) } else if i == 1 { .Approval(1) } else { .Failed(1, .NoNetwork) }
+            let screen: badge.state.Screen = if i == 0 { .Answer } else if i == 1 { .Approval } else { .Failure(.NoNetwork) }
+            let b = working_approval()
+            b.phone(500, alert("a", question(0)))
+            b.button(3_000, .Pwr)
+            b.phone(3_100, message)
+            assert b.screen() == .Listening
+            b.button(3_200, .Boot)
+            b.phone(3_300, .AlertGone("a"))
+            b.tick(4_000)
+            assert b.view(0).main == screen
+        }
+    }
+}
+
+test "alerts: a request handled elsewhere closes however its answer ends" {
+    provide { badge.network.NoRadio } {
+        let cancelled = dictating(opened(question(0)))
+        cancelled.phone(3_050, .AlertGone("a"))
+        cancelled.button(3_100, .Boot)
+        let failed = dictated_and_sent()
+        failed.phone(3_300, .AlertGone("a"))
+        failed.phone(3_400, .Failed(1, .NotUnderstood))
+        let lost = dictated_and_sent()
+        lost.phone(3_300, .AlertGone("a"))
+        lost.phone(3_400, .Link(false))
+        assert cancelled.screen() == .Home
+        assert failed.screen() == .Home
+        assert lost.screen() == .Home
+    }
+}
+
+test "alerts: a line opened late does not replace an answer in flight" {
+    provide { badge.network.NoRadio } {
+        for answering in [true, false] {
+            let b = linked()
+            b.phone(0, .Waiting { items: [line("b", .Question)], count: 1 })
+            b.open_waiting(100, 0)
+            b.phone(1_000, alert("a", question(0)))
+            tap(mut b, 2_000)
+            if answering { b.pick_choice(3_000, 0) }
+            b.phone(3_100, alert("b", question(0)))
+            let expected: str = if answering { "a" } else { "b" }
+            assert shown_id(b) == expected
+            // It is not lost: it comes once the answer is over.
+            if answering {
+                b.phone(3_200, result("a", .Sent))
+                b.tick(3_200 + RESULT_MS)
+                assert shown_id(b) == "b"
+            }
+        }
+    }
+}
+
+test "alerts: boot leaves an answer in flight" {
+    provide { badge.network.NoRadio } {
+        let b = opened(question(0))
+        b.pick_choice(3_000, 0)
+        let _ = drain(mut b)
+        b.button(4_000, .Boot)
+        assert b.screen() == .Question
+        assert drain(mut b).len() == 0
+        assert locked(b)
+    }
+}
+
+test "alerts: an answered request offers nothing" {
+    provide { badge.network.NoRadio } {
+        let b = opened(permission("x", false))
+        b.read_to_end(3_000)
+        b.decide(3_000, false)
+        b.phone(3_100, result("a", .Refused))
+        assert !allowed(b)
+        assert locked(b)
+    }
+}
+
+test "alerts: a new link learns whether the badge rests" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.phone(100, .Link(false))
+        b.phone(200, .Link(true))
+        assert drain(mut b) == [sent(.Awake(true))]
+        b.phone(300, .Link(false))
+        b.tick(300 + badge.browse.SLEEP_MS)
+        b.phone(100_000, .Link(true))
+        assert drain(mut b) == [sent(.Awake(false))]
+    }
+}
+
+test "alerts: a stuck speaker does not hold an alert back" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.playing(0, true)
+        b.phone(1_000, alert("a", question(0)))
+        assert b.screen() == .Home
+        b.tick(badge.state.PLAYING_LIMIT_MS)
+        assert b.screen() == .Alert
+    }
+}
+
+test "alerts: the next question ends the wait" {
+    provide { badge.network.NoRadio } {
+        for i in 0..2 {
+            let b = if i == 0 { opened(question(0)) } else { dictated_and_sent() }
+            if i == 0 { b.pick_choice(3_000, 0) }
+            b.phone(3_300, alert("a", question(1)))
+            assert b.screen() == .Question
+            assert !locked(b)
+            assert note(b) == ""
+            let _ = drain(mut b)
+            b.pick_choice(4_000, 0)
+            assert drain(mut b).len() == 1
+        }
+    }
+}
+
+test "alerts: a success that comes after the wait is shown" {
+    provide { badge.network.NoRadio } {
+        for outcome in [badge.messages.Outcome.Sent, badge.messages.Outcome.Allowed, badge.messages.Outcome.Refused, badge.messages.Outcome.AlreadyHandled] {
+            let b = opened(permission("x", false))
+            b.read_to_end(3_000)
+            b.decide(3_000, true)
+            b.tick(3_000 + CHOICE_WAIT_MS)
+            b.phone(17_000, result("a", outcome))
+            assert note(b) == outcome_note(outcome)
+            assert locked(b) && !allowed(b)
+            b.tick(17_000 + RESULT_MS)
+            assert b.screen() == .Home
+        }
+        // A late failure says nothing more.
+        let q = opened(question(0))
+        q.pick_choice(3_000, 0)
+        q.tick(3_000 + CHOICE_WAIT_MS)
+        q.phone(17_000, result("a", .NoNetwork))
+        assert note(q) == "L'envoi a échoué"
+        assert !locked(q)
+    }
+}
+
+test "alerts: a late result counts only for the content that waited" {
+    provide { badge.network.NoRadio } {
+        // The next question came after the wait of the first was lost with the link.
+        let b = dictated_and_sent()
+        b.phone(4_000, .Link(false))
+        b.phone(5_000, .Link(true))
+        b.phone(6_000, alert("a", question(1)))
+        b.phone(7_000, result("a", .AlreadyHandled))
+        assert b.screen() == .Question && note(b) == ""
+        assert !locked(b)
+        // A content that never waited takes no result, even after a dropped take.
+        let d = dictating(opened(question(0)))
+        d.button(3_100, .Boot)
+        d.phone(4_000, result("a", .Sent))
+        assert !locked(d)
+    }
+}
+
+test "alerts: a complete list drops what it no longer holds" {
+    provide { badge.network.NoRadio } {
+        for i in 0..2 {
+            let b = if i == 0 { alerted(question(0)) } else { opened(question(0)) }
+            // Ten lines of more say nothing of the rest.
+            list_ids(mut b, 3_000, ["z"], 2)
+            assert shown_id(b) == "a"
+            list_ids(mut b, 3_100, ["a"], 1)
+            assert shown_id(b) == "a"
+            let none: Vec<str> = []
+            list_ids(mut b, 3_200, none, 0)
+            assert b.screen() == .Home
+        }
+
+        // The one that waits goes too, without ringing.
+        let w = opened(question(0))
+        w.phone(2_100, alert("b", question(0)))
+        let _ = drain(mut w)
+        let none: Vec<str> = []
+        list_ids(mut w, 3_000, none, 0)
+        w.tick(4_000)
+        assert w.screen() == .Home
+        assert drain(mut w).len() == 0
+
+        // An answer under way ends first.
+        for i in 0..2 {
+            let b = if i == 0 { dictating(opened(question(0))) } else { dictated_and_sent() }
+            list_ids(mut b, 3_250, none, 0)
+            assert b.screen() != .Home
+            b.phone(3_300, .Failed(1, .NoNetwork))
+            assert b.screen() == .Home
+        }
+    }
+}
+
+test "alerts: a question sent again ends the wait" {
+    provide { badge.network.NoRadio } {
+        let b = opened(question(1))
+        b.pick_choice(3_000, 0)
+        b.phone(3_100, alert("a", question(0)))
+        assert b.screen() == .Question
+        assert !locked(b)
+    }
+}
+
+test "alerts: forgetting the phone forgets its alerts" {
+    provide { badge.network.NoRadio } {
+        let b = opened(question(0))
+        b.phone(2_100, alert("b", question(0)))
+        b.button(2_500, .Boot)
+        b.tick(2_600)
+        b.button(3_100, .Boot)
+        list_one(mut b, .Question)
+        b.browsing = .Some(.Settings)
+        b.ask_forget(3_200)
+        b.answer_forget(3_300, true)
+        assert b.view(0).alert.is_none()
+        assert b.view(0).waiting_count == 0
+    }
+}

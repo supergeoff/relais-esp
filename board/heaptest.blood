@@ -1,0 +1,20 @@
+namespace board.heaptest
+
+// Entrée `board.heaptest.main` du programme d'essai chip/heaptest.blood.
+
+@export("chip_fn0") pub fn tick(block: u32) needs { chip.Chip } { chip.heaptest.tick(block) }
+@export("chip_fn12") pub fn other(block: u32) needs { chip.Chip, chip.heaptest.Heap } { chip.heaptest.other(block) }
+@export("chip_selftest") pub fn chip_heaptest(unused: u32) needs { chip.Chip, chip.heaptest.Heap } {
+    let _ = unused
+    chip.heaptest.run()
+}
+
+pub fn main() -> u8 {
+    provide { chip.Chip, chip.heaptest.Heap } {
+        chip_heaptest(0)
+        tick(0)
+        other(0)
+        board.kernel_roots()
+    }
+    0
+}

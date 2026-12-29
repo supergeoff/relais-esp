@@ -1,0 +1,521 @@
+//! The map of `sequential-storage` 8.0.2 with `u8` keys and no cache: same pages, same items, same
+//! repairs, byte for byte. Addresses are relative to the start of the map.
+namespace flash.map
+
+priv const PAGE: u32 = flash.SECTOR
+priv const WORD: u32 = 4
+priv const ITEM_HEADER: u32 = 8
+/// Bytes of the flash that hold at least this many zeros make a page marker.
+priv const HALF_MARKER_BITS: u32 = 4
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The flash refused or stopped.
+    Storage,
+    FullStorage,
+    Corrupted,
+    LogicBug,
+    /// An item of the flash is larger than the data buffer.
+    BufferTooSmall,
+    /// The key and the value do not fit the data buffer, or an item holds no key.
+    Serialization,
+    ItemTooBig,
+}
+
+@derive(Copy, Eq)
+pub enum ConfigError {
+    EndRangeNotAtPageBoundary,
+    StartRangeNotAtPageBoundary,
+    RangeTooSmall,
+}
+
+/// The name of the variant, as the original writes it in its log.
+pub fn ConfigError.name(e: ConfigError) -> str {
+    match e {
+        .EndRangeNotAtPageBoundary => "EndRangeNotAtPageBoundary"
+        .StartRangeNotAtPageBoundary => "StartRangeNotAtPageBoundary"
+        .RangeTooSmall => "RangeTooSmall"
+    }
+}
+
+@derive(Copy)
+pub struct Map {
+    priv base: u32
+    priv size: u32
+    /// Size of the data buffer of the original: the largest key and value handled.
+    priv capacity: u64
+}
+
+pub fn Map.new(base: u32, size: u32, capacity: u64) -> Map fails { ConfigError } {
+    if base % PAGE != 0 { fail ConfigError.StartRangeNotAtPageBoundary }
+    if size % PAGE != 0 { fail ConfigError.EndRangeNotAtPageBoundary }
+    if size < PAGE * 2 { fail ConfigError.RangeTooSmall }
+    Map { base, size, capacity }
+}
+
+@derive(Copy, Eq)
+priv enum PageState {
+    Closed,
+    PartialOpen,
+    Open,
+}
+
+@derive(Copy)
+struct Header {
+    length: u16
+    /// 0 marks an erased item.
+    crc: u32
+}
+
+enum Item {
+    Erased,
+    Corrupted,
+    Present(Vec<u8>),
+}
+
+/// The newest item of a key: its header, its address and its data, key included.
+struct Found {
+    header: Header
+    at: u32
+    data: Vec<u8>
+}
+
+/// The header that a walk stopped on, its address (the end of the walk without one) and the next.
+@derive(Copy)
+struct Step {
+    header: Option<Header>
+    at: u32
+    next: u32
+}
+
+// --- Flash, bounded to the map as the partition region bounds the original. ---
+
+priv fn read(m: Map, at: u32, len: u32) -> Vec<u8> needs { flash.Flash } fails { Error } {
+    if at > m.size || len > m.size - at { fail Error.Storage }
+    try { flash.Flash.read(m.base + at, len)? } catch { flash.Fault {} => fail Error.Storage }
+}
+
+priv fn write(m: Map, at: u32, data: [u8]) needs { flash.Flash } fails { Error } {
+    if at > m.size || data.len() > (m.size - at).to_u64() { fail Error.Storage }
+    try { flash.Flash.write(m.base + at, data)? } catch { flash.Fault {} => fail Error.Storage }
+}
+
+priv fn erase(m: Map, from: u32, to: u32) needs { flash.Flash } fails { Error } {
+    try { flash.Flash.erase(m.base + from, m.base + to)? } catch {
+        flash.Fault {} => fail Error.Storage
+    }
+}
+
+pub fn Map.erase_all(m: Map) needs { flash.Flash } fails { Error } {
+    erase(m, 0, m.size)?
+}
+
+// --- Checksums. ---
+
+priv fn crc16(data: [u8]) -> u16 {
+    let crc: u16 = 0xffff
+    for byte in data {
+        crc = crc ^ byte.to_u16()
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { (crc >> 1) ^ 0x1a2e } else { crc >> 1 }
+        }
+    }
+    crc = crc ^ 0xffff
+    if crc == 0xffff { 0xfffe } else { crc }
+}
+
+/// Castagnoli from 0xEEEEEEEE; never 0, which means erased, and never a low byte of 0x00 or 0xFF.
+priv fn crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xeeee_eeee
+    for byte in data {
+        crc = crc ^ byte.to_u32()
+        for _ in 0..8 {
+            let low = crc & 1 == 1
+            crc = crc >> 1
+            if low { crc = crc ^ 0x82f6_3b78 }
+        }
+    }
+    crc = crc ^ 0xffff_ffff
+    if crc == 0 { return 1 }
+    if crc & 0xff == 0 || crc & 0xff == 0xff { crc ^ 1 } else { crc }
+}
+
+// --- Items. ---
+
+priv fn round_up(value: u32) -> u32 { (value + WORD - 1) / WORD * WORD }
+
+priv fn le16(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+priv fn next_item(header: Header, at: u32) -> u32 {
+    at + ITEM_HEADER + round_up(header.length.to_u32())
+}
+
+priv fn read_header(m: Map, at: u32, end: u32) -> Option<Header>
+    needs { flash.Flash }
+    fails { Error }
+{
+    if at > end || end - at < ITEM_HEADER { return .None }
+    let bytes = read(m, at, ITEM_HEADER)?
+    if erased(bytes) { return .None }
+    if crc16(bytes[4..6]) != le16(bytes, 6) {
+        // One more read, in case the first one was wrong.
+        bytes = read(m, at, ITEM_HEADER)?
+        if erased(bytes) { return .None }
+        if crc16(bytes[4..6]) != le16(bytes, 6) { fail Error.Corrupted }
+    }
+    let crc = le16(bytes, 0).to_u32() | (le16(bytes, 2).to_u32() << 16)
+    let header = Header { length: le16(bytes, 4), crc }
+    // Never written: a bug or a checksum collision.
+    if next_item(header, at) > end { fail Error.Corrupted }
+    .Some(header)
+}
+
+priv fn erased(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b != 0xff { return false }
+    }
+    true
+}
+
+priv fn read_item(m: Map, header: Header, at: u32, end: u32) -> Item
+    needs { flash.Flash }
+    fails { Error }
+{
+    if header.crc == 0 { return .Erased }
+    let data_at = at + ITEM_HEADER
+    let len = round_up(header.length.to_u32())
+    if data_at > end || len > end - data_at { return .Corrupted }
+    if len.to_u64() > m.capacity { fail Error.BufferTooSmall }
+    for _ in 0..2 {
+        let data: Vec<u8> = []
+        if len != 0 { data = read(m, data_at, len)? }
+        data.truncate(header.length.to_u64())
+        if crc32(data) == header.crc { return .Present(data) }
+    }
+    .Corrupted
+}
+
+priv fn write_header(m: Map, header: Header, at: u32) needs { flash.Flash } fails { Error } {
+    let bytes: [u8; 8] = [0; 8]
+    for i in 0..4u64 { bytes[i] = (header.crc >> (8 * i).to_u32()).to_u8() }
+    bytes[4] = header.length.to_u8()
+    bytes[5] = (header.length >> 8).to_u8()
+    let check = crc16(bytes[4..6])
+    bytes[6] = check.to_u8()
+    bytes[7] = (check >> 8).to_u8()
+    write(m, at, bytes)?
+}
+
+/// The header, then the whole words of the data, then its last bytes padded with zeros.
+priv fn write_item(m: Map, header: Header, data: [u8], at: u32) needs { flash.Flash } fails { Error } {
+    write_header(m, header, at)?
+    let whole = data.len() / 4 * 4
+    let data_at = at + ITEM_HEADER
+    if whole > 0 { write(m, data_at, data[0..whole])? }
+    if whole < data.len() {
+        let tail: [u8; 4] = [0; 4]
+        for i in whole..data.len() { tail[i - whole] = data[i] }
+        write(m, data_at + whole.to_u32(), tail)?
+    }
+}
+
+/// The first header from `from`, or the first live one when `skip_erased`. A header that does not
+/// check out is passed word by word.
+priv fn walk(m: Map, from: u32, end: u32, skip_all: bool, skip_erased: bool) -> Step
+    needs { flash.Flash }
+    fails { Error }
+{
+    loop (at: u32 = from) {
+        match try read_header(m, at, end) {
+            .Ok(found) => {
+                let .Some(header) = found else { return Step { header: .None, at, next: at } }
+                let next = next_item(header, at)
+                if skip_all || (skip_erased && header.crc == 0) { continue(next) }
+                return Step { header: .Some(header), at, next }
+            }
+            .Err(e) => {
+                if e != Error.Corrupted { fail e }
+                continue(at + WORD)
+            }
+        }
+    }
+}
+
+priv fn next_header(m: Map, from: u32, end: u32) -> Step needs { flash.Flash } fails { Error } {
+    walk(m, from, end, false, false)?
+}
+
+/// The next item whose data checks out, from `cursor`.
+priv fn next_present(m: Map, mut cursor: u32, end: u32) -> Option<Found>
+    needs { flash.Flash }
+    fails { Error }
+{
+    loop {
+        let step = next_header(m, cursor, end)?
+        cursor = step.next
+        let .Some(header) = step.header else { return .None }
+        let item = read_item(m, header, step.at, end)?
+        if item is .Present(data) {
+            return .Some(Found { header, at: step.at, data: data.clone() })
+        }
+    }
+}
+
+// --- Pages. ---
+
+priv fn page_count(m: Map) -> u32 { m.size / PAGE }
+priv fn data_start(page: u32) -> u32 { page * PAGE + WORD }
+priv fn data_end(page: u32) -> u32 { (page + 1) * PAGE - WORD }
+priv fn next_page(m: Map, page: u32) -> u32 { (page + 1) % page_count(m) }
+priv fn previous_page(m: Map, page: u32) -> u32 {
+    if page == 0 { page_count(m) - 1 } else { page - 1 }
+}
+
+priv fn any_marked(bytes: [u8]) -> bool {
+    let zeros: u32 = 0
+    for byte in bytes {
+        for bit in 0..8u8 {
+            if (byte >> bit) & 1 == 0 { zeros += 1 }
+        }
+    }
+    zeros >= HALF_MARKER_BITS
+}
+
+/// The markers are the first and the last bytes of the page, as many as the flash reads at least.
+priv fn page_state(m: Map, page: u32) -> PageState needs { flash.Flash } fails { Error } {
+    let size = flash.Flash.read_size().to_u64()
+    let start = any_marked(read(m, page * PAGE, WORD)?[0..size])
+    let end = any_marked(read(m, data_end(page), WORD)?[WORD.to_u64() - size..WORD.to_u64()])
+    match (start, end) {
+        (true, true) => .Closed
+        (true, false) => .PartialOpen
+        // Probably an interrupted erase.
+        (false, true) => { fail Error.Corrupted }
+        (false, false) => .Open
+    }
+}
+
+priv fn find_first_page(m: Map, from: u32, state: PageState) -> Option<u32>
+    needs { flash.Flash }
+    fails { Error }
+{
+    for i in 0..page_count(m) {
+        let page = (i + from) % page_count(m)
+        if page_state(m, page)? == state { return .Some(page) }
+    }
+    .None
+}
+
+/// The last page of the first run of pages in `state`.
+priv fn find_last_page(m: Map, state: PageState) -> Option<u32>
+    needs { flash.Flash }
+    fails { Error }
+{
+    let last: Option<u32> = .None
+    for page in 0..page_count(m) {
+        if page_state(m, page)? == state {
+            last = .Some(page)
+        } else if last.is_some() {
+            break
+        }
+    }
+    last
+}
+
+priv fn open_page(m: Map, page: u32) needs { flash.Flash } fails { Error } {
+    erase(m, page * PAGE, (page + 1) * PAGE)?
+}
+
+/// Marks the start of an open page. Gives the state of the page after it.
+priv fn partial_close_page(m: Map, page: u32) -> PageState needs { flash.Flash } fails { Error } {
+    let state = page_state(m, page)?
+    if state != PageState.Open { return state }
+    write(m, page * PAGE, [0, 0, 0, 0])?
+    .PartialOpen
+}
+
+priv fn close_page(m: Map, page: u32) needs { flash.Flash } fails { Error } {
+    if partial_close_page(m, page)? != PageState.PartialOpen { return }
+    write(m, data_end(page), [0, 0, 0, 0])?
+}
+
+// --- Map. ---
+
+/// The newest item of `key`, from the page in use back through the closed ones.
+priv fn locate(m: Map, key: u8) -> Option<Found> needs { flash.Flash } fails { Error } {
+    let last: u32 = 0
+    match find_first_page(m, 0, .PartialOpen)? {
+        .Some(page) => { last = page }
+        .None => {
+            let .Some(open) = find_first_page(m, 0, .Open)? else { fail Error.Corrupted }
+            let previous = previous_page(m, open)
+            if page_state(m, previous)? != PageState.Closed { return .None }
+            last = previous
+        }
+    }
+    let newest: Option<u32> = .None
+    loop (page: u32 = last) {
+        let cursor = data_start(page)
+        loop {
+            let .Some(found) = next_present(m, mut cursor, data_end(page))? else { break }
+            if key_of(found.data)? == key { newest = .Some(found.at) }
+        }
+        if newest.is_some() { break }
+        let previous = previous_page(m, page)
+        if page_state(m, previous)? != PageState.Closed { return .None }
+        continue(previous)
+    }
+    let .Some(at) = newest else { return .None }
+    let end: u32 = 0xffff_ffff
+    let .Some(header) = read_header(m, at, end)? else { fail Error.Corrupted }
+    match read_item(m, header, at, end)? {
+        .Present(data) => .Some(Found { header, at, data: data.clone() })
+        .Erased => { fail Error.LogicBug }
+        .Corrupted => { fail Error.Corrupted }
+    }
+}
+
+priv fn key_of(data: [u8]) -> u8 fails { Error } {
+    if data.len() == 0 { fail Error.Serialization }
+    data[0]
+}
+
+priv fn fetch_once(m: Map, key: u8) -> Option<Vec<u8>> needs { flash.Flash } fails { Error } {
+    let .Some(found) = locate(m, key)? else { return .None }
+    let value = Vec.with_capacity<u8>(found.data.len())
+    for i in 1..found.data.len() { value.push(found.data[i]) }
+    .Some(value)
+}
+
+/// The value stored under `key`.
+pub fn Map.fetch_item(m: Map, key: u8) -> Option<Vec<u8>> needs { flash.Flash } fails { Error } {
+    match try fetch_once(m, key) {
+        .Ok(value) => move value
+        .Err(e) => {
+            if e != Error.Corrupted { fail e }
+            repair(m)?
+            fetch_once(m, key)?
+        }
+    }
+}
+
+priv fn store_once(m: Map, key: u8, value: [u8]) needs { flash.Flash } fails { Error } {
+    loop (level: u32 = 0) {
+        if level == page_count(m) { fail Error.FullStorage }
+        let next: Option<u32> = .None
+        if find_first_page(m, 0, .PartialOpen)? is .Some(page) {
+            if page_state(m, next_page(m, page))? != PageState.Open { fail Error.Corrupted }
+            if value.len() + 1 > m.capacity { fail Error.Serialization }
+            let data = Vec.with_capacity<u8>(value.len() + 1)
+            data.push(key)
+            for b in value { data.push(b) }
+            if data.len() > (PAGE - WORD * 2 - ITEM_HEADER).to_u64() { fail Error.ItemTooBig }
+            let free = next_free_spot(m, page, data.len().to_u32())?
+            if free is .Some(at) {
+                let header = Header { length: data.len().to_u16(), crc: crc32(data) }
+                write_item(m, header, data, at)?
+                return
+            }
+            close_page(m, page)?
+            next = .Some(next_page(m, page))
+        }
+        if next is .Some(page) {
+            if page_state(m, page)? != PageState.Open { fail Error.Corrupted }
+            let _ = partial_close_page(m, page)?
+            let buffer = next_page(m, page)
+            if page_state(m, buffer)? != PageState.Open { migrate(m, buffer, page)? }
+        } else {
+            let .Some(open) = find_first_page(m, 0, .Open)? else { fail Error.Corrupted }
+            let _ = partial_close_page(m, open)?
+        }
+        continue(level + 1)
+    }
+}
+
+/// Where an item of `length` data bytes fits in `page`.
+priv fn next_free_spot(m: Map, page: u32, length: u32) -> Option<u32>
+    needs { flash.Flash }
+    fails { Error }
+{
+    let free = walk(m, data_start(page), data_end(page), true, false)?.at
+    let room = (data_end(page) - free) / WORD * WORD
+    if room >= ITEM_HEADER && room - ITEM_HEADER >= length { .Some(free) } else { .None }
+}
+
+/// Appends `value` under `key`. A corrupted map is repaired and the write tried once more.
+pub fn Map.store_item(m: Map, key: u8, value: [u8]) needs { flash.Flash } fails { Error } {
+    match try store_once(m, key, value) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if e != Error.Corrupted { fail e }
+            repair(m)?
+            store_once(m, key, value)?
+        }
+    }
+}
+
+priv fn remove_once(m: Map, key: u8) needs { flash.Flash } fails { Error } {
+    let last: u32 = 0
+    match find_first_page(m, 0, .PartialOpen)? {
+        .Some(page) => { last = page }
+        .None => { last = find_last_page(m, .Closed)? ?? 0 }
+    }
+    // Oldest first, so that a cut never brings an older value back.
+    for i in 0..page_count(m) {
+        let page = (next_page(m, last) + i) % page_count(m)
+        if page_state(m, page)? == PageState.Open { continue }
+        let cursor = data_start(page)
+        loop {
+            let .Some(found) = next_present(m, mut cursor, data_end(page))? else { break }
+            if key_of(found.data)? == key {
+                write_header(m, Header { length: found.header.length, crc: 0 }, found.at)?
+            }
+        }
+    }
+}
+
+/// Erases every item of `key`.
+pub fn Map.remove_item(m: Map, key: u8) needs { flash.Flash } fails { Error } {
+    match try remove_once(m, key) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if e != Error.Corrupted { fail e }
+            repair(m)?
+            remove_once(m, key)?
+        }
+    }
+}
+
+/// Moves the items of `source` that are still the newest into `target`, then erases `source`.
+priv fn migrate(m: Map, source: u32, target: u32) needs { flash.Flash } fails { Error } {
+    let to: u32 = data_start(target)
+    let cursor = data_start(source)
+    loop {
+        let .Some(item) = next_present(m, mut cursor, data_end(source))? else { break }
+        let .Some(newest) = locate(m, key_of(item.data)?)? else { fail Error.Corrupted }
+        if newest.at == item.at {
+            write_item(m, newest.header, newest.data, to)?
+            to = next_item(newest.header, to)
+        }
+    }
+    open_page(m, source)?
+}
+
+/// Erases again the half-erased pages, then redoes an interrupted migration.
+priv fn repair(m: Map) needs { flash.Flash } fails { Error } {
+    for page in 0..page_count(m) {
+        if (try page_state(m, page)) is .Err(e) {
+            if e == Error.Corrupted { open_page(m, page)? }
+        }
+    }
+    if find_first_page(m, 0, .PartialOpen)? is .Some(page) {
+        let buffer = next_page(m, page)
+        if page_state(m, buffer)? != PageState.Open {
+            open_page(m, page)?
+            let _ = partial_close_page(m, page)?
+            migrate(m, buffer, page)?
+        }
+    }
+}

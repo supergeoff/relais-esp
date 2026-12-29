@@ -1,0 +1,90 @@
+namespace chip.gcmtest
+
+// Essai d'AES-GCM sur la puce : lié seulement quand l'entrée de la construction est
+// `board.gcmtest.main`. `std.crypto` y passe par les fonctions du paquet `aes` (tool/swap.blood), et
+// doit donner sur les mêmes tirages le même condensé que sur un ordinateur, où elle reste entière.
+
+const MESSAGES: u64 = 10000
+/// Le condensé de `MESSAGES`, calculé par `std.crypto` sur un ordinateur (chip/gcmtest_tests.blood).
+const EXPECTED: str = "b1c7e53d3b11d80473f38c29e371a5c3b599c9b1f9721c9b3ebe48912ac79d1e"
+/// Le plus grand enregistrement TLS.
+const RECORD: u64 = 16384
+
+fn fill(mut rng: std.rand.Rng, mut out: [u8]) {
+    for i in 0..out.len { out[i] = (rng.next() & 255).to_u8() }
+}
+
+/// Scelle, rouvre et altère `count` messages tirés de `seed`. Le condensé de tout ce qui est scellé,
+/// ou rien si un message ne se rouvre pas, ou s'ouvre altéré.
+pub fn digest(seed: u64, count: u64) -> str {
+    let rng = std.rand.seeded(seed)
+    let chain: [u8; 32] = [0u8; 32]
+    let key: [u8; 32] = [0u8; 32]
+    let nonce: [u8; 12] = [0u8; 12]
+    let extra: [u8; 600] = [0u8; 600]
+    let text: [u8; 5000] = [0u8; 5000]
+    let sealed = std.bytes.Bytes.new()
+    let opened = std.bytes.Bytes.new()
+    for round in 0..count {
+        fill(mut rng, mut key)
+        fill(mut rng, mut nonce)
+        fill(mut rng, mut extra)
+        // Un message sur cent, et ses données associées, dépassent les tailles où `std.crypto` change de tables.
+        let len = rng.next() % (if round % 100 == 0 { 5000 } else { 150 })
+        fill(mut rng, mut text[0..len])
+        let k = key[0..if round % 2 == 0 { 16 } else { 32 }]
+        let aad = extra[0..rng.next() % (if round % 100 == 0 { 600 } else { 40 })]
+        sealed.clear()
+        opened.clear()
+        sealed.push_bytes(chain)
+        let good: Result<(), std.crypto.AeadError> = try {
+            std.crypto.aes_gcm_seal(k, nonce, aad, text[0..len], mut sealed)?
+            std.crypto.aes_gcm_open(k, nonce, aad, sealed.view_of()[32..sealed.len()], mut opened)?
+        }
+        if !(good is .Ok(_)) || opened.view_of() != text[0..len] { return "" }
+        chain = std.crypto.sha256(sealed.view_of())
+        let forged = sealed.view_of()[32..sealed.len()].to_vec()
+        let at = rng.next() % forged.len()
+        forged[at] = forged[at] ^ 1
+        let refused: Result<(), std.crypto.AeadError> = try { std.crypto.aes_gcm_open(k, nonce, aad, forged.view_of(), mut opened)? }
+        if refused is .Ok(_) { return "" }
+    }
+    let out = ""
+    for b in chain {
+        for half in [b >> 4, b & 15] { out.push("0123456789abcdef"[half.to_u64()..half.to_u64() + 1]) }
+    }
+    out
+}
+
+/// La tâche d'essai, sur la pile de la tâche réseau.
+pub fn work(done: u32) needs { chip.Chip } {
+    let found = digest(1, MESSAGES)
+    chip.kernel.say("gcm: condense ")
+    chip.kernel.say(found)
+    chip.kernel.say("\n")
+    let key: [u8; 32] = [7u8; 32]
+    let nonce: [u8; 12] = [9u8; 12]
+    let plain: Vec<u8> = Vec.filled<u8>(RECORD, 5)
+    let sealed = std.bytes.Bytes.new()
+    let opened = std.bytes.Bytes.with_capacity(RECORD)
+    let good: Result<(), std.crypto.AeadError> = try {
+        std.crypto.aes_gcm_seal(key, nonce, [], plain.view_of(), mut sealed)?
+        let start = chip.kernel.now_us()
+        std.crypto.aes_gcm_open(key, nonce, [], sealed.view_of(), mut opened)?
+        chip.kernel.say("gcm: 16 Kio ouverts en us ")
+        chip.kernel.say_num(chip.kernel.now_us() - start)
+        chip.kernel.say("\n")
+    }
+    let same = good is .Ok(_) && opened.view_of() == plain.view_of()
+    chip.kernel.say(if same && found == EXPECTED { "gcm: OK\n" } else { "gcm: ECHEC\n" })
+    chip.Chip.write(done, 1)
+}
+
+pub fn run() needs { chip.Chip } {
+    let done = chip.kernel.calloc(4)
+    if chip.kernel.task_spawn_outer(chip.Chip.entry(20), done, chip.kernel.MAIN_PRIORITY) == 0 {
+        chip.kernel.say("gcm: ECHEC tache\n")
+        return
+    }
+    while chip.Chip.read(done) == 0 { chip.kernel.sleep_ms(10) }
+}

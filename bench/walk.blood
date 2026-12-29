@@ -1,0 +1,616 @@
+//! The main walk of the simulator in a real Chromium, for what the bench cannot replay: the page as
+//! it is drawn, the pointer, the keyboard, the microphone and a relay that answers.
+//!
+//! From the root of the repository: `blood run bench.walk.main -- [chromium [options]]`. Without a
+//! name, the first Chromium found. As root, Chromium needs `--no-sandbox`.
+namespace bench.walk
+
+const NAMES: [str; 6] = ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium"]
+const LINKED: str = "{\"type\":\"link\",\"on\":true}"
+/// How long the relay waits for the server, which tries again every 2 s.
+const RELAY_MS: u64 = 10_000
+/// The policy of the page of 1.2.0 (`index.html`). The page of the server runs no WebAssembly and
+/// leaves the relay to it: `'wasm-unsafe-eval'` and the socket of the relay have no use there.
+const POLICY: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' ws://127.0.0.1:8766; img-src 'self' data:; font-src 'self'"
+/// What a page that breaks the policy would do: each entry is stopped, and named by its directive.
+const BREAK: str = "(async () => { const seen = []; document.addEventListener('securitypolicyviolation', (e) => seen.push(e.effectiveDirective)); const add = (tag, more) => document.head.append(Object.assign(document.createElement(tag), more)); add('script', { textContent: 'window.broken = 1' }); add('script', { src: 'http://127.0.0.1:1/x.js' }); add('style', { textContent: 'body { color: red }' }); new Image().src = 'http://127.0.0.1:1/x.png'; await fetch('http://127.0.0.1:1/').catch(() => {}); try { new WebSocket('ws://127.0.0.1:8766/badge'); } catch {} await new Promise((r) => setTimeout(r, 200)); return window.broken === undefined ? seen.sort().join(' ') : 'script'; })()"
+/// Asks for a second badge under the number of this page. True once the server refuses.
+const SECOND: str = "new Promise((done) => { const s = new WebSocket('ws://' + location.host + '/ws?page=' + document.body.dataset.page); s.onclose = () => done(true); setTimeout(() => done(false), 3000); })"
+
+/// The behaviours of the inventories that a check of the walk proves.
+pub struct Proof {
+    pub id: str
+    /// Each of them ran and passed, or the walk fails.
+    pub checks: Vec<str>
+}
+
+/// What only a browser shows. `blood run bench.main -- --couverture` counts these behaviours.
+pub fn proofs() -> Vec<Proof> {
+    [
+        Proof { id: "WEB-001", checks: ["accueil", "un second badge pour la page est refusé", "le badge de la page reste", "défilement des réglages"] },
+        Proof { id: "WEB-071", checks: ["politique de sécurité", "la politique arrête le reste"] },
+        Proof { id: "WEB-073", checks: ["disque à 1041", "disque à 1040", "disque à 861", "disque à 860", "disque à 521", "disque à 520",
+            "colonnes à 1041", "colonnes à 1040", "colonnes à 861", "colonnes à 860", "colonnes à 521", "colonnes à 520"] },
+        Proof { id: "WEB-074", checks: ["boutons à droite à 1041", "boutons à droite à 1040", "boutons à droite à 861", "boutons à droite à 860", "boutons à droite à 521", "boutons à droite à 520"] },
+        Proof { id: "WEB-082", checks: ["menu supprimé", "le bouton droit ne touche pas", "un second doigt ne touche pas", "le doigt sorti du disque reste suivi",
+            "glissement sur un petit écran", "la ligne touchée sur un petit écran", "la position ramenée à 466"] },
+        Proof { id: "WEB-083", checks: ["la barre d'espace est PWR", "la répétition de la barre d'espace n'agit pas", "la page pourrait défiler", "la page ne défile pas",
+            "l'espace d'un bouton n'est pas PWR", "l'espace d'un lien n'est pas PWR", "ni l'espace d'un champ ni la répétition d'Entrée n'ouvrent le micro"] },
+        Proof { id: "WEB-084", checks: ["Entrée maintenue : /press/pwr", "Entrée maintenue : /press/boot", "Entrée maintenue : /mic", "Entrée maintenue : /alert/0"] },
+        Proof { id: "WEB-085", checks: ["aucune image sans changement", "images de la voix fictive"] },
+        Proof { id: "WEB-114", checks: ["échec au démarrage", "serveur arrêté", "texte de l'arrêt", "relais fermé à l'arrêt", "micro fermé à l'arrêt"] },
+        Proof { id: "WEB-115", checks: ["thème sombre", "seul le thème est gardé", "thème gardé", "thème oublié", "rien d'autre n'est gardé", "le thème choisi vaut sans être gardé", "sans rien de gardé, thème du système"] },
+    ]
+}
+
+/// Counts the beeps, the images and the tracks stopped, and notes what the script sends, before the
+/// scripts of the page.
+const WATCH: str = "window.points = []; window.posts = []; window.stops = 0; const say = WebSocket.prototype.send; WebSocket.prototype.send = function (m) { if (typeof m === 'string' && 'p' in JSON.parse(m)) window.points.push(JSON.parse(m)); return say.call(this, m); }; const open = XMLHttpRequest.prototype.open; XMLHttpRequest.prototype.open = function (...a) { window.posts.push(new URL(a[1], location.href).pathname); return open.apply(this, a); }; const stop = MediaStreamTrack.prototype.stop; MediaStreamTrack.prototype.stop = function () { window.stops += 1; return stop.call(this); }; window.beeps = 0; window.images = 0; const start = OscillatorNode.prototype.start; OscillatorNode.prototype.start = function (...a) { if (this.frequency.value === 880) window.beeps += 1; return start.apply(this, a); }; const put = CanvasRenderingContext2D.prototype.putImageData; CanvasRenderingContext2D.prototype.putImageData = function (...a) { window.images += 1; return put.apply(this, a); };"
+
+struct Walk {
+    url: str
+    checks: u64 = 0
+    failures: u64 = 0
+    passed: Set<str> = Set.new()
+}
+
+fn Walk.check(mut w: Walk, name: str, ok: bool) needs { std.sys.Stdio } {
+    w.checks += 1
+    if ok {
+        let _ = w.passed.insert(name.clone())
+        return
+    }
+    w.failures += 1
+    std.sys.Stdio.eprintln("ÉCHEC $name")
+}
+
+fn text_is(id: str, wanted: str) -> str {
+    "document.getElementById('$id').textContent === ${std.json.Value.Str(wanted.clone()).encode()}"
+}
+
+fn screen_is(name: str) -> str {
+    text_is("live", "Écran du badge : $name")
+}
+
+fn hidden_is(id: str, hidden: bool) -> str {
+    "document.getElementById('$id').hidden === $hidden"
+}
+
+/// The page is as `script` says, now or soon.
+fn Walk.expect(mut w: Walk, mut b: bench.chromium.Browser, name: str, script: str)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { bench.chromium.Lost } {
+    let ok = b.until(script)?
+    w.check(name, ok)
+}
+
+fn pause(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1_000_000).to_i64() })
+}
+
+/// Slides the finger on the screen, in its pixels whatever its size on the page.
+fn drag(mut b: bench.chromium.Browser, from: (f64, f64), to: (f64, f64))
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { bench.chromium.Lost } {
+    drag_with(mut b, from, to, "left")?
+}
+
+fn drag_with(mut b: bench.chromium.Browser, from: (f64, f64), to: (f64, f64), button: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { bench.chromium.Lost } {
+    let r = b.eval("(() => { const r = document.getElementById('disc').getBoundingClientRect(); return [r.x, r.y, r.width / 466]; })()")?
+    let left = bench.case.member_at(r, 0).as_f64() ?? 0.0
+    let top = bench.case.member_at(r, 1).as_f64() ?? 0.0
+    let scale = bench.case.member_at(r, 2).as_f64() ?? 1.0
+    b.mouse("Pressed", left + from.0 * scale, top + from.1 * scale, button)?
+    // A touch in place is short: a slow machine would make a long press of it.
+    let steps: u64 = if from.0 == to.0 && from.1 == to.1 { 0 } else { 12 }
+    for i in 1..=steps {
+        let part = i.to_f64() / 12.0
+        b.mouse("Moved", left + (from.0 + (to.0 - from.0) * part) * scale, top + (from.1 + (to.1 - from.1) * part) * scale, button)?
+        pause(16)
+    }
+    b.mouse("Released", left + to.0 * scale, top + to.1 * scale, button)?
+}
+
+fn talk(mut b: bench.chromium.Browser, ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { bench.chromium.Lost } {
+    b.click("#pwr")?
+    b.click("#pwr")?
+    let heard = b.until(screen_is("Écoute"))?
+    pause(ms)
+    heard
+}
+
+/// A question, its answer, an alert, a permission and the settings.
+fn Walk.badge(mut w: Walk, mut b: bench.chromium.Browser)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { bench.chromium.Lost } {
+    w.expect(mut b, "accueil", screen_is("Accueil"))?
+    w.expect(mut b, "titre", "document.title === 'Simulateur du badge' && document.documentElement.lang === 'fr'")?
+    pause(1_000)
+    let still = b.eval("window.images")?
+    pause(500)
+    w.check("aucune image sans changement", b.eval("window.images")? == still)
+    let heard = talk(mut b, 600)?
+    w.check("écoute", heard)
+    w.expect(mut b, "bip à l'ouverture du micro", "window.beeps === 1")?
+    w.expect(mut b, "images de la voix fictive", "window.images > ${still.encode()}")?
+    b.click("#pwr")?
+    w.expect(mut b, "traitement", screen_is("Traitement"))?
+    w.expect(mut b, "réponse", screen_is("Réponse"))?
+    w.expect(mut b, "voix", text_is("says", "Le téléphone dit la réponse."))?
+    b.click("#boot")?
+    w.expect(mut b, "voix coupée", text_is("says", "Voix coupée."))?
+    b.click("#boot")?
+    w.expect(mut b, "retour à l'accueil", screen_is("Accueil"))?
+    b.click("[data-alert=\"1\"]")?
+    w.expect(mut b, "alerte", screen_is("Alerte"))?
+    // The badge ignores a touch, then a button, for 500 ms after the screen changed.
+    pause(700)
+    b.click("#disc")?
+    w.expect(mut b, "autorisation", screen_is("Autorisation"))?
+    pause(700)
+    b.click("#boot")?
+    w.expect(mut b, "autorisation laissée", screen_is("Accueil"))?
+    drag(mut b, (233.0, 60.0), (233.0, 400.0))?
+    w.expect(mut b, "glissement vers les réglages", screen_is("Réglages"))?
+    let refused = b.eval(SECOND)?
+    w.check("un second badge pour la page est refusé", refused == std.json.Value.Bool(true))
+    pause(500)
+    w.expect(mut b, "le badge de la page reste", screen_is("Réglages"))?
+    let before = b.eval("document.getElementById('disc').toDataURL()")?
+    drag(mut b, (233.0, 350.0), (233.0, 150.0))?
+    w.check("défilement des réglages", b.eval("document.getElementById('disc').toDataURL()")? != before)
+    b.click("#boot")?
+    w.expect(mut b, "sortie des réglages", screen_is("Accueil"))?
+}
+
+/// The size of the disc, the theme, and what the browser keeps.
+fn Walk.shell(mut w: Walk, mut b: bench.chromium.Browser)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { bench.chromium.Lost } {
+    let sizes: Vec<(u64, u64, bool)> = [(1041, 466, false), (1040, 378, false), (861, 378, false), (860, 378, true), (521, 378, true), (520, 291, true)]
+    for size in sizes {
+        let _ = b.call("Emulation.setDeviceMetricsOverride", "{\"width\":${size.0},\"height\":1400,\"deviceScaleFactor\":1,\"mobile\":false}")?
+        w.expect(mut b, "disque à ${size.0}", "(() => { const d = document.getElementById('disc'); return d.getBoundingClientRect().width === ${size.1} && getComputedStyle(d).borderRadius === '50%'; })()")?
+        w.expect(mut b, "colonnes à ${size.0}", "(() => { const [a, b] = [...document.querySelectorAll('.cols > *')].map((e) => e.getBoundingClientRect()); return (b.top >= a.bottom) === ${size.2}; })()")?
+        w.expect(mut b, "boutons à droite à ${size.0}", "(() => { const middle = document.getElementById('disc').getBoundingClientRect(); return ['pwr', 'boot'].every((id) => document.getElementById(id).getBoundingClientRect().left > middle.left + middle.width / 2); })()")?
+    }
+    // A finger on the small screen reaches the same place of the badge.
+    drag(mut b, (233.0, 60.0), (233.0, 400.0))?
+    w.expect(mut b, "glissement sur un petit écran", screen_is("Réglages"))?
+    pause(700)
+    drag(mut b, (233.0, 350.0), (233.0, 350.0))?
+    w.expect(mut b, "la ligne touchée sur un petit écran", screen_is("Wi-Fi"))?
+    w.expect(mut b, "la position ramenée à 466", "[window.points.at(-1)].every((m) => m.p === 2 && Math.abs(m.x - 233) < 1.5 && Math.abs(m.y - 350) < 1.5)")?
+    b.click("#boot")?
+    let _ = b.call("Emulation.clearDeviceMetricsOverride", "{}")?
+    b.click("[data-theme-choice=\"dark\"]")?
+    w.expect(mut b, "thème sombre", "document.documentElement.dataset.theme === 'dark'")?
+    let cookies = bench.case.member(b.call("Network.getCookies", "{}")?, "cookies")
+    let cookie = bench.case.member_at(cookies, 0)
+    w.check("seul le thème est gardé", cookies.len() == 1 && bench.badge_leaves.str_of(cookie, "name") == "badge-sim-theme" && bench.badge_leaves.str_of(cookie, "value") == "dark")
+    b.go(w.url)?
+    w.expect(mut b, "thème gardé", "document.documentElement.dataset.theme === 'dark' && document.getElementById('theme-dark').getAttribute('aria-pressed') === 'true'")?
+    b.click("[data-theme-choice=\"light\"]")?
+    w.expect(mut b, "boîtier sombre", "document.documentElement.dataset.theme === 'light' && document.querySelector('.case').dataset.theme === 'dark'")?
+    b.click("[data-theme-choice=\"system\"]")?
+    w.expect(mut b, "thème du système", "!('theme' in document.documentElement.dataset)")?
+    b.go(w.url)?
+    w.expect(mut b, "thème oublié", "document.readyState === 'complete' && !('theme' in document.documentElement.dataset)")?
+    w.expect(mut b, "rien d'autre n'est gardé", "localStorage.length === 0 && Object.keys(sessionStorage).every((key) => key === 'htmx-current-path-for-history')")?
+    // A browser that refuses to keep the choice: it lasts as long as the page.
+    b.click("[data-theme-choice=\"dark\"]")?
+    w.expect(mut b, "thème sombre", "document.documentElement.dataset.theme === 'dark'")?
+    let _ = b.call("Network.clearBrowserCookies", "{}")?
+    pause(200)
+    w.check("le thème choisi vaut sans être gardé", b.eval("document.documentElement.dataset.theme")? == std.json.Value.Str("dark"))
+    b.go(w.url)?
+    w.expect(mut b, "sans rien de gardé, thème du système", "document.readyState === 'complete' && !('theme' in document.documentElement.dataset)")?
+}
+
+/// The policy of the page, and what it stops.
+fn Walk.policy(mut w: Walk, mut b: bench.chromium.Browser)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { bench.chromium.Lost } {
+    let served = b.eval("fetch(location.href).then((r) => r.headers.get('content-security-policy'))")?.as_str() ?? ""
+    let given = served.split("; ")
+    let wanted = POLICY.replace(" 'wasm-unsafe-eval'", "").replace(" ws://127.0.0.1:8766", "").split("; ")
+    let same = true
+    for rule in wanted { if !given.contains(rule) { same = false } }
+    // The others only close what `default-src` leaves open.
+    for rule in given { if !wanted.contains(rule) && !rule.ends_with(" 'none'") { same = false } }
+    w.check("politique de sécurité", same)
+    let clean = b.errors.is_empty()
+    let stopped = b.eval(BREAK)?.as_str() ?? ""
+    let all = stopped == "connect-src connect-src img-src script-src-elem script-src-elem style-src-elem"
+    if !all { std.sys.Stdio.eprintln("  arrêté : $stopped") }
+    w.check("la politique arrête le reste", all)
+    // The browser writes each of them as an error: these were asked for.
+    if clean { b.errors.clear() }
+    b.go(w.url)?
+}
+
+/// A key held on the button `selector`, whose click posts to `path`: one press.
+fn Walk.held(mut w: Walk, mut b: bench.chromium.Browser, selector: str, path: str)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { bench.chromium.Lost } {
+    let _ = b.eval("window.posts = []; document.querySelector('$selector').focus()")?
+    b.key("Enter", "\r", 13, 3)?
+    pause(300)
+    w.check("Entrée maintenue : $path", b.eval("window.posts.join()")? == std.json.Value.Str(path.clone()))
+}
+
+/// Space where it belongs to the element that has the focus. `made` gives that element.
+fn Walk.other_space(mut w: Walk, mut b: bench.chromium.Browser, name: str, made: str)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { bench.chromium.Lost } {
+    let _ = b.eval("window.posts = []; ($made).focus()")?
+    b.key("Space", " ", 32, 0)?
+    pause(300)
+    w.check(name, b.eval("document.activeElement !== document.body && !window.posts.includes('/press/pwr')")? == std.json.Value.Bool(true))
+}
+
+/// The pointer, the keyboard, and the values that a reload keeps.
+fn Walk.hands(mut w: Walk, mut b: bench.chromium.Browser)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { bench.chromium.Lost } {
+    w.expect(mut b, "badge neuf", screen_is("Accueil"))?
+    let _ = b.eval("document.addEventListener('contextmenu', (e) => { window.menu = e.defaultPrevented; })")?
+    b.click_with("#disc", "right")?
+    w.expect(mut b, "menu supprimé", "window.menu === true")?
+    let _ = b.eval("window.points = []")?
+    drag_with(mut b, (233.0, 60.0), (233.0, 400.0), "right")?
+    w.check("le bouton droit ne touche pas", b.eval("window.points.filter((m) => m.p < 2).length")?.as_u64() == .Some(0))
+    let _ = b.eval("window.points = []; for (const kind of ['down', 'move', 'up', 'cancel']) document.getElementById('disc').dispatchEvent(new PointerEvent('pointer' + kind, { isPrimary: false, pointerType: 'touch', pointerId: 7, clientX: 200, clientY: 200, bubbles: true, cancelable: true }))")?
+    w.check("un second doigt ne touche pas", b.eval("window.points.length")?.as_u64() == .Some(0))
+    drag(mut b, (233.0, 233.0), (-30.0, 233.0))?
+    w.expect(mut b, "le doigt sorti du disque reste suivi", "(() => { const p = window.points; return p.length > 3 && p[0].p === 0 && Math.abs(p[0].x - 233) < 1.5 && p.at(-1).p === 2 && Math.abs(p.at(-1).x + 30) < 1.5 && Math.abs(p.at(-1).y - 233) < 1.5 && p.slice(1, -1).every((m) => m.p === 1); })()")?
+    b.go(w.url)?
+    w.expect(mut b, "badge neuf", screen_is("Accueil"))?
+    let _ = b.call("Emulation.setDeviceMetricsOverride", "{\"width\":1280,\"height\":400,\"deviceScaleFactor\":1,\"mobile\":false}")?
+    w.expect(mut b, "la page pourrait défiler", "document.documentElement.scrollHeight > innerHeight + 100")?
+    // One press, however long the bar is held: two would open the microphone.
+    b.key("Space", " ", 32, 1)?
+    pause(800)
+    w.expect(mut b, "la répétition de la barre d'espace n'agit pas", screen_is("Accueil"))?
+    b.key("Space", " ", 32, 0)?
+    b.key("Space", " ", 32, 0)?
+    w.expect(mut b, "la barre d'espace est PWR", screen_is("Écoute"))?
+    w.expect(mut b, "la page ne défile pas", "scrollY === 0")?
+    let _ = b.call("Emulation.clearDeviceMetricsOverride", "{}")?
+    b.click("#boot")?
+    w.expect(mut b, "phrase annulée", screen_is("Accueil"))?
+    let _ = b.eval("document.getElementById('battery').focus()")?
+    b.key("Space", " ", 32, 0)?
+    b.key("Space", " ", 32, 0)?
+    let _ = b.eval("document.getElementById('pwr').focus()")?
+    // One press, however long the key is held: two would open the microphone.
+    b.key("Enter", "\r", 13, 1)?
+    pause(800)
+    w.expect(mut b, "ni l'espace d'un champ ni la répétition d'Entrée n'ouvrent le micro", screen_is("Accueil"))?
+    w.other_space(mut b, "l'espace d'un bouton n'est pas PWR", "document.getElementById('usb')")?
+    w.other_space(mut b, "l'espace d'un lien n'est pas PWR", "(() => { const a = document.createElement('a'); a.href = '#'; document.body.append(a); return a; })()")?
+    b.go(w.url)?
+    w.expect(mut b, "badge neuf", screen_is("Accueil"))?
+    w.held(mut b, "#pwr", "/press/pwr")?
+    w.held(mut b, "#boot", "/press/boot")?
+    w.held(mut b, "[data-alert=\"0\"]", "/alert/0")?
+    w.held(mut b, "#mic", "/mic")?
+    w.expect(mut b, "micro ouvert au clavier", text_is("mic-note", "Micro activé."))?
+    b.go(w.url)?
+    w.expect(mut b, "badge neuf", screen_is("Accueil"))?
+    let _ = b.eval("(() => { const e = document.getElementById('battery'); e.value = 12; e.dispatchEvent(new Event('input', { bubbles: true })); })()")?
+    w.expect(mut b, "batterie", text_is("batval", "12 %"))?
+    b.go("about:blank")?
+    let _ = b.eval("setTimeout(() => history.back(), 0)")?
+    w.expect(mut b, "un badge neuf reçoit ce que le navigateur a gardé", "document.getElementById('batval')?.textContent === '12 %' && ${screen_is("Accueil")}")?
+}
+
+/// The relay of the Mac, played here.
+struct Relay {
+    sock: http.Socket
+    rx: std.bytes.Bytes
+    origin: str
+}
+
+/// The next connection of the server.
+fn accept(listener: std.os.Fd) -> Relay
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, bench.chromium.Lost } {
+    let fd: std.os.Fd = std.sys.Net.accept(listener)?
+    let sock: http.Socket = http.Socket.from_fd(move fd)?
+    let answered: Option<str> = try upgrade(mut sock)
+    let .Some(origin) = answered else {
+        sock.close_before(std.sys.Clock.now())
+        fail bench.chromium.Lost { why: "le serveur ouvre mal la socket du relais" }
+    }
+    Relay { sock, rx: std.bytes.Bytes.new(), origin }
+}
+
+/// Answers the upgrade of the server, and gives the `Origin` it named.
+fn upgrade(mut sock: http.Socket) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), RELAY_MS)
+    let key: str = ""
+    let origin: str = ""
+    loop {
+        let .Some(line) = sock.read_line_str(4096, deadline)? else { break }
+        if line.len() == 0 { break }
+        if line.starts_with("Sec-WebSocket-Key: ") { key = line[19..line.len()].clone() }
+        if line.starts_with("Origin: ") { origin = line[8..line.len()].clone() }
+    }
+    let reply = std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n")
+    sock.write_all(reply.view_of(), deadline)?
+    origin
+}
+
+fn Relay.send(mut r: Relay, opcode: u8, data: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error } {
+    let frame = http.ws_encode_frame(true, opcode, data, .None)
+    r.sock.write_all(frame.view_of(), http.read_deadline(std.sys.Clock.now(), RELAY_MS))?
+}
+
+/// Closes the socket with `code`, as the relay refuses a page.
+fn Relay.refuse(mut r: Relay, code: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error } {
+    let data = std.bytes.Bytes.new()
+    data.push_u16_be(code)
+    r.send(http.WS_OPCODE_CLOSE, data.view_of())?
+}
+
+/// What the badge said until the message `last`, included: its type, or "voix TOUR" for a block. Empty when `last` never comes.
+fn Relay.hear(mut r: Relay, last: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), RELAY_MS)
+    let heard: Vec<str> = []
+    loop {
+        match move http.ws_decode_frame(r.rx.view_of(), 1_000_000) {
+            .Frame { frame, consumed } => {
+                r.rx.consume(consumed)
+                let data = frame.payload.view_of()
+                if frame.opcode == http.WS_OPCODE_BINARY && data.len() > 4 {
+                    heard.push("voix ${std.bytes.load_u32_le(data, 0)}")
+                } else if frame.opcode == http.WS_OPCODE_TEXT {
+                    let said = std.json.Value.parse(std.text.from_utf8_slice(data) ?? "") ?? std.json.Value.Null
+                    let kind = bench.badge_leaves.str_of(said, "type")
+                    let turn = bench.case.member(said, "turn")
+                    heard.push(if turn.is_null() { kind.clone() } else { "$kind ${turn.encode()}" })
+                    if kind == last { return heard }
+                }
+            }
+            .Incomplete => {
+                let chunk = std.bytes.Bytes.new()
+                if r.sock.read(mut chunk, 65_536, deadline)? == 0 { return [] }
+                r.rx.push_bytes(chunk.view_of())
+            }
+            _ => return []
+        }
+    }
+}
+
+/// Whether the badge closes the socket.
+fn Relay.ended(mut r: Relay) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), RELAY_MS)
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let read: Option<u64> = try r.sock.read(mut chunk, 65_536, deadline)
+        let .Some(n) = read else { return false }
+        if n == 0 { return true }
+    }
+}
+
+/// `heard` holds a start, at least `blocks` blocks of its turn and none of another, then its send.
+fn is_take(heard: Vec<str>, blocks: u64) -> bool {
+    let turn: str = ""
+    let voices: u64 = 0
+    for said in heard {
+        if said.starts_with("start ") { turn = said[6..said.len()].clone() }
+        if !said.starts_with("voix ") { continue }
+        if turn.is_empty() || said != "voix $turn" { return false }
+        voices += 1
+    }
+    voices >= blocks && heard[heard.len() - 1] == "send $turn"
+}
+
+/// The microphone, the relay from its absence to its refusals, then the server that stops while
+/// both are open.
+fn Walk.relay(mut w: Walk, mut b: bench.chromium.Browser, port: u16, stop: std.sync.WaitFlag)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { bench.chromium.Lost, std.sys.IoError, tls.Error } {
+    b.click("#mic")?
+    w.expect(mut b, "micro activé", text_is("mic-note", "Micro activé."))?
+    let heard = talk(mut b, 500)?
+    w.check("écoute au micro", heard)
+    b.click("#boot")?
+    b.click("[data-phone=\"relay\"]")?
+    w.expect(mut b, "relais absent", text_is("relay-state", "Relais non lancé. Tape cette commande dans un terminal :"))?
+    w.expect(mut b, "commande du relais", hidden_is("relay-command", false))?
+    w.expect(mut b, "micro demandé pour le relais", text_is("mic-note", "Micro activé."))?
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let relay = accept(listener)?
+    defer relay.sock.close_before(std.sys.Clock.now())
+    w.check("origine", relay.origin == sim.bridge.PAGE_ORIGIN)
+    let hello = relay.hear("output")?
+    w.check("présentation", hello.len() == 2 && hello[0] == "hello")
+    w.expect(mut b, "relais connecté", text_is("relay-state", "Le relais est connecté."))?
+    let linked = std.bytes.of_str(LINKED)
+    relay.send(http.WS_OPCODE_TEXT, linked.view_of())?
+    let _ = talk(mut b, 1_200)?
+    b.click("#pwr")?
+    let take = relay.hear("send")?
+    // 1.2 s at 16 kHz is 18 blocks of 1 024 samples.
+    w.check("départ, voix, envoi", is_take(take, 15))
+    b.click("#boot")?
+    pause(500)
+    let _ = talk(mut b, 300)?
+    let _ = b.eval("Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' }); document.dispatchEvent(new Event('visibilitychange'))")?
+    let hidden = relay.hear("discard")?
+    w.check("prise annulée page cachée", !hidden.is_empty() && !hidden.contains("send"))
+    let _ = b.eval("delete document.visibilityState; document.dispatchEvent(new Event('visibilitychange'))")?
+    w.expect(mut b, "annonce au retour", text_is("live", "La prise a été annulée, car la page était cachée."))?
+    let _ = talk(mut b, 300)?
+    b.click("#mic")?
+    let cut = relay.hear("discard")?
+    w.check("prise annulée micro coupé", !cut.is_empty() && !cut.contains("send"))
+    relay.refuse(4002)?
+    w.expect(mut b, "relais remplacé", text_is("relay-state", "Une autre page utilise maintenant le relais."))?
+    b.click("#relay-resume")?
+    let again = accept(listener)?
+    defer again.sock.close_before(std.sys.Clock.now())
+    w.expect(mut b, "relais repris", text_is("relay-state", "Le relais est connecté."))?
+    w.expect(mut b, "le focus reste", "document.activeElement.dataset.phone === 'relay'")?
+    again.refuse(4001)?
+    w.expect(mut b, "versions différentes", text_is("relay-state", "La page et le relais n'ont pas la même version. Mets-les à jour, puis reprends ici."))?
+    b.click("[data-phone=\"fake\"]")?
+    w.expect(mut b, "retour au téléphone fictif", hidden_is("relay-notice", true))?
+    b.click("[data-phone=\"relay\"]")?
+    let last = accept(listener)?
+    defer last.sock.close_before(std.sys.Clock.now())
+    w.expect(mut b, "relais retrouvé", text_is("relay-state", "Le relais est connecté."))?
+    // The relay asks for the microphone by itself.
+    w.expect(mut b, "micro rouvert", text_is("mic-note", "Micro activé."))?
+    w.check("aucune erreur de la page : ${b.errors.len()}", b.errors.is_empty())
+    for error in b.errors { std.sys.Stdio.eprintln("  $error") }
+    let stops = b.eval("window.stops")?
+    stop.notify_all()
+    w.expect(mut b, "serveur arrêté", hidden_is("error", false))?
+    w.expect(mut b, "texte de l'arrêt", "document.getElementById('error').textContent.startsWith(\"Le badge simulé s'est arrêté : \")")?
+    w.expect(mut b, "micro fermé à l'arrêt", "window.stops === ${stops.encode()} + 1")?
+    w.check("relais fermé à l'arrêt", last.ended())
+}
+
+/// Everything, then the server stops under the page.
+fn Walk.all(mut w: Walk, mut b: bench.chromium.Browser, relay_port: u16, stop: std.sync.WaitFlag)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { bench.chromium.Lost, std.sys.IoError, tls.Error } {
+    let watch = std.json.Value.Str(WATCH.clone()).encode()
+    let _ = b.call("Page.addScriptToEvaluateOnNewDocument", "{\"source\":$watch}")?
+    b.go(w.url)?
+    w.policy(mut b)?
+    w.badge(mut b)?
+    w.shell(mut b)?
+    w.hands(mut b)?
+    w.relay(mut b, relay_port, stop)?
+}
+
+fn drive(mut w: Walk, program: str, more: [str], relay_port: u16, stop: std.sync.WaitFlag)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    defer stop.notify_all()
+    let why: str = ""
+    try {
+        let profile = std.r#test.TempDir.with_prefix("parcours")?
+        defer profile.close_quiet()
+        let b = bench.chromium.open(program, more, profile.path())?
+        defer b.close()
+        w.all(mut b, relay_port, stop)?
+    } catch {
+        bench.chromium.Lost { why: said } => { why = said }
+        std.sys.IoError { path, kind } => { why = "$path : ${std.sys.IoKind.message(kind)}" }
+        tls.Error.Cert { .. }
+            | tls.Error.Alert { .. }
+            | tls.Error.Protocol { .. }
+            | tls.Error.Truncated { .. }
+            | tls.Error.Io { .. } => { why = "socket du relais coupée" }
+    }
+    if !why.is_empty() { w.check("parcours interrompu : $why", false) }
+}
+
+/// The simulator started on `port`, which the server of the walk holds: it says why it stops.
+fn Walk.taken(mut w: Walk, port: u16)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup } {
+    let why = sim.launch(port) ?? ""
+    w.check("échec au démarrage", why.starts_with("Le badge simulé n'a pas démarré : "))
+}
+
+/// A port that nothing listens on.
+fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+/// The server, until `stop`. Tells whether it lasted until then.
+fn host(listener: std.os.Fd, relay: str, files: Vec<sim.server.Asset>, letters: Vec<u8>, stop: std.sync.WaitFlag) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup } {
+    provide { sim.glass.LiveGlass(letters), sim.glass.GlassSurface } {
+        (try sim.server.serve(listener, relay, files.clone(), stop)).is_ok()
+    }
+}
+
+fn start(program: str, more: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup }
+    fails { std.sys.IoError } {
+    let files = sim.server.assets(".")?
+    let letters = std.sys.Fs.read("scene/lettres.bin")?
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let relay_port = free_port()?
+    let stop = std.sync.WaitFlag.new()
+    defer stop.close()
+    let port = std.sys.Net.local_port(listener)?
+    let url: str = "http://127.0.0.1:$port/"
+    let done: Walk = scope {
+        let serving = fork { host(listener, "ws://127.0.0.1:$relay_port/badge", files, letters, stop) }
+        let w = Walk { url }
+        w.taken(port)
+        drive(mut w, program, more, relay_port, stop)
+        let served = serving.join_ok()
+        w.check("le serveur tient", served)
+        for proof in proofs() {
+            for check in proof.checks {
+                if !w.passed.contains(check) {
+                    w.failures += 1
+                    std.sys.Stdio.eprintln("ÉCHEC ${proof.id} : « $check » n'est pas prouvé")
+                }
+            }
+        }
+        w
+    }
+    std.sys.Stdio.eprintln("parcours : ${done.checks} essais, ${done.failures} échecs")
+    if done.failures > 0 { 1 } else { 0 }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let args = std.os.args()
+        let program: str = ""
+        if args.len() > 0 { program = args[0].clone() } else {
+            for name in NAMES {
+                if program.is_empty() && std.sys.which(name, .BinaryOnly) is .Some(found) { program = found }
+            }
+        }
+        if program.is_empty() {
+            std.sys.Stdio.eprintln("Aucun Chromium trouvé : donne son chemin")
+            return 1
+        }
+        let more = if args.len() > 1 { args.slice(1, args.len()) } else { [] }
+        start(program, more.view_of()) catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("$path : ${std.sys.IoKind.message(kind)}")
+                1
+            }
+        }
+    }
+}

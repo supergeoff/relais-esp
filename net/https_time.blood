@@ -1,0 +1,98 @@
+//! Unix time from the `ts=` line of the Cloudflare trace, read over HTTPS and checked against one
+//! of two pinned roots, and the clock that keeps it for the certificate checks.
+namespace net.https_time
+
+const HOST: str = "www.cloudflare.com"
+const PATH: str = "/cdn-cgi/trace"
+/// Headers and body together.
+const RESPONSE_BYTES: u64 = 4096
+
+/// The two pinned roots; the second only runs when the first one
+/// rejects the chain.
+pub fn roots() -> net.https.Roots {
+    net.https.Roots {
+        anchors: [
+            net.https.Anchor.new("GlobalSign Root CA", net.certs.GLOBALSIGN),
+            net.https.Anchor.new("GTS Root R4", net.certs.GTS_R4),
+        ],
+        first: 0,
+    }
+}
+
+/// Why the time could not be read.
+@derive(Copy, Eq, Show)
+pub enum TimeError {
+    Dns
+    Connect
+    Tls
+    Http
+    NoTimestamp
+    /// No answer before the deadline of the request.
+    Expired
+}
+
+/// Unix time and the instant it was read, in the milliseconds since the boot.
+@derive(Copy)
+pub struct UnixClock {
+    pub set: bool = false
+    pub unix: u64 = 0
+    pub read_at_ms: u64 = 0
+}
+
+/// Records the Unix time read now, so that `now` counts from it.
+pub fn UnixClock.record(mut c: UnixClock, unix: u64, now_ms: u64) {
+    c = UnixClock { set: true, unix, read_at_ms: now_ms }
+}
+
+/// Current Unix time in whole seconds, or `None` before `record` ran.
+pub fn UnixClock.now(c: UnixClock, now_ms: u64) -> Option<u64> {
+    if !c.set { return .None }
+    .Some(c.unix.saturating_add((now_ms - c.read_at_ms) / 1000))
+}
+
+/// Reads the Unix time over TLS 1.3, within `deadline`. The caller records it.
+pub fn fetch_unix(mut roots: net.https.Roots, now: Option<u64>, deadline: u64) -> u64
+    needs { net.https.Dialer, net.Clock, net.Log }
+    fails { TimeError }
+{
+    let room: u64 = 0
+    let body: Vec<u8> = []
+    try {
+        net.https.get(HOST, std.bytes.of_str(PATH).view_of(), "*/*", mut roots, now, deadline) { part, data =>
+            match part {
+                .Head => {
+                    let ok = is_ok_status(data)
+                    if ok {
+                        room = if data.len() < RESPONSE_BYTES { RESPONSE_BYTES - data.len() } else { 0 }
+                    } else {
+                        net.Log.warn("HTTPS: status line is not HTTP/1.1 200")
+                    }
+                    ok
+                }
+                .Body => {
+                    let take = std.num.min(data.len(), room)
+                    for i in 0..take { body.push(data[i]) }
+                    room -= take
+                    true
+                }
+            }
+        }?
+    } catch {
+        net.https.HttpsError.Dns => fail TimeError.Dns
+        net.https.HttpsError.Connect => fail TimeError.Connect
+        net.https.HttpsError.Tls => fail TimeError.Tls
+        net.https.HttpsError.Http | net.https.HttpsError.Sink => fail TimeError.Http
+        net.https.HttpsError.Expired => fail TimeError.Expired
+    }
+    net.Log.info("HTTPS: read ${body.len()} bytes")
+    let .Some(unix) = badge.clock.trace_ts(body.view_of()) else {
+        net.Log.warn("HTTPS: no ts= line in the ${body.len()}-byte trace")
+        fail TimeError.NoTimestamp
+    }
+    unix
+}
+
+priv fn is_ok_status(head: [u8]) -> bool {
+    let wanted = std.bytes.of_str("HTTP/1.1 200 ")
+    head.len() >= wanted.len() && std.bytes.eq(head[0..wanted.len()], wanted.view_of())
+}

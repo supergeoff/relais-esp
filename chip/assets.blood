@@ -1,0 +1,23 @@
+namespace chip.assets
+
+// Les données de l'image : `tool` les met telles quelles en flash (tool/assets.blood) et le cache les
+// rend lisibles à leur adresse. Blood ne sait pas faire une tranche d'une adresse, mais une fonction
+// exportée en reçoit : le programme exporte `chip_with_assets`, dont les paramètres sont dans l'ordre
+// de `Assets`, et l'appelle par `Flash.lend`. Les tranches valent pendant tout cet appel.
+
+extern service Flash {
+    /// Appelle `chip_with_assets` avec les données.
+    fn lend() = "chip_lend_assets"
+    /// Appelle `chip_with_sounds` avec `state` puis les sons : la tâche audio a sa propre pile.
+    fn lend_sounds(state: u32) = "chip_lend_sounds"
+}
+
+pub struct Assets {
+    /// `scene/lettres.bin`.
+    letters: [u8]
+    /// Les sons de `badge/sounds`, tels que le haut-parleur les lit.
+    alert: [u8]
+    cancelled: [u8]
+    open: [u8]
+    sent: [u8]
+}

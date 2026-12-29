@@ -1,0 +1,90 @@
+namespace chip.gpio
+
+// Interruptions de niveau des broches 0 à 31, comme l'attente asynchrone d'esp-hal 1.3 : un niveau
+// atteint coupe son interruption et donne le sémaphore de la broche.
+
+const SOURCE: u32 = 16
+const CPU_INT: u32 = 8
+const PIN0: u32 = 0x60004074
+/// État vu par le cœur 0, puis son effacement.
+const PENDING: u32 = 0x6000405c
+const CLEAR: u32 = 0x6000404c
+const ENABLED: u32 = 1 << 13
+/// Le niveau attendu réveille aussi d'une veille légère, comme `listen` d'esp-hal.
+const WAKEUP: u32 = 1 << 10
+const TYPE: u32 = 7 << 7
+const LOW: u32 = 4 << 7
+const HIGH: u32 = 5 << 7
+
+// Table en RAM interne : par broche, son sémaphore puis 1 si elle suit les niveaux bas.
+const TABLE_BYTES: u32 = 256
+
+/// Registre de la broche, armé sur un niveau ; le reste (drain ouvert) est gardé.
+pub fn armed(pin: u32, high: bool) -> u32 {
+    (pin & ((ENABLED | WAKEUP | TYPE) ^ 0xffffffff)) | ENABLED | WAKEUP | (if high { HIGH } else { LOW })
+}
+
+/// Registre de la broche après l'interruption.
+pub fn disarmed(pin: u32) -> u32 { pin & ((ENABLED | WAKEUP | TYPE) ^ 0xffffffff) }
+
+/// Une ligne de reset (GPIO 1 ou 2) en sortie haute, comme `Output::new` : la veille profonde a pu la
+/// tenir haute, et le maintien n'est lâché qu'une fois la broche pilotée au même niveau.
+pub fn reset_line(pin: u32) needs { chip.sleep.Soc } {
+    chip.sleep.Soc.write(0x60004008, 1u32 << pin)
+    chip.sleep.Soc.write(0x60009004 + pin * 4, (1 << 12) | (2 << 10))
+    chip.sleep.Soc.write(0x60004554 + pin * 4, 0x100)
+    chip.sleep.Soc.write(0x60004024, 1u32 << pin)
+    chip.sleep.clear(chip.sleep.PAD_HOLD, 1u32 << pin)
+}
+
+/// La table des broches, `None` sans mémoire. À appeler une fois, avant `watch` et `follow`.
+pub fn open() -> Option<u32> needs { chip.Chip } {
+    let table = chip.kernel.calloc(TABLE_BYTES)
+    let handler = chip.Chip.entry(16)
+    if table == 0 || handler == 0 { return .None }
+    chip.kernel.irq_register(CPU_INT, handler, table)
+    chip.kernel.irq_route(SOURCE, CPU_INT)
+    chip.Chip.ints_on(1u32 << CPU_INT)
+    .Some(table)
+}
+
+fn arm(pin: u32, high: bool) needs { chip.sleep.Soc } {
+    chip.sleep.Soc.write(CLEAR, 1u32 << pin)
+    let at = PIN0 + pin * 4
+    chip.sleep.Soc.write(at, armed(chip.sleep.Soc.read(at), high))
+}
+
+/// Donne `sem` quand un niveau attendu par `wait_level` arrive.
+pub fn watch(table: u32, pin: u32, sem: u32) needs { chip.sleep.Soc } {
+    chip.sleep.Soc.write(table + pin * 8, sem)
+    chip.sleep.Soc.write(table + pin * 8 + 4, 0)
+}
+
+/// Attend une fois ce niveau ; s'il est déjà là, l'interruption part aussitôt.
+pub fn wait_level(pin: u32, high: bool) needs { chip.sleep.Soc } { arm(pin, high) }
+
+/// Vrai quand le niveau attendu est arrivé.
+pub fn reached(pin: u32) -> bool needs { chip.sleep.Soc } { chip.sleep.Soc.read(PIN0 + pin * 4) & ENABLED == 0 }
+
+/// Donne `sem` à chaque passage au niveau bas, sans attendre que la tâche ait fini le précédent.
+pub fn follow(table: u32, pin: u32, sem: u32) needs { chip.sleep.Soc } {
+    chip.sleep.Soc.write(table + pin * 8, sem)
+    chip.sleep.Soc.write(table + pin * 8 + 4, 1)
+    arm(pin, false)
+}
+
+pub fn gpio_isr(table: u32) needs { chip.Chip } {
+    let pending = chip.Chip.read(PENDING)
+    for pin in 0..32u32 {
+        if pending & (1u32 << pin) == 0 { continue }
+        let at = PIN0 + pin * 4
+        let word = chip.Chip.read(at)
+        chip.Chip.write(at, disarmed(word))
+        chip.Chip.write(CLEAR, 1u32 << pin)
+        let low = word & TYPE == LOW
+        let follows = chip.Chip.read(table + pin * 8 + 4) != 0
+        if follows { provide { chip.sleep.Soc.Live } { arm(pin, low) } }
+        let sem = chip.Chip.read(table + pin * 8)
+        if sem != 0 && (low || !follows) { let _ = chip.kernel.sem_give(sem) }
+    }
+}

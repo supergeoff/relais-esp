@@ -1,0 +1,5 @@
+namespace board
+
+// La tâche réseau, sur sa pile en PSRAM : le programme d'essai de la mise à jour la fournit.
+
+@export("chip_fn11") pub fn network_task(screen: u32) needs { chip.Chip, chip.Radio } { chip.updatetest.network_task(screen) }

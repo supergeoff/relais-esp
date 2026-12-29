@@ -1,0 +1,21 @@
+namespace badge.ble_logic
+
+test "ble_logic: a phone may pair when none is bonded or when it is the bonded one" {
+    assert may_pair(false, false)
+    assert may_pair(false, true)
+    assert may_pair(true, true)
+    assert !may_pair(true, false)
+}
+
+test "ble_logic: a link that never gets ready is closed later while a code shows" {
+    assert !link_overdue(SETUP_LIMIT_MS - 1, false, false)
+    assert link_overdue(SETUP_LIMIT_MS, false, false)
+    assert !link_overdue(SETUP_LIMIT_MS, false, true)
+    assert link_overdue(PAIRING_LIMIT_MS, false, true)
+    assert !link_overdue(18446744073709551615, true, false)
+}
+
+test "ble_logic: address is static random little endian" {
+    assert static_address([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]) == [0xbc, 0x9a, 0x78, 0x56, 0x34, 0xd2]
+    assert static_address([0xf4, 0x12, 0x34, 0x56, 0x78, 0x9a]) == [0x9a, 0x78, 0x56, 0x34, 0x12, 0xf4]
+}

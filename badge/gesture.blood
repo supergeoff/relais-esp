@@ -1,0 +1,102 @@
+//! Turns the touch events of one finger into swipes, taps and long presses.
+namespace badge.gesture
+
+/// From this distance, a movement is a swipe.
+priv const SWIPE_PX: u16 = 80
+/// Up to this distance, the finger has not moved.
+pub const STILL_PX: u16 = 13
+/// How long a still finger takes to make a long press.
+pub const HOLD_MS: u64 = 700
+
+@derive(Copy, Eq)
+pub enum Gesture {
+    Tap(u16, u16)
+    Hold(u16, u16)
+    Left
+    Right
+    Up
+    Down
+}
+
+pub struct Recognizer {
+    priv finger: Option<Finger>
+}
+
+@derive(Copy)
+priv struct Finger {
+    x: u16
+    y: u16
+    pressed_ms: u64
+    moved: bool
+    held: bool
+}
+
+priv fn apart(a: u16, b: u16) -> u16 {
+    if a > b { a - b } else { b - a }
+}
+
+priv fn Finger.distance(f: Finger, x: u16, y: u16) -> u16 {
+    let across = apart(f.x, x)
+    let along = apart(f.y, y)
+    if across > along { across } else { along }
+}
+
+pub fn Recognizer.new() -> Recognizer {
+    Recognizer { finger: .None }
+}
+
+pub fn Recognizer.touch(mut r: Recognizer, now_ms: u64, event: badge.touch.Event) -> Option<Gesture> {
+    match event {
+        .Press(x, y) => {
+            r.finger = .Some(Finger { x, y, pressed_ms: now_ms, moved: false, held: false })
+            .None
+        }
+        .Move(x, y) => {
+            let .Some(finger) = r.finger else { return .None }
+            let next = finger
+            next.moved = finger.moved || finger.distance(x, y) > STILL_PX
+            r.finger = .Some(next)
+            .None
+        }
+        .Release(x, y) => {
+            let .Some(finger) = r.finger else { return .None }
+            r.finger = .None
+            release(finger, x, y)
+        }
+        .Cancel => {
+            r.finger = .None
+            .None
+        }
+    }
+}
+
+/// A long press is due while the finger is still down.
+pub fn Recognizer.tick(mut r: Recognizer, now_ms: u64) -> Option<Gesture> {
+    let .Some(finger) = r.finger else { return .None }
+    if finger.moved || finger.held || now_ms.saturating_sub(finger.pressed_ms) < HOLD_MS {
+        return .None
+    }
+    let next = finger
+    next.held = true
+    r.finger = .Some(next)
+    .Some(.Hold(finger.x, finger.y))
+}
+
+/// The dominant axis of a swipe wins.
+priv fn release(finger: Finger, x: u16, y: u16) -> Option<Gesture> {
+    if finger.held { return .None }
+    let distance = finger.distance(x, y)
+    if distance >= SWIPE_PX {
+        if apart(finger.x, x) >= apart(finger.y, y) {
+            if x < finger.x { .Some(.Left) } else { .Some(.Right) }
+        } else if y < finger.y {
+            .Some(.Up)
+        } else {
+            .Some(.Down)
+        }
+    } else if !finger.moved && distance <= STILL_PX {
+        .Some(.Tap(finger.x, finger.y))
+    } else {
+        .None
+    }
+}

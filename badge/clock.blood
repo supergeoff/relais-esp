@@ -1,0 +1,30 @@
+//! The time that the HTTPS request gives.
+namespace badge.clock
+
+/// Reads the whole seconds of the `ts=` line of a Cloudflare trace.
+pub fn trace_ts(body: [u8]) -> Option<u64> {
+    let from: u64 = 0
+    for i in 0..body.len() + 1 {
+        if i < body.len() && body[i] != '\n' { continue }
+        if i >= from + 3 && body[from] == 't' && body[from + 1] == 's' && body[from + 2] == '=' {
+            return whole_seconds(body[from + 3..i])
+        }
+        from = i + 1
+    }
+    .None
+}
+
+priv fn whole_seconds(value: [u8]) -> Option<u64> {
+    let seconds: u64 = 0
+    let digits: u64 = 0
+    for byte in value {
+        if byte == '.' { break }
+        if byte < '0' || byte > '9' { return .None }
+        let digit: u64 = (byte - '0').to_u64()
+        if seconds > (18446744073709551615 - digit) / 10 { return .None }
+        seconds = seconds * 10 + digit
+        digits += 1
+    }
+    if digits == 0 { return .None }
+    .Some(seconds)
+}

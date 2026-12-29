@@ -1,0 +1,7 @@
+namespace tool
+
+test "tool: the modules of the scene are those that define its functions" {
+    assert draws("define hidden void @blood$$scene_scene.draw$$12(ptr %a) #0 {\n}")
+    assert !draws("declare hidden void @blood$$scene_scene.draw$$12(ptr) #0")
+    assert !draws("define hidden void @blood$$chip_chip.say$$12(ptr %a) #0 {\n  call void @blood$$scene_scene.draw$$12(ptr %a)\n}")
+}

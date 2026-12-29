@@ -1,0 +1,863 @@
+/// Tests of `BadgeApp` over the scene drawn in memory.
+///
+/// `a_second_device_does_not_turn_the_clock_back` is left out: it checked the clock that Slint
+/// shares between the windows of a thread, and a `Device` here has its own.
+namespace bench.device
+
+/// The background as a pixel of the frame: (8, 8, 8).
+const BACKGROUND: u16 = 0x0841u16
+
+fn rig() -> Rig needs { std.sys.Fs } {
+    loop {
+        let made: Option<Rig> = try Rig.new()
+        let .Some(r) = made else {
+            // `scene/lettres.bin` is missing.
+            assert false
+            continue
+        }
+        return r
+    }
+}
+
+/// The frame of the screen `name`, after a turn of the loop.
+fn pixels_of(name: str, texts: Texts) -> Vec<u16> needs { std.sys.Fs } {
+    let r = rig()
+    let frame: Vec<u16> = provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+        match show(r, name, texts) {
+            .Some(d) => {
+                d.wait(r, 16)
+                d.render(r)
+            }
+            .None => []
+        }
+    }
+    r.end()
+    frame
+}
+
+/// A text repeated, cut at `most` bytes.
+fn repeated(text: str, times: u64, most: u64) -> str {
+    let out: str = ""
+    for _ in 0..times { out.push(text) }
+    if out.len() <= most { return out }
+    let head: str = out[0..out.floor_char_boundary(most)].clone()
+    head
+}
+
+// The round mask hides what is drawn outside the disc, so only the band inside its edge can tell
+// a text that the screen would cut.
+test "badge every screen draws inside the circle" {
+    provide { std.sys.Host } {
+        let scrolled: [str; 8] = ["conversations", "messages", "reglages-pretes", "reglages", "wifi", "question", "autorisation-lecture", "attente"]
+        for name in SCREENS {
+            let texts = Texts {
+                title: repeated("Un titre très long ", 11, 200)
+                question: repeated("Une question sans fin, ", 12, 1000)
+                answer: repeated("Une réponse qui continue. ", 47, 1200)
+            }
+            let pixels = pixels_of(name, texts)
+            assert pixels.len() == 466u64 * 466
+            if name == "veille" {
+                let black = true
+                for p in pixels { if p != 0u16 { black = false } }
+                assert black
+                continue
+            }
+            // A scrolled content may run under the edge; a fixed text may not.
+            let scrolls = false
+            for list in scrolled {
+                if name.starts_with(list) && name != "reglages-oublier" { scrolls = true }
+            }
+            let blank = true
+            let edge = true
+            for i in 0..pixels.len() {
+                if pixels[i] == BACKGROUND { continue }
+                blank = false
+                let x = (i % 466).to_f64() + 0.5 - 233.0
+                let y = (i / 466).to_f64() + 0.5 - 233.0
+                // Between 229 and 232 from the centre, compared as squares.
+                let square = x * x + y * y
+                if square >= 229.0 * 229.0 && square <= 232.0 * 232.0 { edge = false }
+            }
+            assert !blank
+            assert scrolls || edge
+        }
+    }
+}
+
+fn shows(name: str, page: badge.screen.Page) needs { std.sys.Fs } {
+    let r = rig()
+    provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+        match show(r, name, Texts.mockup()) {
+            .Some(d) => assert d.app.screen.page == page
+            .None => assert false
+        }
+    }
+    r.end()
+}
+
+test "badge every screen is reached" {
+    provide { std.sys.Host } {
+        shows("accueil", .Home)
+        shows("ecoute", .Listening)
+        shows("traitement-question", .Working)
+        shows("reponse", .Answer)
+        shows("conversations-pretes", .Conversations)
+        shows("messages", .Messages)
+        shows("reglages", .Settings)
+        shows("panne-telephone", .Failure)
+        shows("veille", .Asleep)
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            if show(r, "reglages-oublier", Texts.mockup()) is .Some(d) { assert d.app.screen.confirm } else { assert false }
+        }
+        r.end()
+    }
+}
+
+/// The screen `name`, or a badge never shown anything for `""`.
+fn opened_on(r: Rig, name: str) -> Device needs { badge.network.Radio, badge.app.Surface } {
+    if name.is_empty() { return Device.new(true) }
+    match show(r, name, Texts.mockup()) {
+        .Some(d) => d
+        .None => {
+            assert false
+            Device.new(true)
+        }
+    }
+}
+
+test "badge a charge never read is not shown" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "")
+            assert d.app.screen.battery == ""
+            d.app.power(d.now, .None, true)
+            assert d.app.screen.battery == ""
+            d.app.power(d.now, .Some(40), false)
+            assert d.app.screen.battery == "40 %"
+        }
+        r.end()
+    }
+}
+
+fn headed(mut d: Device, r: Rig, letter: str) -> Vec<u16> {
+    d.app.screen.heading = letter.clone()
+    d.render(r)
+}
+
+/// Each character of a text, as a text.
+fn split(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for end in 1..text.len() + 1 {
+        if text.floor_char_boundary(end) != end { continue }
+        let one: str = text[from..end].clone()
+        out.push(one)
+        from = end
+    }
+    out
+}
+
+test "badge french letters have glyphs" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "")
+            // Not in the charset: nothing is drawn for it.
+            let missing = headed(mut d, r, "ж")
+            let letters = "àâäçéèêëîïôöùûüÿœæÀÂÇÉÈÊËÎÏÔÙÛŒ«»’€…°"
+            for letter in split(letters) { assert badge.text.CHARSET.contains(letter) }
+            for letter in split(badge.text.CHARSET) {
+                if letter == " " { continue }
+                assert headed(mut d, r, letter) != missing
+            }
+        }
+        r.end()
+    }
+}
+
+/// Whether a turn of the loop, `ms` later, changes the image.
+fn redraws(mut d: Device, rig: Rig, ms: u64) -> bool needs { badge.network.Radio, badge.app.Surface } {
+    d.now += ms
+    let _ = d.drain(rig)
+    d.show_frame(rig)
+    std.sync.Mutex.with(rig.host) { mut h => !h.scene.dirty.is_empty() }
+}
+
+/// The list of conversations, its effects dropped.
+fn listing(r: Rig) -> Device needs { badge.network.Radio, badge.app.Surface } {
+    let d = opened_on(r, "conversations")
+    let _ = d.drain(r)
+    d
+}
+
+fn new_conversation() -> Vec<badge.state.Effect> { [badge.state.Effect.Phone(.NewConversation)] }
+
+test "badge a tap chooses a line" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = listing(r)
+            d.touch(r, .Press(233, 120))
+            d.touch(r, .Release(233, 120))
+            assert d.drain(r) == new_conversation()
+            assert d.app.screen.page == .Home
+        }
+        r.end()
+    }
+}
+
+test "badge a swipe that scrolls chooses nothing" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = listing(r)
+            d.drag(r, (233, 320), (233, 120))
+            assert d.drain(r).is_empty()
+            assert d.app.screen.page == .Conversations
+            assert d.app.screen.scroll < 0.0
+            // Scrolled, so a downward swipe scrolls back and does not leave.
+            d.drag(r, (233, 120), (233, 320))
+            assert d.app.screen.page == .Conversations
+        }
+        r.end()
+    }
+}
+
+test "badge a horizontal swipe closes without choosing" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = listing(r)
+            d.drag(r, (110, 120), (330, 120))
+            assert d.drain(r).is_empty()
+            assert d.app.screen.page == .Home
+        }
+        r.end()
+    }
+}
+
+test "badge a new content starts at the top" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = listing(r)
+            d.drag(r, (233, 320), (233, 120))
+            assert d.app.screen.scroll < 0.0
+            d.app.power(d.now, .Some(40), false)
+            d.wait(r, 1_000)
+            assert d.app.screen.scroll < 0.0
+            d.phone(r, .Conversations([]))
+            assert d.app.screen.scroll == 0.0
+
+            let other = opened_on(r, "reponse")
+            other.drag(r, (233, 320), (233, 120))
+            assert other.app.screen.scroll < 0.0
+            other.drag(r, (330, 233), (110, 233))
+            other.drag(r, (110, 233), (330, 233))
+            assert other.app.screen.scroll == 0.0
+        }
+        r.end()
+    }
+}
+
+test "badge the touch that wakes does nothing else" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "veille")
+            let _ = d.drain(r)
+            d.drag(r, (330, 233), (110, 233))
+            assert d.app.screen.page == .Home
+            assert !d.app.asleep()
+            assert d.drain(r).is_empty()
+            d.drag(r, (330, 233), (110, 233))
+            assert d.app.screen.page == .Conversations
+        }
+        r.end()
+    }
+}
+
+test "badge a finger on the screen postpones sleep" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "")
+            d.wait(r, 14_000)
+            d.touch(r, .Press(233, 233))
+            d.wait(r, 14_000)
+            assert !d.app.asleep()
+        }
+        r.end()
+    }
+}
+
+test "badge the forget button asks then forgets" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "reglages-oublier")
+            let _ = d.drain(r)
+            assert d.app.screen.confirm
+            // « Oublier », the first of the two buttons.
+            let y: u16 = 233u16
+            while d.app.screen.confirm && y < 420 {
+                d.tap(r, 233, y)
+                y += 20
+            }
+            assert d.app.screen.page == .Pairing
+        }
+        r.end()
+    }
+}
+
+test "badge the second press of PWR shows the next screen" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "accueil")
+            d.press(r, .Pwr)
+            assert d.app.screen.page == .Home
+            d.press(r, .Pwr)
+            assert d.app.screen.page == .Listening
+        }
+        r.end()
+    }
+}
+
+test "badge an idle screen is not drawn again" {
+    provide { std.sys.Host } {
+        let names: [str; 5] = ["accueil", "conversations", "reglages", "reponse", "veille"]
+        for name in names {
+            let r = rig()
+            provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+                let d = opened_on(r, name)
+                d.wait(r, 100)
+                assert !redraws(mut d, r, 100)
+            }
+            r.end()
+        }
+    }
+}
+
+fn says_yes(mut d: Device, r: Rig) needs { badge.network.Radio } {
+    d.phone(r, .Answer { turn: 1, text: "Oui.", cut: false })
+}
+
+test "badge an answer behind the list leaves it where it is" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "traitement")
+            d.drag(r, (330, 233), (110, 233))
+            d.drag(r, (233, 320), (233, 120))
+            d.wait(r, 2_000)
+            let scroll = d.app.screen.scroll
+            assert scroll < 0.0
+            says_yes(mut d, r)
+            d.wait(r, 16)
+            assert d.app.screen.scroll == scroll
+        }
+        r.end()
+    }
+}
+
+test "badge a new current conversation leaves the list where it is" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = listing(r)
+            d.drag(r, (233, 320), (233, 120))
+            d.wait(r, 2_000)
+            let scroll = d.app.screen.scroll
+            assert scroll < 0.0
+            d.phone(r, .Current { id: .Some("3"), title: "Autre" })
+            d.wait(r, 16)
+            assert d.app.screen.scroll == scroll
+        }
+        r.end()
+    }
+}
+
+/// The loop of a target, one turn every 16 ms.
+fn run(mut d: Device, r: Rig, ms: u64) needs { badge.network.Radio, badge.app.Surface } {
+    for _ in 0..ms / 16 { d.wait(r, 16) }
+    d.wait(r, ms % 16)
+}
+
+/// A list flung by a fast swipe, `frame_ms` per turn, still moving.
+fn flung(r: Rig, frame_ms: u64) -> Device needs { badge.network.Radio, badge.app.Surface } {
+    let d = listing(r)
+    let _ = d.turn(r, frame_ms, [badge.touch.Event.Press(233, 350)])
+    let _ = d.turn(r, frame_ms, [badge.touch.Event.Move(233, 283)])
+    // The last move and the release come in the same turn: Slint flings nothing when they are
+    // more than 40 ms apart.
+    let _ = d.turn(r, frame_ms, [badge.touch.Event.Move(233, 217), badge.touch.Event.Release(233, 150)])
+    let _ = d.turn(r, frame_ms, [])
+    let before = d.app.screen.scroll
+    let _ = d.turn(r, frame_ms, [])
+    assert d.app.screen.scroll < before
+    d
+}
+
+/// A finger put down for `held_ms` on a line, and what it did up to half a second later.
+fn touch_a_line(mut d: Device, r: Rig, frame_ms: u64, held_ms: u64) -> Vec<badge.state.Effect>
+    needs { badge.network.Radio, badge.app.Surface }
+{
+    let effects = d.turn(r, frame_ms, [badge.touch.Event.Press(233, 200)])
+    for _ in 1..held_ms / frame_ms { effects.append_move(d.turn(r, frame_ms, [])) }
+    effects.append_move(d.turn(r, frame_ms, [badge.touch.Event.Release(233, 200)]))
+    for _ in 0..500 / frame_ms { effects.append_move(d.turn(r, frame_ms, [])) }
+    effects
+}
+
+test "badge the touch that stops a fling chooses nothing" {
+    provide { std.sys.Host } {
+        let cases: [(u64, u64); 4] = [(16, 60), (16, 150), (60, 60), (60, 150)]
+        for (frame_ms, held_ms) in cases {
+            let r = rig()
+            provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+                let d = flung(r, frame_ms)
+                assert touch_a_line(mut d, r, frame_ms, held_ms).is_empty()
+                assert d.app.screen.page == .Conversations
+            }
+            r.end()
+        }
+    }
+}
+
+test "badge a list at rest after a fling lets a line be chosen" {
+    provide { std.sys.Host } {
+        let frames: [u64; 2] = [16, 60]
+        for frame_ms in frames {
+            let r = rig()
+            provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+                let d = flung(r, frame_ms)
+                let scroll: f32 = 0.0
+                while scroll != d.app.screen.scroll {
+                    scroll = d.app.screen.scroll
+                    // Long enough for the end of the fling to move it, whatever the frame.
+                    for _ in 0..300 / frame_ms { let _ = d.turn(r, frame_ms, []) }
+                }
+                assert touch_a_line(mut d, r, frame_ms, 60).len() == 1
+                assert d.app.screen.page == .Home
+            }
+            r.end()
+        }
+    }
+}
+
+test "badge a list that changes under the finger chooses nothing" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = listing(r)
+            d.touch(r, .Press(233, 160))
+            d.wait(r, 20)
+            d.phone(r, .Conversations([]))
+            d.wait(r, 20)
+            d.touch(r, .Release(233, 160))
+            d.wait(r, 200)
+            assert d.drain(r).is_empty()
+            assert d.app.screen.page == .Conversations
+        }
+        r.end()
+    }
+}
+
+test "badge an answer under the finger chooses nothing" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "traitement")
+            d.drag(r, (330, 233), (110, 233))
+            let _ = d.drain(r)
+            d.touch(r, .Press(233, 160))
+            d.wait(r, 20)
+            says_yes(mut d, r)
+            d.wait(r, 20)
+            d.touch(r, .Release(233, 160))
+            d.wait(r, 200)
+            assert d.drain(r).is_empty()
+            assert d.app.screen.page == .Conversations
+        }
+        r.end()
+    }
+}
+
+test "badge a held button acts at its release" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "reglages-oublier")
+            d.touch(r, .Press(233, 245))
+            run(mut d, r, 750)
+            d.touch(r, .Release(233, 245))
+            d.wait(r, 200)
+            assert d.app.screen.page == .Pairing
+        }
+        r.end()
+    }
+}
+
+test "badge the settings rows open the pages and the keyboard types" {
+    provide { std.sys.Host } {
+        shows("wifi-liste", .Networks)
+        shows("clavier-vide", .Password)
+        shows("maj-disponible", .Update)
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let typed = opened_on(r, "clavier-saisie")
+            assert typed.app.screen.password == "••••••••"
+            assert typed.app.screen.can_connect
+            let refused = opened_on(r, "clavier-refuse")
+            assert refused.app.screen.password_note == "Mot de passe refusé"
+        }
+        r.end()
+    }
+}
+
+/// A callback of the scene, then the loop, as the release of a finger makes it act.
+fn invoke(mut d: Device, r: Rig, move call: badge.screen.Call) needs { badge.network.Radio, badge.app.Surface } {
+    d.app.calls.push(call)
+    d.touch(r, .Cancel)
+    d.wait(r, 16)
+}
+
+/// What the radio is asked once `call` is made on the screen `name`.
+fn asked(name: str, move call: badge.screen.Call) -> Vec<str> needs { std.sys.Fs } {
+    let r = rig()
+    let heard: Vec<str> = provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+        let d = opened_on(r, name)
+        d.hear(r)
+        d.asked.clear()
+        invoke(mut d, r, call)
+        d.asked.clone()
+    }
+    r.end()
+    heard
+}
+
+test "badge the buttons of the pages reach the radio" {
+    provide { std.sys.Host } {
+        assert asked("wifi-liste", .Rescan) == ["scan"]
+        assert asked("wifi-liste", .ForgetNetwork) == ["forget"]
+        assert asked("clavier-connexion", .Cancel) == ["cancel"]
+        assert asked("maj-a-jour", .CheckUpdate) == ["check"]
+        // « Réessayer » is the same button as « Installer ».
+        assert asked("maj-disponible", .Install) == ["install"]
+        assert asked("maj-echec", .Install) == ["install"]
+    }
+}
+
+test "badge the keys of the keyboard erase and show" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let typed = opened_on(r, "clavier-saisie")
+            invoke(mut typed, r, .Erase)
+            assert typed.app.screen.password == "•••••••"
+            invoke(mut typed, r, .ToggleShown)
+            assert typed.app.screen.password == "azertyu"
+        }
+        r.end()
+    }
+}
+
+test "badge the wifi row opens the list" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "reglages-eteint")
+            invoke(mut d, r, .OpenWifi)
+            assert d.app.screen.page == .Networks
+        }
+        r.end()
+    }
+}
+
+const REFUSE: (u16, u16) = (145, 301)
+const ALLOW: (u16, u16) = (312, 301)
+
+fn sent(effects: Vec<badge.state.Effect>) -> Vec<badge.messages.ToPhone> {
+    let out: Vec<badge.messages.ToPhone> = []
+    for effect in effects {
+        if effect is .Phone(message) { out.push(message.clone()) }
+    }
+    out
+}
+
+/// A tap, and what left the badge because of it.
+fn tapped(mut d: Device, r: Rig, at: (u16, u16)) -> Vec<badge.messages.ToPhone>
+    needs { badge.network.Radio, badge.app.Surface }
+{
+    let _ = d.drain(r)
+    let effects = d.turn(r, 16, [badge.touch.Event.Press(at.0, at.1)])
+    effects.append_move(d.turn(r, 120, [badge.touch.Event.Release(at.0, at.1)]))
+    sent(effects)
+}
+
+fn decide(allow: bool) -> Vec<badge.messages.ToPhone> {
+    [badge.messages.ToPhone.Decide { id: "a", allow }]
+}
+
+fn done_is(name: str, title: str, text: str) needs { std.sys.Fs } {
+    let r = rig()
+    provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+        let d = opened_on(r, name)
+        assert d.app.screen.done_title == title
+        assert d.app.screen.done_text == text
+    }
+    r.end()
+}
+
+test "badge each alert page matches its screen" {
+    provide { std.sys.Host } {
+        shows("alerte-question", .Alert)
+        shows("alerte-autorisation", .Alert)
+        shows("alerte-message", .Alert)
+        shows("question", .Question)
+        shows("autorisation", .Permission)
+        done_is("envoyee", "Réponse envoyée", "Départ 10 h 46")
+        done_is("autorisee", "Action autorisée", "Envoyer un e-mail")
+        done_is("deja-traite", "Déjà traité", "Tu as répondu depuis Open WebUI.")
+    }
+}
+
+test "badge a short permission can be allowed at once" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "autorisation")
+            assert d.app.screen.can_allow
+            assert tapped(mut d, r, ALLOW) == decide(true)
+            // Locked until the result.
+            assert d.app.screen.locked
+            assert !d.app.screen.can_allow
+            assert tapped(mut d, r, REFUSE).is_empty()
+        }
+        r.end()
+    }
+}
+
+test "badge allow appears at the end of the text" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "autorisation-longue")
+            assert !d.app.screen.can_allow
+            assert tapped(mut d, r, ALLOW).is_empty()
+            d.wait(r, 600)
+            d.tap(r, 233, 190)
+            d.wait(r, 600)
+            assert d.app.screen.reading
+            assert !d.app.screen.can_allow
+            for _ in 0..4 {
+                d.drag(r, (233, 400), (233, 60))
+                d.wait(r, 2_000)
+            }
+            assert d.app.screen.can_allow
+        }
+        r.end()
+    }
+}
+
+test "badge a permission that is cut is only refused" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "autorisation-coupee")
+            assert !d.app.screen.allowable
+            assert !d.app.screen.can_allow
+            assert tapped(mut d, r, ALLOW).is_empty()
+            d.wait(r, 600)
+            // Alone, "Refuser" is in the middle.
+            assert tapped(mut d, r, (233, 301)) == decide(false)
+        }
+        r.end()
+    }
+}
+
+test "badge a new content is read again from the top" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "autorisation-lecture")
+            for _ in 0..4 {
+                d.drag(r, (233, 400), (233, 60))
+                d.wait(r, 2_000)
+            }
+            assert d.app.screen.can_allow
+            let longer: str = "${long()}\nEncore : oui"
+            d.phone(r, alert("a", "Mail à Camille", permission(longer, false)))
+            d.wait(r, 16)
+            d.wait(r, 600)
+            assert d.app.screen.scroll == 0.0
+            assert !d.app.screen.reading
+            assert !d.app.screen.can_allow
+            // A short one after it counts at once.
+            d.phone(r, alert("a", "Mail à Camille", permission(SHORT, false)))
+            d.wait(r, 16)
+            d.wait(r, 16)
+            assert d.app.screen.can_allow
+        }
+        r.end()
+    }
+}
+
+test "badge a press begun before a new content does nothing" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "autorisation")
+            let _ = d.drain(r)
+            d.touch(r, .Press(312, 301))
+            d.phone(r, alert("a", "Mail à Camille", permission("Autre", false)))
+            d.wait(r, 600)
+            let effects = d.turn(r, 16, [badge.touch.Event.Release(312, 301)])
+            assert sent(effects).is_empty()
+            assert !d.app.screen.locked
+        }
+        r.end()
+    }
+}
+
+test "badge a choice row sends its index after scrolling" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "question-bas")
+            assert d.app.screen.scroll < 0.0
+            // The last row, over « PWR deux fois pour répondre à la voix ».
+            let chosen: Vec<badge.messages.ToPhone> = []
+            let y: u16 = 330u16
+            while y >= 150 && chosen.is_empty() {
+                chosen = tapped(mut d, r, (233, y))
+                y -= 20
+            }
+            assert chosen == [badge.messages.ToPhone.Choose { id: "a", question: 0, choice: 2 }]
+        }
+        r.end()
+    }
+}
+
+test "badge the next question starts at the top" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "question-bas")
+            d.phone(r, alert("a", "Week-end à Annecy", question(1, 3)))
+            assert d.app.screen.scroll == 0.0
+            assert d.app.screen.progress == "Question 2 sur 3"
+        }
+        r.end()
+    }
+}
+
+test "badge waiting rows come first" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "attente")
+            let rows: [(str, str); 3] = [
+                ("Week-end à Annecy", "Question en attente"),
+                ("Mail à Camille", "À autoriser"),
+                ("Semis de printemps", "Nouveau message")
+            ]
+            for i in 0u64..3 {
+                let (title, sub) = rows[i]
+                assert d.app.screen.waiting[i].title == title
+                assert d.app.screen.waiting[i].sub == sub
+            }
+            d.wait(r, 600)
+            assert tapped(mut d, r, (233, 150)) == [badge.messages.ToPhone.OpenAlert("w0")]
+            // The conversations keep their own ranks under them.
+            d.wait(r, 600)
+            d.drag(r, (233, 420), (233, 100))
+            d.wait(r, 2_000)
+            let chosen: Vec<badge.messages.ToPhone> = []
+            let y: u16 = 100u16
+            while y < 440 {
+                chosen = tapped(mut d, r, (233, y))
+                let new = [badge.messages.ToPhone.NewConversation]
+                if chosen == new { break }
+                if !chosen.is_empty() && !(chosen[0] is .OpenAlert(_)) { break }
+                d.wait(r, 100)
+                y += 20
+            }
+            assert chosen == [badge.messages.ToPhone.NewConversation]
+        }
+        r.end()
+    }
+}
+
+test "badge home tells how many wait" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "")
+            d.phone(r, .Link(true))
+            let said: [str; 3] = ["", "1 en attente", "2 en attente"]
+            for count in 0u64..3 {
+                d.phone(r, waiting(count))
+                d.wait(r, 16)
+                assert d.app.screen.awaited == said[count]
+            }
+            d.tap(r, 233, 270)
+            assert d.app.screen.page == .Conversations
+        }
+        r.end()
+    }
+}
+
+test "badge a tap opens an alert and chooses nothing" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "alerte-question")
+            assert tapped(mut d, r, (233, 233)).is_empty()
+            assert d.app.screen.page == .Question
+            opened(mut d, r, "Week-end à Annecy", question(1, 2))
+            assert d.app.screen.page == .Question
+        }
+        r.end()
+    }
+}
+
+test "badge the reading view is not read before it is drawn" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "autorisation-longue")
+            d.wait(r, 600)
+            d.touch(r, .Press(233, 190))
+            d.wait(r, 120)
+            // In one round of the loop: the release that opens the text, then a second alert,
+            // whose receipt is an effect, so the loop steps twice before it draws.
+            d.touch(r, .Release(233, 190))
+            d.phone(r, alert("b", "Autre", permission(SHORT, false)))
+            let _ = d.turn(r, 16, [])
+            assert d.app.screen.reading
+            assert badge.app.Surface.scroll_max(d.app.screen) > 0.0
+            assert !d.app.screen.can_allow
+        }
+        r.end()
+    }
+}
+
+test "badge a new title shows without leaving the place read" {
+    provide { std.sys.Host } {
+        let r = rig()
+        provide { bench.badge_network.BenchRadio(r.radio), scene.SceneSurface(r.host, r.data.view_of()) } {
+            let d = opened_on(r, "question-bas")
+            let scroll = d.app.screen.scroll
+            d.phone(r, alert("a", "Week-end à Lyon", question(0, 3)))
+            d.wait(r, 16)
+            assert d.app.screen.request_title == "Week-end à Lyon"
+            assert d.app.screen.scroll == scroll
+        }
+        r.end()
+    }
+}

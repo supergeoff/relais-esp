@@ -1,0 +1,118 @@
+//! The partition table, `otadata`, the updater and the store that finds them.
+namespace flash.store
+
+priv fn put_entry(mut table: Vec<u8>, raw_type: u8, subtype: u8, offset: u32, len: u32) {
+    table.push(0xaa)
+    table.push(0x50)
+    table.push(raw_type)
+    table.push(subtype)
+    for i in 0..4u32 { table.push((offset >> (8 * i)).to_u8()) }
+    for i in 0..4u32 { table.push((len >> (8 * i)).to_u8()) }
+    for _ in 0..20 { table.push(0) }
+}
+
+/// The table of `partitions.csv` with its MD5 entry.
+priv fn board_table() -> Vec<u8> {
+    let table: Vec<u8> = []
+    put_entry(mut table, 1, 2, 0x9000, 0x6000)
+    put_entry(mut table, 1, 1, 0xf000, 0x1000)
+    put_entry(mut table, 1, 0, 0x10000, 0x2000)
+    put_entry(mut table, 0, 0x10, 0x20000, 0x400000)
+    put_entry(mut table, 0, 0x11, 0x420000, 0x400000)
+    put_entry(mut table, 1, 0x83, 0x820000, 0x400000)
+    let digest = std.crypto.md5(table)
+    table.push(0xeb)
+    table.push(0xeb)
+    for _ in 0..14 { table.push(0xff) }
+    for b in digest { table.push(b) }
+    while table.len() < 0xc00 { table.push(0xff) }
+    table
+}
+
+/// Flash up to the first application slot, with `table` at its place.
+priv fn board(table: [u8]) -> flash.Memory {
+    let chip = flash.Memory.new(0x20100, 1)
+    chip.poke(0x8000, table)
+    chip
+}
+
+priv fn refused(table: [u8]) -> bool {
+    let got: Result<flash.partitions.PartitionTable, flash.partitions.Error> =
+        try flash.partitions.PartitionTable.parse(table)
+    got.is_err()
+}
+
+test "flash-store the partition table is checked against its digest" {
+    let table = board_table()
+    assert !refused(table)
+    let altered = table.clone()
+    altered[4] = 1
+    assert refused(altered)
+    assert refused(table[0..32 * 6])
+    assert refused(table[0..33])
+    assert !refused([])
+}
+
+test "flash-store the store finds its partition and keeps the records" {
+    let chip = board(board_table())
+    let log: Vec<str> = []
+    provide { flash.Flash.Memory(chip) } {
+        let .Some(store) = Store.new(mut log) else { assert false; return }
+        let memory = badge.memory.Memory.default()
+        memory.notes.phone_name = "Poco"
+        assert flash.records.save_memory(mut store.records, memory)
+        assert flash.records.load_memory(mut store.records) == memory
+        assert store.booted_slot(.Some(0x420000)) == .Some(flash.partitions.AppPartitionSubType.Ota(1))
+        assert store.booted_slot(.Some(0x1234)).is_none()
+        assert store.booted_slot(.None).is_none()
+        let head: Result<Vec<u8>, flash.partitions.Error> = try store.read_app_head(.Ota(0), 0x100)
+        assert head.is_ok()
+    }
+    assert log.is_empty()
+    // The record went where the table says.
+    assert chip.bytes()[0x9000] == 0
+}
+
+test "flash-store without a usable table there is no store" {
+    let log: Vec<str> = []
+    let chip = board([])
+    provide { flash.Flash.Memory(chip) } { assert Store.new(mut log).is_none() }
+    assert log.len() == 1
+    assert log[0] == "ERROR Store: partition table unreadable: Invalid"
+}
+
+test "flash-store the updater goes to the other slot and never to the running one" {
+    let chip = board(board_table())
+    let log: Vec<str> = []
+    provide { flash.Flash.Memory(chip) } {
+        let .Some(store) = Store.new(mut log) else { assert false; return }
+        for (booted, want) in [(0x20000u32, 1u8), (0x420000, 0)] {
+            let got = try {
+                let updater = store.updater(.Some(booted))?
+                let (target, slot) = updater.next_partition()?
+                assert slot == flash.partitions.AppPartitionSubType.Ota(want)
+                updater.activate_next_partition()?
+                updater.set_current_ota_state(.New)?
+                assert updater.selected_partition()? == slot
+                assert updater.current_ota_state()? == flash.ota.OtaImageState.New
+                target.len
+            }
+            assert got.is_ok()
+        }
+    }
+}
+
+test "flash-store the first selection of ota_1 writes sequence 0 and still reads" {
+    let chip = flash.Memory.new(0x2000, 1)
+    let entry = flash.partitions.PartitionEntry { raw_type: 1, raw_subtype: 0, offset: 0, len: 0x2000 }
+    provide { flash.Flash.Memory(chip) } {
+        let got = try {
+            let ota = flash.ota.Ota.new(entry, 2)?
+            ota.set_current_app_partition(.Ota(1))?
+            ota.current_app_partition()?
+        }
+        assert got == .Ok(flash.partitions.AppPartitionSubType.Ota(1))
+    }
+    let bytes = chip.bytes()
+    assert bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0
+}

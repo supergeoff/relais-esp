@@ -1,0 +1,155 @@
+namespace chip.touch
+
+// Le CST9217 comme le voit l'original : crate cst92xx 0.2.4 et son adaptateur `BoardBus`.
+
+pub const ADDRESS: u8 = 0x5a
+/// Octets que Waveshare lit d'un rapport ; le décodeur en attend 15.
+const REPORT_BYTES: u64 = 10
+pub const REPORT_LEN: u64 = 15
+const ACK: u8 = 0xab
+const CST9217: u16 = 0x9217
+const CST9220: u16 = 0x9220
+
+/// La broche de reset et les attentes.
+pub service Lines {
+    fn reset(high: bool)
+    fn wait_ms(ms: u32)
+}
+
+@derive(Copy, Eq)
+pub struct ChipInfo {
+    chip_type: u16
+    resolution_x: u16
+    resolution_y: u16
+    project_id: u32
+    fw_version: u32
+    checksum: u32
+}
+
+pub fn ChipInfo.model_name(info: ChipInfo) -> str {
+    if info.chip_type == CST9220 { return "CST9220" }
+    if info.chip_type == CST9217 { "CST9217" } else { "UNKNOWN" }
+}
+
+/// Pourquoi l'initialisation échoue.
+@derive(Copy, Eq)
+pub enum TouchError {
+    I2c(chip.i2c.I2cError)
+    InvalidFirmware
+    InvalidCheckCode
+    InvalidChipType(u16)
+}
+
+fn word(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24)
+}
+
+fn ask(register: u16, mut into: [u8]) needs { chip.i2c.Bus } fails { chip.i2c.I2cError } {
+    let at: [u8; 2] = [(register >> 8).to_u8(), (register & 0xff).to_u8()]
+    chip.i2c.Bus.write_read(ADDRESS, at, mut into)?
+}
+
+/// Reset, passage en mode d'information et lecture des caractéristiques.
+pub fn init() -> ChipInfo needs { chip.i2c.Bus, Lines } fails { TouchError } {
+    let info = try { identify()? } catch { e => { fail TouchError.I2c(e) } }
+    if info.1.fw_version == 0xa5a5a5a5 { fail TouchError.InvalidFirmware }
+    if info.0 & 0xffff0000 != 0xcaca0000 { fail TouchError.InvalidCheckCode }
+    if info.1.chip_type != CST9217 && info.1.chip_type != CST9220 { fail TouchError.InvalidChipType(info.1.chip_type) }
+    info.1
+}
+
+/// Le code de contrôle et les caractéristiques, pas encore vérifiés.
+fn identify() -> (u32, ChipInfo) needs { chip.i2c.Bus, Lines } fails { chip.i2c.I2cError } {
+    Lines.reset(false)
+    Lines.wait_ms(10)
+    Lines.reset(true)
+    Lines.wait_ms(100)
+    let debug_mode: [u8; 2] = [0xd1, 0x01]
+    chip.i2c.Bus.write(ADDRESS, debug_mode)?
+    Lines.wait_ms(10)
+    let four: [u8; 4] = [0; 4]
+    ask(0xd1fc, mut four)?
+    let check_code = word(four, 0)
+    ask(0xd1f8, mut four)?
+    let size = word(four, 0)
+    ask(0xd204, mut four)?
+    let kind = word(four, 0)
+    let eight: [u8; 8] = [0; 8]
+    ask(0xd208, mut eight)?
+    let info = ChipInfo {
+        chip_type: (kind >> 16).to_u16(),
+        resolution_x: (size & 0xffff).to_u16(),
+        resolution_y: (size >> 16).to_u16(),
+        project_id: kind & 0xffff,
+        fw_version: word(eight, 0),
+        checksum: word(eight, 4),
+    }
+    (check_code, info)
+}
+
+/// Lecture en deux temps, 2 ms d'écart, sans jamais renvoyer l'acquittement.
+pub fn read_report(mut report: [u8; 15]) needs { chip.i2c.Bus, Lines } fails { chip.i2c.I2cError } {
+    let register: [u8; 2] = [0xd0, 0x00]
+    chip.i2c.Bus.write(ADDRESS, register)?
+    Lines.wait_ms(2)
+    let read: [u8; 10] = [0; 10]
+    chip.i2c.Bus.read(ADDRESS, mut read)?
+    for i in 0..REPORT_LEN { report[i] = if i < REPORT_BYTES { read[i] } else { 0 } }
+}
+
+/// Une coordonnée brute vers la dalle : mise à l'échelle puis miroir, bornée à `target` compris.
+pub fn axis(raw: u16, resolution: u16, target: u16) -> u16 {
+    let scaled = if resolution > 0 {
+        (raw.to_f32() * (target.to_f32() / resolution.to_f32()) + 0.5).to_u16()
+    } else {
+        raw
+    }
+    let mirrored = if scaled < target { target - scaled } else { 0 }
+    if mirrored < target { mirrored } else { target }
+}
+
+/// Le premier contact du rapport `(piste, x, y)`, le seul que l'original suit.
+pub fn decode(report: [u8; 15], info: ChipInfo) -> Option<(u8, u16, u16)> {
+    if report[0] == ACK || report[0] == 0 || report[6] != ACK { return .None }
+    if (report[4] & 0xf0) != 0 && (report[4] >> 7) == 1 { return .None }
+    let count = report[5] & 0x7f
+    if count == 0 || count > 2 { return .None }
+    let id = report[0] >> 4
+    if (report[0] & 0x0f) != 6 || id >= 2 { return .None }
+    let low = report[3].to_u16()
+    let raw_x = (report[1].to_u16() << 4) | (low >> 4)
+    let raw_y = (report[2].to_u16() << 4) | (low & 0x0f)
+    .Some((id, axis(raw_x, info.resolution_x, chip.screen.WIDTH), axis(raw_y, info.resolution_y, chip.screen.HEIGHT)))
+}
+
+/// Lit un rapport et le donne au suivi du doigt ; une lecture ratée annule le contact.
+pub fn poll(mut pointer: badge.touch.Pointer, info: ChipInfo) -> (Option<badge.touch.Event>, Option<chip.i2c.I2cError>) needs { chip.i2c.Bus, Lines } {
+    let report: [u8; 15] = [0; 15]
+    try { read_report(mut report)? } catch {
+        e => { return (pointer.cancel(), .Some(e)) }
+    }
+    let points: [Option<(u8, u16, u16)>; 2] = [decode(report, info), .None]
+    (pointer.update(points), .None)
+}
+
+/// Un événement dans un mot de file : genre, x, y.
+pub fn encode(event: badge.touch.Event) -> u32 {
+    let (kind, x, y) = match event {
+        badge.touch.Event.Press(x, y) => (0u32, x, y),
+        badge.touch.Event.Move(x, y) => (1u32, x, y),
+        badge.touch.Event.Release(x, y) => (2u32, x, y),
+        badge.touch.Event.Cancel => (3u32, 0u16, 0u16),
+    }
+    (kind << 24) | (x.to_u32() << 12) | y.to_u32()
+}
+
+pub fn decode_event(word: u32) -> badge.touch.Event {
+    let x = ((word >> 12) & 0xfff).to_u16()
+    let y = (word & 0xfff).to_u16()
+    match word >> 24 {
+        0 => .Press(x, y),
+        1 => .Move(x, y),
+        2 => .Release(x, y),
+        _ => .Cancel,
+    }
+}

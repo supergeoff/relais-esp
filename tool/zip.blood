@@ -1,0 +1,46 @@
+namespace tool
+
+fn le16(data: [u8], at: u64) -> u64 { data[at].to_u64() | (data[at + 1].to_u64() << 8) }
+
+fn le32(data: [u8], at: u64) -> u64 { le16(data, at) | (le16(data, at + 2) << 16) }
+
+/// One member of a zip archive (espflash ships as a zip, which GNU tar does not read).
+fn unzip_member(zip: [u8], name: str) -> Vec<u8> fails { Error } {
+    let bad = "archive zip illisible"
+    if zip.len() < 22 { fail Error { message: bad } }
+    // The end record sits last, before a comment of at most 65 535 bytes.
+    let end = loop (at: u64 = zip.len() - 22) {
+        if le32(zip, at) == 0x06054b50 { break at }
+        if at == 0 { fail Error { message: bad } }
+        continue(at - 1)
+    }
+    let entry: u64 = le32(zip, end + 16)
+    for _ in 0..le16(zip, end + 10) {
+        if entry + 46 > zip.len() || le32(zip, entry) != 0x02014b50 { fail Error { message: bad } }
+        let name_len = le16(zip, entry + 28)
+        if same_text(zip[entry + 46..entry + 46 + name_len], name) {
+            let local = le32(zip, entry + 42)
+            let from = local + 30 + le16(zip, local + 26) + le16(zip, local + 28)
+            let packed = zip[from..from + le32(zip, entry + 20)]
+            match le16(zip, entry + 10) {
+                0 => {
+                    let out: Vec<u8> = []
+                    for b in packed { out.push(b) }
+                    return out
+                }
+                8 => return std.compress.deflate.inflate_raw(packed, le32(zip, entry + 24)) catch { _ => fail Error { message: bad } },
+                _ => fail Error { message: "méthode de compression zip inconnue" },
+            }
+        }
+        entry += 46 + name_len + le16(zip, entry + 30) + le16(zip, entry + 32)
+    }
+    fail Error { message: "$name absent de l'archive zip" }
+}
+
+fn same_text(bytes: [u8], text: str) -> bool {
+    if bytes.len() != text.len() { return false }
+    for i in 0..bytes.len() {
+        if bytes[i] != text.byte(i) { return false }
+    }
+    true
+}

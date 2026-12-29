@@ -1,0 +1,353 @@
+namespace tool
+
+const CLANG_FLAGS: [str; 7] = ["--target=xtensa-esp-elf", "-mcpu=esp32s3", "-O2", "-fno-vectorize", "-fno-slp-vectorize", "-ffunction-sections", "-fdata-sections"]
+/// The Xtensa back end keeps the lanes of a vector comparison in the boolean registers and reads the
+/// first one again for all the others: `icmp eq <2 x i32>` then a bitcast to `i2` gives 0 or 3.
+/// Without these registers it uses the general ones. Comparisons of floats do not change.
+/// S32C1I does not work in PSRAM, where the Blood heap is: atomics call chip/boot.blood instead.
+const TARGET_LIMITS: [str; 8] = ["-Xclang", "-target-feature", "-Xclang", "-bool", "-Xclang", "-target-feature", "-Xclang", "-s32c1i"]
+/// The modules whose own assembly saves the boolean registers, which `TARGET_LIMITS` would refuse.
+fn keeps_booleans(module: str) -> bool { module == "boot.ll" || module == "radio.ll" }
+const JOBS: u64 = 4
+
+/// Compiles `source` into `product`, an object, or its assembly for a name in `.s`.
+fn clang_command(clang: str, source: str, product: str, booleans: bool) -> std.sys.Command {
+    let cmd = command(clang, [], "")
+    for flag in CLANG_FLAGS { std.sys.arg(mut cmd, flag) }
+    if !booleans { for flag in TARGET_LIMITS { std.sys.arg(mut cmd, flag) } }
+    std.sys.arg(mut cmd, "-Wno-override-module")
+    std.sys.arg(mut cmd, if product.ends_with(".s") { "-S" } else { "-c" })
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, product)
+    std.sys.arg(mut cmd, source)
+    cmd
+}
+
+/// Whether a line of IR holds a vector, such as `<4 x i32>`.
+fn has_vector(line: str) -> bool {
+    let from: u64 = 0
+    loop {
+        let at = line.find_from("<", from) catch { NotFound => break false }
+        let end = at + 1
+        while end < line.len() && line.byte(end) >= '0' && line.byte(end) <= '9' { end += 1 }
+        if end > at + 1 && line[end..].starts_with(" x ") { break true }
+        from = at + 1
+    }
+}
+
+/// Whether the assembly of a module moves the boolean registers, the mark of the comparisons that the
+/// back end gets wrong. Inline assembly writes `rsr.br a3`, and Clang `rsr a3, br`.
+fn moves_booleans(assembly: str) -> bool {
+    for mark in ["rsr.br", "wsr.br", "xsr.br", ", br\n"] { if assembly.contains(mark) { return true } }
+    false
+}
+
+/// The first line that reads one or two bytes of memory at a constant. The back end does this when it
+/// keeps a part of a constant of the literal pool: for `bswap(x >> 29) >> 16`, or in C at -O0
+/// `__builtin_bswap32(x >> 29) >> 16`, it loads the mask 0x07000000, then reads its upper half as if it
+/// had its address. It only narrows a read: four bytes are the constant itself, and nothing writes there.
+/// Only `-combiner-disabled` prevents it, for an assembly 17 % longer. The code of the badge reads no
+/// byte at an address written as a number, so any such read is this fault: registers are 32 bits, and
+/// other addresses have a name.
+fn misread_constant(assembly: str) -> str {
+    let constants: Set<str> = Set.new<str>()
+    let held: Set<str> = Set.new<str>()
+    for line in assembly.split("\n") {
+        if line.starts_with(".Lfunc_end") { held = Set.new<str>() }
+        let parts = line.split("\t")
+        // `\t.literal .LCPI1_0, 117440512` and `\tl8ui\ta9, a9, 3`.
+        if parts.len() == 2 && parts[1].starts_with(".literal ") {
+            let words = parts[1].split(" ")
+            if words.len() > 2 && is_number(words[2]) { let _ = constants.insert(words[1].replace(",", "")) }
+        }
+        if parts.len() < 3 || !parts[0].is_empty() || parts[1].starts_with(".") { continue }
+        let name = parts[1].replace(".n", "")
+        let operands = parts[2].split(", ")
+        let narrow = name == "l8ui" || name == "l16ui" || name == "l16si"
+        if narrow && held.contains(operands[1]) { return line.trim() }
+        // What follows a jump or a return is reached from elsewhere. A branch and a store write nothing.
+        if name == "j" || name == "jx" || name.starts_with("ret") { held = Set.new<str>() }
+        if name.starts_with("b") || name.starts_with("s8") || name.starts_with("s16") || name.starts_with("s32") { continue }
+        let _ = held.remove(operands[0])
+        if name == "l32r" && constants.contains(operands[1]) { let _ = held.insert(operands[0].clone()) }
+        if name == "mov" && held.contains(operands[1]) { let _ = held.insert(operands[0].clone()) }
+        // A call gives back a0 to a7 alone.
+        if name.starts_with("call") { for i in 8..16u64 { let _ = held.remove("a$i") } }
+    }
+    ""
+}
+
+fn is_number(text: str) -> bool {
+    let first = text.replace("-", "")
+    !first.is_empty() && first.byte(0) >= '0' && first.byte(0) <= '9'
+}
+
+/// Compiles each module whose content was never compiled, several at a time. Only an object that
+/// passed the checks of its assembly enters the cache.
+fn compile(cache: str, out: str, modules: Vec<(str, str)>) -> Vec<str> needs { std.sys.Host } fails { Error, std.sys.IoError, std.Malformed } {
+    let store = "$out/obj"
+    std.sys.Fs.make_dir_all(store)?
+    // Every module of this image and nothing else, so that a build can be read afterwards.
+    remove_if_present("$out/ll")?
+    std.sys.Fs.make_dir_all("$out/ll")?
+    let clang = "$cache/clang/bin/clang"
+    let salt = std.sys.Fs.read_text("$cache/stamps/clang")?
+    // The objects of before the check of the constants.
+    salt.push("misread_constant")
+    for flag in CLANG_FLAGS { salt.push(flag) }
+    let objects: Vec<str> = []
+    let pending: Vec<std.sys.Command> = []
+    let checks: Vec<std.sys.Command> = []
+    let fresh: Vec<str> = []
+    let names: Vec<str> = []
+    for module in modules {
+        let booleans = keeps_booleans(module.0)
+        if booleans {
+            for line in module.1.split("\n") {
+                if has_vector(line) { fail Error { message: "${module.0} : un vecteur avec les registres booléens, que Clang compile mal : $line" } }
+            }
+        }
+        let key = salt.clone()
+        if !booleans { for flag in TARGET_LIMITS { key.push(flag) } }
+        key.push(module.1)
+        let object = "$store/${sha256_hex(std.bytes.of_str(key))}.o"
+        let source = "$out/ll/${module.0}"
+        std.sys.write_text(source, module.1)?
+        if !std.sys.Fs.exists(object)? && !fresh.contains(object) {
+            pending.push(clang_command(clang, source, "$object.partial", booleans))
+            checks.push(clang_command(clang, source, "$object.s", booleans))
+            fresh.push(object.clone())
+            names.push(module.0.clone())
+        }
+        objects.push(move object)
+    }
+    let results = std.sys.run_batch(pending, JOBS)?
+    for i in 0..results.len() {
+        let said = results[i].stderr.trim()
+        if !succeeded(results[i].status) { fail Error { message: "Clang, ${names[i]} : $said" } }
+        if !said.is_empty() { std.sys.Stdio.eprintln(said) }
+    }
+    let assembly = std.sys.run_batch(checks, JOBS)?
+    for i in 0..assembly.len() {
+        if !succeeded(assembly[i].status) { fail Error { message: "Clang, ${names[i]} : ${assembly[i].stderr.trim()}" } }
+        let text = std.sys.Fs.read_text("${fresh[i]}.s")?
+        std.sys.Fs.remove("${fresh[i]}.s")?
+        if !keeps_booleans(names[i]) && moves_booleans(text) {
+            fail Error { message: "${names[i]} : l'assembleur passe par les registres booléens, que Clang compile mal" }
+        }
+        let misread = misread_constant(text)
+        if !misread.is_empty() { fail Error { message: "${names[i]} : Clang lit une constante comme une adresse : $misread" } }
+        std.sys.Fs.rename("${fresh[i]}.partial", fresh[i])?
+    }
+    std.sys.Stdio.eprintln("firmware : ${fresh.len()} modules compilés, ${objects.len() - fresh.len()} repris du cache")
+    objects
+}
+
+@derive(Copy)
+struct FirmwareOptions {
+    sim: bool
+    locked: bool
+    broken: bool
+}
+
+/// Whether a comma or space separated list of features names `wanted`.
+fn has_feature(list: str, wanted: str) -> bool {
+    for name in list.replace(",", " ").split(" ") {
+        if name == wanted { return true }
+    }
+    false
+}
+
+/// `None` for an unknown option or an unknown feature.
+fn firmware_options(args: Vec<str>) -> Option<FirmwareOptions> {
+    let options = FirmwareOptions { sim: false, locked: false, broken: false }
+    let at: u64 = 0
+    while at < args.len() {
+        match args[at] {
+            "--sim" => { options.sim = true }
+            "--locked" => { options.locked = true }
+            "--features" => {
+                let list = args.get_cloned(at + 1).unwrap_or("")
+                for name in list.replace(",", " ").split(" ") {
+                    match name {
+                        "" => {}
+                        "sim" => { options.sim = true }
+                        "ota-broken" => { options.broken = true }
+                        _ => { return .None }
+                    }
+                }
+                at += 1
+            }
+            _ => { return .None }
+        }
+        at += 1
+    }
+    .Some(options)
+}
+
+/// The entry of the image. A locked build is the one that gets published: BOARD_ENTRY, left in a
+/// terminal after a test, has no effect on it.
+fn firmware_entry(options: FirmwareOptions, asked: Option<str>) -> str {
+    if options.locked || options.broken { return "board.main" }
+    asked.clone() ?? "board.main"
+}
+
+/// Emits the IR of the firmware and adapts it, one module per shard.
+fn firmware_modules(root: str, out: str, options: FirmwareOptions, entry: str) -> Vec<(str, str)> needs { std.sys.Host } fails { Error, std.sys.IoError, std.Malformed } {
+    let ir = "$out/ir"
+    remove_if_present(ir)?
+    let blood = std.sys.Env.var_non_empty("BLOOD") ?? "blood"
+    let emit = command(blood, ["build", entry.clone(), "--emit", "ir", "--target", "wasm32-unknown-unknown", "-o", ir.clone()], root)
+    if options.locked { std.sys.arg(mut emit, "--frozen") }
+    // The Xtensa cores have no 128-bit SIMD.
+    emit.env = .Some(env_with("BLOOD_CPU", "-mno-simd128"))
+    exec(move emit)?
+    let names: Vec<str> = []
+    for file in std.sys.Fs.list(ir)? {
+        if file.name.ends_with(".ll") { names.push(file.name.clone()) }
+    }
+    names.sort()
+    let tasks = task_state(std.sys.Fs.read_text("$root/chip/app.ld")?)?
+    let modules: Vec<(str, str)> = []
+    let swapped: [bool; 4] = [false; 4]
+    let narrowed: [bool; 8] = [false; 8]
+    for name in names {
+        let text = std.sys.Fs.read_text("$ir/$name")?
+        refuse_shared_state(text, tasks)?
+        check_crypto(text)?
+        text = narrow_offer(swap_crypto(text, mut swapped)?, mut narrowed)?
+        modules.push((name.clone(), size_ir(adapt_ir(drop_thread_pool(lock_heap(text)?)))))
+    }
+    check_swaps(modules, swapped)?
+    check_offers(modules, narrowed)?
+    modules
+}
+
+fn boot_module(root: str, options: FirmwareOptions) -> str needs { std.sys.Host } fails { Error, std.sys.IoError, std.Malformed } {
+    let ll = boot_ir(std.sys.Fs.read_text("$root/chip/boot.blood")?)?
+    let version = image_version(std.sys.Fs.read_text("$root/board/package.blood")?, std.sys.Fs.read_text("$root/net/net.blood")?)?
+    // The commit date keeps two builds of one commit identical.
+    let stamp = capture(command("git", ["log", "-1", "--format=%cd", "--date=format:%Y-%m-%d %H:%M:%S"], root))?
+    let parts = stamp.split(" ")
+    if parts.len() != 2 { fail Error { message: "date du commit illisible" } }
+    ll.push(descriptor_ir(app_descriptor(version, parts[0], parts[1])))
+    // Lets the application skip what the emulator cannot run.
+    for (name, on) in [("sim", options.sim), ("broken", options.broken)] {
+        let flag: u64 = if on { 1 } else { 0 }
+        ll.push("define i32 @chip_$name() {\n  ret i32 $flag\n}\n")
+    }
+    ll
+}
+
+fn link(cache: str, root: str, elf: str, objects: Vec<str>, radio: bool) needs { std.sys.Host } fails { Error, std.sys.IoError } {
+    let gcc = "$cache/xtensa-esp-elf/bin/xtensa-esp32s3-elf-gcc"
+    let cmd = command(gcc, ["-nostdlib", "-nostartfiles", "-Wl,--gc-sections", "-Wl,-u,chip_start", "-Wl,-z,noexecstack", "-Wl,--no-warn-rwx-segments"], "")
+    std.sys.arg(mut cmd, "-L$cache/romld")
+    std.sys.arg(mut cmd, "-L$cache/radio/libs")
+    std.sys.arg(mut cmd, "-T")
+    std.sys.arg(mut cmd, "$root/chip/app.ld")
+    for object in objects { std.sys.arg(mut cmd, object) }
+    if radio {
+        std.sys.arg(mut cmd, "-L$root/build/libs")
+        for a in RADIO_LIBS { std.sys.arg(mut cmd, a) }
+    }
+    // The square roots of libm without their wrappers, which need the errno of a C library.
+    for a in ["-Wl,--defsym=sqrtf=__ieee754_sqrtf", "-Wl,--defsym=sqrt=__ieee754_sqrt", "-lm", "-lgcc", "-o"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, elf)
+    exec(move cmd)?
+}
+
+/// Closed libraries of the radio, grouped because they call each other. No supplicant, no mbedcrypto.
+const RADIO_LIBS: [str; 12] = ["-Wl,--start-group", "-lbtdm_app", "-lbtbb", "-lnet80211", "-lchip-pp", "-lcore", "-lphy", "-lcoexist", "-lregulatory", "-lchip-printf", "-lespnow", "-Wl,--end-group"]
+
+/// The Blood runtime defines `free`, `printf` and `snprintf`: the libraries that call or define them are
+/// copied under other names, so that libpp frees into the radio heap.
+fn radio_libs(cache: str, out: str) needs { std.sys.Host } fails { Error, std.sys.IoError } {
+    let objcopy = "$cache/xtensa-esp-elf/bin/xtensa-esp32s3-elf-objcopy"
+    std.sys.Fs.make_dir_all("$out/libs")?
+    exec(command(objcopy, ["--redefine-sym", "free=chip_radio_free", "$cache/radio/libs/libpp.a", "$out/libs/libchip-pp.a"], ""))?
+    exec(command(objcopy, [
+        "--redefine-sym", "printf=chip_radio_printf", "--redefine-sym", "snprintf=chip_radio_snprintf",
+        "$cache/radio/libs/libprintf.a", "$out/libs/libchip-printf.a",
+    ], ""))?
+}
+
+/// The radio tables (chip/radio.blood), linked only into an image whose code reaches them.
+fn radio_module(root: str, modules: Vec<(str, str)>) -> Option<str> needs { std.sys.Host } fails { Error, std.sys.IoError, std.Malformed } {
+    let used = loop (i: u64 = 0) {
+        if i >= modules.len() { break false }
+        if modules[i].1.contains("@chip_wifi_mem") { break true }
+        continue(i + 1)
+    }
+    if !used { return .None }
+    let source = std.sys.Fs.read_text("$root/chip/radio.blood")?
+    .Some(boot_ir(source.replace("const RADIO_LL", "const BOOT_LL"))?)
+}
+
+/// The Bluetooth controller's table (chip/btdm_table.blood), linked only into an image that starts it.
+fn bluetooth_module(root: str, modules: Vec<(str, str)>) -> Option<str> needs { std.sys.Host } fails { Error, std.sys.IoError, std.Malformed } {
+    let used = loop (i: u64 = 0) {
+        if i >= modules.len() { break false }
+        if modules[i].1.contains("@chip_bt_mem") { break true }
+        continue(i + 1)
+    }
+    if !used { return .None }
+    let source = std.sys.Fs.read_text("$root/chip/btdm_table.blood")?
+    .Some(boot_ir(source.replace("const BTDM_LL", "const BOOT_LL"))?)
+}
+
+/// Where the images go: one built for the emulator, to fail, or from the entry of a test must never
+/// pass for the published one, nor for the one that the bench replays.
+fn product_dir(root: str, options: FirmwareOptions, entry: str) -> str {
+    let kind = if options.sim { "$root/build/sim" } else { "$root/build" }
+    if options.broken { return "$kind/ota-broken" }
+    if entry == "board.main" { kind } else { "$kind/$entry" }
+}
+
+/// espflash without its search for a newer version, which needs the network.
+fn espflash_command(program: str, args: [str], cwd: str) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = command(program, args, cwd)
+    cmd.env = .Some(env_with("ESPFLASH_SKIP_UPDATE_CHECK", "true"))
+    cmd
+}
+
+fn firmware(options: FirmwareOptions) needs { std.sys.Host } fails { Error, std.sys.IoError, std.Malformed } {
+    // BOARD_ENTRY=board.selftest.main links the kernel self-test into the image.
+    firmware_of(options, firmware_entry(options, std.sys.Env.var_non_empty("BOARD_ENTRY")))?
+}
+
+/// Writes firmware.elf, the application image board-esp.bin and the whole flash flash.bin.
+fn firmware_of(options: FirmwareOptions, entry: str) needs { std.sys.Host } fails { Error, std.sys.IoError, std.Malformed } {
+    let cache = cache_dir()?
+    let root = repo_root()?
+    let out = product_dir(root, options, entry)
+    let espflash = "$cache/espflash/espflash"
+    check_tools(cache)?
+    let table = partition_table(std.sys.Fs.read_text("$root/partitions.csv")?)?
+    std.sys.Fs.make_dir_all(out)?
+    let modules = unite_scene(cache, "$root/build", firmware_modules(root, "$root/build", options, entry)?)?
+    let radio = radio_module(root, modules)?
+    let with_radio = radio.is_some()
+    if radio is .Some(ll) { modules.push(("radio.ll", ll.clone())) }
+    if bluetooth_module(root, modules)? is .Some(ll) { modules.push(("btdm.ll", ll.clone())) }
+    modules.push(("boot.ll", boot_module(root, options)?))
+    modules.push(("assets.ll", assets_module(root)?))
+    let objects = compile(cache, "$root/build", modules)?
+    let elf = "$out/firmware.elf"
+    if with_radio { radio_libs(cache, "$root/build")? }
+    link(cache, root, elf, objects, with_radio)?
+    let linked = std.sys.Fs.read(elf)?
+    check_filled(linked.view_of())?
+    if options.locked || entry == "board.main" { check_no_rehearsal(linked.view_of())? }
+    let image = "$out/board-esp.bin"
+    exec(espflash_command(espflash, ["save-image", "--chip", "esp32s3", elf.clone(), image.clone()], ""))?
+    let size = std.sys.Fs.stat(image)?.len
+    check_image_size(table, size)?
+    let flash = "$out/flash.bin"
+    exec(espflash_command(espflash, [
+        "save-image", "--chip", "esp32s3", "--merge", "--flash-size", "32mb",
+        "--bootloader", "$root/bootloader/bootloader.bin", "--partition-table", "$root/partitions.csv",
+        "--target-app-partition", "ota_0", elf.clone(), flash.clone(),
+    ], ""))?
+    std.sys.Stdio.eprintln("firmware : $image, $size octets, SHA-256 ${sha256_file(image)?}")
+}

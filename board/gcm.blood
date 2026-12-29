@@ -1,0 +1,18 @@
+namespace board
+
+// AES-GCM pour les échanges TLS : `tool` (tool/swap.blood) fait appeler ces entrées par `std.crypto`.
+
+@export("chip_gcm_keys") pub fn gcm_keys(expanded: [u8], mut keys: [u8]) needs { chip.Chip } { aes.gcm.keep_keys(expanded, mut keys) }
+@export("chip_gcm_encrypt") pub fn gcm_encrypt(keys: [u8], rounds: u32, mut batch: [u8]) needs { chip.Chip } { aes.gcm.encrypt(keys, rounds.to_u64(), mut batch) }
+@export("chip_gcm_h") pub fn gcm_h(h: [u8], mut table: [u8]) needs { chip.Chip } { aes.gcm.keep_h(h, mut table) }
+@export("chip_gcm_tag") pub fn gcm_tag(table: [u8], j0: [u8], aad: [u8], cipher: [u8], mut tag: [u8]) needs { chip.Chip } { aes.gcm.seal_tag(table, j0, aad, cipher, mut tag) }
+
+pub fn gcm_roots() needs { chip.Chip } {
+    let keys: [u8; 240] = [0u8; 240]
+    let batch: [u8; 256] = [0u8; 256]
+    let tag: [u8; 16] = [0u8; 16]
+    gcm_keys(keys, mut batch)
+    gcm_encrypt(keys, 10, mut batch)
+    gcm_h(keys, mut batch)
+    gcm_tag(keys, tag, [], [], mut batch[0..16])
+}

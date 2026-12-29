@@ -1,0 +1,344 @@
+namespace scene
+
+// The software renderer: rectangles and glyphs into RGB565, with the integer formulas of
+// Slint's renderer (bench/cases/scene/MOTEUR.md). It draws any part of the screen into a
+// buffer of the caller and allocates nothing.
+
+/// The side of the square screen, in pixels.
+pub const SIZE: i32 = 466
+
+/// A rectangle of the screen, in pixels.
+@derive(Copy, Eq)
+pub struct Area {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+pub const SCREEN: Area = Area { x: 0, y: 0, w: 466, h: 466 }
+
+pub fn Area.meet(a: Area, b: Area) -> Area {
+    let x = std.num.max(a.x, b.x)
+    let y = std.num.max(a.y, b.y)
+    let w = std.num.max(std.num.min(a.x + a.w, b.x + b.w) - x, 0)
+    let h = std.num.max(std.num.min(a.y + a.h, b.y + b.h) - y, 0)
+    Area { x, y, w, h }
+}
+
+pub fn Area.is_empty(a: Area) -> bool { a.w <= 0 || a.h <= 0 }
+
+/// The smallest area that holds both.
+pub fn Area.join(a: Area, b: Area) -> Area {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    let x = std.num.min(a.x, b.x)
+    let y = std.num.min(a.y, b.y)
+    Area { x, y, w: std.num.max(a.x + a.w, b.x + b.w) - x, h: std.num.max(a.y + a.h, b.y + b.h) - y }
+}
+
+/// A color that is not premultiplied, or, inside the renderer, one that is.
+@derive(Copy, Eq)
+pub struct Rgba {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+/// A rectangle: geometry on screen, corner radii top-left, top-right, bottom-right,
+/// bottom-left, and a border inside it.
+@derive(Copy)
+pub struct Box {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub tl: f32
+    pub tr: f32
+    pub br: f32
+    pub bl: f32
+    pub border: f32
+    pub color: Rgba
+    pub border_color: Rgba
+    pub clip: Area
+}
+
+/// One glyph: where its bitmap goes and where its coverage bytes are.
+@derive(Copy, Eq)
+pub struct Mark {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+    pub at: u64
+    pub color: Rgba
+    pub clip: Area
+}
+
+@derive(Copy)
+pub enum Op { Rect(Box), Glyph(Mark) }
+
+/// A frame as the list of what is drawn, in order.
+pub struct Picture {
+    pub background: Rgba
+    pub ops: Vec<Op>
+}
+
+/// No frame yet: the first one differs from it everywhere.
+pub fn Picture.new() -> Picture {
+    Picture { background: Rgba { r: 0, g: 0, b: 0, a: 0 }, ops: [] }
+}
+
+/// The pixels that `op` may change.
+pub fn Op.bounds(op: Op) -> Area {
+    match op {
+        .Rect(b) => {
+            let x = round(b.x)
+            let y = round(b.y)
+            let around = Area { x, y, w: round(b.x + b.w) - x, h: round(b.y + b.h) - y }
+            around.meet(b.clip).meet(SCREEN)
+        }
+        .Glyph(m) => Area { x: m.x, y: m.y, w: m.w, h: m.h }.meet(m.clip).meet(SCREEN)
+    }
+}
+
+fn same(a: Op, b: Op) -> bool {
+    match a {
+        .Glyph(m) => match b {
+            .Glyph(n) => m == n
+            .Rect(_) => false
+        }
+        .Rect(p) => match b {
+            .Glyph(_) => false
+            .Rect(q) => p.x == q.x && p.y == q.y && p.w == q.w && p.h == q.h && p.tl == q.tl
+                && p.tr == q.tr && p.br == q.br && p.bl == q.bl && p.border == q.border
+                && p.color == q.color && p.border_color == q.border_color && p.clip == q.clip
+        }
+    }
+}
+
+/// The most areas a frame is redrawn in.
+const AREAS: u64 = 8
+
+fn add_area(mut areas: Vec<Area>, area: Area) {
+    if area.is_empty() { return }
+    let grown = area
+    let i: u64 = 0
+    while i < areas.len() {
+        if !areas[i].meet(grown).is_empty() {
+            grown = grown.join(areas[i])
+            areas[i] = areas[areas.len() - 1]
+            areas.truncate(areas.len() - 1)
+            i = 0
+        } else {
+            i += 1
+        }
+    }
+    if areas.len() < AREAS {
+        areas.push(grown)
+    } else {
+        areas[0] = areas[0].join(grown)
+    }
+}
+
+/// Writes into `areas` what differs between two frames: nothing when they are the same.
+/// Operations are compared in order, after the ones that both frames start and end with.
+pub fn damage(old: Picture, new: Picture, mut areas: Vec<Area>) {
+    areas.clear()
+    if old.background != new.background {
+        areas.push(SCREEN)
+        return
+    }
+    let before = old.ops.len()
+    let after = new.ops.len()
+    let shortest = std.num.min(before, after)
+    let head: u64 = 0
+    while head < shortest && same(old.ops[head], new.ops[head]) { head += 1 }
+    let tail: u64 = 0
+    while tail < shortest - head && same(old.ops[before - 1 - tail], new.ops[after - 1 - tail]) { tail += 1 }
+    if before == after {
+        for i in head..after - tail {
+            if !same(old.ops[i], new.ops[i]) {
+                add_area(mut areas, old.ops[i].bounds())
+                add_area(mut areas, new.ops[i].bounds())
+            }
+        }
+        return
+    }
+    for i in head..before - tail { add_area(mut areas, old.ops[i].bounds()) }
+    for i in head..after - tail { add_area(mut areas, new.ops[i].bounds()) }
+}
+
+fn premultiply(c: Rgba) -> Rgba {
+    if c.a == 255 { return c }
+    let a = c.a.to_u32()
+    Rgba {
+        r: (c.r.to_u32() * a / 255).to_u8()
+        g: (c.g.to_u32() * a / 255).to_u8()
+        b: (c.b.to_u32() * a / 255).to_u8()
+        a: c.a
+    }
+}
+
+/// RGB565 by truncation, for an opaque color.
+fn opaque(c: Rgba) -> u16 {
+    ((c.r.to_u16() >> 3) << 11) | ((c.g.to_u16() >> 2) << 5) | (c.b.to_u16() >> 3)
+}
+
+/// A premultiplied color over a pixel.
+@overflow(wrap)
+@inline
+fn blend(pixel: u16, c: Rgba) -> u16 {
+    let k = (255 - c.a.to_u32() + 4) >> 3
+    let p = pixel.to_u32()
+    let e = (p & 0xF81F) | ((p & 0x07E0) << 16)
+    let color = ((c.r.to_u32() << 13) | (c.g.to_u32() << 24) | (c.b.to_u32() << 2)) & 0xFC1F03E0
+    let s = e * k + color
+    (((s >> 21) & 0x07E0) | ((s >> 5) & 0xF81F)).to_u16()
+}
+
+/// Fills a run of pixels with a premultiplied color. The 32-bit counters take a third of the
+/// instructions of 64-bit ones on the chip.
+fn paint(mut run: [u16], c: Rgba) {
+    if c.a == 0 { return }
+    let count = run.len().to_u32()
+    let i: u32 = 0
+    if c.a == 255 {
+        let solid = opaque(c)
+        while i < count {
+            run[i.to_u64()] = solid
+            i += 1
+        }
+    } else {
+        while i < count {
+            run[i.to_u64()] = blend(run[i.to_u64()], c)
+            i += 1
+        }
+    }
+}
+
+/// Fills `area`, already inside `clip`, of a buffer whose first pixel is the corner of `clip`.
+fn fill(mut out: [u16], stride: u64, origin: Area, area: Area, c: Rgba) {
+    if area.is_empty() || c.a == 0 { return }
+    let left = (area.x - origin.x).to_u64()
+    for y in area.y..area.y + area.h {
+        let start = (y - origin.y).to_u64() * stride + left
+        paint(mut out[start..start + area.w.to_u64()], c)
+    }
+}
+
+/// Draws the part `area` of the frame into `out`: the pixel at `area.x`, `area.y` is `out[0]`
+/// and each line starts `stride` pixels after the previous one. `data` is the letters file.
+pub fn render(picture: Picture, data: [u8], area: Area, mut out: [u16], stride: u64) {
+    let shown = area.meet(SCREEN)
+    if shown.is_empty() { return }
+    fill(mut out, stride, shown, shown, picture.background)
+    for op in picture.ops {
+        match op {
+            .Rect(b) => draw_box(b, shown, mut out, stride)
+            .Glyph(m) => draw_mark(m, data, shown, mut out, stride)
+        }
+    }
+}
+
+fn draw_mark(m: Mark, data: [u8], area: Area, mut out: [u16], stride: u64) {
+    let seen = Area { x: m.x, y: m.y, w: m.w, h: m.h }.meet(m.clip).meet(area)
+    if seen.is_empty() { return }
+    let alpha = m.color.a.to_u32()
+    let solid = opaque(m.color)
+    let width = seen.w.to_u32()
+    for y in seen.y..seen.y + seen.h {
+        let from = m.at + ((y - m.y) * m.w + (seen.x - m.x)).to_u64()
+        let to = (y - area.y).to_u64() * stride + (seen.x - area.x).to_u64()
+        let end = width.to_u64()
+        draw_covers(data[from..from + end], mut out[to..to + end], m.color, alpha, solid)
+    }
+}
+
+/// One line of a glyph.
+fn draw_covers(covers: [u8], mut line: [u16], color: Rgba, alpha: u32, solid: u16) {
+    let count = std.num.min(covers.len().to_u32(), line.len().to_u32())
+    let n: u32 = 0
+    while n < count {
+        let i = n.to_u64()
+        n += 1
+        let cover = covers[i].to_u32()
+        if cover == 0 { continue }
+        if alpha != 255 { cover = cover * alpha / 255 }
+        if cover == 255 {
+            line[i] = solid
+        } else {
+            line[i] = blend(line[i], premultiply(Rgba { r: color.r, g: color.g, b: color.b, a: cover.to_u8() }))
+        }
+    }
+}
+
+fn kept(under: u8, keep: u32, above: u8) -> u8 { (under.to_u32() * keep / 255 + above.to_u32()).to_u8() }
+
+/// One color for a half-transparent border over the color of the rectangle.
+fn over_background(color: Rgba, border: Rgba) -> Rgba {
+    let keep = 255 - border.a.to_u32()
+    let a = color.a.to_u32() + border.a.to_u32() - color.a.to_u32() * border.a.to_u32() / 255
+    Rgba {
+        r: kept(color.r, keep, border.r)
+        g: kept(color.g, keep, border.g)
+        b: kept(color.b, keep, border.b)
+        a: a.to_u8()
+    }
+}
+
+fn draw_box(b: Box, area: Area, mut out: [u16], stride: u64) {
+    let left = std.f32.max(b.x, b.clip.x.to_f32())
+    let top = std.f32.max(b.y, b.clip.y.to_f32())
+    let right = std.f32.min(b.x + b.w, (b.clip.x + b.clip.w).to_f32())
+    let bottom = std.f32.min(b.y + b.h, (b.clip.y + b.clip.h).to_f32())
+    if right <= left || bottom <= top { return }
+    let line = premultiply(b.border_color)
+    let width = if line.a == 0 { 0 } else { b.border.to_i32() }
+    let color = premultiply(b.color)
+    if line.a > 0 && line.a < 255 { line = over_background(color, line) }
+    let tl = b.tl.to_i32()
+    let tr = b.tr.to_i32()
+    let br = b.br.to_i32()
+    let bl = b.bl.to_i32()
+    if tl == 0 && tr == 0 && br == 0 && bl == 0 {
+        let x0 = round(b.x)
+        let y0 = round(b.y)
+        let x1 = round(b.x + b.w)
+        let y1 = round(b.y + b.h)
+        let seen = b.clip.meet(area)
+        let inner = Area { x: x0 + width, y: y0 + width, w: x1 - x0 - 2 * width, h: y1 - y0 - 2 * width }
+        fill(mut out, stride, area, inner.meet(seen), color)
+        if line.a > 0 {
+            fill(mut out, stride, area, Area { x: x0, y: y0, w: x1 - x0, h: width }.meet(seen), line)
+            fill(mut out, stride, area, Area { x: x0, y: y1 - width, w: x1 - x0, h: width }.meet(seen), line)
+            fill(mut out, stride, area, Area { x: x0, y: y0 + width, w: width, h: y1 - y0 - 2 * width }.meet(seen), line)
+            fill(mut out, stride, area, Area { x: x1 - width, y: y0 + width, w: width, h: y1 - y0 - 2 * width }.meet(seen), line)
+        }
+        return
+    }
+    let x0 = round(left)
+    let y0 = round(top)
+    let shown = Area { x: x0, y: y0, w: round(right) - x0, h: round(bottom) - y0 }
+    let seen = shown.meet(area)
+    if seen.is_empty() { return }
+    // The pixels of the whole shape that are not drawn, on each side.
+    let cut_left = (left - b.x + 0.00001).to_i32()
+    let cut_right = (b.x + b.w - right + 0.00001).to_i32()
+    let shape = Shape {
+        tl, tr, br, bl
+        left: cut_left + seen.x - shown.x
+        top: (top - b.y + 0.00001).to_i32()
+        right: cut_right + shown.x + shown.w - seen.x - seen.w
+        bottom: (b.y + b.h - bottom + 0.00001).to_i32()
+        border: width
+        border_color: line
+        color
+    }
+    let w = seen.w.to_u64()
+    for y in seen.y..seen.y + seen.h {
+        let start = (y - area.y).to_u64() * stride + (seen.x - area.x).to_u64()
+        rounded_line(mut out[start..start + w], y - shown.y, shown.h, shape)
+    }
+}

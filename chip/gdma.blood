@@ -1,0 +1,18 @@
+namespace chip.gdma
+
+// Le DMA général, partagé par l'écran (canal 0) et le son (canal 1).
+
+const MISC_CONF: u32 = 0x6003f3c8
+const AHBM_RST: u32 = 1
+/// Horloge des registres : levée ici seulement, elle dit que le DMA est déjà ouvert.
+const CLK_EN: u32 = 1 << 4
+
+/// Sort le DMA du reset, une seule fois : un second couperait les transferts des autres canaux.
+pub fn open() needs { chip.Chip } {
+    if chip.Chip.read(0x600c001c) & 64 != 0 && chip.Chip.read(MISC_CONF) & CLK_EN != 0 { return }
+    chip.Chip.write(0x600c001c, chip.Chip.read(0x600c001c) | 64)
+    chip.Chip.write(0x600c0024, chip.Chip.read(0x600c0024) | 64)
+    chip.Chip.write(0x600c0024, chip.Chip.read(0x600c0024) & 0xffffffbf)
+    chip.Chip.write(MISC_CONF, AHBM_RST)
+    chip.Chip.write(MISC_CONF, CLK_EN)
+}

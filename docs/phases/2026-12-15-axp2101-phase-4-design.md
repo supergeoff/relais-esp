@@ -1,5 +1,7 @@
 # Phase 4 : télémétrie AXP2101 en Rust
 
+> Les chemins de code et de scripts cités ici sont ceux de la version Rust, gardée à l’étiquette Git `pre-blood`.
+
 ## But
 
 Sur la Waveshare ESP32-S3 Touch AMOLED 1.75C, le firmware affiche l’état de la batterie et d’ALDO1 sur le port série, tout en conservant l’animation Slint de la phase 3. Le niveau de batterie doit concorder avec l’exemple fournisseur `01_AXP2101` dans les mêmes conditions de mesure.

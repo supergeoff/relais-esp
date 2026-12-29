@@ -1,0 +1,504 @@
+/// Reader of `bench/cases/net-control`: the control task of `net` over the radio, the servers and the
+/// flash of the recorder. Its waits move the clock, and the clock moves the script.
+namespace bench.net_control
+
+/// Where the actions of the script fall: 5 ms after the timers that count from the boot.
+priv const GRID: u64 = 5
+
+/// An association or a request, and what the world answers, as `bench/recorder-net` names it.
+priv struct World {
+    now: u64 = 0
+    script: Vec<std.json.Value>
+    next: u64 = 0
+    until: u64
+    /// Nothing is noted past the end.
+    over: bool = false
+    notes: Vec<str> = []
+    shown: Vec<str> = []
+    radio: bool = true
+    scan_ms: u64 = 0
+    seen: Option<Vec<badge.networks.Network>> = .Some([])
+    config: bool = true
+    join_ms: u64 = 0
+    join: Link = .Associated
+    joining: u64 = 0
+    associated: u64 = 0
+    dhcp_ms: u64 = 0
+    dropped: bool = false
+    time_ms: u64 = 0
+    time: Option<u64> = .None
+    release_ms: u64 = 0
+    release: Option<str> = .None
+    pending_verify: bool = false
+    screen: bool = false
+    touch: bool = false
+    /// How long the next write of the flash lasts, once.
+    write_ms: u64 = 0
+    /// When the board asked for the sleep, until its wait ends.
+    leaving: Option<u64> = .None
+    host: str = ""
+    answered: bool = false
+}
+
+@derive(Copy)
+priv enum Link {
+    Associated
+    Refused(u32)
+    Broken
+}
+
+priv fn World.note(mut w: World, text: str) {
+    if !w.over { w.notes.push("${w.now}:$text") }
+}
+
+priv fn note(world: view std.sync.Mutex<World>, text: str) {
+    world.with { mut w => w.note(text) }
+}
+
+priv fn hex_of(value: std.json.Value, key: str) -> Vec<u8> {
+    bench.case.unhex(bench.case.member(value, key).as_str().unwrap_or("")) ?? []
+}
+
+priv fn number(value: std.json.Value) -> u64 { value.as_u64().unwrap_or(0) }
+
+priv fn seen_of(value: std.json.Value) -> Option<Vec<badge.networks.Network>> {
+    if !value.is_array() { return .None }
+    let out: Vec<badge.networks.Network> = []
+    for i in 0..value.len() {
+        let ap = bench.case.member_at(value, i)
+        let ssid = bench.case.unhex(bench.case.member_at(ap, 0).as_str().unwrap_or("")) ?? []
+        let rssi = bench.case.member_at(ap, 1).as_i64().unwrap_or(0).to_i8()
+        let auth = chip.net.auth_of(number(bench.case.member_at(ap, 2)).to_u32())
+        if badge.networks.Network.new(ssid.view_of(), rssi, auth) is .Some(network) { out.push(network) }
+    }
+    .Some(out)
+}
+
+/// Changes the world. `false` for a key that the reader does not know.
+priv fn World.change(mut w: World, chip: view flash.Memory, set: std.json.Value) -> bool {
+    let .Object { keys, .. } = set else { return false }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let value = bench.case.member(set, key)
+        let on = value.as_bool().unwrap_or(false)
+        if key == "quiet" {}
+        else if key == "screen" { w.screen = on }
+        else if key == "touch" { w.touch = on }
+        else if key == "radio" { w.radio = on }
+        else if key == "scan_ms" { w.scan_ms = number(value) }
+        else if key == "scan" { w.seen = seen_of(value) }
+        else if key == "config" { w.config = on }
+        else if key == "join_ms" { w.join_ms = number(value) }
+        else if key == "join" {
+            w.join = if value.as_u64() is .Some(reason) { .Refused(reason.to_u32()) }
+                else if value.as_str() is .Some(_) { .Broken }
+                else { .Associated }
+        }
+        else if key == "dhcp_ms" { w.dhcp_ms = number(value) }
+        else if key == "flash" {
+            chip.refuse_writes(!on)
+            chip.refuse_erases(!on)
+        }
+        else if key == "erase" { chip.refuse_erases(!on) }
+        else if key == "write_ms" { w.write_ms = number(value) }
+        else if key == "time_ms" { w.time_ms = number(value) }
+        else if key == "time" { w.time = value.as_u64() }
+        else if key == "release_ms" { w.release_ms = number(value) }
+        else if key == "release" { w.release = value.as_str() }
+        else if key == "pending_verify" { w.pending_verify = on }
+        else { return false }
+    }
+    true
+}
+
+priv fn auth_name(auth: badge.networks.Auth) -> str {
+    match auth {
+        .Open => "Open"
+        .Wpa2 => "Wpa2"
+        .Wpa2Wpa3 => "Wpa2Wpa3"
+        .Wpa3 => "Wpa3"
+        .Unsupported => "Unsupported"
+    }
+}
+
+priv fn network_text(n: badge.networks.Network) -> str { "${bench.case.hex(n.ssid())}:${n.rssi}:${auth_name(n.auth)}" }
+
+priv fn command_of(name: str, step: std.json.Value) -> Option<badge.network.Command> {
+    match name {
+        "scan" => .Some(.Scan)
+        "rejoin" => .Some(.Rejoin)
+        "forget" => .Some(.Forget)
+        "check" => .Some(.CheckUpdate)
+        "install" => .Some(.Install)
+        "connect" => {
+            let auth: badge.networks.Auth = match bench.case.member(step, "auth").as_str().unwrap_or("") {
+                "Open" => .Open
+                "Wpa2" => .Wpa2
+                "Wpa2Wpa3" => .Wpa2Wpa3
+                "Wpa3" => .Wpa3
+                _ => .Unsupported
+            }
+            let ssid = hex_of(step, "ssid")
+            let password = hex_of(step, "password")
+            let .Some(credentials) = badge.credentials.Credentials.new(ssid.view_of(), password.view_of()) else { return .None }
+            .Some(.Connect(credentials.clone(), auth))
+        }
+        _ => .None
+    }
+}
+
+/// One action of the script.
+priv fn act(world: view std.sync.Mutex<World>, mailbox: view std.sync.Mutex<net.control.Mailbox>, chip: view flash.Memory, step: std.json.Value) {
+    let set = bench.case.member(step, "set")
+    if set.is_object() {
+        let known: bool = world.with { mut w => w.change(chip, set) }
+        if !known { note(world, "réglage inconnu") }
+        let quiet = bench.case.member(set, "quiet").as_bool()
+        if quiet is .Some(on) { mailbox.with { mut m => m.quiet = on } }
+        return
+    }
+    let app = bench.case.member(step, "app").as_str().unwrap_or("")
+    if command_of(app, step) is .Some(command) {
+        let accepted = mailbox.with { mut m => m.request(move command) }
+        note(world, "asked $app $accepted")
+        return
+    }
+    let radio = provide { net.control.MailboxRadio(mailbox) } {
+        let known = true
+        if app == "on" { badge.network.Radio.on() }
+        else if app == "off" { badge.network.Radio.off() }
+        else if app == "cancel" { badge.network.Radio.cancel() }
+        else if app == "take_scan" {
+            let out = [badge.networks.Network.empty(); 8]
+            let text = "list none"
+            if badge.network.Radio.take_scan(mut out) is .Some(count) {
+                text = "list"
+                for i in 0..count { text = "$text ${network_text(out[i])}" }
+            }
+            note(world, text)
+        } else { known = false }
+        known
+    }
+    if radio { return }
+    if app == "keep" {
+        let memory = badge.memory.Memory.default()
+        memory.notes.phone_name = bench.case.member(step, "name").as_str().unwrap_or("")
+        mailbox.with { mut m => m.keep(memory.clone()) }
+    }
+    else if app == "erase_phone" { mailbox.with { mut m => m.erase_phone() } }
+    else if app == "sleep" {
+        world.with { mut w => w.leaving = .Some(w.now) }
+        mailbox.with { mut m => m.sleep = true }
+    }
+    else if app == "lost" { world.with { mut w => w.dropped = true } }
+    else { note(world, "action inconnue") }
+}
+
+/// The actions due by now.
+priv fn play(world: view std.sync.Mutex<World>, mailbox: view std.sync.Mutex<net.control.Mailbox>, chip: view flash.Memory) {
+    loop {
+        let due: Option<std.json.Value> = world.with { mut w => {
+            if w.next >= w.script.len() || number(bench.case.member(w.script[w.next], "at")) > w.now { return .None }
+            w.next += 1
+            .Some(w.script[w.next - 1].clone())
+        } }
+        let .Some(step) = due else { return }
+        act(world, mailbox, chip, step)
+    }
+}
+
+/// What the screen and the flash show, a line each. The flash is read by a map of its own.
+priv fn shown(mailbox: view std.sync.Mutex<net.control.Mailbox>) -> Vec<str> needs { flash.Flash } {
+    let out: Vec<str> = provide { net.control.MailboxRadio(mailbox) } {
+        let status = "status ${bench.badge_network.status_name(badge.network.Radio.status())}"
+        let saved = match badge.network.Radio.saved() {
+            .Some(n) => "saved ${network_text(n)}"
+            .None => "saved none"
+        }
+        let available = match badge.network.Radio.available() {
+            .Some(v) => "available ${v.text()}"
+            .None => "available none"
+        }
+        [status, saved, available]
+    }
+    let doing: Option<badge.network.Work> = mailbox.with { mut m => m.work }
+    let work = match doing {
+        .Some(.Join) => "work Join"
+        .Some(.Update) => "work Update"
+        .None => "work none"
+    }
+    let log: Vec<str> = []
+    let wifi = "flash illisible"
+    let memory = "flash illisible"
+    if flash.records.open(0, FLASH_BYTES, mut log) is .Some(records) {
+        wifi = match flash.records.load_wifi(mut records) {
+            .Some(c) => "flash wifi ${bench.case.hex(c.ssid())} ${bench.case.hex(c.password())}"
+            .None => "flash wifi none"
+        }
+        let kept = flash.records.load_memory(mut records)
+        memory = "flash memory ${kept.notes.phone_name} ${kept.notes.beep}"
+    }
+    [out[0].clone(), work, out[1].clone(), out[2].clone(), wifi, memory]
+}
+
+priv const FLASH_BYTES: u32 = 0x4000
+
+/// Notes what changed since the last wait.
+priv fn settle(world: view std.sync.Mutex<World>, mailbox: view std.sync.Mutex<net.control.Mailbox>) needs { flash.Flash } {
+    let now = shown(mailbox)
+    world.with { mut w => {
+        for i in 0..now.len() {
+            if i >= w.shown.len() || w.shown[i] != now[i] { w.note(now[i]) }
+        }
+        w.shown = now.clone()
+    } }
+}
+
+/// The board stops waiting for the saves, as `chip.app` does before the deep sleep.
+priv fn leave(world: view std.sync.Mutex<World>, mailbox: view std.sync.Mutex<net.control.Mailbox>) {
+    let (since, now): (Option<u64>, u64) = world.with { mut w => (w.leaving, w.now) }
+    if since is .Some(at) && (mailbox.with { mut m => m.saves_over(at, now) }) is .Some(_) {
+        note(world, "asleep")
+        world.with { mut w => w.leaving = .None }
+    }
+}
+
+/// `ms` pass, with the actions that fall in them. The task is put to sleep at the end of the case.
+priv fn pass(world: view std.sync.Mutex<World>, mailbox: view std.sync.Mutex<net.control.Mailbox>, chip: view flash.Memory, ms: u64)
+    needs { flash.Flash }
+{
+    let left = ms
+    while left > 0 {
+        settle(world, mailbox)
+        let over = world.with { mut w => {
+            if w.now >= w.until {
+                w.over = true
+                return true
+            }
+            w.now += GRID
+            false
+        } }
+        if over {
+            mailbox.with { mut m => m.sleep = true }
+            return
+        }
+        play(world, mailbox, chip)
+        leave(world, mailbox)
+        left = left.saturating_sub(GRID)
+    }
+}
+
+priv layer BenchStation(world: view std.sync.Mutex<World>, mailbox: view std.sync.Mutex<net.control.Mailbox>, chip: view flash.Memory):
+    net.control.Station needs { flash.Flash }
+{
+    fn start() -> bool {
+        note(world, "start")
+        world.with { mut w => w.radio }
+    }
+    fn stop() { note(world, "stop") }
+    fn scan(limit_ms: u32) -> Option<Vec<badge.networks.Network>> {
+        note(world, "scan")
+        let limit = limit_ms.to_u64()
+        let needed = world.with { mut w => w.scan_ms }
+        pass(world, mailbox, chip, std.num.min(needed, limit))
+        if needed >= limit { return .None }
+        world.with { mut w => w.seen.clone() }
+    }
+    fn join(ssid: [u8], password: [u8]) -> bool {
+        note(world, if password.len() == 0 {
+            "join ${bench.case.hex(ssid)} open"
+        } else {
+            "join ${bench.case.hex(ssid)} wpa2 ${bench.case.hex(password)}"
+        })
+        world.with { mut w => {
+            w.joining = w.now
+            w.config
+        } }
+    }
+    fn link() -> net.control.Link {
+        world.with { mut w => {
+            if w.now < w.joining + w.join_ms { return .Waiting }
+            match w.join {
+                .Associated => {
+                    w.associated = w.now
+                    w.dropped = false
+                    .Associated
+                }
+                .Refused(reason) => .Failed(reason)
+                .Broken => .Broken
+            }
+        } }
+    }
+    fn address() -> bool { world.with { mut w => w.now >= w.associated + w.dhcp_ms } }
+    fn disconnect() { note(world, "disconnect") }
+    fn lost() -> bool { world.with { mut w => std.mem.replace(mut w.dropped, false) } }
+}
+
+priv layer BenchDevice(world: view std.sync.Mutex<World>, mailbox: view std.sync.Mutex<net.control.Mailbox>, chip: view flash.Memory):
+    net.control.Device needs { flash.Flash }
+{
+    fn screen_ready() -> bool { world.with { mut w => w.screen } }
+    fn touch_ready() -> bool { world.with { mut w => w.touch } }
+    fn sleep_ms(ms: u32) {
+        // The polls of the task fall on every instant of the script: their period is no behaviour.
+        pass(world, mailbox, chip, if ms == net.control.POLL_MS { GRID } else { ms.to_u64() })
+    }
+}
+
+/// The three servers. Their own exchanges are in `net-formats/scenarios`.
+priv layer Servers(world: view std.sync.Mutex<World>, mailbox: view std.sync.Mutex<net.control.Mailbox>, chip: view flash.Memory):
+    net.https.Dialer needs { flash.Flash }
+{
+    fn resolve(host: str, deadline: u64) -> net.https.Resolved {
+        world.with { mut w => {
+            w.host = host.clone()
+            w.answered = false
+        } }
+        match host {
+            "www.cloudflare.com" => .Address(1)
+            "api.github.com" => {
+                note(world, "check")
+                pass(world, mailbox, chip, world.with { mut w => w.release_ms })
+                if (world.with { mut w => w.release.is_some() }) { .Address(1) } else { .Failed }
+            }
+            _ => {
+                note(world, "install")
+                .Failed
+            }
+        }
+    }
+    fn connect(address: u32, deadline: u64) -> net.https.Dialed { .Open }
+    fn handshake(host: str, root: net.https.Anchor, now: Option<u64>, deadline: u64) -> net.https.Shake {
+        if host == "www.cloudflare.com" {
+            note(world, match now {
+                .Some(unix) => "time $unix"
+                .None => "time unknown"
+            })
+        }
+        .Done
+    }
+    fn send(data: [u8], deadline: u64) -> bool { true }
+    fn receive(mut into: Vec<u8>, max: u64, deadline: u64) -> net.https.Received {
+        into.clear()
+        let first = world.with { mut w => !std.mem.replace(mut w.answered, true) }
+        if !first { return .End }
+        let clock = world.with { mut w => w.host == "www.cloudflare.com" }
+        if clock { pass(world, mailbox, chip, world.with { mut w => w.time_ms }) }
+        let text: Option<str> = world.with { mut w => if clock {
+            match w.time {
+                .Some(unix) => .Some("HTTP/1.1 200 OK\r\n\r\nts=$unix.123\n")
+                .None => .None
+            }
+        } else {
+            let body = "{\"tag_name\":\"v${w.release ?? ""}\",\"assets\":[{\"name\":\"board-esp.bin\",\"size\":10000,\"digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\"}]}"
+            .Some("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+        } }
+        let .Some(answer) = text else { return .Failed("IoError") }
+        for i in 0..answer.len() { into.push(answer.byte(i)) }
+        .Data
+    }
+    fn close() {}
+    fn abort() {}
+}
+
+priv layer BenchSlots(world: view std.sync.Mutex<World>): net.ota.Slots {
+    fn open() fails { net.ota.SlotFault } {}
+    fn booted() -> Option<flash.partitions.AppPartitionSubType> fails { net.ota.SlotFault } { .Some(.Ota(0)) }
+    fn selected() -> flash.partitions.AppPartitionSubType fails { net.ota.SlotFault } { .Ota(0) }
+    fn state() -> badge.ota_logic.SlotState fails { net.ota.SlotFault } {
+        if (world.with { mut w => w.pending_verify }) { .PendingVerify } else { .Valid }
+    }
+    fn set_state(state: badge.ota_logic.SlotState) fails { net.ota.SlotFault } {
+        note(world, match state {
+            .Valid => "valid"
+            .Invalid => "invalid"
+            _ => "autre état"
+        })
+    }
+    fn next() -> (flash.partitions.AppPartitionSubType, u32) fails { net.ota.SlotFault } { (.Ota(1), 0) }
+    fn erase(from: u32, to: u32) fails { net.ota.SlotFault } {}
+    fn write(at: u32, data: [u8]) fails { net.ota.SlotFault } {}
+    fn activate_next() fails { net.ota.SlotFault } {}
+    fn select(slot: flash.partitions.AppPartitionSubType) fails { net.ota.SlotFault } {}
+    fn read_head(slot: flash.partitions.AppPartitionSubType, len: u32) -> Vec<u8> fails { net.ota.SlotFault } { [] }
+}
+
+priv layer BenchBoard: net.ota.Board {
+    fn arm_watchdog(secs: u64) -> bool { true }
+    fn disarm_watchdog() {}
+    fn restart() {}
+    fn sleep_ms(ms: u32) {}
+    fn publish(status: badge.network.UpdateStatus) {}
+}
+
+priv layer BenchClock(world: view std.sync.Mutex<World>): net.Clock {
+    fn now_ms() -> u64 { world.with { mut w => w.now } }
+}
+
+priv layer Quiet: net.Log {
+    fn info(line: str) {}
+    fn warn(line: str) {}
+    fn error(line: str) {}
+}
+
+/// The flash of the task, whose next write can last.
+priv layer BenchFlash(world: view std.sync.Mutex<World>, mailbox: view std.sync.Mutex<net.control.Mailbox>, memory: view flash.Memory):
+    flash.Flash
+{
+    fn read_size() -> u32 { provide { flash.Flash.Memory(memory) } { flash.Flash.read_size() } }
+    fn read(at: u32, len: u32) -> Vec<u8> fails { flash.Fault } {
+        provide { flash.Flash.Memory(memory) } { flash.Flash.read(at, len)? }
+    }
+    fn write(at: u32, data: [u8]) fails { flash.Fault } {
+        let ms: u64 = world.with { mut w => std.mem.replace(mut w.write_ms, 0) }
+        provide { flash.Flash.Memory(memory) } {
+            if ms > 0 { pass(world, mailbox, memory, ms) }
+            flash.Flash.write(at, data)?
+        }
+    }
+    fn erase(from: u32, to: u32) fails { flash.Fault } {
+        provide { flash.Flash.Memory(memory) } { flash.Flash.erase(from, to)? }
+    }
+}
+
+pub fn run(c: bench.case.Case) -> Option<str> {
+    let memory = flash.Memory.new(FLASH_BYTES.to_u64(), 4)
+    let script: Vec<std.json.Value> = []
+    let listed = bench.case.member(c.input, "script")
+    for i in 0..listed.len() { script.push(bench.case.member_at(listed, i)) }
+    let world: std.sync.Mutex<World> = std.sync.Mutex.new(World { script, until: number(bench.case.member(c.input, "until")) })
+    let mailbox: std.sync.Mutex<net.control.Mailbox> = std.sync.Mutex.new(net.control.Mailbox {})
+    provide { flash.Flash.Memory(memory), Quiet } {
+        let log: Vec<str> = []
+        let wifi = bench.case.member(c.input, "wifi")
+        if flash.records.open(0, FLASH_BYTES, mut log) is .Some(records) {
+            if wifi.is_array() {
+                let ssid = bench.case.unhex(bench.case.member_at(wifi, 0).as_str().unwrap_or("")) ?? []
+                let password = bench.case.unhex(bench.case.member_at(wifi, 1).as_str().unwrap_or("")) ?? []
+                if badge.credentials.Credentials.new(ssid.view_of(), password.view_of()) is .Some(kept) {
+                    let _ = flash.records.save_wifi(mut records, kept)
+                }
+            }
+            let control = net.control.Control.new(move records)
+            // The world of the boot is there before the task.
+            play(world, mailbox, memory)
+            provide {
+                BenchStation(world, mailbox, memory), BenchDevice(world, mailbox, memory), Servers(world, mailbox, memory),
+                BenchSlots(world), BenchBoard, BenchClock(world),
+            } {
+                control.boot(mailbox)
+                provide { BenchFlash(world, mailbox, memory) } { control.serve(mailbox) }
+            }
+            // Put to sleep before the end: nothing acts any more.
+            if !(world.with { mut w => w.over }) {
+                leave(world, mailbox)
+                while !(world.with { mut w => w.over }) { pass(world, mailbox, memory, GRID) }
+            }
+        }
+    }
+    let _ = mailbox.into_inner()
+    let done = world.into_inner()
+    let lines: Vec<std.json.Value> = []
+    for line in done.notes { lines.push(std.json.Value.Str(line.clone())) }
+    bench.case.diff(c.output, bench.badge_leaves.list(lines))
+}

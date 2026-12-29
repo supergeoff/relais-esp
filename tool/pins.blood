@@ -1,0 +1,68 @@
+namespace tool
+
+/// One archive at a frozen version, with the SHA-256 it must have and the program it brings.
+pub struct Archive {
+    name: str
+    url: str
+    sha256: str
+    program: str
+}
+
+const CLANG: str = "https://github.com/espressif/llvm-project/releases/download/esp-22.1.4_20260825/clang-esp-22.1.4_20260825-"
+const GCC: str = "https://github.com/espressif/crosstool-NG/releases/download/esp-15.2.0_20251204/xtensa-esp-elf-15.2.0_20251204-"
+const ESPFLASH: str = "https://github.com/esp-rs/espflash/releases/download/v4.7.0/espflash-"
+
+/// Clang, the Xtensa binutils and espflash for this machine.
+fn host_archives(os: std.os.Os, arch: std.os.CpuArch) -> Vec<Archive> fails { Error } {
+    match (os, arch) {
+        (.Linux, .X86_64) => [
+            Archive { name: "clang", url: "${CLANG}x86_64-linux-gnu.tar.xz", sha256: "4700ed4eb331d70d2e8b0846a233b299f43f958d2ab824ce886764d8bd6eb0a1", program: "bin/clang" },
+            Archive { name: "xtensa-esp-elf", url: "${GCC}x86_64-linux-gnu.tar.xz", sha256: "3d50f5cd5f173acfd524e07c1cd69bc99585731a415ca2e5bce879997fe602b8", program: "bin/xtensa-esp32s3-elf-gcc" },
+            Archive { name: "espflash", url: "${ESPFLASH}x86_64-unknown-linux-gnu.zip", sha256: "8ab3bafeb212ccb1d7a9c422936b9bc86f8b00fe2731053ed8ab875c8d2f0c4d", program: "espflash" },
+        ],
+        (.Linux, .Aarch64) => [
+            Archive { name: "clang", url: "${CLANG}aarch64-linux-gnu.tar.xz", sha256: "f194646d7bda2ddcdb2e016421a34177bf0eb115b5379256f4f3aa01f623cdf7", program: "bin/clang" },
+            Archive { name: "xtensa-esp-elf", url: "${GCC}aarch64-linux-gnu.tar.xz", sha256: "c8a8255009803036ba3def98a97a7134ee5a8ac5db048425e126fcf07f27ce1c", program: "bin/xtensa-esp32s3-elf-gcc" },
+            Archive { name: "espflash", url: "${ESPFLASH}aarch64-unknown-linux-gnu.zip", sha256: "3158e1c78f3e80ad0389c1d925b69736e1955a60b3cadf932e6d0d74d731b448", program: "espflash" },
+        ],
+        (.MacOs, .Aarch64) => [
+            Archive { name: "clang", url: "${CLANG}aarch64-apple-darwin.tar.xz", sha256: "2644010ec3da4a2db653dda99260c2a39d93625452e3bfb9e9b26c035b23e43c", program: "bin/clang" },
+            Archive { name: "xtensa-esp-elf", url: "${GCC}aarch64-apple-darwin.tar.xz", sha256: "68d3fb1e75c6bb1b88c6a2c74977abd51efd09b560a99149bafdcf403cb21941", program: "bin/xtensa-esp32s3-elf-gcc" },
+            Archive { name: "espflash", url: "${ESPFLASH}aarch64-apple-darwin.zip", sha256: "4313a4cf3e05036d4e1d8edeef938a11661eb5b9ba5759cabbf48ad4f6fbc180", program: "espflash" },
+        ],
+        _ => fail Error { message: "machine non prise en charge (Linux x86-64 ou arm64, macOS arm64)" },
+    }
+}
+
+/// The closed radio libraries: the crate the Rust firmware locked in Cargo.lock.
+const RADIO_URL: str = "https://static.crates.io/crates/esp-wifi-sys-esp32s3/esp-wifi-sys-esp32s3-0.4.0.crate"
+const RADIO_SHA: str = "e761129ff6192c3a1d479ae4cd3ce3785fce85e22a6eefbdaf727c19cd8f9e7c"
+
+const ROMS_URL: str = "https://github.com/espressif/esp-rom-elfs/releases/download/20260528/esp-rom-elfs-20260528.tar.gz"
+const ROMS_SHA: str = "caa463d3cbef2430a5a35847c1d9f2f152403b17a802050927ff60c8da54fe46"
+const ROM_ELF: str = "esp32s3_rev0_rom.elf"
+const ROM_ELF_SHA: str = "c0ce0f338d1de1bdc6efbef1591779a2a42c1ab7d759d3c6ae8ae63a7dd34cfd"
+
+const ROM_LD_URL: str = "https://raw.githubusercontent.com/espressif/esp-idf/v6.1.1/components/esp_rom/esp32s3/ld/"
+
+/// The ROM linker scripts of ESP-IDF v6.1.1: file name after `esp32s3.rom`, SHA-256.
+fn rom_scripts() -> Vec<(str, str)> {
+    [
+        (".ld", "3abed7ef1f85a810335b8f639ddee19f18fa9f7083253601548c25a17af62dc9"),
+        (".api.ld", "073eff064f4e6b679267f14e1bd379e06e2a15010667c41978316a9de8ec80eb"),
+        (".libc.ld", "1e3109bd7da3b57bbc918be215536ef97472896518ccc46a79ac906a43f0e0df"),
+        (".libgcc.ld", "12f69326e7449fe102b7df3d1d6582c4d7220daed6e852b129dc2c3ed77d7685"),
+        (".newlib.ld", "18fb868de9643b367e4659f4f7cb10423e67d7fc606e22b18e8c9358eff80106"),
+        (".newlib-nano.ld", "6b212a4252543d5158cbdeb2a77ad0f429c9275a5f28ce91fca45aca8f118cf0"),
+        (".newlib-time.ld", "f4fc4ddbae881269539a9ef0dd12b4d5af9c56ba477c02082176ca04864a5f0c"),
+        (".version.ld", "7bcf0cca05347badcf62305e625c305ad3ab0bb3d664a1954948da8a553d25c7"),
+        (".bt_funcs.ld", "71a43842269b770b4e10f668ac43506c68a6b6f5613a4210a657661c5d10c841"),
+        (".ble_50.ld", "be72bf8278ba01b79c6d47f5157d0cf9c598447dc27ddc06315e645d40453b59"),
+        (".ble_cca.ld", "5b9d1ab4b5cee46b146dae40a92f9c276b216a9628109965ac1d358302c03e42"),
+        (".ble_dtm.ld", "5b9288af41334c5810c008cb19aa923b6c8af0e12427722c49395d78c86544bc"),
+        (".ble_master.ld", "eb2d5a00da7a2aecb9ba6eb95adc3be1f32915cf60f0393fb18f13baa6edaee5"),
+        (".ble_scan.ld", "535eb04cc31ccd3a6293a6721969795f1260621e9d70e2ee1a37e6fccf314748"),
+        (".ble_smp.ld", "ce52737f756a3ea37dddb629528522d0daae5be91e2e477ef4e47946e96089e7"),
+        (".ble_test.ld", "dc7838124c468ebc44b64b8ea5d88e7740643e66a0223c864c8689d9be73e298"),
+    ]
+}

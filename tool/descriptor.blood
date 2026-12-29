@@ -1,0 +1,76 @@
+namespace tool
+
+fn push_field(mut out: std.bytes.Bytes, text: str, width: u64) {
+    for i in 0..width { out.push_byte(if i < text.len() { text.byte(i) } else { 0 }) }
+}
+
+/// The 256 bytes of `esp_app_desc_t`: espflash and the OTA code read them at the start of .rodata.
+fn app_descriptor(version: str, date: str, time: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_u32_le(0xabcd5432)
+    for _ in 0..3 { out.push_u32_le(0) }
+    push_field(mut out, version, 32)
+    push_field(mut out, "board-esp", 32)
+    push_field(mut out, time, 16)
+    push_field(mut out, date, 16)
+    push_field(mut out, "0.0.0", 32)
+    // SHA-256 of the ELF, written by espflash.
+    for _ in 0..32 { out.push_byte(0) }
+    out.push_u16_le(0)
+    out.push_u16_le(65535)
+    // log2 of the 64 KiB MMU page.
+    out.push_byte(16)
+    for _ in 0..75 { out.push_byte(0) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn descriptor_ir(bytes: [u8]) -> str {
+    let text = ""
+    for b in bytes {
+        let pair = hex([b])
+        text.push("\\")
+        text.push(pair)
+    }
+    "@esp_app_desc = constant [${bytes.len()} x i8] c\"$text\", section \".rodata_desc\", align 4\n"
+}
+
+/// The text between the first quotes that follow `prefix`, on the first line that starts with it.
+fn quoted_after(source: str, prefix: str) -> Option<str> {
+    for line in source.lines() {
+        let t: str = line.trim().clone()
+        if t.starts_with(prefix) {
+            let parts = t.split("\"")
+            return if parts.len() >= 3 && !parts[1].is_empty() { .Some(parts[1].clone()) } else { .None }
+        }
+    }
+    .None
+}
+
+/// The version of the application, from the manifest of the firmware package.
+fn package_version(manifest: str) -> str fails { Error } {
+    let .Some(version) = quoted_after(manifest, "version:") else { fail Error { message: "board/package.blood : version absente" } }
+    version
+}
+
+/// The version of the image, refused when the updater cannot read it, or when the firmware compares
+/// another one with the published release: the badge would then offer the same update forever.
+fn image_version(manifest: str, net_source: str) -> str fails { Error } {
+    let version = package_version(manifest)?
+    if badge.digits.version_triplet(std.bytes.of_str(version).view_of()).is_none() {
+        fail Error { message: "board/package.blood : la mise à jour ne sait pas lire la version $version" }
+    }
+    let compared = quoted_after(net_source, "pub const VERSION: str =") ?? "absente"
+    if compared != version {
+        fail Error { message: "version $version dans board/package.blood, mais $compared dans net/net.blood, que le badge compare aux releases" }
+    }
+    version
+}
+
+/// The IR held by the raw string of chip/boot.blood.
+fn boot_ir(source: str) -> str fails { Error } {
+    let bad = "chip/boot.blood : constante BOOT_LL introuvable"
+    let head = source.find("const BOOT_LL: str = r#\"") catch { _ => fail Error { message: bad } }
+    let from = source.find_from("r#\"", head) catch { _ => fail Error { message: bad } }
+    let to = source.find_from("\"#", from + 3) catch { _ => fail Error { message: bad } }
+    source[from + 3..to].clone()
+}

@@ -1,0 +1,106 @@
+namespace ble.crypto
+
+priv fn hex16(text: str) -> [u8; 16] {
+    let bytes = hex(text)
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16u64 { out[i] = bytes[i] }
+    out
+}
+
+priv fn hex32(text: str) -> [u8; 32] {
+    let bytes = hex(text)
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = bytes[i] }
+    out
+}
+
+priv fn hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let half: u8 = 0
+    let have = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let digit: u8 = if c >= '0' && c <= '9' { c - '0' } else { c - 'a' + 10 }
+        if have { out.push(half * 16 + digit) } else { half = digit }
+        have = !have
+    }
+    out
+}
+
+priv fn is(got: [u8], want: str) -> bool {
+    let w = hex(want)
+    if got.len() != w.len() { return false }
+    for i in 0..w.len() {
+        if got[i] != w[i] { return false }
+    }
+    true
+}
+
+// Core specification 5.4, Vol 3, Part H, Appendix D.
+
+const U: str = "20b003d2f297be2c5e2c83a7e9f9a5b9eff49111acf4fddbcc0301480e359de6"
+const V: str = "55188b3d32f6bb9a900afcfbeed4e72a59cb9ac2f19d7cfb6b4fdd49f47fc5fd"
+const DHKEY: str = "ec0234a357c8ad05341010a60a397d9b99796b13b4f866f1868d34f373bfa698"
+const N1: str = "d5cb8454d177733effffb2ec712baeab"
+const N2: str = "a6e8e7cc25a75f6e216583f7ff3dc4cf"
+const MACKEY: str = "2965f176a1084a02fd3f6a20ce636e20"
+
+priv fn a1() -> [u8; 7] { [0x00, 0x56, 0x12, 0x37, 0x37, 0xbf, 0xce] }
+
+priv fn a2() -> [u8; 7] { [0x00, 0xa7, 0x13, 0x70, 0x2d, 0xcf, 0xc1] }
+
+test "ble AES-CMAC of RFC 4493, the four examples (Core D.1)" {
+    let key = hex16("2b7e151628aed2a6abf7158809cf4f3c")
+    let message = hex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710")
+    assert is(aes.cmac(key, []), "bb1d6929e95937287fa37d129b756746")
+    assert is(aes.cmac(key, message.view_of()[0..16]), "070a16b46b4d4144f79bdd9dd04a287c")
+    assert is(aes.cmac(key, message.view_of()[0..40]), "dfa66747de9ae63030ca32611497c827")
+    assert is(aes.cmac(key, message.view_of()), "51f0bebf7e3b9d92fc49741779363cfe")
+}
+
+test "ble f4 sample data (Core D.2)" {
+    assert is(f4(hex(U).view_of(), hex(V).view_of(), hex16(N1), 0), "f2c916f107a9bd1cf1eda1bea974872d")
+}
+
+test "ble f5 sample data (Core D.3)" {
+    let keys = f5(hex32(DHKEY), hex16(N1), hex16(N2), a1(), a2())
+    assert is(keys.mac, MACKEY)
+    assert is(keys.ltk, "6986791169d7cd23980522b594750a38")
+}
+
+test "ble f6 sample data (Core D.4)" {
+    let r = hex16("12a3343bb453bb5408da42d20c2d0fc8")
+    assert is(f6(hex16(MACKEY), hex16(N1), hex16(N2), r, [0x01, 0x01, 0x02], a1(), a2()), "e3c473989cd0e8c5d26c0b09da958f61")
+}
+
+test "ble ah sample data (Core D.7), and the private address it makes" {
+    let irk = hex16("ec0234a357c8ad05341010a60a397d9b")
+    let hash = ah(irk, [0x70, 0x81, 0x94])
+    assert hash[0] == 0x0d && hash[1] == 0xfb && hash[2] == 0xaa
+    // As the radio and the bond hold them: least significant byte first.
+    assert resolves(reversed16(irk), [0xaa, 0xfb, 0x0d, 0x94, 0x81, 0x70])
+    assert !resolves(reversed16(irk), [0xab, 0xfb, 0x0d, 0x94, 0x81, 0x70])
+    assert !resolves(reversed16(irk), [0xaa, 0xfb, 0x0d, 0x94, 0x81, 0xf0])
+}
+
+test "ble P-256 sample data set 1 (Core Vol 2, Part G, 7.1.2.1)" {
+    let a = hex32("3f49f6d4a3c55f3874c9b3e3d2103f504aff607beb40b7995899b8a6cd3c1abd")
+    let b = hex32("55188b3d32f6bb9a900afcfbeed4e72a59cb9ac2f19d7cfb6b4fdd49f47fc5fd")
+    let public_a = public_key(a)
+    let public_b = public_key(b)
+    assert is(public_a, "20b003d2f297be2c5e2c83a7e9f9a5b9eff49111acf4fddbcc0301480e359de6dc809c49652aeb6d63329abf5a52155c766345c28fed3024741c8ed01589d28b")
+    assert is(public_b, "1ea1f0f01faf1d9609592284f19e4c0047b58afd8615a69f559077b22faaa1904c55f33e429dad377356703a9ab85160472d1130e28e36765f89aff915b1214a")
+    let .Some(shared) = shared_key(a, public_b) else {
+        assert false
+        return
+    }
+    assert is(shared, DHKEY)
+    let off = public_b
+    off[63] ^= 1
+    assert shared_key(a, off).is_none()
+}
+
+test "ble the passkey stays below a million" {
+    let rng = Rng.new([7; 32])
+    for _ in 0..200 { assert rng.passkey() < 1_000_000 }
+}

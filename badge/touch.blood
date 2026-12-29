@@ -1,0 +1,62 @@
+//! Follows one finger of the touch controller. A contact is `(track, x, y)`.
+namespace badge.touch
+
+@derive(Copy, Eq)
+pub enum Event {
+    Press(u16, u16)
+    Move(u16, u16)
+    Release(u16, u16)
+    Cancel
+}
+
+pub struct Pointer {
+    priv contact: Option<(u8, u16, u16)>
+    priv wait_for_lift: bool
+}
+
+pub fn Pointer.new() -> Pointer {
+    Pointer { contact: .None, wait_for_lift: false }
+}
+
+pub fn Pointer.update(mut p: Pointer, points: [Option<(u8, u16, u16)>; 2]) -> Option<Event> {
+    if p.wait_for_lift {
+        p.wait_for_lift = points[0].is_some() || points[1].is_some()
+        return .None
+    }
+    let previous = p.contact
+    p.contact = .None
+    for point in points {
+        let .Some(seen) = point else { continue }
+        let followed = match previous {
+            .Some(old) => seen.0 == old.0
+            .None => true
+        }
+        if followed {
+            let x: u16 = if seen.1 < 465 { seen.1 } else { 465 }
+            let y: u16 = if seen.2 < 465 { seen.2 } else { 465 }
+            p.contact = .Some((seen.0, x, y))
+            break
+        }
+    }
+    match previous {
+        .None => match p.contact {
+            .Some(new) => .Some(.Press(new.1, new.2))
+            .None => .None
+        }
+        .Some(old) => match p.contact {
+            .None => .Some(.Release(old.1, old.2))
+            .Some(new) => if old.0 != new.0 || old.1 != new.1 || old.2 != new.2 {
+                .Some(.Move(new.1, new.2))
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+pub fn Pointer.cancel(mut p: Pointer) -> Option<Event> {
+    if p.contact.is_none() { return .None }
+    p.contact = .None
+    p.wait_for_lift = true
+    .Some(.Cancel)
+}

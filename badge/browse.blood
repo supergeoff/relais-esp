@@ -1,0 +1,231 @@
+//! What the finger consults on top of the exchange, and sleep.
+namespace badge.browse
+
+/// The badge sleeps this long after the last gesture, button or call.
+pub const SLEEP_MS: u64 = 15_000
+/// A badge without a phone leaves the time to associate one.
+pub const UNPAIRED_SLEEP_MS: u64 = 120_000
+/// The Wi-Fi and update pages leave the time to type a password.
+pub const NETWORK_SLEEP_MS: u64 = 120_000
+
+/// Whether the content under the finger is scrolled to each end. Both for fixed content.
+@derive(Copy, Eq)
+pub struct ScrollEdge {
+    pub top: bool
+    pub bottom: bool
+}
+
+/// A finger on the screen. `scroll` tells whether a vertical swipe is free to open or close.
+pub fn badge.state.Badge.gesture(mut b: badge.state.Badge, now_ms: u64, gesture: badge.gesture.Gesture, scroll: ScrollEdge) needs { badge.network.Radio } {
+    b.tick(now_ms)
+    b.active_ms = now_ms
+    if b.asleep {
+        b.wake(now_ms)
+        return
+    }
+    let scrolls = match gesture {
+        .Up => !scroll.bottom
+        .Down => !scroll.top
+        _ => false
+    }
+    if b.alert_screen().is_some() {
+        b.alert_gesture(now_ms, gesture)
+        return
+    }
+    if scrolls || b.forgetting || b.installing() { return }
+    match b.browsing {
+        .Some(consulted) => b.close(consulted, gesture)
+        .None => if b.screen != .Listening && b.screen != .Pairing { b.open(gesture) }
+    }
+}
+
+/// The requests that wait, from the home screen.
+pub fn badge.state.Badge.open_list(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    b.tick(now_ms)
+    b.active_ms = now_ms
+    if b.screen() == .Home { b.browse(.Some(.Conversations)) }
+}
+
+priv fn badge.state.Badge.open(mut b: badge.state.Badge, gesture: badge.gesture.Gesture) needs { badge.network.Radio } {
+    let page: Option<badge.state.Screen> = match gesture {
+        .Left | .Right => .Some(.Conversations)
+        .Up => {
+            b.send(.AskMessages)
+            .Some(.Messages)
+        }
+        .Down => .Some(.Settings)
+        .Hold(_, _) => {
+            b.replay()
+            return
+        }
+        .Tap(_, _) => .None
+    }
+    b.browse(page)
+}
+
+/// A horizontal swipe closes, and so does the swipe opposite to the one that opened.
+priv fn badge.state.Badge.close(mut b: badge.state.Badge, consulted: badge.state.Screen, gesture: badge.gesture.Gesture) needs { badge.network.Radio } {
+    let across = gesture == .Left || gesture == .Right
+    // A network page goes back to the settings. The keyboard has its button.
+    if consulted == .Networks || consulted == .Update {
+        if across { b.browse(.Some(.Settings)) }
+        return
+    }
+    if consulted == .Password { return }
+    let back = across || (consulted == .Messages && gesture == .Down) || (consulted == .Settings && gesture == .Up)
+    if back { b.leave_browsing() }
+}
+
+pub fn badge.state.Badge.leave_browsing(mut b: badge.state.Badge) needs { badge.network.Radio } {
+    // Nothing hides an install.
+    if b.installing() { return }
+    b.browse(.None)
+    b.ready = false
+    b.forgetting = false
+}
+
+/// The phone says the last answer again, which a button can then cut.
+priv fn badge.state.Badge.replay(mut b: badge.state.Badge) {
+    let ready = b.screen == .Answer && b.can_replay && b.linked
+    if !ready || b.voice.is_some() { return }
+    b.muted = false
+    b.sent = b.turn
+    b.send(.Replay)
+}
+
+/// "Réponse prête": an answer waits behind the consulted screen.
+pub fn badge.state.Badge.answer_ready(b: badge.state.Badge) -> bool {
+    b.ready && b.screen == .Answer
+}
+
+/// A line of the list: 0 is a new conversation. It needs the phone.
+pub fn badge.state.Badge.choose(mut b: badge.state.Badge, now_ms: u64, row: u64) needs { badge.network.Radio } {
+    b.tick(now_ms)
+    b.active_ms = now_ms
+    if b.screen() != .Conversations || !b.linked { return }
+    if row == 0 {
+        b.cut_voice()
+        b.new_conversation()
+        return
+    }
+    let index = row - 1
+    // A title kept in flash has no identifier: the phone has not listed it on this start.
+    if index >= b.conversations.len() || b.conversations[index].id.len() == 0 { return }
+    let id = b.conversations[index].id.clone()
+    let title = b.conversations[index].title.clone()
+    b.cut_voice()
+    b.start_over(title)
+    b.current = .Some(id.clone())
+    b.close_message(id)
+    b.send(.Select(id.clone()))
+}
+
+pub fn badge.state.Badge.ask_forget(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    b.tick(now_ms)
+    if b.asleep { return }
+    b.active_ms = now_ms
+    b.forgetting = b.screen() == .Settings
+}
+
+pub fn badge.state.Badge.answer_forget(mut b: badge.state.Badge, now_ms: u64, yes: bool) needs { badge.network.Radio } {
+    b.tick(now_ms)
+    if b.asleep { return }
+    b.active_ms = now_ms
+    let asked = b.forgetting
+    b.forgetting = false
+    if asked && yes { b.forget() }
+}
+
+/// Back to pairing, with nothing left of the forgotten phone.
+priv fn badge.state.Badge.forget(mut b: badge.state.Badge) needs { badge.network.Radio } {
+    b.cut_voice()
+    b.forget_alerts()
+    b.send(.ForgetPhone)
+    b.start_over(badge.state.NEW_CONVERSATION.clone())
+    b.conversations.clear()
+    b.phone_name = ""
+    b.can_replay = false
+    b.call_open = false
+    b.pairing_code = .None
+    b.paired = false
+    b.outdated = .None
+    b.unsaved = true
+    b.screen = .Pairing
+}
+
+/// The touch that wakes the badge, which does nothing else. The caller then cancels
+/// its `Recognizer`, so that the same finger makes no gesture.
+pub fn badge.state.Badge.wake(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    b.active_ms = now_ms
+    if !b.rouse() { return }
+    b.sent = .None
+    b.end_turn()
+    b.clear_exchange()
+    b.messages.clear()
+    b.leave_browsing()
+    b.screen = if b.paired { .Home } else { .Pairing }
+}
+
+/// Leaves the rest, telling the phone. Tells whether the badge was asleep.
+pub fn badge.state.Badge.rouse(mut b: badge.state.Badge) -> bool {
+    let slept = b.asleep
+    b.asleep = false
+    if slept && b.linked { b.send(.Awake(true)) }
+    slept
+}
+
+pub fn badge.state.Badge.set_usb(mut b: badge.state.Badge, now_ms: u64, usb: bool) needs { badge.network.Radio } {
+    b.tick(now_ms)
+    if usb {
+        b.wake(now_ms)
+    } else if b.usb {
+        b.active_ms = now_ms
+    }
+    b.usb = usb
+}
+
+pub fn badge.state.Badge.end_call(mut b: badge.state.Badge, now_ms: u64) {
+    if b.call_open {
+        b.call_open = false
+        b.active_ms = now_ms
+    }
+}
+
+pub fn badge.state.Badge.sleep_when_due(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    // The idle time starts when an install stops, so that its failure can be read.
+    if b.installing() { b.active_ms = now_ms }
+    // The pairing screen without a code only waits for an association.
+    let pairing = b.screen == .Pairing
+    let paged = match b.browsing {
+        .Some(.Networks) | .Some(.Password) | .Some(.Update) => true
+        _ => false
+    }
+    let delay = if b.alert_screen().is_some() {
+        badge.alerts.ALERT_SLEEP_MS
+    } else if paged {
+        NETWORK_SLEEP_MS
+    } else if pairing {
+        UNPAIRED_SLEEP_MS
+    } else {
+        SLEEP_MS
+    }
+    let playing = match b.playing {
+        .Some(since) => now_ms.saturating_sub(since) < badge.state.PLAYING_LIMIT_MS
+        .None => false
+    }
+    let busy = b.usb
+        || b.call_open
+        // A replay is said outside any call.
+        || b.saying
+        || playing
+        || (b.pairing_code.is_some() && pairing)
+        || b.awaits_result()
+        || b.screen == .Listening || b.screen == .Working
+    if !busy && !b.asleep && now_ms.saturating_sub(b.active_ms) >= delay {
+        b.drop_shown_alert()
+        // The radio goes off with the page.
+        b.leave_browsing()
+        b.asleep = true
+        if b.linked { b.send(.Awake(false)) }
+    }
+}

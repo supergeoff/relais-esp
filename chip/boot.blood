@@ -1,0 +1,1174 @@
+namespace chip
+
+/// Les seules portes vers l'assembleur et l'IR de `chip.boot.IR`.
+extern service Chip {
+    fn read(at: u32) -> u32 = "chip_read"
+    fn write(at: u32, value: u32) = "chip_write"
+    /// Masque les niveaux 1 à 3 et rend l'ancien PS.
+    fn lock() -> u32 = "chip_lock"
+    fn unlock(ps: u32) = "chip_unlock"
+    fn intlevel() -> u32 = "chip_intlevel"
+    fn switch_now() = "chip_yield"
+    /// Surveille le bas de la pile `stack` et celui de la pile d'interruption.
+    fn guard(stack: u32) = "chip_guard"
+    /// Essai de MOVSP : rend `n`, multiple de 16.
+    fn movsp_probe(n: u32) -> u32 = "chip_movsp_probe"
+    /// Essai des registres BR et MAC16 : 0 s'ils ont gardé `v`.
+    fn context_probe(v: u32) -> u32 = "chip_context_probe"
+    fn ccount() -> u32 = "chip_ccount"
+    fn ints_pending() -> u32 = "chip_ints_pending"
+    fn ints_on(mask: u32) = "chip_ints_on"
+    fn ints_off(mask: u32) = "chip_ints_off"
+    fn ints_clear(mask: u32) = "chip_ints_clear"
+    /// Lève les interruptions logicielles du masque.
+    fn ints_set(mask: u32) = "chip_ints_set"
+    /// Profondeur d'interruption : 0 dans une tâche.
+    fn isr_depth() -> u32 = "chip_isr_depth"
+    /// Adresse et taille en octets d'une zone statique, voir `chip.kernel.Area`.
+    fn area(which: u32) -> u32 = "chip_area"
+    /// Adresse d'un point d'entrée, 0 s'il n'est pas lié dans ce programme.
+    fn entry(which: u32) -> u32 = "chip_entry"
+    fn call1(f: u32, a: u32) -> u32 = "chip_call1"
+    fn set_switch(from: u32, to: u32) = "chip_set_switch"
+    /// L'état vierge du runtime, dont les listes de travail sont à `lists`.
+    fn state_init(dst: u32, lists: u32) = "chip_state_init"
+    fn state_size() -> u32 = "chip_state_size"
+    fn copy(dst: u32, src: u32, len: u32) = "chip_copy"
+    /// Range à `dst`, aligné sur 4, les paires de pixels de `src`, octet fort d'abord.
+    fn pixels(dst: u32, src: [u16]) = "chip_pixels"
+    fn delay_us(us: u32) = "chip_delay_us"
+    fn reset() = "chip_reset"
+    /// Vrai (1) pour l'image de l'émulateur sans radio (`firmware --sim`).
+    fn sim() -> u32 = "chip_sim"
+    /// Vrai (1) pour l'image d'essai du retour arrière (`firmware --features ota-broken`).
+    fn broken() -> u32 = "chip_broken"
+    /// Verse les fenêtres de registres sur la pile et rend le pointeur de pile de l'appelant.
+    fn frames() -> u32 = "chip_frames"
+    /// Attend la prochaine interruption.
+    fn waiti() = "chip_waiti"
+    fn cpu_freq_hint(mhz: u32) = "chip_cpu_freq_hint"
+    fn regi2c(block: u32, host: u32, reg: u32, msb: u32, lsb: u32, data: u32) = "chip_regi2c"
+    fn opi_pins() = "chip_opi_pins"
+    /// Commande OPI DTR sur SPI1 vers la PSRAM (CS1) ; `tx`/`rx` sont des adresses de RAM interne.
+    fn opi(cmd: u32, addr: u32, dummy: u32, tx: u32, tx_bits: u32, rx: u32, rx_bits: u32) = "chip_opi"
+    fn psram_map(first_entry: u32, pages: u32) = "chip_psram_map"
+    /// Flash par la ROM, cache suspendu : 0 lecture, 1 écriture, 2 effacement de secteur.
+    fn flash(op: u32, at: u32, buf: u32, len: u32) -> u32 = "chip_flash"
+}
+
+/// Démarrage, vecteurs, commutation et accès à la puce : l'outil de construction lit ce texte et le compile.
+/// Trame de contexte (octets) : PC 0, PS 4, a0..a15 8..68, SAR 72, LBEG 76, LEND 80, LCOUNT 84, THREADPTR 88,
+/// SCOMPARE1 92, FCR 96, FSR 100, f0..f15 104..164, EXCCAUSE 168, EXCVADDR 172, BR 176, ACCLO 180, ACCHI 184, m0..m3 188..200.
+pub const BOOT_LL: str = r#"
+target datalayout = "e-m:e-p:32:32-v1:8:8-i64:64-i128:128-n32"
+target triple = "xtensa-esp-unknown-elf"
+; Trame de contexte (octets) : PC 0, PS 4, a0..a15 8..68, SAR 72, LBEG 76, LEND 80,
+; LCOUNT 84, THREADPTR 88, SCOMPARE1 92, FCR 96, FSR 100, f0..f15 104..164,
+; EXCCAUSE 168, EXCVADDR 172, BR 176, ACCLO 180, ACCHI 184, m0..m3 188..200. La trame de 256 octets laisse libre la zone ABI sous la pile.
+module asm ".section .iram.vectors, \22ax\22"
+module asm ".balign 1024"
+module asm ".global chip_vectors"
+module asm "chip_vectors:"
+; 0x000 débordement 4
+module asm "s32e a0, a5, -16"
+module asm "s32e a1, a5, -12"
+module asm "s32e a2, a5, -8"
+module asm "s32e a3, a5, -4"
+module asm "rfwo"
+module asm ".balign 64"
+; 0x040 retour 4
+module asm "chip_underflow4:"
+module asm "l32e a0, a5, -16"
+module asm "l32e a1, a5, -12"
+module asm "l32e a2, a5, -8"
+module asm "l32e a3, a5, -4"
+module asm "rfwu"
+module asm ".balign 64"
+; 0x080 débordement 8
+module asm "s32e a0, a9, -16"
+module asm "l32e a0, a1, -12"
+module asm "s32e a1, a9, -12"
+module asm "s32e a2, a9, -8"
+module asm "s32e a3, a9, -4"
+module asm "s32e a4, a0, -32"
+module asm "s32e a5, a0, -28"
+module asm "s32e a6, a0, -24"
+module asm "s32e a7, a0, -20"
+module asm "rfwo"
+module asm ".balign 64"
+; 0x0C0 retour 8
+module asm "chip_underflow8:"
+module asm "l32e a0, a9, -16"
+module asm "l32e a1, a9, -12"
+module asm "l32e a2, a9, -8"
+module asm "l32e a7, a1, -12"
+module asm "l32e a3, a9, -4"
+module asm "l32e a4, a7, -32"
+module asm "l32e a5, a7, -28"
+module asm "l32e a6, a7, -24"
+module asm "l32e a7, a7, -20"
+module asm "rfwu"
+module asm ".balign 64"
+; 0x100 débordement 12
+module asm "s32e a0, a13, -16"
+module asm "l32e a0, a1, -12"
+module asm "s32e a1, a13, -12"
+module asm "s32e a2, a13, -8"
+module asm "s32e a3, a13, -4"
+module asm "s32e a4, a0, -48"
+module asm "s32e a5, a0, -44"
+module asm "s32e a6, a0, -40"
+module asm "s32e a7, a0, -36"
+module asm "s32e a8, a0, -32"
+module asm "s32e a9, a0, -28"
+module asm "s32e a10, a0, -24"
+module asm "s32e a11, a0, -20"
+module asm "rfwo"
+module asm ".balign 64"
+; 0x140 retour 12
+module asm "chip_underflow12:"
+module asm "l32e a0, a13, -16"
+module asm "l32e a1, a13, -12"
+module asm "l32e a2, a13, -8"
+module asm "l32e a11, a1, -12"
+module asm "l32e a3, a13, -4"
+module asm "l32e a4, a11, -48"
+module asm "l32e a5, a11, -44"
+module asm "l32e a6, a11, -40"
+module asm "l32e a7, a11, -36"
+module asm "l32e a8, a11, -32"
+module asm "l32e a9, a11, -28"
+module asm "l32e a10, a11, -24"
+module asm "l32e a11, a11, -20"
+module asm "rfwu"
+module asm ".balign 64"
+; 0x180 interruption niveau 2
+module asm "wsr.excsave2 a0"
+module asm "j chip_level2"
+module asm ".balign 64"
+; 0x1C0 interruption niveau 3
+module asm "wsr.excsave3 a0"
+module asm "j chip_level3"
+module asm ".balign 64"
+; 0x200, 0x240 niveaux 4 et 5 : jamais activés
+module asm "1: j 1b"
+module asm ".balign 64"
+module asm "1: j 1b"
+module asm ".balign 64"
+; 0x280 débogage : point de surveillance du bas de pile ; 0x2C0 NMI
+module asm "j chip_watch"
+module asm ".balign 64"
+module asm "1: j 1b"
+module asm ".balign 64"
+; 0x300 exception noyau
+module asm "wsr.excsave1 a0"
+module asm "j chip_level1"
+module asm ".balign 64"
+; 0x340 exception et interruption de niveau 1
+module asm "wsr.excsave1 a0"
+module asm "j chip_level1"
+module asm ".balign 64"
+; 0x380 réservé
+module asm "1: j 1b"
+module asm ".balign 64"
+; 0x3C0 double exception
+module asm "j chip_double"
+module asm ".balign 64"
+module asm ".section .iram.text, \22ax\22"
+module asm ".literal_position"
+; MOVSP sans l'appelant dans les registres (libpp en a) : recharge sa fenêtre par le vecteur de retour, puis rejoue.
+module asm ".balign 4"
+module asm "chip_movsp_fault:"
+module asm "rsr.windowbase a0"
+module asm "rotw -1"
+module asm "rsr.ps a2"
+module asm "extui a3, a2, 8, 4"
+module asm "xor a3, a3, a4"
+module asm "rsr.excsave1 a4"
+module asm "slli a3, a3, 8"
+module asm "xor a2, a2, a3"
+module asm "wsr.ps a2"
+module asm "rsync"
+module asm "bbsi a4, 31, 1f"
+module asm "j chip_underflow4"
+module asm "1: rotw -1"
+module asm "bbsi a8, 30, 2f"
+module asm "j chip_underflow8"
+module asm "2: rotw -1"
+module asm "j chip_underflow12"
+; Avant le débordement forcé, seuls a0, a2 et a3 sont libres : a4..a15 peuvent porter des appelants.
+module asm ".balign 4"
+module asm "chip_level1:"
+module asm "rsr.exccause a0"
+module asm "beqi a0, 5, chip_movsp_fault"
+module asm "mov a0, a1"
+module asm "addmi a1, a1, -256"
+module asm "s32i a0, a1, 12"
+module asm "rsr.ps a0"
+module asm "s32i a0, a1, 4"
+module asm "rsr.epc1 a0"
+module asm "s32i a0, a1, 0"
+module asm "rsr.excsave1 a0"
+module asm "s32i a0, a1, 8"
+module asm "s32i a2, a1, 16"
+module asm "s32i a3, a1, 20"
+module asm "s32i a4, a1, 24"
+module asm "s32i a5, a1, 28"
+module asm "s32i a6, a1, 32"
+module asm "s32i a7, a1, 36"
+module asm "s32i a8, a1, 40"
+module asm "s32i a9, a1, 44"
+module asm "s32i a10, a1, 48"
+module asm "s32i a11, a1, 52"
+module asm "s32i a12, a1, 56"
+module asm "s32i a13, a1, 60"
+module asm "s32i a14, a1, 64"
+module asm "s32i a15, a1, 68"
+module asm "rsr.exccause a0"
+module asm "s32i a0, a1, 168"
+module asm "rsr.excvaddr a0"
+module asm "s32i a0, a1, 172"
+module asm "movi a2, 1"
+module asm "j chip_common"
+module asm ".balign 4"
+module asm "chip_level2:"
+module asm "mov a0, a1"
+module asm "addmi a1, a1, -256"
+module asm "s32i a0, a1, 12"
+module asm "rsr.eps2 a0"
+module asm "s32i a0, a1, 4"
+module asm "rsr.epc2 a0"
+module asm "s32i a0, a1, 0"
+module asm "rsr.excsave2 a0"
+module asm "s32i a0, a1, 8"
+module asm "s32i a2, a1, 16"
+module asm "s32i a3, a1, 20"
+module asm "s32i a4, a1, 24"
+module asm "s32i a5, a1, 28"
+module asm "s32i a6, a1, 32"
+module asm "s32i a7, a1, 36"
+module asm "s32i a8, a1, 40"
+module asm "s32i a9, a1, 44"
+module asm "s32i a10, a1, 48"
+module asm "s32i a11, a1, 52"
+module asm "s32i a12, a1, 56"
+module asm "s32i a13, a1, 60"
+module asm "s32i a14, a1, 64"
+module asm "s32i a15, a1, 68"
+module asm "movi a2, 2"
+module asm "j chip_common"
+module asm ".balign 4"
+module asm "chip_level3:"
+module asm "mov a0, a1"
+module asm "addmi a1, a1, -256"
+module asm "s32i a0, a1, 12"
+module asm "rsr.eps3 a0"
+module asm "s32i a0, a1, 4"
+module asm "rsr.epc3 a0"
+module asm "s32i a0, a1, 0"
+module asm "rsr.excsave3 a0"
+module asm "s32i a0, a1, 8"
+module asm "s32i a2, a1, 16"
+module asm "s32i a3, a1, 20"
+module asm "s32i a4, a1, 24"
+module asm "s32i a5, a1, 28"
+module asm "s32i a6, a1, 32"
+module asm "s32i a7, a1, 36"
+module asm "s32i a8, a1, 40"
+module asm "s32i a9, a1, 44"
+module asm "s32i a10, a1, 48"
+module asm "s32i a11, a1, 52"
+module asm "s32i a12, a1, 56"
+module asm "s32i a13, a1, 60"
+module asm "s32i a14, a1, 64"
+module asm "s32i a15, a1, 68"
+module asm "movi a2, 3"
+; a2 = niveau, a1 = trame
+module asm "chip_common:"
+module asm "rsr.sar a3"
+module asm "s32i a3, a1, 72"
+module asm "rsr.lbeg a3"
+module asm "s32i a3, a1, 76"
+module asm "rsr.lend a3"
+module asm "s32i a3, a1, 80"
+module asm "rsr.lcount a3"
+module asm "s32i a3, a1, 84"
+module asm "movi a3, 0"
+module asm "wsr.lcount a3"
+module asm "rur.threadptr a3"
+module asm "s32i a3, a1, 88"
+module asm "rsr.scompare1 a3"
+module asm "s32i a3, a1, 92"
+module asm "rsr.br a3"
+module asm "s32i a3, a1, 176"
+module asm "rsr.acclo a3"
+module asm "s32i a3, a1, 180"
+module asm "rsr.acchi a3"
+module asm "s32i a3, a1, 184"
+module asm "rsr.m0 a3"
+module asm "s32i a3, a1, 188"
+module asm "rsr.m1 a3"
+module asm "s32i a3, a1, 192"
+module asm "rsr.m2 a3"
+module asm "s32i a3, a1, 196"
+module asm "rsr.m3 a3"
+module asm "s32i a3, a1, 200"
+module asm "rur.fcr a3"
+module asm "s32i a3, a1, 96"
+module asm "rur.fsr a3"
+module asm "s32i a3, a1, 100"
+module asm "ssi f0, a1, 104"
+module asm "ssi f1, a1, 108"
+module asm "ssi f2, a1, 112"
+module asm "ssi f3, a1, 116"
+module asm "ssi f4, a1, 120"
+module asm "ssi f5, a1, 124"
+module asm "ssi f6, a1, 128"
+module asm "ssi f7, a1, 132"
+module asm "ssi f8, a1, 136"
+module asm "ssi f9, a1, 140"
+module asm "ssi f10, a1, 144"
+module asm "ssi f11, a1, 148"
+module asm "ssi f12, a1, 152"
+module asm "ssi f13, a1, 156"
+module asm "ssi f14, a1, 160"
+module asm "ssi f15, a1, 164"
+; Fenêtres actives (EXCM levé) au niveau 3, puis débordement sous la pile interrompue.
+module asm "movi a3, 0x40023"
+module asm "wsr.ps a3"
+module asm "rsync"
+module asm "addmi a1, a1, 256"
+module asm "and a12, a12, a12"
+module asm "rotw 3"
+module asm "and a12, a12, a12"
+module asm "rotw 3"
+module asm "and a12, a12, a12"
+module asm "rotw 3"
+module asm "and a12, a12, a12"
+module asm "rotw 3"
+module asm "and a12, a12, a12"
+module asm "rotw 4"
+module asm "addmi a1, a1, -256"
+; a0 = niveau, a2 = trame
+module asm "mov a0, a2"
+module asm "mov a2, a1"
+module asm "movi a3, chip_nest"
+module asm "l32i a4, a3, 0"
+module asm "addi a4, a4, 1"
+module asm "s32i a4, a3, 0"
+module asm "bnei a4, 1, 1f"
+module asm "movi a1, chip_isr_stack + 8176"
+; Jamais sous le niveau du code interrompu : un appel système fait sous verrou garde le verrou.
+module asm "1: l32i a4, a2, 4"
+module asm "extui a4, a4, 0, 4"
+module asm "maxu a4, a4, a0"
+module asm "movi a3, 0x40020"
+module asm "or a3, a3, a4"
+module asm "wsr.ps a3"
+module asm "rsync"
+module asm "mov a6, a2"
+module asm "mov a7, a0"
+module asm "movi a5, chip_isr"
+module asm "callx4 a5"
+module asm "mov a2, a6"
+module asm "rsil a3, 3"
+module asm "call4 chip_swap"
+; EXCM : la restauration ne peut plus être interrompue et a4..a15 s'écrivent librement.
+module asm "movi a3, 0x40033"
+module asm "wsr.ps a3"
+module asm "rsync"
+module asm "movi a3, chip_nest"
+module asm "l32i a4, a3, 0"
+module asm "addi a4, a4, -1"
+module asm "s32i a4, a3, 0"
+module asm "mov a1, a2"
+module asm "lsi f0, a1, 104"
+module asm "lsi f1, a1, 108"
+module asm "lsi f2, a1, 112"
+module asm "lsi f3, a1, 116"
+module asm "lsi f4, a1, 120"
+module asm "lsi f5, a1, 124"
+module asm "lsi f6, a1, 128"
+module asm "lsi f7, a1, 132"
+module asm "lsi f8, a1, 136"
+module asm "lsi f9, a1, 140"
+module asm "lsi f10, a1, 144"
+module asm "lsi f11, a1, 148"
+module asm "lsi f12, a1, 152"
+module asm "lsi f13, a1, 156"
+module asm "lsi f14, a1, 160"
+module asm "lsi f15, a1, 164"
+module asm "l32i a3, a1, 176"
+module asm "wsr.br a3"
+module asm "l32i a3, a1, 180"
+module asm "wsr.acclo a3"
+module asm "l32i a3, a1, 184"
+module asm "wsr.acchi a3"
+module asm "l32i a3, a1, 188"
+module asm "wsr.m0 a3"
+module asm "l32i a3, a1, 192"
+module asm "wsr.m1 a3"
+module asm "l32i a3, a1, 196"
+module asm "wsr.m2 a3"
+module asm "l32i a3, a1, 200"
+module asm "wsr.m3 a3"
+module asm "l32i a3, a1, 96"
+module asm "wur.fcr a3"
+module asm "l32i a3, a1, 100"
+module asm "wur.fsr a3"
+module asm "l32i a3, a1, 92"
+module asm "wsr.scompare1 a3"
+module asm "l32i a3, a1, 88"
+module asm "wur.threadptr a3"
+module asm "l32i a3, a1, 76"
+module asm "wsr.lbeg a3"
+module asm "l32i a3, a1, 80"
+module asm "wsr.lend a3"
+module asm "l32i a3, a1, 84"
+module asm "wsr.lcount a3"
+module asm "isync"
+module asm "l32i a3, a1, 72"
+module asm "wsr.sar a3"
+; Toute trame repart par rfe, quel que soit le niveau qui l'a prise : PS avec EXCM levé.
+module asm "l32i a3, a1, 4"
+module asm "movi a4, 16"
+module asm "or a3, a3, a4"
+module asm "wsr.ps a3"
+module asm "l32i a3, a1, 0"
+module asm "wsr.epc1 a3"
+module asm "l32i a0, a1, 8"
+module asm "l32i a2, a1, 16"
+module asm "l32i a3, a1, 20"
+module asm "l32i a4, a1, 24"
+module asm "l32i a5, a1, 28"
+module asm "l32i a6, a1, 32"
+module asm "l32i a7, a1, 36"
+module asm "l32i a8, a1, 40"
+module asm "l32i a9, a1, 44"
+module asm "l32i a10, a1, 48"
+module asm "l32i a11, a1, 52"
+module asm "l32i a12, a1, 56"
+module asm "l32i a13, a1, 60"
+module asm "l32i a14, a1, 64"
+module asm "l32i a15, a1, 68"
+module asm "l32i a1, a1, 12"
+module asm "rsync"
+module asm "rfe"
+module asm ".balign 4"
+module asm "chip_watch:"
+module asm "rsr.epc6 a6"
+module asm "rsr.debugcause a7"
+module asm "addmi a7, a7, 256"
+module asm "mov a8, a1"
+module asm "j chip_abort"
+module asm ".balign 4"
+module asm "chip_double:"
+module asm "rsr.depc a6"
+module asm "rsr.exccause a7"
+module asm "rsr.excvaddr a8"
+; Contexte abandonné : a6..a8 passent à la fenêtre remise à neuf, points de surveillance coupés.
+module asm "chip_abort:"
+module asm "movi a0, 0"
+module asm "wsr.dbreakc0 a0"
+module asm "wsr.dbreakc1 a0"
+module asm "movi a0, 0x40023"
+module asm "wsr.ps a0"
+module asm "rsync"
+module asm "rsr.windowbase a0"
+module asm "movi a2, 1"
+module asm "ssl a0"
+module asm "sll a2, a2"
+module asm "wsr.windowstart a2"
+module asm "rsync"
+module asm "movi a1, chip_isr_stack + 8176"
+module asm "movi a5, chip_fatal_double"
+module asm "callx4 a5"
+module asm "1: j 1b"
+; Point de départ d'une tâche, atteint par rfe : a2 = fonction, a3 = argument.
+module asm ".balign 4"
+module asm ".global chip_task_start"
+module asm "chip_task_start:"
+module asm "mov a6, a3"
+module asm "callx4 a2"
+module asm "movi a5, chip_exit"
+module asm "callx4 a5"
+module asm "1: j 1b"
+module asm ".balign 4"
+module asm ".global chip_idle"
+module asm "chip_idle:"
+module asm "waiti 0"
+module asm "j chip_idle"
+module asm ".balign 4"
+module asm ".global chip_frames"
+module asm ".balign 4"
+module asm "chip_frames:"
+module asm "entry a1, 32"
+module asm "mov a2, a1"
+module asm "and a12, a12, a12"
+module asm "rotw 3"
+module asm "and a12, a12, a12"
+module asm "rotw 3"
+module asm "and a12, a12, a12"
+module asm "rotw 3"
+module asm "and a12, a12, a12"
+module asm "rotw 3"
+module asm "and a12, a12, a12"
+module asm "rotw 4"
+module asm "addi a2, a2, -12"
+module asm "l32i a2, a2, 0"
+module asm "retw"
+module asm ".global chip_waiti"
+module asm ".type chip_waiti, @function"
+module asm "chip_waiti:"
+module asm "entry a1, 32"
+module asm "waiti 0"
+module asm "retw"
+module asm ".balign 4"
+module asm ".global chip_lock"
+module asm ".type chip_lock, @function"
+module asm "chip_lock:"
+module asm "entry a1, 32"
+module asm "rsil a2, 3"
+module asm "retw"
+module asm ".balign 4"
+module asm ".global chip_unlock"
+module asm ".type chip_unlock, @function"
+module asm "chip_unlock:"
+module asm "entry a1, 32"
+module asm "wsr.ps a2"
+module asm "rsync"
+module asm "retw"
+module asm ".balign 4"
+module asm ".global chip_intlevel"
+module asm ".type chip_intlevel, @function"
+module asm "chip_intlevel:"
+module asm "entry a1, 32"
+module asm "rsr.ps a2"
+module asm "extui a2, a2, 0, 4"
+module asm "retw"
+module asm ".balign 4"
+module asm ".global chip_yield"
+module asm ".type chip_yield, @function"
+module asm "chip_yield:"
+module asm "entry a1, 32"
+module asm "syscall"
+module asm "retw"
+; Écriture dans le premier bloc de 64 octets de la pile de la tâche (0) ou des interruptions (1) : exception de débogage.
+module asm ".balign 4"
+module asm ".global chip_guard"
+module asm ".type chip_guard, @function"
+module asm "chip_guard:"
+module asm "entry a1, 32"
+module asm "addi a2, a2, 63"
+module asm "srli a2, a2, 6"
+module asm "slli a2, a2, 6"
+module asm "wsr.dbreaka0 a2"
+module asm "movi a3, chip_isr_stack"
+module asm "wsr.dbreaka1 a3"
+module asm "movi a3, 0x80000000"
+module asm "wsr.dbreakc0 a3"
+module asm "wsr.dbreakc1 a3"
+module asm "rsync"
+module asm "retw"
+module asm ".balign 4"
+module asm ".global chip_ccount"
+module asm ".type chip_ccount, @function"
+module asm "chip_ccount:"
+module asm "entry a1, 32"
+module asm "rsr.ccount a2"
+module asm "retw"
+module asm ".balign 4"
+module asm ".global chip_ints_pending"
+module asm ".type chip_ints_pending, @function"
+module asm "chip_ints_pending:"
+module asm "entry a1, 32"
+module asm "rsr.interrupt a2"
+module asm "rsr.intenable a3"
+module asm "and a2, a2, a3"
+module asm "retw"
+module asm ".balign 4"
+module asm ".global chip_ints_on"
+module asm ".type chip_ints_on, @function"
+module asm "chip_ints_on:"
+module asm "entry a1, 32"
+module asm "rsil a4, 3"
+module asm "rsr.intenable a3"
+module asm "or a3, a3, a2"
+module asm "wsr.intenable a3"
+module asm "wsr.ps a4"
+module asm "rsync"
+module asm "retw"
+module asm ".balign 4"
+module asm ".global chip_ints_off"
+module asm ".type chip_ints_off, @function"
+module asm "chip_ints_off:"
+module asm "entry a1, 32"
+module asm "rsil a4, 3"
+module asm "rsr.intenable a3"
+module asm "movi a5, -1"
+module asm "xor a2, a2, a5"
+module asm "and a3, a3, a2"
+module asm "wsr.intenable a3"
+module asm "wsr.ps a4"
+module asm "rsync"
+module asm "retw"
+module asm ".balign 4"
+module asm ".global chip_ints_set"
+module asm ".type chip_ints_set, @function"
+module asm "chip_ints_set:"
+module asm "entry a1, 32"
+module asm "wsr.intset a2"
+module asm "rsync"
+module asm "retw"
+module asm ".balign 4"
+module asm ".global chip_ints_clear"
+module asm ".type chip_ints_clear, @function"
+module asm "chip_ints_clear:"
+module asm "entry a1, 32"
+module asm "wsr.intclear a2"
+module asm "rsync"
+module asm "retw"
+module asm ".balign 4"
+module asm ".global chip_isr_depth"
+module asm ".type chip_isr_depth, @function"
+module asm "chip_isr_depth:"
+module asm "entry a1, 32"
+module asm "movi a2, chip_nest"
+module asm "l32i a2, a2, 0"
+module asm "retw"
+; Essai : déplace la pile de `n` octets après une commutation, donc sans l'appelant dans les registres.
+module asm ".section .text.chip_movsp_probe, \22ax\22"
+module asm ".balign 4"
+module asm ".global chip_movsp_probe"
+module asm ".type chip_movsp_probe, @function"
+module asm "chip_movsp_probe:"
+module asm "entry a1, 32"
+module asm "syscall"
+module asm "sub a3, a1, a2"
+module asm "movsp a1, a3"
+module asm "s32i a2, a1, 0"
+module asm "l32i a2, a1, 0"
+module asm "retw"
+; Essai : 0 si BR et m3 gardent `v` pendant une attente que les autres tâches interrompent.
+module asm ".section .text.chip_context_probe, \22ax\22"
+module asm ".balign 4"
+module asm ".global chip_context_probe"
+module asm ".type chip_context_probe, @function"
+module asm "chip_context_probe:"
+module asm "entry a1, 32"
+module asm "extui a2, a2, 0, 16"
+module asm "wsr.br a2"
+module asm "wsr.m3 a2"
+module asm "movi a5, 2000"
+module asm "1: addi a5, a5, -1"
+module asm "bnez a5, 1b"
+module asm "rsr.br a3"
+module asm "rsr.m3 a4"
+module asm "sub a3, a3, a2"
+module asm "sub a4, a4, a2"
+module asm "or a2, a3, a4"
+module asm "retw"
+; Premier code après le bootloader : fenêtres, pile, .bss, état vierge du runtime, vecteurs.
+module asm ".section .entry.text, \22ax\22"
+module asm ".literal_position"
+module asm ".balign 4"
+module asm ".global entry"
+module asm "entry:"
+module asm "movi a2, 0x2f"
+module asm "wsr.ps a2"
+module asm "rsync"
+module asm "movi a2, 0"
+module asm "wsr.windowbase a2"
+module asm "rsync"
+module asm "movi a2, 1"
+module asm "wsr.windowstart a2"
+module asm "rsync"
+module asm "movi a2, 0"
+module asm "wsr.intenable a2"
+module asm "wsr.lcount a2"
+module asm "movi a2, 1"
+module asm "wsr.cpenable a2"
+module asm "rsync"
+module asm "movi a3, _bss_start"
+module asm "movi a4, _bss_end"
+module asm "movi a2, 0"
+module asm "1: bgeu a3, a4, 2f"
+module asm "s32i a2, a3, 0"
+module asm "addi a3, a3, 4"
+module asm "j 1b"
+module asm "2: movi a3, _blood_task_start"
+module asm "movi a4, _blood_task_end"
+module asm "movi a5, chip_pristine"
+module asm "3: bgeu a3, a4, 4f"
+module asm "l32i a2, a3, 0"
+module asm "s32i a2, a5, 0"
+module asm "addi a3, a3, 4"
+module asm "addi a5, a5, 4"
+module asm "j 3b"
+module asm "4: movi a2, chip_vectors"
+module asm "wsr.vecbase a2"
+module asm "rsync"
+module asm "movi a2, 0x4002f"
+module asm "wsr.ps a2"
+module asm "rsync"
+module asm "movi a1, chip_main_stack + 65520"
+module asm "movi a0, 0"
+module asm "movi a5, chip_caches"
+module asm "callx4 a5"
+module asm "movi a5, chip_start"
+module asm "callx4 a5"
+module asm "5: j 5b"
+
+@chip_nest = global i32 0, align 4
+; KERNEL_BYTES de chip/kernel.blood.
+@chip_kernel_mem = global [1120 x i32] zeroinitializer, align 16
+@chip_isr_stack = global [8192 x i8] zeroinitializer, align 64
+@chip_main_stack = global [65536 x i8] zeroinitializer, align 16
+@chip_bounce = global [4096 x i8] zeroinitializer, align 16
+; À la taille de l'état du runtime (chip/app.ld).
+@chip_pristine = external global i8
+@_outer_lists = external global i8
+; Les listes de travail des destructions et des copies de Blood (64 entrées de 32 et de 8 octets), que
+; `tool` lit par ces pointeurs : chaque tâche a les siennes en PSRAM, seuls les pointeurs sont commutés.
+@chip_dead_list = global ptr @_outer_lists, align 4
+@chip_clone_list = global ptr getelementptr (i8, ptr @_outer_lists, i32 2048), align 4
+@__blood_last_trap = external global i8
+@chip_from = global i32 0, align 4
+@chip_to = global i32 0, align 4
+@_radio_heap_start = external global i8
+@_outer_stack = external global i8
+@_outer_heap = external global i8
+; Opération de flash confiée à la tâche des minuteries : opération, adresse, tampon, longueur, résultat, faite, minuterie.
+@chip_flash_job_mem = global [7 x i32] zeroinitializer, align 16
+@_blood_task_start = external global i8
+@_blood_task_end = external global i8
+
+declare extern_weak void @chip_app(i32)
+declare extern_weak void @chip_selftest(i32)
+declare extern_weak void @chip_timer_task(i32)
+declare extern_weak void @chip_fn0(i32)
+declare extern_weak void @chip_fn1(i32)
+declare extern_weak void @chip_fn2(i32)
+declare extern_weak void @chip_fn3(i32)
+declare extern_weak void @chip_fn4(i32)
+declare extern_weak void @chip_fn5(i32)
+declare extern_weak void @chip_fn6(i32)
+declare extern_weak void @chip_fn7(i32)
+declare extern_weak void @chip_fn8(i32)
+declare extern_weak void @chip_fn9(i32)
+declare extern_weak void @chip_fn10(i32)
+declare extern_weak void @chip_fn11(i32)
+declare extern_weak void @chip_fn12(i32)
+declare void @chip_idle()
+declare void @chip_task_start()
+declare i32 @chip_lock()
+declare void @chip_unlock(i32)
+
+declare ptr @memcpy(ptr, ptr, i32)
+declare void @ets_delay_us(i32)
+declare void @ets_update_cpu_frequency(i32)
+declare void @software_reset()
+declare void @esp_rom_opiflash_pin_config()
+declare void @esp_rom_spi_set_dtr_swap_mode(i32, i1, i1)
+declare void @esp_rom_opiflash_exec_cmd(i32, i32, i32, i32, i32, i32, i32, ptr, i32, ptr, i32, i32, i1)
+declare i32 @esp_rom_spiflash_read(i32, ptr, i32)
+declare i32 @esp_rom_spiflash_write(i32, ptr, i32)
+declare i32 @esp_rom_spiflash_erase_sector(i32)
+declare i32 @rom_Cache_Suspend_ICache()
+declare void @Cache_Resume_ICache(i32)
+declare i32 @rom_Cache_Suspend_DCache()
+declare void @Cache_Resume_DCache(i32)
+declare void @Cache_Invalidate_ICache_All()
+declare void @rom_config_instruction_cache_mode(i32, i32, i32)
+declare void @rom_config_data_cache_mode(i32, i32, i32)
+
+; Caches d'esp-hal, que le bootloader laisse plus petits : code 32 Kio, données 64 Kio, 8 voies, lignes de 32 octets.
+define void @chip_caches() section ".iram.text" {
+  call void @rom_config_instruction_cache_mode(i32 32768, i32 8, i32 32)
+  %d = call i32 @rom_Cache_Suspend_DCache()
+  call void @rom_config_data_cache_mode(i32 65536, i32 8, i32 32)
+  call void @Cache_Resume_DCache(i32 0)
+  ret void
+}
+
+define i32 @chip_read(i32 %at) section ".iram.text" {
+  %p = inttoptr i32 %at to ptr
+  %v = load volatile i32, ptr %p, align 4
+  ret i32 %v
+}
+define void @chip_write(i32 %at, i32 %v) section ".iram.text" {
+  %p = inttoptr i32 %at to ptr
+  store volatile i32 %v, ptr %p, align 4
+  ret void
+}
+
+; Le compteur 64 bits des identifiants de Blood (std.sync) : la puce n'a pas d'atomique de cette largeur.
+define i64 @__atomic_fetch_add_8(ptr %at, i64 %by, i32 %order) section ".iram.text" {
+  %ps = call i32 @chip_lock()
+  %old = load volatile i64, ptr %at, align 8
+  %new = add i64 %old, %by
+  store volatile i64 %new, ptr %at, align 8
+  call void @chip_unlock(i32 %ps)
+  ret i64 %old
+}
+
+; Les autres atomiques de 64 bits que le verrou de `std.sync` appelle, sous le même verrou.
+define i64 @__atomic_load_8(ptr %at, i32 %order) section ".iram.text" {
+  %ps = call i32 @chip_lock()
+  %old = load volatile i64, ptr %at, align 8
+  call void @chip_unlock(i32 %ps)
+  ret i64 %old
+}
+define void @__atomic_store_8(ptr %at, i64 %v, i32 %order) section ".iram.text" {
+  %ps = call i32 @chip_lock()
+  store volatile i64 %v, ptr %at, align 8
+  call void @chip_unlock(i32 %ps)
+  ret void
+}
+define i64 @__atomic_exchange_8(ptr %at, i64 %v, i32 %order) section ".iram.text" {
+  %ps = call i32 @chip_lock()
+  %old = load volatile i64, ptr %at, align 8
+  store volatile i64 %v, ptr %at, align 8
+  call void @chip_unlock(i32 %ps)
+  ret i64 %old
+}
+define i64 @__atomic_fetch_sub_8(ptr %at, i64 %by, i32 %order) section ".iram.text" {
+  %ps = call i32 @chip_lock()
+  %old = load volatile i64, ptr %at, align 8
+  %new = sub i64 %old, %by
+  store volatile i64 %new, ptr %at, align 8
+  call void @chip_unlock(i32 %ps)
+  ret i64 %old
+}
+define zeroext i1 @__atomic_compare_exchange_8(ptr %at, ptr %expected, i64 %desired, i32 %success, i32 %failure) section ".iram.text" {
+  %ps = call i32 @chip_lock()
+  %old = load volatile i64, ptr %at, align 8
+  %want = load i64, ptr %expected, align 8
+  %same = icmp eq i64 %old, %want
+  br i1 %same, label %swap, label %keep
+swap:
+  store volatile i64 %desired, ptr %at, align 8
+  call void @chip_unlock(i32 %ps)
+  ret i1 true
+keep:
+  store i64 %old, ptr %expected, align 8
+  call void @chip_unlock(i32 %ps)
+  ret i1 false
+}
+
+; Les atomiques de 32 bits, sans l'instruction S32C1I : elle ne vaut pas en PSRAM, où vivent les verrous de
+; Blood. Un seul cœur : interruptions masquées, rien ne s'intercale.
+define i32 @__atomic_load_4(ptr %at, i32 %order) section ".iram.text" {
+  %v = load volatile i32, ptr %at, align 4
+  ret i32 %v
+}
+define void @__atomic_store_4(ptr %at, i32 %v, i32 %order) section ".iram.text" {
+  store volatile i32 %v, ptr %at, align 4
+  ret void
+}
+define i32 @__atomic_exchange_4(ptr %at, i32 %by, i32 %order) section ".iram.text" {
+  %ps = call i32 @chip_lock()
+  %old = load volatile i32, ptr %at, align 4
+  store volatile i32 %by, ptr %at, align 4
+  call void @chip_unlock(i32 %ps)
+  ret i32 %old
+}
+define i32 @__atomic_fetch_add_4(ptr %at, i32 %by, i32 %order) section ".iram.text" {
+  %ps = call i32 @chip_lock()
+  %old = load volatile i32, ptr %at, align 4
+  %new = add i32 %old, %by
+  store volatile i32 %new, ptr %at, align 4
+  call void @chip_unlock(i32 %ps)
+  ret i32 %old
+}
+define i32 @__atomic_fetch_sub_4(ptr %at, i32 %by, i32 %order) section ".iram.text" {
+  %ps = call i32 @chip_lock()
+  %old = load volatile i32, ptr %at, align 4
+  %new = sub i32 %old, %by
+  store volatile i32 %new, ptr %at, align 4
+  call void @chip_unlock(i32 %ps)
+  ret i32 %old
+}
+define i32 @__atomic_fetch_or_4(ptr %at, i32 %by, i32 %order) section ".iram.text" {
+  %ps = call i32 @chip_lock()
+  %old = load volatile i32, ptr %at, align 4
+  %new = or i32 %old, %by
+  store volatile i32 %new, ptr %at, align 4
+  call void @chip_unlock(i32 %ps)
+  ret i32 %old
+}
+define zeroext i1 @__atomic_compare_exchange_4(ptr %at, ptr %expected, i32 %desired, i32 %success, i32 %failure) section ".iram.text" {
+  %ps = call i32 @chip_lock()
+  %old = load volatile i32, ptr %at, align 4
+  %want = load i32, ptr %expected, align 4
+  %same = icmp eq i32 %old, %want
+  br i1 %same, label %swap, label %keep
+swap:
+  store volatile i32 %desired, ptr %at, align 4
+  call void @chip_unlock(i32 %ps)
+  ret i1 true
+keep:
+  store i32 %old, ptr %expected, align 4
+  call void @chip_unlock(i32 %ps)
+  ret i1 false
+}
+
+; Le tas de Blood est en PSRAM, mappée à 0x3D800000 : sa fin, en pages de 64 Kio, est 0x3E000000.
+define i32 @board_heap_pages(i32 %m) section ".iram.text" {
+  ret i32 15872
+}
+define i32 @board_heap_grow(i32 %m, i32 %n) section ".iram.text" {
+  ret i32 -1
+}
+
+define i32 @chip_area(i32 %which) section ".iram.text" {
+  switch i32 %which, label %none [i32 0, label %mem i32 1, label %isr i32 2, label %main i32 3, label %heap i32 4, label %bounce i32 5, label %trap i32 6, label %job i32 7, label %outer i32 8, label %lists i32 9, label %pool]
+mem:
+  ret i32 ptrtoint (ptr @chip_kernel_mem to i32)
+isr:
+  ret i32 ptrtoint (ptr @chip_isr_stack to i32)
+main:
+  ret i32 ptrtoint (ptr @chip_main_stack to i32)
+heap:
+  ret i32 ptrtoint (ptr @_radio_heap_start to i32)
+bounce:
+  ret i32 ptrtoint (ptr @chip_bounce to i32)
+trap:
+  ret i32 ptrtoint (ptr @__blood_last_trap to i32)
+job:
+  ret i32 ptrtoint (ptr @chip_flash_job_mem to i32)
+outer:
+  ret i32 ptrtoint (ptr @_outer_stack to i32)
+lists:
+  ret i32 ptrtoint (ptr @_outer_lists to i32)
+pool:
+  ret i32 ptrtoint (ptr @_outer_heap to i32)
+none:
+  ret i32 0
+}
+
+define i32 @chip_entry(i32 %which) section ".iram.text" {
+  switch i32 %which, label %none [i32 0, label %app i32 1, label %st i32 2, label %timer i32 3, label %idle i32 4, label %start i32 5, label %job i32 8, label %f0 i32 9, label %f1 i32 10, label %f2 i32 11, label %f3 i32 12, label %f4 i32 13, label %f5 i32 14, label %f6 i32 15, label %f7 i32 16, label %f8 i32 17, label %f9 i32 18, label %f10 i32 19, label %f11 i32 20, label %f12]
+app:
+  ret i32 ptrtoint (ptr @chip_app to i32)
+st:
+  ret i32 ptrtoint (ptr @chip_selftest to i32)
+timer:
+  ret i32 ptrtoint (ptr @chip_timer_task to i32)
+idle:
+  ret i32 ptrtoint (ptr @chip_idle to i32)
+start:
+  ret i32 ptrtoint (ptr @chip_task_start to i32)
+job:
+  ret i32 ptrtoint (ptr @chip_flash_job to i32)
+f0:
+  ret i32 ptrtoint (ptr @chip_fn0 to i32)
+f1:
+  ret i32 ptrtoint (ptr @chip_fn1 to i32)
+f2:
+  ret i32 ptrtoint (ptr @chip_fn2 to i32)
+f3:
+  ret i32 ptrtoint (ptr @chip_fn3 to i32)
+f4:
+  ret i32 ptrtoint (ptr @chip_fn4 to i32)
+f5:
+  ret i32 ptrtoint (ptr @chip_fn5 to i32)
+f6:
+  ret i32 ptrtoint (ptr @chip_fn6 to i32)
+f7:
+  ret i32 ptrtoint (ptr @chip_fn7 to i32)
+f8:
+  ret i32 ptrtoint (ptr @chip_fn8 to i32)
+f9:
+  ret i32 ptrtoint (ptr @chip_fn9 to i32)
+f10:
+  ret i32 ptrtoint (ptr @chip_fn10 to i32)
+f11:
+  ret i32 ptrtoint (ptr @chip_fn11 to i32)
+f12:
+  ret i32 ptrtoint (ptr @chip_fn12 to i32)
+none:
+  ret i32 0
+}
+
+; Appels par pointeur de fonction C (bibliothèques radio et exports Blood).
+define i32 @chip_call1(i32 %f, i32 %a) section ".iram.text" {
+  %p = inttoptr i32 %f to ptr
+  %r = call i32 %p(i32 %a)
+  ret i32 %r
+}
+
+define void @chip_copy(i32 %d, i32 %s, i32 %n) section ".iram.text" {
+  %dp = inttoptr i32 %d to ptr
+  %sp = inttoptr i32 %s to ptr
+  %r = call ptr @memcpy(ptr %dp, ptr %sp, i32 %n)
+  ret void
+}
+
+; Deux pixels par tour : la boucle en Blood coûtait plus que le fil. La tranche n'est alignée que sur 2.
+define void @chip_pixels(i32 %d, ptr %s, i32 %n) section ".iram.text" {
+entry:
+  %pairs = lshr i32 %n, 1
+  %none = icmp eq i32 %pairs, 0
+  br i1 %none, label %done, label %loop
+loop:
+  %i = phi i32 [0, %entry], [%next, %loop]
+  %off = shl i32 %i, 2
+  %sp = getelementptr i8, ptr %s, i32 %off
+  %at = add i32 %d, %off
+  %dp = inttoptr i32 %at to ptr
+  %v = load i32, ptr %sp, align 2
+  %h = lshr i32 %v, 8
+  %hm = and i32 %h, 16711935
+  %l = and i32 %v, 16711935
+  %lm = shl i32 %l, 8
+  %w = or i32 %hm, %lm
+  store i32 %w, ptr %dp, align 4
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %pairs
+  br i1 %more, label %loop, label %done
+done:
+  ret void
+}
+
+; L'état par tâche du runtime Blood est la zone _blood_task_start.._blood_task_end.
+define i32 @chip_state_size() section ".iram.text" {
+  ret i32 sub (i32 ptrtoint (ptr @_blood_task_end to i32), i32 ptrtoint (ptr @_blood_task_start to i32))
+}
+define void @chip_state_init(i32 %dst, i32 %lists) section ".iram.text" {
+  %d = inttoptr i32 %dst to ptr
+  %n = call i32 @chip_state_size()
+  %r = call ptr @memcpy(ptr %d, ptr @chip_pristine, i32 %n)
+  %dead.at = sub i32 ptrtoint (ptr @chip_dead_list to i32), ptrtoint (ptr @_blood_task_start to i32)
+  %dead.p = getelementptr i8, ptr %d, i32 %dead.at
+  store i32 %lists, ptr %dead.p, align 4
+  %clone.at = sub i32 ptrtoint (ptr @chip_clone_list to i32), ptrtoint (ptr @_blood_task_start to i32)
+  %clone.p = getelementptr i8, ptr %d, i32 %clone.at
+  %clones = add i32 %lists, 2048
+  store i32 %clones, ptr %clone.p, align 4
+  ret void
+}
+define void @chip_set_switch(i32 %from, i32 %to) section ".iram.text" {
+  store volatile i32 %from, ptr @chip_from
+  store volatile i32 %to, ptr @chip_to
+  ret void
+}
+; Appelé par l'assembleur après le retour du code Blood, qui lit encore l'état de la tâche sortante.
+define void @chip_swap() section ".iram.text" {
+  %to = load volatile i32, ptr @chip_to
+  %none = icmp eq i32 %to, 0
+  br i1 %none, label %done, label %swap
+swap:
+  %from = load volatile i32, ptr @chip_from
+  %n = call i32 @chip_state_size()
+  %fp = inttoptr i32 %from to ptr
+  %tp = inttoptr i32 %to to ptr
+  %a = call ptr @memcpy(ptr %fp, ptr @_blood_task_start, i32 %n)
+  %b = call ptr @memcpy(ptr @_blood_task_start, ptr %tp, i32 %n)
+  store volatile i32 0, ptr @chip_to
+  br label %done
+done:
+  ret void
+}
+
+define void @chip_delay_us(i32 %us) section ".iram.text" {
+  call void @ets_delay_us(i32 %us)
+  ret void
+}
+define void @chip_cpu_freq_hint(i32 %mhz) section ".iram.text" {
+  call void @ets_update_cpu_frequency(i32 %mhz)
+  ret void
+}
+define void @chip_reset() section ".iram.text" {
+  call void @software_reset()
+  ret void
+}
+define void @chip_regi2c(i32 %block, i32 %host, i32 %reg, i32 %msb, i32 %lsb, i32 %data) section ".iram.text" {
+  ; rom_i2c_writeReg_Mask
+  %f = inttoptr i32 1073765740 to ptr
+  call void %f(i32 %block, i32 %host, i32 %reg, i32 %msb, i32 %lsb, i32 %data)
+  ret void
+}
+define void @chip_opi_pins() section ".iram.text" {
+  call void @esp_rom_opiflash_pin_config()
+  call void @esp_rom_spi_set_dtr_swap_mode(i32 1, i1 false, i1 false)
+  ret void
+}
+define void @chip_opi(i32 %cmd, i32 %addr, i32 %dummy, i32 %tx, i32 %txbits, i32 %rx, i32 %rxbits) section ".iram.text" {
+  %t = inttoptr i32 %tx to ptr
+  %r = inttoptr i32 %rx to ptr
+  call void @esp_rom_opiflash_exec_cmd(i32 1, i32 7, i32 %cmd, i32 16, i32 %addr, i32 32, i32 %dummy, ptr %t, i32 %txbits, ptr %r, i32 %rxbits, i32 2, i1 false)
+  ret void
+}
+
+define void @chip_psram_map(i32 %first, i32 %pages) section ".iram.text" {
+entry:
+  %ps = call i32 @chip_lock()
+  %d = call i32 @rom_Cache_Suspend_DCache()
+  br label %loop
+loop:
+  %i = phi i32 [0, %entry], [%next, %loop]
+  %e = add i32 %first, %i
+  %off = shl i32 %e, 2
+  %at = add i32 %off, 1611419648
+  %p = inttoptr i32 %at to ptr
+  %v = or i32 %i, 32768
+  store volatile i32 %v, ptr %p
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %pages
+  br i1 %more, label %loop, label %done
+done:
+  %c = load volatile i32, ptr inttoptr (i32 1611415556 to ptr)
+  %cc = and i32 %c, -4
+  store volatile i32 %cc, ptr inttoptr (i32 1611415556 to ptr)
+  call void @Cache_Resume_DCache(i32 %d)
+  call void @chip_unlock(i32 %ps)
+  ret void
+}
+
+; Cache suspendu : ce code, sa pile et le tampon sont en RAM interne, les interruptions masquées.
+; Pas de déverrouillage, comme esp-hal : il réécrirait le registre d'état non volatil de la flash à chaque opération.
+define i32 @chip_flash(i32 %op, i32 %at, i32 %buf, i32 %len) noinline section ".iram.text" {
+entry:
+  %ps = call i32 @chip_lock()
+  %ic = call i32 @rom_Cache_Suspend_ICache()
+  %dc = call i32 @rom_Cache_Suspend_DCache()
+  %p = inttoptr i32 %buf to ptr
+  switch i32 %op, label %erase [i32 0, label %read i32 1, label %write]
+read:
+  %r0 = call i32 @esp_rom_spiflash_read(i32 %at, ptr %p, i32 %len)
+  br label %done
+write:
+  %r1 = call i32 @esp_rom_spiflash_write(i32 %at, ptr %p, i32 %len)
+  br label %done
+erase:
+  %sector = lshr i32 %at, 12
+  %r2 = call i32 @esp_rom_spiflash_erase_sector(i32 %sector)
+  br label %done
+done:
+  %r = phi i32 [%r0, %read], [%r1, %write], [%r2, %erase]
+  call void @Cache_Invalidate_ICache_All()
+  call void @Cache_Resume_DCache(i32 %dc)
+  call void @Cache_Resume_ICache(i32 %ic)
+  call void @chip_unlock(i32 %ps)
+  ret i32 %r
+}
+
+; `chip_flash` pour une tâche dont la pile est en PSRAM, donc hors d'atteinte pendant l'opération.
+define void @chip_flash_job(i32 %job) section ".iram.text" {
+  %p = inttoptr i32 %job to ptr
+  %op = load volatile i32, ptr %p, align 4
+  %at.p = getelementptr i32, ptr %p, i32 1
+  %at = load volatile i32, ptr %at.p, align 4
+  %buf.p = getelementptr i32, ptr %p, i32 2
+  %buf = load volatile i32, ptr %buf.p, align 4
+  %len.p = getelementptr i32, ptr %p, i32 3
+  %len = load volatile i32, ptr %len.p, align 4
+  %r = call i32 @chip_flash(i32 %op, i32 %at, i32 %buf, i32 %len)
+  %r.p = getelementptr i32, ptr %p, i32 4
+  store volatile i32 %r, ptr %r.p, align 4
+  %done.p = getelementptr i32, ptr %p, i32 5
+  store volatile i32 1, ptr %done.p, align 4
+  ret void
+}
+"#

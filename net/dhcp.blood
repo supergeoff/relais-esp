@@ -1,0 +1,314 @@
+namespace net.ip
+
+// The client of `smoltcp` 0.13 with its default retry settings, as the badge used it.
+const DISCOVER_TIMEOUT_MS: u64 = 10_000
+const REQUEST_TIMEOUT_MS: u64 = 5_000
+const REQUEST_RETRIES: u64 = 5
+const MIN_RENEW_MS: u64 = 60_000
+const DEFAULT_LEASE_S: u64 = 120
+pub const DHCP_SERVER_PORT: u16 = 67
+pub const DHCP_CLIENT_PORT: u16 = 68
+const MAGIC: u32 = 0x6382_5363
+
+const MSG_DISCOVER: u8 = 1
+const MSG_OFFER: u8 = 2
+const MSG_REQUEST: u8 = 3
+const MSG_ACK: u8 = 5
+const MSG_NAK: u8 = 6
+
+@derive(Copy, Eq, Show)
+pub enum DhcpState {
+    Discovering
+    Requesting
+    Renewing
+}
+
+/// What a lease gives to the stack. `dns` is 0 without a usable server.
+@derive(Copy, Eq, Show)
+pub struct Lease {
+    pub address: u32
+    pub prefix: u32
+    pub router: u32
+    pub dns: u32
+}
+
+pub struct Dhcp {
+    pub state: DhcpState
+    pub xid: u32
+    pub retry_at: u64
+    pub retry: u64
+    pub server_ip: u32
+    pub server_id: u32
+    pub requested: u32
+    pub lease: Lease
+    pub renew_at: u64
+    pub rebind_at: u64
+    pub expires_at: u64
+    pub rebinding: bool
+    /// Set when the lease appears, changes or is lost; the stack reads and clears it.
+    pub changed: bool
+}
+
+/// A DHCP message to send, with the IPv4 addresses that carry it.
+pub struct DhcpOut {
+    pub src: u32
+    pub dst: u32
+    pub data: Vec<u8>
+}
+
+pub fn Dhcp.new() -> Dhcp {
+    Dhcp {
+        state: .Discovering,
+        xid: 1,
+        retry_at: 0,
+        retry: 0,
+        server_ip: 0,
+        server_id: 0,
+        requested: 0,
+        lease: Lease { address: 0, prefix: 0, router: 0, dns: 0 },
+        renew_at: 0,
+        rebind_at: 0,
+        expires_at: 0,
+        rebinding: false,
+        changed: false,
+    }
+}
+
+pub fn Dhcp.reset(mut d: Dhcp) {
+    if d.state == .Renewing { d.changed = true }
+    d.state = .Discovering
+    d.retry_at = 0
+}
+
+pub fn Dhcp.deadline(d: Dhcp) -> u64 {
+    match d.state {
+        .Discovering => d.retry_at,
+        .Requesting => d.retry_at,
+        .Renewing => {
+            let next: u64 = if d.rebinding || d.rebind_at < d.renew_at { d.rebind_at } else { d.renew_at }
+            if d.expires_at < next { d.expires_at } else { next }
+        }
+    }
+}
+
+fn option(mut m: Vec<u8>, kind: u8, data: [u8]) {
+    m.push(kind)
+    m.push(data.len().to_u8())
+    put(mut m, data)
+}
+
+fn ip_option(mut m: Vec<u8>, kind: u8, value: u32) {
+    m.push(kind)
+    m.push(4)
+    put32(mut m, value)
+}
+
+/// The bytes of one client message, options in the order of the original.
+pub fn dhcp_message(kind: u8, xid: u32, mac: [u8; 6], client_ip: u32, server_id: u32, requested: u32) -> Vec<u8> {
+    let m: Vec<u8> = Vec.with_capacity<u8>(300)
+    put8(mut m, 1)
+    put8(mut m, 1)
+    put8(mut m, 6)
+    put8(mut m, 0)
+    put32(mut m, xid)
+    put32(mut m, 0)
+    put32(mut m, client_ip)
+    put32(mut m, 0)
+    put32(mut m, 0)
+    put32(mut m, 0)
+    put(mut m, mac)
+    // Padding of chaddr, then sname and file, all zero.
+    for _ in 0..202 { m.push(0) }
+    put32(mut m, MAGIC)
+    m.push(53)
+    m.push(1)
+    m.push(kind)
+    m.push(61)
+    m.push(7)
+    m.push(1)
+    put(mut m, mac)
+    if server_id != 0 { ip_option(mut m, 54, server_id) }
+    if requested != 0 { ip_option(mut m, 50, requested) }
+    m.push(57)
+    m.push(2)
+    put16(mut m, (MTU - 60 - UDP_HEADER).to_u16())
+    let wanted: [u8; 3] = [1, 3, 6]
+    option(mut m, 55, wanted)
+    m.push(255)
+    m
+}
+
+/// The message due now, if any. `xid` is a fresh random number for a new exchange.
+pub fn Dhcp.poll(mut d: Dhcp, now: u64, mac: [u8; 6], xid: u32) -> Option<DhcpOut> {
+    if d.state == .Requesting && now >= d.retry_at && d.retry >= REQUEST_RETRIES { d.reset() }
+    match d.state {
+        .Discovering => {
+            if now < d.retry_at { return .None }
+            d.xid = xid
+            d.retry_at = now + DISCOVER_TIMEOUT_MS
+            let data: Vec<u8> = dhcp_message(MSG_DISCOVER, xid, mac, 0, 0, 0)
+            .Some(DhcpOut { src: 0, dst: IP_BROADCAST, data })
+        }
+        .Requesting => {
+            if now < d.retry_at { return .None }
+            let data: Vec<u8> = dhcp_message(MSG_REQUEST, d.xid, mac, 0, d.server_id, d.requested)
+            d.retry_at = now + (REQUEST_TIMEOUT_MS << (d.retry / 2))
+            d.retry += 1
+            .Some(DhcpOut { src: 0, dst: IP_BROADCAST, data })
+        }
+        .Renewing => {
+            if d.expires_at <= now {
+                d.reset()
+                return d.poll(now, mac, xid)
+            }
+            if now < d.renew_at || (d.rebinding && now < d.rebind_at) { return .None }
+            d.rebinding = d.rebinding || now >= d.rebind_at
+            let dst: u32 = if d.rebinding { IP_BROADCAST } else { d.server_ip }
+            d.xid = xid
+            let data: Vec<u8> = dhcp_message(MSG_REQUEST, xid, mac, d.lease.address, 0, 0)
+            if d.rebinding {
+                let half: u64 = (d.expires_at - now) / 2
+                d.rebind_at = now + (if half > MIN_RENEW_MS { half } else { MIN_RENEW_MS })
+            } else {
+                let left: u64 = d.rebind_at - now
+                let half: u64 = if left / 2 > MIN_RENEW_MS { left / 2 } else { MIN_RENEW_MS }
+                d.renew_at = now + (if half < left { half } else { left })
+            }
+            .Some(DhcpOut { src: d.lease.address, dst, data })
+        }
+    }
+}
+
+struct DhcpReply {
+    kind: u8 = 0
+    your_ip: u32 = 0
+    server_id: u32 = 0
+    mask: Option<u32> = .None
+    router: u32 = 0
+    dns: u32 = 0
+    lease: Option<u64> = .None
+    t1: Option<u64> = .None
+    t2: Option<u64> = .None
+}
+
+fn parse_reply(m: [u8], xid: u32, mac: [u8; 6]) -> Option<DhcpReply> {
+    if m.len() < 240 || m[0] != 2 || m[1] != 1 || m[2] != 6 { return .None }
+    if get32(m, 236) != MAGIC || get32(m, 4) != xid { return .None }
+    for i in 0..6 {
+        if m[28 + i] != mac[i] { return .None }
+    }
+    let r: DhcpReply = DhcpReply { your_ip: get32(m, 16) }
+    let at: u64 = 240
+    while at < m.len() {
+        let kind: u8 = m[at]
+        if kind == 255 { break }
+        if kind == 0 {
+            at += 1
+            continue
+        }
+        if at + 2 > m.len() { return .None }
+        let n: u64 = m[at + 1].to_u64()
+        let v: u64 = at + 2
+        if v + n > m.len() { return .None }
+        if kind == 53 && n == 1 { r.kind = m[v] }
+        if n >= 4 {
+            let x: u32 = get32(m, v)
+            if kind == 54 { r.server_id = x }
+            if kind == 1 { r.mask = .Some(x) }
+            if kind == 3 { r.router = x }
+            if kind == 51 { r.lease = .Some(x.to_u64()) }
+            if kind == 58 { r.t1 = .Some(x.to_u64()) }
+            if kind == 59 { r.t2 = .Some(x.to_u64()) }
+        }
+        if kind == 6 {
+            let k: u64 = 0
+            while k + 4 <= n {
+                let server: u32 = get32(m, v + k)
+                if r.dns == 0 && is_unicast(server) { r.dns = server }
+                k += 4
+            }
+        }
+        at = v + n
+    }
+    .Some(r)
+}
+
+/// Prefix length of a netmask made of leading ones, `.None` otherwise.
+pub fn prefix_of(mask: u32) -> Option<u32> {
+    let n: u32 = 0
+    let rest: u32 = mask
+    while (rest & 0x8000_0000) != 0 {
+        rest = rest << 1
+        n += 1
+    }
+    if rest != 0 { return .None }
+    .Some(n)
+}
+
+fn take_ack(mut d: Dhcp, r: DhcpReply, now: u64) -> bool {
+    let .Some(mask) = r.mask else { return false }
+    let .Some(prefix) = prefix_of(mask) else { return false }
+    if !is_unicast(r.your_ip) { return false }
+    let lease: u64 = (r.lease ?? DEFAULT_LEASE_S) * 1000
+    let t1: u64 = 0
+    let t2: u64 = 0
+    let ok: bool = false
+    if r.t1 is .Some(a) {
+        let a_ms: u64 = a * 1000
+        if r.t2 is .Some(b) {
+            if a_ms < b * 1000 && b * 1000 < lease {
+                t1 = a_ms
+                t2 = b * 1000
+                ok = true
+            }
+        } else if a_ms < lease {
+            t1 = a_ms
+            t2 = a_ms + (lease - a_ms) * 3 / 4
+            ok = true
+        }
+    } else if r.t2 is .Some(b) {
+        if b * 1000 < lease {
+            t2 = b * 1000
+            t1 = if lease / 2 < t2 { lease / 2 } else { t2 }
+            ok = true
+        }
+    }
+    if !ok {
+        t1 = lease / 2
+        t2 = lease * 7 / 8
+    }
+    let next: Lease = Lease { address: r.your_ip, prefix, router: r.router, dns: r.dns }
+    if d.state != .Renewing || d.lease != next { d.changed = true }
+    d.lease = next
+    d.state = .Renewing
+    d.rebinding = false
+    d.renew_at = now + t1
+    d.rebind_at = now + t2
+    d.expires_at = now + lease
+    true
+}
+
+/// One datagram from the server port to the client port, sent by `src`.
+pub fn Dhcp.input(mut d: Dhcp, m: [u8], src: u32, now: u64, mac: [u8; 6]) {
+    let .Some(r) = parse_reply(m, d.xid, mac) else { return }
+    if r.server_id == 0 { return }
+    match d.state {
+        .Discovering => {
+            if r.kind == MSG_OFFER && is_unicast(r.your_ip) {
+                d.state = .Requesting
+                d.retry_at = now
+                d.retry = 0
+                d.server_ip = src
+                d.server_id = r.server_id
+                d.requested = r.your_ip
+            }
+        }
+        .Requesting | .Renewing => {
+            if r.kind == MSG_ACK {
+                let _ = take_ack(mut d, r, now)
+            } else if r.kind == MSG_NAK {
+                d.reset()
+            }
+        }
+    }
+}

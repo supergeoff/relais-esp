@@ -1,0 +1,59 @@
+/// Reader of `bench/cases/net-formats`.
+namespace bench.net_formats
+
+pub fn run(subject: str, c: bench.case.Case) -> Option<str> {
+    let bytes = bench.badge_leaves.bytes_of(c.input, "octets")
+    match subject {
+        "en-tetes" => bench.case.diff(c.output, head(bytes))
+        "morceaux" => bench.case.diff(c.output, bench.badge_leaves.one("donnees", body(move bytes)))
+        "location" => bench.case.diff(c.output, bench.badge_leaves.one("asset", asset(bytes)))
+        "scenarios" => bench.net_scenarios.run(c)
+        _ => .Some("sujet inconnu : $subject")
+    }
+}
+
+priv fn optional(value: Option<u64>) -> std.json.Value {
+    match value {
+        .Some(n) => bench.badge_leaves.num(n)
+        .None => .Null
+    }
+}
+
+priv fn head(bytes: [u8]) -> std.json.Value {
+    let headers = std.json.object()
+    for name in ["Location", "Content-Length", "Transfer-Encoding", "Server", "A", "content-length-x", "HTTP/1.1"] {
+        headers.push(name, match badge.http.header(bytes, name) {
+            .Some(value) => bench.badge_leaves.text(bench.case.hex(value.view_of()))
+            .None => .Null
+        })
+    }
+    let status: Option<u64> = match badge.http.status(bytes) {
+        .Some(code) => .Some(code.to_u64())
+        .None => .None
+    }
+    let length: Option<u64> = match badge.http.content_length(bytes) {
+        .Some(n) => .Some(n.to_u64())
+        .None => .None
+    }
+    let out = std.json.object()
+    out.push("head_end", optional(badge.http.head_end(bytes)))
+    out.push("status", optional(status))
+    out.push("header", headers.finish())
+    out.push("content_length", optional(length))
+    out.push("is_chunked", bench.badge_leaves.flag(badge.http.is_chunked(bytes)))
+    out.finish()
+}
+
+priv fn body(move bytes: Vec<u8>) -> std.json.Value {
+    let whole = bytes.len()
+    let .Some(len) = badge.http.dechunk(mut bytes.slice_mut(0, whole)) else { return .Null }
+    bench.badge_leaves.text(bench.case.hex(bytes.view_of()[0..len]))
+}
+
+priv fn asset(bytes: [u8]) -> std.json.Value {
+    let .Some(found) = badge.http.asset_location(bytes) else { return .Null }
+    let out = std.json.object()
+    out.push("hote", bench.badge_leaves.text(bench.case.hex(found.host.view_of())))
+    out.push("chemin", bench.badge_leaves.text(bench.case.hex(found.path.view_of())))
+    out.finish()
+}

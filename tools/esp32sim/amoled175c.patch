@@ -1,4 +1,6 @@
-Correctif de board-esp pour esp32sim : carte waveshare-amoled175c et une ligne de l'IMU.
+Correctif de board-esp pour esp32sim : carte waveshare-amoled175c, une ligne de l'IMU, contrôleur
+Bluetooth `--ble full` sur S3, veille légère et réveils par broche, minuterie et Bluetooth, réveil de
+la veille profonde par les broches, journal `--debug rtc` et heure des lignes (`--console-times`).
 Il dérive du code d'esp32sim et reste sous sa licence, reproduite ici.
 
 MIT License
@@ -23,6 +25,376 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+diff --git a/cli/src/lib.rs b/cli/src/lib.rs
+index 0cd14d9..afd2a3f 100644
+--- a/cli/src/lib.rs
++++ b/cli/src/lib.rs
+@@ -231,7 +231,7 @@ pub struct Opts {
+     pub exit_on: Option<String>, pub timeout: Option<std::time::Duration>, pub injects: Vec<String>, pub inject_ons: Vec<String>,
+     /// `--uart-tcp HOST:PORT`, `--uart1-tcp HOST:PORT`: UART0 / UART1 bytes over a TCP socket (esptool's `socket://`)
+     pub uart_tcp: Option<String>, pub uart1_tcp: Option<String>,
+-    pub console: Option<String>, pub console_prefix: bool, pub realtime: bool, pub web_port: Option<u16>, pub web_dir: Option<String>, pub no_reboot: bool,
++    pub console: Option<String>, pub console_prefix: bool, pub console_times: bool, pub realtime: bool, pub web_port: Option<u16>, pub web_dir: Option<String>, pub no_reboot: bool,
+     pub i2s_tone: Vec<String>,
+     pub mic_wav: Vec<String>,
+     pub wav: Option<String>, pub tft_png: Option<String>, pub gram_png: Option<String>, pub dump: bool,
+@@ -317,6 +317,7 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
+             "--uart1-tcp" => o.uart1_tcp = Some(next()),
+             "--console" => o.console = Some(next()),
+             "--console-prefix" => o.console_prefix = true,
++            "--console-times" => o.console_times = true,
+             "--realtime" => o.realtime = true,
+             "--web" => o.web_port = Some(next().parse().expect("port")),
+             "--web-dir" => o.web_dir = Some(next()),
+@@ -412,7 +413,7 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
+         if !o.ble { usage_error("--ble-nearby needs the virtual controller of --ble"); }
+         if let Err(e) = esp_soc::ble::peer::Nearby::parse_all(&o.ble_nearby) { usage_error(&format!("--ble-nearby: {e}")); }
+     }
+-    if o.ble_full && !matches!(o.chip.as_str(), "c3" | "esp32c3") { usage_error("--ble full requires C3"); }
++    if o.ble_full && !matches!(o.chip.as_str(), "c3" | "esp32c3" | "s3" | "esp32s3") { usage_error("--ble full requires C3 or S3"); }
+     if let Some(path) = &o.script {
+         let text = std::fs::read_to_string(path).unwrap_or_else(|e| usage_error(&format!("script: {e}")));
+         for (ln, line) in text.lines().enumerate() {
+@@ -647,6 +648,10 @@ fn setup_s3(o: &Opts) -> esp32s3::Machine {
+         m.bus.board = Box::new(esp32s3::board::WaveshareAmoled18V2::with_measured_te());
+     }
+     m.bus.spi2_timing = o.spi2_timing;
++    if o.ble_full {
++        esp_soc::SocBus::enable_ble_full(&mut m.bus, o.ble_observe).unwrap_or_else(|e| usage_error(&e));
++        m.bus.periph.ble_lc.scan(o.ble_scan);
++    }
+     m.bus.attach_board_devices();
+     if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
+     let net_log = m.bus.debug.has("net");
+@@ -1314,6 +1319,7 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
+     m.dbg.stop_after_exceptions = o.stop_exc;
+     m.console.mask = console_mask(&console);
+     m.console.prefix = o.console_prefix;
++    m.console.times = o.console_times;
+     for (uart, addr) in [(0, &o.uart_tcp), (1, &o.uart1_tcp)] {
+         let Some(addr) = addr else { continue };
+         let flag = if uart == 0 { "--uart-tcp" } else { "--uart1-tcp" };
+diff --git a/esp-periph/src/rtc_cntl.rs b/esp-periph/src/rtc_cntl.rs
+index cdadf12..4d6597a 100644
+--- a/esp-periph/src/rtc_cntl.rs
++++ b/esp-periph/src/rtc_cntl.rs
+@@ -23,7 +23,16 @@ pub struct RtcCntl { pub ram: RegRam, pub slow_ticks: u64, pub time_latch: u64,
+                      deep_sleep_regs: Option<DeepSleepRegs>,
+                      /// SLEEP_EN was set with DIG_PWC.DG_WRAP_PD_EN: the digital domain is off until a wake resets it.
+                      /// The classic chip, which models its own deep sleep, sets it from its bus.
+-                     pub deep_sleep: bool }
++                     pub deep_sleep: bool,
++                     /// SLEEP_EN was set without it (S3): INT_RAW answers once a wake source holds.
++                     pub light_sleep: bool,
++                     /// The pad levels, for the pin wake sources of the S3.
++                     pub inputs: u64,
++                     /// A Bluetooth controller interrupt is pending (its wake source).
++                     pub bt_wake: bool,
++                     /// `--debug rtc`: watchdog changes, sleeps and wakes, on stderr.
++                     log: bool,
++                     watched: (bool, u32) }
+ 
+ /// Where the S3 and C3 differ for deep sleep: RTC_CNTL_DIG_PWC_REG (DG_WRAP_PD_EN, bit 31) and
+ /// RTC_CNTL_SLP_WAKEUP_CAUSE_REG (WAKEUP_CAUSE, bits 16:0). IDF v5.5.5
+@@ -72,7 +81,8 @@ impl RtcCntl {
+     /// (EX276); a new chip built through here must set `deep_sleep_regs` or check those semantics.
+     pub fn with_wdt_base(wdt_base: u32) -> Self {
+         let mut r = RtcCntl { ram: RegRam::new(), slow_ticks: 0, time_latch: 0, sw_reset: false, reset_cause: RST_POWERON, wdt_base, wdt_count: 0, wdt_stage: 0, wdt_unlocked: false,
+-                              sens_adc: false, analog: crate::analog::AnalogInputs::new(240_000_000), now_cycles: 0, deep_sleep_regs: None, deep_sleep: false };
++                              sens_adc: false, analog: crate::analog::AnalogInputs::new(240_000_000), now_cycles: 0, deep_sleep_regs: None, deep_sleep: false,
++                              light_sleep: false, inputs: u64::MAX, bt_wake: false, log: false, watched: (false, 0) };
+         r.ram.write(0x38, 1 | (1 << 6));           // RESET_STATE: reset cause POWERON for both CPUs
+         r.ram.write(0x74, 0);                        // CLK_CONF
+         r
+@@ -93,8 +103,12 @@ impl RtcCntl {
+             0xc => { if v & (1 << 31) != 0 { self.time_latch = self.slow_ticks; } self.ram.write(off, v); }
+             0x18 if self.deep_sleep_regs.is_some() => { self.ram.write(off, v); if v & (1 << 31) != 0 { self.enter_deep_sleep(); } }
+             0x80c | 0x830 if self.sens_adc => self.sens_meas(off, v),
++            // INT_CLR, EXT1 status clear and RTC_IO_STATUS_W1TC (hal/esp32s3 rtc_cntl_reg.h, rtc_io_reg.h).
++            0x4c if self.s3() => { let raw = self.ram.read(0x44); self.ram.write(0x44, raw & !v); }
++            0xe0 if self.s3() => { if v & (1 << 22) != 0 { self.ram.write(0xe4, 0); } self.ram.write(off, v & !(1 << 22)); }
++            0x420 if self.s3() => { let status = self.ram.read(0x418); self.ram.write(0x418, status & !v); }
+             _ if off == wdt + 0x18 => { self.wdt_unlocked = v == 0x50D8_3AA1; self.ram.write(off, v); }
+-            _ if (wdt..=wdt + 0x10).contains(&off) => { if self.wdt_unlocked { if off == wdt && (v ^ self.ram.read(wdt)) & (1 << 31) != 0 { self.wdt_count = 0; self.wdt_stage = 0; } self.ram.write(off, v); } }
++            _ if (wdt..=wdt + 0x10).contains(&off) => { if self.wdt_unlocked { if off == wdt && (v ^ self.ram.read(wdt)) & (1 << 31) != 0 { self.wdt_count = 0; self.wdt_stage = 0; } self.ram.write(off, v); self.note_wdt(); } }
+             _ if off == wdt + 0x14 => { if self.wdt_unlocked && v & (1 << 31) != 0 { self.wdt_count = 0; self.wdt_stage = 0; } }   // WDTFEED
+             _ => self.ram.write(off, v),
+         }
+@@ -105,30 +119,89 @@ impl RtcCntl {
+ /// esp_hw_support/port/esp32s3/rtc_sleep.c:269-284) or `rtc_deep_sleep_start` (C3,
+ /// port/esp32c3/rtc_sleep.c:280-355): WAKEUP_ENA, then STATE0.SLEEP_EN, then a poll of INT_RAW that
+ /// only a light sleep returns from. `rtc_sleep_init` set DIG_PWC.DG_WRAP_PD_EN for a deep sleep
+-/// (rtc_sleep.c:224-232 on the S3, :211-221 on the C3). Only the RTC timer wakes the chip here.
++/// (rtc_sleep.c:224-232 on the S3, :211-221 on the C3). The RTC timer wakes the chip on both
++/// (SLP_TIMER0 and SLP_TIMER1[15:0] hold the target, SLP_TIMER1 bit 16 enables it); the pins and
++/// Bluetooth wake the S3 (bits of WAKEUP_ENA, WAKEUP_STATE[31:15]).
+ /// Entry is synchronous at SLEEP_EN; analog sequencing and delays are not simulated.
+ impl RtcCntl {
+     fn enter_deep_sleep(&mut self) {
+         let Some(regs) = self.deep_sleep_regs else { return };
+-        if self.ram.read(regs.dig_pwc) & (1 << 31) == 0 { return; }   // light sleep is not modelled
+-        self.deep_sleep = true;
+-        self.timer_wake();   // an alarm already past wakes at once
++        let deep = self.ram.read(regs.dig_pwc) & (1 << 31) != 0;
++        if self.s3() {
++            // A pin already at its wake level refuses a sleep whose source SLP_REJECT_CONF names:
++            // reject enables [29:12], light 30, deep 31.
++            let conf = self.ram.read(0x68);
++            if self.pin_sources() & (conf >> 12) & 0x3ffff != 0 && conf & (1 << if deep { 31 } else { 30 }) != 0 {
++                self.ram.write(0x44, self.ram.read(0x44) | 2);
++                self.ram.write(0x18, self.ram.read(0x18) & !(1 << 31));
++                self.note("sleep refused");
++                return;
++            }
++        }
++        if deep { self.deep_sleep = true; } else if self.s3() { self.light_sleep = true; } else { return; }   // C3 light sleep is not modelled
++        self.note(if deep { "deep sleep" } else { "light sleep" });
++        self.check_wake();   // a source already holding wakes at once
++    }
++    /// The wake of a light sleep that the guest has not acknowledged yet.
++    pub fn slept(&self) -> bool { self.s3() && self.ram.read(0x44) & 1 != 0 }
++    /// The watchdog as the guest left it: enabled or not, and the first stage's slow-clock ticks.
++    fn note_wdt(&mut self) {
++        let on = self.ram.read(self.wdt_base) & (1 << 31) != 0;
++        let now = (on, if on { self.ram.read(self.wdt_base + 4) } else { 0 });
++        if now != self.watched {
++            self.watched = now;
++            if self.log { eprintln!("[rtc] t={} watchdog {}", self.slow_ticks, if on { format!("armed {}", now.1) } else { "off".into() }); }
++        }
+     }
+-    /// The RTC timer alarm: SLP_TIMER0 and SLP_TIMER1[15:0] hold the target and SLP_TIMER1 bit 16
+-    /// (MAIN_TIMER_ALARM_EN) enables it, as `rtc_cntl_ll_set_wakeup_timer` writes them
+-    /// (hal/esp32s3/include/hal/rtc_cntl_ll.h:22-29, hal/esp32c3/include/hal/rtc_cntl_ll.h:18-25).
+-    /// RTC_TIMER_TRIG_EN is bit 3 of WAKEUP_ENA, WAKEUP_STATE[31:15] (esp_hw_support/port/esp32s3/
+-    /// include/soc/rtc.h:678; port/esp32c3/include/soc/rtc.h:665). The wake resets the digital
+-    /// domain with DEEPSLEEP_RESET and leaves the cause in SLP_WAKEUP_CAUSE, where
+-    /// `esp_sleep_get_wakeup_cause` reads it.
+-    fn timer_wake(&mut self) {
++    fn note(&self, what: &str) { if self.log { eprintln!("[rtc] t={} {what}", self.slow_ticks); } }
++    fn s3(&self) -> bool { self.deep_sleep_regs.is_some_and(|r| r.wakeup_cause == 0x130) }
++    /// The enabled pin sources that hold now, as WAKEUP_ENA bits: EXT0 (0), EXT1 (1), the RTC pad
++    /// wake (2) and Bluetooth (10).
++    fn pin_sources(&self) -> u32 {
++        let ena = self.ram.read(0x3c) >> 15;
++        let level = |pin: u32| self.inputs & (1 << pin) != 0;
++        let conf = self.ram.read(0x64);
++        let ext0 = level(self.ram.read(0x4dc) >> 27) == (conf & (1 << 30) != 0);
++        let (ext1, pads) = self.pin_status();
++        let bt = self.light_sleep && self.bt_wake;
++        (u32::from(ext0) | u32::from(ext1 != 0) << 1 | u32::from(pads != 0) << 2 | u32::from(bt) << 10) & ena
++    }
++    /// The pads that hold their level, for EXT1 and for the per-pad wake.
++    fn pin_status(&self) -> (u32, u32) {
++        let inputs = self.inputs as u32;
++        let high = self.ram.read(0x64) & (1 << 31) != 0;
++        let ext1 = self.ram.read(0xe0) & 0x3f_ffff & if high { inputs } else { !inputs };
++        let pads = (0..22).filter(|&pad| {
++            let conf = self.ram.read(0x428 + 4 * pad);
++            let level = inputs & (1 << pad) != 0;
++            conf & (1 << 10) != 0 && matches!(((conf >> 7) & 7, level), (4, false) | (5, true))
++        }).fold(0, |m, pad| m | 1 << pad);
++        (ext1, pads)
++    }
++    /// Ends a sleep whose wake source holds. A light sleep goes on where it was, with
++    /// INT_RAW.SLP_WAKEUP; a deep sleep restarts the chip.
++    pub fn check_wake(&mut self) {
++        if !self.deep_sleep && !self.light_sleep { return; }
+         let Some(regs) = self.deep_sleep_regs else { return };
+         let (timer1, ena) = (self.ram.read(0x08), self.ram.read(0x3c) >> 15);
+-        if ena & (1 << 3) == 0 || timer1 & (1 << 16) == 0 { return; }
+-        if self.slow_ticks < (u64::from(timer1 & 0xffff) << 32 | u64::from(self.ram.read(0x04))) { return; }
+-        self.ram.write(regs.wakeup_cause, 1 << 3);
++        let timed = ena & (1 << 3) != 0 && timer1 & (1 << 16) != 0
++            && self.slow_ticks >= (u64::from(timer1 & 0xffff) << 32 | u64::from(self.ram.read(0x04)));
++        let cause = if self.s3() { self.pin_sources() } else { 0 } | u32::from(timed) << 3;
++        if cause == 0 { return; }
++        if cause & 6 != 0 {
++            let (ext1, pads) = self.pin_status();
++            self.ram.write(0xe4, ext1);
++            self.ram.write(0x418, pads << 10);
++        }
++        self.note(&format!("wake {cause:#x}"));
++        self.ram.write(regs.wakeup_cause, cause);
+         self.ram.write(0x18, self.ram.read(0x18) & !(1 << 31));
+-        self.request_reset(RST_DEEPSLEEP);
++        if self.light_sleep {
++            self.light_sleep = false;
++            self.ram.write(0x44, self.ram.read(0x44) | 1);
++        } else {
++            self.request_reset(RST_DEEPSLEEP);
++        }
+     }
+ }
+ 
+@@ -172,7 +245,8 @@ impl Device for RtcCntl {
+     fn read(&mut self, off: u32) -> u32 { RtcCntl::read(self, off) }
+     fn write(&mut self, off: u32, v: u32) -> WriteEffect { RtcCntl::write(self, off, v); WriteEffect::NONE }
+     fn clock(&self) -> Option<ClockDomain> { Some(ClockDomain::RtcSlow) }
+-    fn tick(&mut self, ticks: u64) { self.slow_ticks += ticks; self.wdt_tick(ticks); if self.deep_sleep { self.timer_wake(); } }
++    fn debug(&mut self, on: bool) { self.log = on; }
++    fn tick(&mut self, ticks: u64) { self.slow_ticks += ticks; self.wdt_tick(ticks); if self.deep_sleep { self.check_wake(); } }
+ }
+ 
+ #[cfg(test)]
+diff --git a/esp-soc/src/machine.rs b/esp-soc/src/machine.rs
+index 7385487..10413a5 100644
+--- a/esp-soc/src/machine.rs
++++ b/esp-soc/src/machine.rs
+@@ -34,6 +34,10 @@ pub struct Console {
+     /// which consoles to mirror to stdout: bit0 = USB-CDC, bit1 = UART0, bit2 = UART1/2
+     pub mask: u32,
+     pub prefix: bool,
++    /// Prefix each console line with the emulated time it was drained at (`--console-times`).
++    pub times: bool,
++    /// Whether each stream's last line is still open: `--console-times` stamps a line once.
++    pub open: [bool; 4],
+     /// keep the text instead of printing it (the WebAssembly build has no stdout worth writing to)
+     pub capture: bool,
+ }
+@@ -203,7 +207,7 @@ impl<S: Soc> Machine<S> {
+             observers: Vec::new(), probes: Wants::NONE, prev_irq: vec![0; S::CORES],
+             exceptions: 0, interrupts: 0, irq_hist: vec![[0; 32]; S::CORES],
+             script: Script { events: Vec::new(), pos: 0, log: true, knob_next: 0, uart0_seen: Vec::new(), wait_mark: None }, max_cycles: u64::MAX,
+-            console: Console { all: Vec::new(), usb: Vec::new(), uart0: Vec::new(), mask: 3, prefix: false, capture: false },
++            console: Console { all: Vec::new(), usb: Vec::new(), uart0: Vec::new(), mask: 3, prefix: false, times: false, open: [false; 4], capture: false },
+             camera_input: None, net_tap: None, web: None, host: HostIo::default(), ws: WebState { last_push_cycles: 0, push_interval: 0, audio_sent: 0, ring_updates: 0, grid_updates: Vec::new(), px_pending: 0, px_sent: 0, px_deferred: false, px_sent_extra: Vec::new(), panels_announced: 0, cam_pushed: u64::MAX, cam_sent: false, gpio_trace: None, trace_gen: 0, trace_sent: 0, trace_state: false },
+             rt: Realtime { enabled: false, wall_start: None, last_check: 0, behind: 0.0, resyncs: 0, speed: None, speed_mark: None, log: false, log_last: None, log_insns: (0, 0) },
+             debug_rom: false, cost: None, model_accesses: Vec::new(), approximate_jit_timing: None, approximate_jit_frontiers: false, model_ready_at: vec![0; S::CORES], model_stop: None, model_attach_error: None,
+@@ -439,7 +443,8 @@ impl<S: Soc> Machine<S> {
+         let streams = self.bus.console_take();
+         let mut o = std::io::stdout();
+         let (mask, prefix, capture) = (self.console.mask, self.console.prefix, self.console.capture);
+-        let mut emit = |bit: u32, tag: &str, d: Vec<u8>, all: &mut Vec<u8>| {
++        let stamp = self.console.times.then(|| self.bus.cycles() as f64 / S::CPU_HZ as f64);
++        let mut emit = |bit: u32, tag: &str, d: Vec<u8>, all: &mut Vec<u8>, open: &mut bool| {
+             if d.is_empty() { return; }
+             if all.len() + d.len() > CONSOLE_ALL_MAX { let cut = (all.len() + d.len() - CONSOLE_ALL_MAX / 2).min(all.len()); all.drain(..cut); }
+             // grow as a Vec does, doubling, but not past the cap
+@@ -447,7 +452,9 @@ impl<S: Soc> Machine<S> {
+             if need > all.capacity() { all.reserve_exact(need.max(2 * all.capacity()).min(CONSOLE_ALL_MAX).saturating_sub(all.len())); }
+             all.extend_from_slice(&d);
+             if mask & bit == 0 || capture { return; }
+-            if prefix { for line in d.split_inclusive(|&b| b == b'\n') { let _ = o.write_all(tag.as_bytes()); let _ = o.write_all(line); } } else { let _ = o.write_all(&d); }
++            let timed = stamp.map(|t| format!("[t={t:.3}] "));
++            let tag = timed.as_deref().or(prefix.then_some(tag));
++            if let Some(tag) = tag { for line in d.split_inclusive(|&b| b == b'\n') { if timed.is_none() || !*open { let _ = o.write_all(tag.as_bytes()); } *open = !line.ends_with(b"\n"); let _ = o.write_all(line); } } else { let _ = o.write_all(&d); }
+             let _ = o.flush();
+         };
+         for (i, d) in streams.into_iter().enumerate() {
+@@ -478,7 +485,7 @@ impl<S: Soc> Machine<S> {
+                 w.send_text(&format!("{{\"t\":\"serial\",\"src\":\"{}\",\"data\":\"{}\"{}}}", src, crate::web::json_escape(&String::from_utf8_lossy(&d)), hex));
+             } } }
+             let (bit, tag) = [(1, "[usb]  "), (2, "[uart0] "), (4, "[uart1] "), (4, "[uart2] ")][i];
+-            emit(bit, tag, d, &mut self.console.all);
++            emit(bit, tag, d, &mut self.console.all, &mut self.console.open[i]);
+         }
+         if let Some(deadline) = self.host.deadline { if self.host.ended.is_none() && std::time::Instant::now() >= deadline {
+             eprintln!("[emu] --timeout: the wall-clock time ran out at t={:.3}s", self.bus.cycles() as f64 / S::CPU_HZ as f64);
+diff --git a/esp32c3/src/ble_lc.rs b/esp32c3/src/ble_lc.rs
+index c7f1904..6342004 100644
+--- a/esp32c3/src/ble_lc.rs
++++ b/esp32c3/src/ble_lc.rs
+@@ -9,6 +9,7 @@ use esp_soc::ble::peer::{hex, Command, ReadStep, UuidRead};
+ const REQUEST: u32 = 1 << 31;
+ const TIMER: u32 = 1 << 11;
+ const HALF_US_CYCLES: u64 = crate::periph::CPU_HZ / 2_000_000;
++const LP_CYCLES: u64 = crate::periph::CPU_HZ / 1_000_000;
+ const PERIOD: u64 = (1 << 28) * 625;
+ 
+ #[derive(Default)]
+@@ -22,6 +23,11 @@ pub struct BleLc {
+ 
+ #[derive(Default)]
+ struct State {
++    /// Baseband sleep, from cycle to cycle.
++    sleep: Option<(u64, u64)>,
++    slept: u32,
++    sleep_ctl: u32,
++    sleep_len: u32,
+     cycles: u64,
+     reset: Option<u64>,
+     latch: Option<u64>,
+@@ -682,6 +688,38 @@ fn ad_fields(data: &[u8]) -> String {
+     fields.join(" ")
+ }
+ 
++/// The baseband sleep timer at 0x6004_2000 (r_rwip_sleep, r_rwip_wakeup, btdm_wakeup_request):
++/// +0 bit 2 sleeps, bit 15 reads asleep, bit 4 wakes early; +4 length and +8 elapsed, in 1 MHz
++/// low-power cycles (the crystal divided by 40). Waking raises interrupt 3. The link clock keeps
++/// counting, so the correction written after waking has no effect.
++impl BleLc {
++    /// The controller asks for its interrupt: what wakes a light sleep.
++    pub fn pending(&self) -> bool { Device::irq_sources(self) != 0 }
++    pub fn sleep_read(&mut self, off: u32) -> u32 {
++        let Some(s) = &self.state else { return 0 };
++        match off {
++            0 => s.sleep_ctl & !(1 << 7) | u32::from(s.sleep.is_some()) << 15,
++            4 => s.sleep_len,
++            8 => s.sleep.map_or(s.slept, |(from, _)| ((s.cycles - from) / LP_CYCLES) as u32),
++            _ => 0,
++        }
++    }
++    pub fn sleep_write(&mut self, off: u32, v: u32) {
++        let Some(s) = &mut self.state else { return };
++        match off {
++            0 => {
++                if v & 4 != 0 && s.sleep.is_none() {
++                    s.sleep = Some((s.cycles, s.cycles + u64::from(s.sleep_len) * LP_CYCLES));
++                }
++                if v & 0x10 != 0 { if let Some((_, until)) = &mut s.sleep { *until = s.cycles + 200 * LP_CYCLES; } }
++                s.sleep_ctl = v & !0x801c;
++            }
++            4 => s.sleep_len = v,
++            _ => {}
++        }
++    }
++}
++
+ impl Device for BleLc {
+     fn read(&mut self, off: u32) -> u32 {
+         let Some(s) = &self.state else { return self.ram.read(off) };
+@@ -726,7 +764,8 @@ impl Device for BleLc {
+             0x00c => {
+                 if v & TIMER == 0 {
+                     s.fifo.retain(|&source| source != TIMER);
+-                    s.alarm = None;
++                    // r_rwble_sleep_enter masks everything and r_rwip_wakeup_end unmasks: the alarm stays.
++                    if v & 0x180 != 0 { s.alarm = None; }
+                 }
+                 self.ram.write(off, v);
+             }
+@@ -742,7 +781,9 @@ impl Device for BleLc {
+             // Inferred reset/disable completion: r_rwip_driver_init / r_rwble_hw_disable.
+             // One half-microsecond latency is a model choice, not a measured hardware delay.
+             0x000 => {
+-                self.ram.write(off, v);
++                self.ram.write(off, v & !(1 << 27));
++                // r_rwip_sw_int_req: software interrupt 12.
++                if v & (1 << 27) != 0 { s.raise(1 << 12); }
+                 if v & REQUEST != 0 { s.reset = Some(s.cycles + HALF_US_CYCLES); }
+             }
+             // Latch completion and 2 half-us ticks/us checked on C3 rev v0.3.
+@@ -782,7 +823,7 @@ impl Device for BleLc {
+         let s = self.state.as_ref()?;
+         let half_slot = (self.ram.read(0) & 0x100 != 0 && self.ram.read(0x0c) & 1 != 0 && s.raw & 1 == 0)
+             .then(|| (s.cycles / (625 * HALF_US_CYCLES) + 1) * (625 * HALF_US_CYCLES));
+-        [s.reset, s.latch, s.alarm, half_slot, s.event.as_ref().map(|e| e.due)].into_iter().flatten().min().map(|t| t.saturating_sub(s.cycles).max(1))
++        [s.sleep.map(|(_, until)| until), s.reset, s.latch, s.alarm, half_slot, s.event.as_ref().map(|e| e.due)].into_iter().flatten().min().map(|t| t.saturating_sub(s.cycles).max(1))
+     }
+     fn irq_sources(&self) -> u64 {
+         self.state.as_ref().is_some_and(|s| s.fifo.iter().fold(s.raw, |raw, entry| raw | entry) & self.ram.read(0x00c) != 0) as u64
+@@ -794,6 +835,11 @@ impl Device for BleLc {
+             if self.ram.read(0x0c) & 1 != 0 && s.raw & 1 == 0 { s.raise(1); } else { s.raw |= 1; }
+         }
+         s.cycles += ticks;
++        if let Some((from, until)) = s.sleep { if until <= s.cycles {
++            s.sleep = None;
++            s.slept = ((s.cycles - from) / LP_CYCLES) as u32;
++            s.raise(1 << 3);
++        } }
+         if s.reset.is_some_and(|t| t <= s.cycles) {
+             s.reset = None;
+             s.alarm = None;
 diff --git a/esp32s3/src/board/mod.rs b/esp32s3/src/board/mod.rs
 index 2583706..a9d65f5 100644
 --- a/esp32s3/src/board/mod.rs
@@ -53,7 +425,7 @@ index 2583706..a9d65f5 100644
  }
 diff --git a/esp32s3/src/board/waveshare_amoled175c.rs b/esp32s3/src/board/waveshare_amoled175c.rs
 new file mode 100644
-index 0000000..b8952d6
+index 0000000..1626e57
 --- /dev/null
 +++ b/esp32s3/src/board/waveshare_amoled175c.rs
 @@ -0,0 +1,270 @@
@@ -277,7 +649,7 @@ index 0000000..b8952d6
 +            if let Some((deadline, level)) = self.pending_touch_irq.filter(|(deadline, _)| *deadline <= cycle) {
 +                self.touch_irq_level = level;
 +                self.edges.push(BoardEdge { cycle: deadline, pin: PIN_AMOLED175C_TOUCH_INT, level });
-+                self.pending_touch_irq = self.pending_touch_final.take().filter(|final_level| *final_level != level).map(|final_level| (deadline.saturating_add(1), final_level));
++                self.pending_touch_irq = self.pending_touch_final.take().filter(|final_level| *final_level != level).map(|final_level| (deadline.saturating_add(48000), final_level));
 +            } else if let Some(end) = self.lift_report_end.filter(|end| *end <= cycle && self.pending_touch_irq.is_none()) {
 +                // 1 ms after a lift's report. With nothing held, the release pulse is over and
 +                // TP_INT goes high. If a contact lifted before its press was read, the press and
@@ -327,6 +699,60 @@ index 0000000..b8952d6
 +    }
 +}
 +
+diff --git a/esp32s3/src/bus.rs b/esp32s3/src/bus.rs
+index c6626ad..963bd3b 100644
+--- a/esp32s3/src/bus.rs
++++ b/esp32s3/src/bus.rs
+@@ -13,6 +13,7 @@ pub const SRAM_SIZE: usize = 512 * 1024;
+ pub const IRAM_LOW: u32 = 0x4037_0000;
+ pub const IRAM_HIGH: u32 = 0x403E_0000;
+ pub const DRAM_LOW: u32 = 0x3FC8_8000;
++pub const DRAM_IN_SRAM: usize = 0x8000;
+ pub const DRAM_HIGH: u32 = 0x3FD0_0000;
+ pub const IROM_MASK_LOW: u32 = 0x4000_0000;
+ pub const IROM_MASK_HIGH: u32 = 0x4006_0000;
+@@ -930,13 +931,14 @@ impl SocBus {
+             // (capture or VSYNC enabled), AES (dma_pending) and mem-to-mem (needs the OUT side running),
+             // all listed here, so an armed-but-idle receive channel does not hold the cadence.
+             || p.gdma.out.iter().any(|c| c.running)
+-            || p.wifi.link.on_air() || p.wifi.link.has_net() || !p.wifi.tx_pending.is_empty()
++            || p.ble_lc.enabled() || p.wifi.link.on_air() || p.wifi.link.has_net() || !p.wifi.tx_pending.is_empty()
+             || p.aes.dma_pending || p.sha.dma_pending
+             || p.spi2.has_pending_transfer() || p.spi2.dma_tx_pending.is_some()
+             || p.spi3.has_pending_transfer() || p.spi3.dma_tx_pending.is_some()
+             || p.rmt.ch.iter().any(|c| c.running) || !p.rmt.done.is_empty()
+             || !p.gpio.changes.is_empty() || !p.gpio.input_changes.is_empty()
+             || p.rtc.ram.read(0x98) & (1 << 31) != 0
++            || p.rtc.light_sleep || p.rtc.deep_sleep
+             || p.usb.int_ena & (1 << 1) != 0
+     }
+ 
+@@ -1012,6 +1014,12 @@ impl SocBus {
+             }
+         }
+         if self.board_edges { self.irq_dirty |= esp_soc::gpio::drain_board_inputs(&mut *self.board, &mut self.periph.gpio, &mut self.gpio_events, self.cycles); }
++        if self.periph.rtc.light_sleep || self.periph.rtc.deep_sleep {
++            self.periph.rtc.inputs = self.periph.gpio.input;
++            self.periph.rtc.bt_wake = self.periph.ble_lc.enabled() && self.periph.ble_lc.pending();
++            self.periph.rtc.check_wake();
++            self.irq_dirty = true;
++        }
+         self.complete_spi2_dma();
+         self.deliver_spi2_transfer();
+         self.complete_spi3_dma();
+@@ -1023,6 +1031,12 @@ impl SocBus {
+         if !self.periph.wifi.tx_pending.is_empty() { self.wifi_tx_step(); }
+         if self.periph.aes.dma_pending { self.aes_dma_step(); }
+         if self.periph.sha.dma_pending { self.sha_dma_step(); }
++        if self.periph.ble_lc.enabled() {
++            self.periph.ble_lc.service(&mut self.sram);
++            if let Some((lo, hi)) = self.periph.ble_lc.take_written() { self.note_written(SRC_SRAM, lo, hi + 1 - lo); }
++            esp_periph::Dispatch::refresh_optional(&mut self.periph, 0x31);
++            self.irq_dirty = true;
++        }
+         if self.periph.wifi.link.on_air() { self.wifi_air_step(); }
+         // the S3 runs its network even without an access point (the C3 and C6 only with one); nothing
+         // reaches it then, but the host sockets are still read. The virtual station's NAT too
 diff --git a/esp32s3/src/i2c.rs b/esp32s3/src/i2c.rs
 index 9bbc599..c5fb43d 100644
 --- a/esp32s3/src/i2c.rs
@@ -340,3 +766,118 @@ index 9bbc599..c5fb43d 100644
              _ => {}
          }
      }
+diff --git a/esp32s3/src/lib.rs b/esp32s3/src/lib.rs
+index d761ad1..9133fa4 100644
+--- a/esp32s3/src/lib.rs
++++ b/esp32s3/src/lib.rs
+@@ -21,3 +21,6 @@ pub use timing::{
+ };
+ 
+ mod ble;
++/// The same link controller as the C3.
++#[path = "../../esp32c3/src/ble_lc.rs"]
++pub mod ble_lc;
+diff --git a/esp32s3/src/periph.rs b/esp32s3/src/periph.rs
+index 4809a43..2322132 100644
+--- a/esp32s3/src/periph.rs
++++ b/esp32s3/src/periph.rs
+@@ -286,6 +286,7 @@ pub struct Peripherals {
+     /// experiment hook: ESP_EMU_FAKE_READ=addr:or[:and],... applied to register reads
+     pub fake_reads: HashMap<u32, (u32, u32)>,
+     clock: ClockTree<4>,
++    pub ble_lc: crate::ble_lc::BleLc,
+     pub spi_exec: bool,       // SPI1 command pending execution against the flash array
+     last_status: [u32; 4],
+     pub intmatrix_dirty: bool,
+@@ -359,6 +360,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 15),
+     0x06 "FE" (fe) @ 0x174..=0x177 => [];
+     0x80 "USB_OTG" optional (usb_otg) => [SRC_USB_OTG];
+     0x28 "SDMMC" optional (sdmmc) => [SRC_SDIO_HOST];
++    0x31 "BLE_LC" optional (ble_lc) => [8];
+ }
+ 
+ impl DeviceSet for Peripherals {
+@@ -410,7 +412,7 @@ impl Peripherals {
+             aes: Aes::new(), rsa: Rsa::new(), sha: Sha::new(), wdev: Wdev::new(), i2c_mst: I2cMst::new(), gdma: Gdma::new(), i2s0: I2s::new(CPU_HZ), i2s1: I2s::new(CPU_HZ), rmt: Rmt::new(CPU_HZ),
+             io_mux: esp_periph::gpio::io_mux_at_reset(PIN_CTRL_RESET, &IO_MUX_RESET), misc: Misc::new(), fake_reads: std::env::var("ESP_EMU_FAKE_READ").ok().map(|v| v.split(',').filter_map(|e| { let mut p = e.split(':'); let a = u32::from_str_radix(p.next()?.trim_start_matches("0x"), 16).ok()?; let o = u32::from_str_radix(p.next().unwrap_or("0").trim_start_matches("0x"), 16).ok()?; let m = u32::from_str_radix(p.next().unwrap_or("ffffffff").trim_start_matches("0x"), 16).ok()?; Some((a, (o, m))) }).collect()).unwrap_or_default(),
+             clock: Self::new_clock(),
+-            spi_exec: false, last_status: [0; 4], intmatrix_dirty: false,
++            ble_lc: Default::default(), spi_exec: false, last_status: [0; 4], intmatrix_dirty: false,
+             usb_otg: Self::new_usb_otg(), sdmmc: Box::new(Sdmmc::new(SdmmcLayout::Esp32)), sd_cycle_base: 0,
+         }
+     }
+@@ -502,6 +504,7 @@ impl Peripherals {
+     }
+ 
+     pub fn read32(&mut self, addr: u32) -> u32 {
++        if self.ble_lc.enabled() && (0x6004_2000..0x6004_2010).contains(&addr) { return self.ble_lc.sleep_read(addr & 0xf); }
+         let mut v = mmio::read32(self, addr);
+         if !self.fake_reads.is_empty() { if let Some(&(o, m)) = self.fake_reads.get(&addr) { v = (v & m) | o; } }
+         v
+@@ -524,7 +527,14 @@ impl Peripherals {
+         if addr == PERIPH_BASE + 0xc0020 {
+             for (group, bit) in [17, 20].iter().enumerate() { if v & (1 << bit) != 0 { self.mcpwm[group] = Mcpwm::new(160 + group as u32 * 6, 9); } }
+         }
++        if self.ble_lc.enabled() && (0x6004_2000..0x6004_2010).contains(&addr) {
++            self.ble_lc.sleep_write(addr & 0xf, v);
++            Dispatch::refresh_optional(self, 0x31);
++            return;
++        }
++        if addr == 0x6000_8018 { self.rtc.inputs = self.gpio.input; }
+         let fx = mmio::write32(self, addr, v);
++        if addr == 0x6002_6018 && v & 0x3e08 != 0 && self.ble_lc.enabled() { self.ble_lc.reset_controller(); Dispatch::refresh_optional(self, 0x31); }
+         if matches!(addr, 0x6000_8120 | 0x6003_9000 | 0x600c_0020 | 0x600c_0024) { self.usb_sd_control(addr, v); }
+         if fx.contains(WriteEffect::SPI_EXEC) { self.spi_exec = true; }
+         if fx.contains(WriteEffect::INTMAP) { self.intmatrix_dirty = true; }
+diff --git a/esp32s3/src/soc.rs b/esp32s3/src/soc.rs
+index d0da6e2..f46999d 100644
+--- a/esp32s3/src/soc.rs
++++ b/esp32s3/src/soc.rs
+@@ -50,8 +50,14 @@ impl Soc for S3 {
+     fn irqs(bus: &SocBus, out: &mut [u32]) { let (l0, l1) = bus.periph.cpu_lines_both(); out[0] = l0; out[1] = l1; }
+     /// In deep sleep (`RtcCntl`, entered at SLEEP_EN) the digital domain is off: both cores stay
+     /// parked, whatever an interrupt line does, until the RTC wake resets them. The machine calls
+-    /// this at the end of the round that wrote SLEEP_EN.
++    /// this at the end of the round that wrote SLEEP_EN. A light sleep stops the clock of the cores
++    /// until the wake sets INT_RAW.SLP_WAKEUP, so their poll of INT_RAW does not run meanwhile.
+     fn peripheral_event(bus: &SocBus, cores: &mut [Cpu]) {
++        if bus.periph.rtc.light_sleep {
++            cores[0].waiting = true;
++        } else if bus.periph.rtc.slept() {
++            cores[0].waiting = false;
++        }
+         if bus.periph.rtc.deep_sleep {
+             for core in cores { core.waiting = true; core.intenable = 0; core.interrupt = 0; }
+         }
+@@ -75,9 +81,15 @@ impl esp_soc::SocBus for SocBus {
+         if result.is_ok() { self.restore_flash_patch(); }
+         result
+     }
+-    fn ble_enabled(&self) -> bool { !self.ble.hooks.is_empty() }
+-    fn ble_pending_commands(&self) -> usize { self.ble.session.pending_commands() }
+-    fn ble_command(&mut self, command: &str) -> Result<(), String> { self.ble.command(command, self.cycles, periph::CPU_HZ) }
++    fn enable_ble_full(&mut self, observe: bool) -> Result<(), String> {
++        if !self.periph.ble_lc.enabled() { self.periph.ble_lc.enable(); }
++        self.periph.ble_lc.observe(observe);
++        esp_periph::Dispatch::refresh_optional(&mut self.periph, 0x31);
++        Ok(())
++    }
++    fn ble_enabled(&self) -> bool { self.periph.ble_lc.enabled() || !self.ble.hooks.is_empty() }
++    fn ble_pending_commands(&self) -> usize { if self.periph.ble_lc.enabled() { self.periph.ble_lc.pending_commands() } else { self.ble.session.pending_commands() } }
++    fn ble_command(&mut self, command: &str) -> Result<(), String> { if self.periph.ble_lc.enabled() { self.periph.ble_lc.command(command) } else { self.ble.command(command, self.cycles, periph::CPU_HZ) } }
+     fn ble_keep_log(&mut self) { self.ble.lines.keep(); }
+     fn ble_log_take(&mut self) -> Option<String> { self.ble.lines.take() }
+     fn ble_att_claim(&mut self) { self.ble.session.claim_att() }
+@@ -208,6 +220,12 @@ impl esp_soc::SocBus for SocBus {
+         let p = &mut self.periph;
+         // The host AP and network survive a guest reboot; only the MAC and relay queues reset.
+         p.wifi.link = old.wifi.link.surviving_reboot();
++        if old.ble_lc.enabled() {
++            p.ble_lc.enable();
++            p.ble_lc.observe(old.ble_lc.observing());
++            p.ble_lc.keep_host(&mut old.ble_lc);
++            esp_periph::Dispatch::refresh_optional(p, 0x31);
++        }
+         // Host camera cadence and logging survive; guest capture state resets.
+         p.lcd_cam.frame_cycles = old.lcd_cam.frame_cycles;
+         p.efuse = old.efuse;

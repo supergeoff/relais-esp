@@ -1,0 +1,14 @@
+//! The byte stream under TLS: one connection at a time.
+namespace net
+
+/// Every wait ends at `deadline`, in the milliseconds of `net.Clock`, and after
+/// `net.https.TIMEOUT_MS` of silence.
+pub service Tcp {
+    fn resolve(host: str, deadline: u64) -> net.https.Resolved;
+    fn connect(address: u32, deadline: u64) -> net.https.Dialed;
+    fn send(data: [u8], deadline: u64) -> bool;
+    /// Replaces `into` with at most `max` bytes of the stream.
+    fn receive(mut into: Vec<u8>, max: u64, deadline: u64) -> net.https.Received;
+    fn close();
+    fn abort();
+}

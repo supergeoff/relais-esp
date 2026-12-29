@@ -1,0 +1,41 @@
+namespace tool
+
+/// The data the image holds as is, in the order of the parameters of `chip_with_assets`
+/// (chip/assets.blood).
+const ASSETS: [str; 5] = ["scene/lettres.bin", "badge/sounds/alert.pcm", "badge/sounds/cancelled.pcm", "badge/sounds/open.pcm", "badge/sounds/sent.pcm"]
+
+/// The module that puts `files` (path, size, SHA-256) in read-only sections and lends them to the
+/// application. The digests are there for the cache of `compile`, which only sees this text.
+fn assets_ir(files: Vec<(str, u64, str)>) -> str {
+    let data: str = ""
+    let types: str = ""
+    let values: str = ""
+    let sound_types: str = "i32"
+    let sound_values: str = "i32 %state"
+    for i in 0..files.len() {
+        let (path, size, digest) = files[i]
+        data.push("; $digest\n")
+        data.push("module asm \".section .rodata.board_asset_$i, \\22a\\22, @progbits\"\n")
+        data.push("module asm \".balign 4\"\n")
+        data.push("module asm \"board_asset_$i:\"\n")
+        data.push("module asm \".incbin \\22$path\\22\"\n")
+        data.push("@board_asset_$i = external constant [$size x i8]\n")
+        let comma = if i == 0 { "" } else { ", " }
+        types.push("${comma}ptr, i32")
+        values.push("${comma}ptr @board_asset_$i, i32 $size")
+        if path.ends_with(".pcm") {
+            sound_types.push(", ptr, i32")
+            sound_values.push(", ptr @board_asset_$i, i32 $size")
+        }
+    }
+    "$XTENSA_LAYOUT\n$XTENSA_TRIPLE\n${data}declare extern_weak void @chip_with_assets($types)\ndefine void @chip_lend_assets() {\n  call void @chip_with_assets($values)\n  ret void\n}\ndeclare extern_weak void @chip_with_sounds($sound_types)\ndefine void @chip_lend_sounds(i32 %state) {\n  call void @chip_with_sounds($sound_values)\n  ret void\n}\n"
+}
+
+fn assets_module(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<(str, u64, str)> = []
+    for name in ASSETS {
+        let path = "$root/$name"
+        files.push((path.clone(), std.sys.Fs.stat(path)?.len, sha256_file(path)?))
+    }
+    assets_ir(files)
+}

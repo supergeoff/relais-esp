@@ -1,0 +1,18 @@
+namespace board.screentest
+
+// Entrée `board.screentest.main` du programme d'essai chip/screentest.blood.
+
+@export("chip_selftest") pub fn chip_screentest(unused: u32) needs { chip.Chip } { chip.screentest.chip_screentest(unused) }
+
+pub fn main() -> u8 {
+    provide { chip.Chip } {
+        chip_screentest(0)
+        // `main` n'est jamais exécuté : il enracine les entrées que le noyau et le matériel appellent.
+        board.kernel_roots()
+        board.button_task(0)
+        board.touch_task(0)
+        board.gpio_isr(0)
+        board.i2c_isr(0)
+    }
+    0
+}

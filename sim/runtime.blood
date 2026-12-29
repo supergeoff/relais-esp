@@ -1,0 +1,280 @@
+//! The loop of the badge page: what the page does goes to `BadgeApp`, its effects go to the
+//! phone, the phone's messages come back, and the scene is drawn.
+//!
+//! The caller provides `sim.glass.LiveGlass(letters)` and `sim.glass.GlassSurface`.
+namespace sim.runtime
+
+/// Side of the round screen, in pixels.
+pub const SIZE: u64 = 466
+/// The battery until the page sets it.
+const BATTERY_PERCENT: u8 = 82
+
+pub struct Runtime {
+    app: badge.app.BadgeApp
+    /// The simulated board behind the Wi-Fi and update pages.
+    board: sim.board.SimBoard
+    /// What the badge kept at its first start, for a change of phone.
+    first: sim.board.Saved
+    /// The phone on the other side of the link: the fictitious one, unless `relayed`.
+    fake: sim.phone.FakePhone
+    relay: sim.relay.RelayPhone
+    relayed: bool = false
+    /// Battery and USB, then earphones and loudspeaker, as the page last set them.
+    power: (u8, bool)
+    output: (bool, bool)
+    /// The last image, RGBA.
+    rgba: Vec<u8>
+    now_ms: u64
+    beep: bool = false
+    /// The black image of the sleeping badge has been sent.
+    black_sent: bool = false
+}
+
+pub fn Runtime.new(now_ms: u64) -> Runtime needs { sim.glass.Glass } {
+    Runtime.of(now_ms, sim.board.Saved.default())
+}
+
+/// A badge that starts from what `first` keeps: the bench gives it the versions of its records.
+pub fn Runtime.of(now_ms: u64, first: sim.board.Saved) -> Runtime needs { sim.glass.Glass } {
+    let r = with_saved(now_ms, first, first)
+    r.board.set_scenario(.NewVersion)
+    r
+}
+
+fn with_saved(now_ms: u64, saved: sim.board.Saved, first: sim.board.Saved) -> Runtime needs { sim.glass.Glass } {
+    sim.glass.Glass.reset()
+    // The page starts with its phone already associated.
+    let memory = badge.memory.Memory.default()
+    let bond: [u8; 40] = [0; 40]
+    memory.bond = .Some(bond)
+    let board = sim.board.SimBoard.new(saved, now_ms)
+    let app = provide { sim.board.SimRadio(board) } {
+        let app = badge.app.BadgeApp.new(now_ms, memory)
+        app.power(now_ms, .Some(BATTERY_PERCENT), false)
+        app
+    }
+    let rgba: Vec<u8> = Vec.with_capacity(SIZE * SIZE * 4)
+    for i in 0..SIZE * SIZE * 4 {
+        rgba.push(if i % 4 == 3 { 255 } else { 0 })
+    }
+    Runtime {
+        app,
+        board,
+        first,
+        fake: sim.phone.FakePhone.new(now_ms),
+        relay: sim.relay.RelayPhone.new(),
+        power: (BATTERY_PERCENT, false),
+        output: (true, false),
+        rgba,
+        now_ms,
+    }
+}
+
+/// The last image given by `frame`, RGBA, `SIZE` by `SIZE`.
+pub fn Runtime.image(r: Runtime) -> [u8] {
+    r.rgba.view_of()
+}
+
+/// One turn of the loop. Tells whether the image changed.
+pub fn Runtime.frame(mut r: Runtime, now_ms: u64) -> bool needs { badge.app.Surface, sim.glass.Glass } {
+    r.now_ms = std.num.max(now_ms, r.now_ms)
+    r.board.advance(r.now_ms)
+    if r.board.restart_due() { r.restart() }
+    r.exchange()
+    let asleep = provide { sim.board.SimRadio(r.board) } { r.app.asleep() }
+    if asleep { return r.black_frame() }
+    r.black_sent = false
+    let drawn = sim.glass.Glass.draw(mut r.app.screen, r.now_ms, mut r.rgba)
+    r.app.drawn()
+    drawn
+}
+
+/// The restart that ends an install: a new badge over what the board kept.
+fn Runtime.restart(mut r: Runtime) needs { sim.glass.Glass } {
+    let next = with_saved(r.now_ms, r.board.saved(), r.first)
+    next.board.set_scenario(.UpToDate)
+    next.relayed = r.relayed
+    next.take_settings(r.power, r.output)
+    r = next
+}
+
+fn Runtime.take_settings(mut r: Runtime, power: (u8, bool), output: (bool, bool)) {
+    r.power(power.0, power.1)
+    r.output(output.0, output.1)
+}
+
+fn Runtime.send(mut r: Runtime, now_ms: u64, move message: badge.messages.ToPhone) {
+    if r.relayed { r.relay.send(now_ms, message) } else { r.fake.send(now_ms, message) }
+}
+
+fn Runtime.poll(mut r: Runtime, now_ms: u64) -> Option<badge.messages.FromPhone> {
+    if r.relayed { r.relay.poll(now_ms) } else { r.fake.poll(now_ms) }
+}
+
+/// Passes effects and messages both ways until neither side has more.
+fn Runtime.exchange(mut r: Runtime) needs { badge.app.Surface } {
+    let now = r.now_ms
+    loop {
+        loop {
+            let effect = provide { sim.board.SimRadio(r.board) } { r.app.step(now) }
+            let .Some(asked) = effect else { break }
+            match asked {
+                .Phone(message) => r.send(now, message.clone())
+                .Chime(chime) => {
+                    // The page plays the opening beep only.
+                    if chime == .Open { r.beep = true }
+                }
+                // The simulated phone says the voice itself.
+                .Hush => {}
+            }
+        }
+        let .Some(message) = r.poll(now) else { return }
+        // Here the end of a pairing is always a success.
+        let paired = message is .PairingCode(.None)
+        provide { sim.board.SimRadio(r.board) } {
+            r.app.phone(now, message)
+            if paired { r.app.bonded(now) }
+        }
+    }
+}
+
+fn Runtime.black_frame(mut r: Runtime) -> bool needs { sim.glass.Glass } {
+    if r.black_sent { return false }
+    r.black_sent = true
+    for i in 0..r.rgba.len() {
+        r.rgba[i] = if i % 4 == 3 { 255 } else { 0 }
+    }
+    // The scene must be drawn whole again once the badge wakes.
+    sim.glass.Glass.invalidate()
+    true
+}
+
+/// A mouse or finger event: 0 down, 1 move, 2 up, 3 cancel.
+pub fn Runtime.pointer(mut r: Runtime, kind: u8, x: f32, y: f32) needs { badge.app.Surface } {
+    let px = pixel(x)
+    let py = pixel(y)
+    let event: badge.touch.Event = match kind {
+        0 => .Press(px, py)
+        1 => .Move(px, py)
+        2 => .Release(px, py)
+        _ => .Cancel
+    }
+    provide { sim.board.SimRadio(r.board) } { r.app.touch(r.now_ms, event) }
+}
+
+/// A position of the page, bounded to the screen. Not a number counts as 0.
+fn pixel(v: f32) -> u16 {
+    if v >= 465.0 { return 465 }
+    if v > 0.0 { v.to_u16() } else { 0 }
+}
+
+/// False is PWR, true is BOOT.
+pub fn Runtime.press(mut r: Runtime, boot: bool) {
+    let button: badge.state.Button = if boot { .Boot } else { .Pwr }
+    provide { sim.board.SimRadio(r.board) } { r.app.press(r.now_ms, r.now_ms, button) }
+}
+
+/// Microphone level, from 0.0 to 1.0.
+pub fn Runtime.level(mut r: Runtime, level: f32) {
+    provide { sim.board.SimRadio(r.board) } { r.app.level(r.now_ms, level) }
+}
+
+pub fn Runtime.power(mut r: Runtime, percent: u8, usb: bool) {
+    r.power = (percent, usb)
+    provide { sim.board.SimRadio(r.board) } { r.app.power(r.now_ms, .Some(percent), usb) }
+}
+
+/// A simulated fault, which the relay ignores.
+pub fn Runtime.fault(mut r: Runtime, code: u8) {
+    if !r.relayed { r.fake.fault(r.now_ms, code) }
+}
+
+/// A button of the alerts, which the relay ignores. See `FakePhone.alert`.
+pub fn Runtime.alert(mut r: Runtime, kind: u8) {
+    if !r.relayed { r.fake.alert(r.now_ms, kind) }
+}
+
+/// Earphones, or else whether the loudspeaker may say the answer.
+pub fn Runtime.output(mut r: Runtime, ear: bool, speaker: bool) {
+    r.output = (ear, speaker)
+    if r.relayed { r.relay.output(ear, speaker) } else { r.fake.output(r.now_ms, ear, speaker) }
+}
+
+/// What the fictitious phone does with the answer, or nothing.
+pub fn Runtime.voice(r: Runtime) -> str {
+    if r.relayed { "" } else { r.fake.voice() }
+}
+
+/// Takes the relay of the Mac, or else the fictitious phone. A change makes a new badge, so that
+/// neither conversations nor turn numbers mix, which gets back its power and its sound output.
+pub fn Runtime.use_phone(mut r: Runtime, relay: bool) needs { sim.glass.Glass } {
+    if relay == r.relayed { return }
+    let next = Runtime.of(r.now_ms, r.first)
+    next.relayed = relay
+    next.take_settings(r.power, r.output)
+    r = next
+}
+
+/// The relay's socket opened or closed.
+pub fn Runtime.relay_link(mut r: Runtime, open: bool) {
+    if r.relayed { r.relay.link(open) }
+}
+
+/// Whether the text of the relay was a message for the badge.
+pub fn Runtime.relay_receive(mut r: Runtime, text: str) -> bool {
+    r.relayed && r.relay.receive(text)
+}
+
+/// The next text for the relay.
+pub fn Runtime.relay_take(mut r: Runtime) -> Option<str> {
+    if r.relayed { r.relay.take() } else { .None }
+}
+
+/// The turn of the take under way, which numbers its voice. 0 without the relay.
+pub fn Runtime.relay_turn(r: Runtime) -> u32 {
+    if r.relayed { r.relay.turn() } else { 0 }
+}
+
+/// Whether the microphone opened since the last call.
+pub fn Runtime.take_beep(mut r: Runtime) -> bool {
+    let beep = r.beep
+    r.beep = false
+    beep
+}
+
+/// The name of the screen, as the validated mock-up writes it.
+pub fn Runtime.status(r: Runtime) -> str {
+    match r.app.screen.page {
+        .Home => "Accueil"
+        .Listening => "Écoute"
+        .Working => "Traitement"
+        .Answer => "Réponse"
+        .Failure => fault_name(r.app.screen.fault)
+        .Approval => "Validation"
+        .Alert => "Alerte"
+        .Question => "Question"
+        .Permission => "Autorisation"
+        .Pairing => "Association"
+        .Conversations => "Conversations"
+        .Messages => "Derniers messages"
+        .Settings => "Réglages"
+        .Networks => "Wi-Fi"
+        .Password => "Mot de passe"
+        .Update => "Mise à jour"
+        .Asleep => "Veille"
+    }
+}
+
+fn fault_name(fault: badge.screen.Fault) -> str {
+    match fault {
+        .PhoneMissing => "Téléphone injoignable"
+        .NoNetwork => "Pas de réseau"
+        .LinkLost => "Bluetooth coupé"
+        .VoiceUnavailable => "Appel refusé"
+        .NotUnderstood => "Non compris"
+        .ModelFailed => "Échec du modèle"
+        .SessionExpired => "Session expirée"
+        .BadgeOutdated => "Badge à mettre à jour"
+        .PhoneOutdated => "RELAIS à mettre à jour"
+    }
+}

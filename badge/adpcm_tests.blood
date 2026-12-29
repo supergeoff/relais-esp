@@ -1,0 +1,103 @@
+namespace badge.adpcm
+
+priv fn unhex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len() / 2)
+    let bytes: [u8] = text
+    for i in 0..text.len() / 2 {
+        let high = badge.digits.hex_digit(bytes[2 * i]) ?? 0
+        let low = badge.digits.hex_digit(bytes[2 * i + 1]) ?? 0
+        out.push(high * 16 + low)
+    }
+    out
+}
+
+priv fn sine() -> Vec<i16> {
+    let out: Vec<i16> = []
+    for i in 0..960 {
+        let angle = 6.283185307179586 * 440.0 * i.to_f64() / 16000.0
+        out.push(std.f64.round(12000.0 * std.f64.sin(angle)).to_i16())
+    }
+    out
+}
+
+priv fn block_of(pcm: Vec<i16>, index: u64) -> [i16; 320] {
+    let out: [i16; 320] = [0; 320]
+    for i in 0..320 { out[i] = pcm[index * 320 + i] }
+    out
+}
+
+/// The same file is read by the Kotlin codec of the phone.
+test "adpcm: matches the shared vectors" {
+    let enc = Adpcm {}
+    let dec = Adpcm {}
+    let pcms: Vec<str> = [PCM1.clone(), PCM2.clone(), PCM3.clone()]
+    let blocks: Vec<str> = [BLOCK1.clone(), BLOCK2.clone(), BLOCK3.clone()]
+    let decoded: Vec<str> = [DECODED1.clone(), DECODED2.clone(), DECODED3.clone()]
+    for n in 0..3 {
+        let bytes = unhex(pcms[n])
+        assert bytes.len() == 640
+        let pcm: [i16; 320] = [0; 320]
+        for i in 0..320 { pcm[i] = (bytes[2 * i].to_u16() | (bytes[2 * i + 1].to_u16() << 8)).to_i16() }
+        let before = enc
+        let data = enc.encode(pcm)
+        // blockN: seq u16, predictor i16, index u8, kind u8, then the data.
+        let block = unhex(blocks[n])
+        assert before.predictor.to_u16() == block[2].to_u16() | (block[3].to_u16() << 8)
+        assert before.index == block[4]
+        for i in 0..160 { assert data[i] == block[6 + i] }
+        let out = dec.decode(data)
+        let expected = unhex(decoded[n])
+        assert expected.len() == 640
+        for i in 0..320 {
+            assert out[i].to_u16() == expected[2 * i].to_u16() | (expected[2 * i + 1].to_u16() << 8)
+        }
+    }
+}
+
+test "adpcm: a sine survives the round trip" {
+    let pcm = sine()
+    let enc = Adpcm {}
+    let dec = Adpcm {}
+    let signal = 0.0
+    let noise = 0.0
+    for b in 0..3 {
+        let block = block_of(pcm, b)
+        let out = dec.decode(enc.encode(block))
+        for i in 0..320 {
+            let a = block[i].to_f64()
+            signal += a * a
+            noise += (a - out[i].to_f64()) * (a - out[i].to_f64())
+        }
+    }
+    assert 10.0 * std.f64.log10(signal / noise) >= 20.0
+}
+
+test "adpcm: a block decodes alone from its own state" {
+    let pcm = sine()
+    let enc = Adpcm {}
+    let dec = Adpcm {}
+    for b in 0..3 {
+        let alone = enc
+        let data = enc.encode(block_of(pcm, b))
+        assert alone.decode(data) == dec.decode(data)
+        assert dec == enc
+    }
+}
+
+test "adpcm: the low nibble comes first" {
+    let pcm: [i16; 320] = [0; 320]
+    pcm[0] = 100
+    let codec = Adpcm {}
+    assert (codec.encode(pcm)[0] & 0x0f) == 7
+}
+
+test "adpcm: extremes and a wild index do not overflow" {
+    let pcm: [i16; 320] = [0; 320]
+    for i in 0..320 { pcm[i] = if i % 2 == 0 { 32767 } else { -32768 } }
+    let state = Adpcm { predictor: -32768, index: 255 }
+    let data = state.encode(pcm)
+    assert state.index <= 88
+    state.index = 255
+    let _ = state.decode(data)
+    assert state.index <= 88
+}

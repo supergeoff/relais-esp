@@ -1,0 +1,36 @@
+namespace badge.touch
+
+priv fn step(mut p: Pointer, first: Option<(u8, u16, u16)>, second: Option<(u8, u16, u16)>) -> Option<Event> {
+    p.update([first, second])
+}
+
+test "touch: tap, hold, drag, release" {
+    let p = Pointer.new()
+    assert step(mut p, .None, .None) == .None
+    assert step(mut p, .Some((0, 466, 0)), .None) == .Some(.Press(465, 0))
+    assert step(mut p, .Some((0, 465, 0)), .None) == .None
+    assert step(mut p, .Some((0, 12, 466)), .None) == .Some(.Move(12, 465))
+    assert step(mut p, .None, .None) == .Some(.Release(12, 465))
+    assert step(mut p, .None, .None) == .None
+}
+
+test "touch: track survives reordering" {
+    let p = Pointer.new()
+    let a: Option<(u8, u16, u16)> = .Some((0, 10, 20))
+    let b: Option<(u8, u16, u16)> = .Some((1, 90, 80))
+    assert step(mut p, a, b) == .Some(.Press(10, 20))
+    assert step(mut p, b, a) == .None
+    assert step(mut p, b, .None) == .Some(.Release(10, 20))
+}
+
+test "touch: a fault cancels once" {
+    let p = Pointer.new()
+    assert step(mut p, .Some((1, 3, 4)), .None) == .Some(.Press(3, 4))
+    assert p.cancel() == .Some(.Cancel)
+    assert p.cancel() == .None
+    assert step(mut p, .Some((1, 5, 6)), .None) == .None
+    assert step(mut p, .None, .Some((2, 7, 8))) == .None
+    assert p.cancel() == .None
+    assert step(mut p, .None, .None) == .None
+    assert step(mut p, .Some((1, 5, 6)), .None) == .Some(.Press(5, 6))
+}

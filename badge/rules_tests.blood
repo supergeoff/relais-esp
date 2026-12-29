@@ -1,0 +1,97 @@
+namespace badge.rules
+
+priv fn connect(auth: badge.networks.Auth) -> badge.network.Command {
+    let made = badge.credentials.Credentials.new(std.bytes.of_str("home").view_of(), std.bytes.of_str("password1").view_of())
+    let .Some(credentials) = made else { assert false; return .Scan }
+    .Connect(credentials, auth)
+}
+
+priv fn all_commands() -> Vec<badge.network.Command> {
+    [.Scan, connect(.Wpa2), .Forget, .CheckUpdate, .Install]
+}
+
+priv fn blocker(update: badge.network.UpdateStatus, work: Option<badge.network.Work>) -> Option<badge.power_logic.Blocker> {
+    badge.power_logic.blocker(activity(update, work, false))
+}
+
+test "badge-network work of maps each command" {
+    assert work_of(connect(.Wpa2)) == .Some(.Join)
+    assert work_of(.Forget) == .Some(.Join)
+    assert work_of(.CheckUpdate) == .Some(.Update)
+    assert work_of(.Install) == .Some(.Update)
+    assert work_of(.Scan).is_none()
+}
+
+test "badge-network busy or connecting refuses a command" {
+    for command in all_commands() {
+        assert !command_accepted(true, true, .Ready, command)
+        assert !command_accepted(true, false, .Connecting, command)
+    }
+    assert command_accepted(true, false, .Ready, .Scan)
+}
+
+test "badge-network stopped radio refuses a command" {
+    for command in all_commands() { assert !command_accepted(false, false, .Ready, command) }
+}
+
+test "badge-network wpa3 connect is refused" {
+    let refused: [badge.networks.Auth; 2] = [.Wpa3, .Unsupported]
+    for auth in refused { assert !command_accepted(true, false, .Ready, connect(auth)) }
+    let taken: [badge.networks.Auth; 3] = [.Open, .Wpa2, .Wpa2Wpa3]
+    for auth in taken { assert command_accepted(true, false, .Ready, connect(auth)) }
+}
+
+test "badge-network update needs the time" {
+    let statuses: [badge.net_state.Status; 3] = [.Unconfigured, .Fetching, .Failed(.Radio)]
+    let commands: Vec<badge.network.Command> = [.CheckUpdate, .Install]
+    for command in commands {
+        for status in statuses { assert !command_accepted(true, false, status, command) }
+        assert command_accepted(true, false, .Ready, command)
+    }
+}
+
+test "badge-network scan and forget need no time" {
+    let statuses: [badge.net_state.Status; 4] = [.Unconfigured, .Fetching, .Failed(.Radio), .Ready]
+    let commands: Vec<badge.network.Command> = [.Scan, .Forget, connect(.Open)]
+    for command in commands {
+        for status in statuses { assert command_accepted(true, false, status, command) }
+    }
+}
+
+test "badge-network forget blocks sleep as a join" {
+    assert blocker(.Idle, work_of(.Forget)) == .Some(.Connecting)
+}
+
+test "badge-network available update does not block sleep" {
+    assert blocker(.Available(badge.release.Version { major: 0, minor: 9, patch: 0 }), .None).is_none()
+    assert blocker(.Idle, .None).is_none()
+}
+
+test "badge-network each running update step blocks sleep" {
+    let running: [badge.network.UpdateStatus; 4] = [.Checking, .Downloading(1), .Verifying, .Restarting]
+    for update in running { assert blocker(update, .None) == .Some(.Update) }
+    assert blocker(.Idle, .Some(.Update)) == .Some(.Update)
+}
+
+priv fn version(minor: u16) -> badge.release.Version {
+    badge.release.Version { major: 0, minor, patch: 0 }
+}
+
+test "badge-network a newer release is offered unless it was rolled back" {
+    let running = version(6)
+    assert update_offered(version(7), running, .None)
+    assert update_offered(version(7), running, .Some(version(5)))
+    assert !update_offered(version(7), running, .Some(version(7)))
+    assert !update_offered(version(6), running, .None)
+    assert !update_offered(version(5), running, .None)
+}
+
+priv fn joins(automatic: bool, command: badge.network.Command) -> bool {
+    command_accepted(true, false, judged_status(.Connecting, automatic, command), command)
+}
+
+test "badge-network an automatic join lets a typed one through" {
+    assert joins(true, connect(.Wpa2))
+    assert !joins(false, connect(.Wpa2))
+    assert !joins(true, .Scan)
+}

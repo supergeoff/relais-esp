@@ -1,0 +1,161 @@
+//! The records of the `nvs` partition: the Wi-Fi network and what the badge keeps of its phone.
+//!
+//! A missing or unreadable record reads as absent. A partition that holds another layout is erased,
+//! so that a later save can write. Errors are logged by kind only, so no record reaches the log.
+namespace flash.records
+
+/// Key of the Wi-Fi record. The demo used it, with the same encoding.
+pub const WIFI: u8 = 1
+/// Key of what the badge keeps. The key 2 held the volume of the demo, and is ignored.
+pub const MEMORY: u8 = 3
+/// One key byte and the largest record, rounded up to a 4-byte word.
+pub const BUFFER_BYTES: u64 = (badge.memory.MAX_BYTES + 1 + 3) / 4 * 4
+
+/// The map of the partition, and the lines it logged, each `LEVEL message`, for the caller to print.
+pub struct Records {
+    pub map: flash.map.Map
+    pub log: Vec<str>
+}
+
+/// The records over `size` bytes of flash from `base`. `None` when that layout is rejected.
+pub fn open(base: u32, size: u32, mut log: Vec<str>) -> Option<Records> {
+    match try flash.map.Map.new(base, size, BUFFER_BYTES) {
+        .Ok(map) => .Some(Records { map, log: [] })
+        .Err(e) => {
+            log.push("ERROR Store: nvs partition layout rejected: ${e.name()}")
+            .None
+        }
+    }
+}
+
+/// The saved Wi-Fi network, or `None` when nothing usable is stored.
+pub fn load_wifi(mut r: Records) -> Option<badge.credentials.Credentials> needs { flash.Flash } {
+    let .Some(record) = fetch(mut r, "load", WIFI) else { return .None }
+    let decoded = badge.credentials.Credentials.decode(record)
+    if decoded.is_none() { unreadable(mut r, "load") }
+    decoded
+}
+
+/// Replaces the saved Wi-Fi network. Returns `false` when the flash write failed.
+pub fn save_wifi(mut r: Records, credentials: badge.credentials.Credentials) -> bool
+    needs { flash.Flash }
+{
+    let record: [u8; 98] = [0; 98]
+    let len = credentials.encode(mut record)
+    put(mut r, "save", WIFI, record[0..len])
+}
+
+/// Removes the saved Wi-Fi network. Returns `false` when the flash write failed.
+pub fn forget_wifi(mut r: Records) -> bool needs { flash.Flash } {
+    remove(mut r, "forget", WIFI)
+}
+
+/// What the badge keeps of its phone. The defaults when nothing usable is stored.
+pub fn load_memory(mut r: Records) -> badge.memory.Memory needs { flash.Flash } {
+    let .Some(record) = fetch(mut r, "load memory", MEMORY) else {
+        return badge.memory.Memory.default()
+    }
+    match badge.memory.Memory.decode(record) {
+        .Some(memory) => memory.clone()
+        .None => {
+            unreadable(mut r, "load memory")
+            badge.memory.Memory.default()
+        }
+    }
+}
+
+/// Replaces what the badge keeps. Returns `false` when the flash write failed. A power cut leaves
+/// the former record or the new one.
+pub fn save_memory(mut r: Records, memory: badge.memory.Memory) -> bool needs { flash.Flash } {
+    put(mut r, "save memory", MEMORY, memory.encode())
+}
+
+/// Forgets the phone: erases the partition, so that neither the pairing nor the titles stay in the
+/// flash, then writes back the Wi-Fi network and the beep setting. A power cut leaves the former
+/// phone or none, and may lose the Wi-Fi network.
+pub fn erase_phone(mut r: Records) -> bool needs { flash.Flash } {
+    let wifi = load_wifi(mut r)
+    let beep = load_memory(mut r).notes.beep
+    // Removed first: it takes the oldest copies before the newest, so a cut never brings an older
+    // one back. An erase alone could keep a page of old records after the page of the newest.
+    let _ = remove(mut r, "remove memory", MEMORY)
+    let _ = remove(mut r, "remove", WIFI)
+    if (try r.map.erase_all()) is .Err(e) {
+        log_error(mut r, "erase", e)
+        return false
+    }
+    let wifi_saved = if wifi is .Some(credentials) { save_wifi(mut r, credentials) } else { true }
+    let memory = badge.memory.Memory.default()
+    memory.notes.beep = beep
+    save_memory(mut r, memory) && wifi_saved
+}
+
+priv fn unreadable(mut r: Records, operation: str) {
+    r.log.push("WARN Store: $operation: unreadable record, treated as absent")
+}
+
+priv fn fetch(mut r: Records, operation: str, key: u8) -> Option<Vec<u8>> needs { flash.Flash } {
+    match try r.map.fetch_item(key) {
+        .Ok(record) => move record
+        .Err(e) => {
+            log_error(mut r, operation, e)
+            if is_foreign(e) { let _ = reclaim(mut r) }
+            .None
+        }
+    }
+}
+
+/// Stores `item` under `key`. A partition that holds another layout is erased first, and the write
+/// is tried once more. Returns `false` when the write failed.
+priv fn put(mut r: Records, operation: str, key: u8, item: [u8]) -> bool needs { flash.Flash } {
+    let result = try r.map.store_item(key, item)
+    if result is .Err(e) {
+        if is_foreign(e) {
+            log_error(mut r, operation, e)
+            if !reclaim(mut r) { return false }
+            result = try r.map.store_item(key, item)
+        }
+    }
+    if result is .Err(e) {
+        log_error(mut r, operation, e)
+        return false
+    }
+    true
+}
+
+priv fn remove(mut r: Records, operation: str, key: u8) -> bool needs { flash.Flash } {
+    if (try r.map.remove_item(key)) is .Err(e) {
+        log_error(mut r, operation, e)
+        return false
+    }
+    true
+}
+
+/// Erases the whole partition. Returns `true` when the erase succeeded.
+priv fn reclaim(mut r: Records) -> bool needs { flash.Flash } {
+    if (try r.map.erase_all()) is .Err(e) {
+        log_error(mut r, "erase", e)
+        return false
+    }
+    r.log.push("WARN Store: nvs partition erased to clear its unreadable layout")
+    true
+}
+
+/// True for the errors that mean the partition holds a layout this code does not read. Any other
+/// error, such as a flash failure, leaves the partition alone so that a good record survives.
+priv fn is_foreign(e: flash.map.Error) -> bool {
+    e == flash.map.Error.Corrupted || e == flash.map.Error.LogicBug
+}
+
+priv fn log_error(mut r: Records, operation: str, e: flash.map.Error) {
+    let kind = match e {
+        .Storage => "flash error"
+        .FullStorage => "storage full"
+        .Corrupted => "corrupted data"
+        .LogicBug => "internal error"
+        .BufferTooSmall => "buffer size"
+        .Serialization => "serialization error"
+        .ItemTooBig => "item too big"
+    }
+    r.log.push("ERROR Store: $operation failed: $kind")
+}

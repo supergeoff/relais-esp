@@ -1,0 +1,12 @@
+namespace badge.digits
+
+test "digits: fields, versions and hexadecimal digits" {
+    assert number(b"4294967295") == .Some(4294967295)
+    assert number(b"4294967296") == .None
+    assert number(b"") == .None
+    assert version_triplet(b"1.2.3") == .Some((1, 2, 3))
+    assert version_triplet(b"01.2.3") == .None
+    assert version_triplet(b"1.2.3.") == .None
+    assert hex_digit('F') == .Some(15)
+    assert hex_digit('g') == .None
+}

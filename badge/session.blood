@@ -1,0 +1,539 @@
+//! The badge side of the Bluetooth conversation: the hello, the order of what leaves, and the
+//! reserve of voice that waits for the phone. No hardware.
+namespace badge.session
+
+/// Voice blocks of 20 ms that wait for the link: 12 s.
+pub const RESERVE: u64 = 600
+/// Room in the queue for the messages around the reserve.
+priv const MESSAGES: u64 = 16
+
+/// A block of the microphone, with the codec state from before it.
+@derive(Copy, Eq)
+pub struct VoiceBlock {
+    pub predictor: i16
+    pub index: u8
+    pub data: [u8; 160]
+}
+
+/// One notification.
+@derive(Eq)
+pub enum Out {
+    /// A fragment of a message.
+    Message(Vec<u8>)
+    Voice([u8; 169])
+}
+
+/// What a waiting message is about.
+@derive(Copy, Eq)
+priv enum About {
+    Start(u32)
+    /// A `Start` that answers a question: it does not wait for another link.
+    Dictate(u32)
+    Send(u32)
+    Discard(u32)
+    Mute(u32)
+    Battery
+    NewConversation
+    Select
+    AskMessages
+    /// `Decide` or `Choose`: it leaves on the link where it was asked, or never.
+    Decision
+    Awake
+    Other
+}
+
+enum Item {
+    /// A free slot of the queue.
+    Free
+    Message { about: About, text: str }
+    Voice { turn: u32, seq: u16, block: VoiceBlock }
+}
+
+fn Item.turn(item: Item) -> Option<u32> {
+    match item {
+        .Voice { turn, .. } => .Some(turn)
+        .Message { about, .. } => match about {
+            .Start(turn) | .Dictate(turn) | .Send(turn) | .Discard(turn) | .Mute(turn) => .Some(turn)
+            _ => .None
+        }
+        .Free => .None
+    }
+}
+
+priv fn Item.dictated(item: Item) -> Option<u32> {
+    if item is .Message { about: .Dictate(turn), .. } { return .Some(turn) }
+    .None
+}
+
+priv fn Item.is_about(item: Item, wanted: About) -> bool {
+    match item {
+        .Message { about, .. } => about == wanted
+        _ => false
+    }
+}
+
+priv fn Item.is_voice(item: Item) -> bool {
+    item is .Voice { .. }
+}
+
+/// What waits to leave, in order. A ring whose blocks are kept in place, so that the reserve is
+/// allocated once: `std.VecDeque` would reserve it twice and has no removal in the middle.
+struct Queue {
+    slots: Vec<Item>
+    head: u64
+    len: u64
+}
+
+priv fn free_slots(count: u64) -> Vec<Item> {
+    let slots: Vec<Item> = Vec.with_capacity(count)
+    for _ in 0..count { slots.push(.Free) }
+    slots
+}
+
+fn Queue.new(room: u64) -> Queue {
+    Queue { slots: free_slots(room), head: 0, len: 0 }
+}
+
+/// The slot of the item of rank `rank`.
+fn Queue.slot(q: Queue, rank: u64) -> u64 {
+    (q.head + rank) % q.slots.len()
+}
+
+priv fn Queue.grow(mut q: Queue) {
+    if q.len < q.slots.len() { return }
+    let slots = free_slots(2 * q.len)
+    for rank in 0..q.len {
+        let at = q.slot(rank)
+        slots[rank] = std.mem.replace(mut q.slots[at], .Free)
+    }
+    q.slots = slots
+    q.head = 0
+}
+
+fn Queue.push_back(mut q: Queue, move item: Item) {
+    q.grow()
+    let at = q.slot(q.len)
+    q.slots[at] = item
+    q.len += 1
+}
+
+fn Queue.push_front(mut q: Queue, move item: Item) {
+    q.grow()
+    q.head = q.slot(q.slots.len() - 1)
+    q.slots[q.head] = item
+    q.len += 1
+}
+
+fn Queue.pop_front(mut q: Queue) -> Option<Item> {
+    if q.len == 0 { return .None }
+    let item = std.mem.replace(mut q.slots[q.head], .Free)
+    q.head = q.slot(1)
+    q.len -= 1
+    .Some(item)
+}
+
+priv fn Queue.any(q: Queue, wanted: Item -> bool) -> bool {
+    for rank in 0..q.len {
+        if wanted(q.slots[q.slot(rank)]) { return true }
+    }
+    false
+}
+
+fn Queue.retain(mut q: Queue, keep: Item -> bool) {
+    let kept: u64 = 0
+    for rank in 0..q.len {
+        let at = q.slot(rank)
+        if keep(q.slots[at]) {
+            let to = q.slot(kept)
+            if to != at { q.slots[to] = std.mem.replace(mut q.slots[at], .Free) }
+            kept += 1
+        } else {
+            q.slots[at] = .Free
+        }
+    }
+    q.len = kept
+}
+
+/// Removes the item of rank `rank`: the older ones move up, which are few before the oldest block.
+fn Queue.remove(mut q: Queue, rank: u64) {
+    for later in 0..rank {
+        let to = q.slot(rank - later)
+        let from = q.slot(rank - later - 1)
+        q.slots[to] = std.mem.replace(mut q.slots[from], .Free)
+    }
+    let _ = q.pop_front()
+}
+
+fn Queue.clear(mut q: Queue) {
+    q.retain({ _ => false })
+}
+
+/// A message of the phone, read.
+@derive(Eq)
+pub enum Incoming {
+    /// The version of its `hello`.
+    Hello(u32)
+    Message(badge.messages.FromPhone)
+}
+
+/// Reads a whole message of the phone. It needs no session, so the JSON is parsed outside the
+/// lock that guards the one of the badge.
+pub fn parse(text: str) -> Option<Incoming> {
+    if badge.wire.decode_hello(text) is .Some(version) { return .Some(.Hello(version)) }
+    let .Some(message) = badge.wire.decode(text) else { return .None }
+    .Some(.Message(message))
+}
+
+/// What the badge has to learn from the end of a link, in order: the take that `closed` gave as
+/// lost, then the link.
+pub fn closing(lost: Option<u32>) -> Vec<badge.messages.FromPhone> {
+    let out: Vec<badge.messages.FromPhone> = []
+    if lost is .Some(turn) { out.push(.Failed(turn, .LinkLost)) }
+    out.push(.Link(false))
+    out
+}
+
+/// One conversation with the phone, over one link after the other.
+pub struct Session {
+    priv hello: str
+    /// Set from the subscription of the phone to the end of the link.
+    priv mtu: Option<u64>
+    /// The hello of the phone was accepted on this link.
+    priv ready: bool
+    priv reassembly: badge.wire.Reassembly
+    priv queue: Queue
+    /// The rest of the message under way.
+    priv fragments: std.VecDeque<Vec<u8>>
+    /// What the Bluetooth stack had no room for.
+    priv refused: Option<Out>
+    /// The take that accepts voice, and the number of its next block.
+    priv open: Option<u32>
+    priv seq: u16
+    /// The last take whose `Start` left on this link, and whether its end left too.
+    priv started: Option<u32>
+    priv ended: bool
+    /// Its end is a `Send`: the badge waits for an answer to it.
+    priv awaited: bool
+    /// The phone has said on this link that it is linked, so the badge knows the link.
+    priv heard_link: bool
+    /// What the last message to leave is about: it may still be under way.
+    priv under: About
+    priv battery: Option<u8>
+    /// Counts the links, to drop a message read from an earlier one.
+    priv number: u32
+    /// The phone was forgotten on this link: it is not listened to any more.
+    priv forgotten: bool
+}
+
+/// `id` is drawn at random at each start of the badge.
+pub fn Session.new(id: str) -> Session {
+    Session {
+        hello: badge.wire.encode_hello(id),
+        mtu: .None,
+        ready: false,
+        reassembly: badge.wire.Reassembly.new(),
+        queue: Queue.new(RESERVE + MESSAGES),
+        fragments: std.VecDeque.new(),
+        refused: .None,
+        open: .None,
+        seq: 0,
+        started: .None,
+        ended: false,
+        awaited: false,
+        heard_link: false,
+        under: .Other,
+        battery: .None,
+        number: 0,
+        forgotten: false,
+    }
+}
+
+/// The number of the current link, to give to `accept_from` with what `received` returned.
+pub fn Session.number(s: Session) -> u32 {
+    s.number
+}
+
+@overflow(wrap)
+priv fn Session.count_link(mut s: Session) {
+    s.number += 1
+}
+
+/// Cuts `text` for this link, as the message under way.
+priv fn Session.cut(mut s: Session, text: str, mtu: u64) {
+    s.fragments.clear()
+    for fragment in move badge.wire.fragments(text, mtu) { s.fragments.push_back(move fragment) }
+}
+
+/// The phone listens: `hello` goes first.
+pub fn Session.subscribed(mut s: Session, mtu: u64) {
+    s.count_link()
+    s.forgotten = false
+    s.heard_link = false
+    s.mtu = .Some(mtu)
+    s.ready = false
+    s.refused = .None
+    let _ = s.drop_link_bound()
+    let hello = s.hello.clone()
+    s.cut(hello, mtu)
+}
+
+/// The link ended. A take that the phone has only begun to receive is lost with it, and so is
+/// one sent whole before the phone said that it is linked, since the badge would not learn of
+/// this end. The next link starts by discarding it, and its number is returned: the caller must
+/// give `FromPhone.Failed(turn, .LinkLost)` to the badge, which may not have heard of this link
+/// yet and would wait for ever. A take whose `Start` has not left stays, unless it answers a
+/// question, and so does one that left whole. A decision that has not left whole is forgotten.
+pub fn Session.closed(mut s: Session) -> Option<u32> {
+    let cut = !s.fragments.is_empty() || s.refused is .Some(.Message(_))
+    let cut_end = cut && s.under is .Send(_) | .Discard(_)
+    let unnoticed = s.awaited && !std.mem.replace(mut s.heard_link, false)
+    let lost: Option<u32> = .None
+    if std.mem.replace(mut s.started, .None) is .Some(turn) {
+        if !s.ended || cut_end || unnoticed { lost = .Some(turn) }
+    }
+    if lost is .Some(turn) {
+        let _ = s.close(turn)
+        s.queue.retain({ item => item.turn() != .Some(turn) })
+        let text = badge.wire.encode(.Discard(turn))
+        s.queue.push_front(.Message { about: .Discard(turn), text })
+    }
+    let unsent = s.drop_link_bound()
+    if std.mem.replace(mut s.ready, false) { s.battery = .None }
+    // The pairing goes with the forgotten phone: nothing queued for it may reach the next.
+    if std.mem.replace(mut s.forgotten, false) { s.queue.clear() }
+    s.count_link()
+    s.mtu = .None
+    s.refused = .None
+    s.fragments.clear()
+    s.reassembly = badge.wire.Reassembly.new()
+    if unsent.is_some() { unsent } else { lost }
+}
+
+/// Forgets what must not wait for another link: decisions, and dictated takes of which nothing
+/// has left. The phone has not heard of them, so there is nothing to tell it. Gives the latest
+/// of those takes.
+priv fn Session.drop_link_bound(mut s: Session) -> Option<u32> {
+    s.queue.retain({ item => !item.is_about(.Decision) })
+    let latest: Option<u32> = .None
+    while s.first_dictated() is .Some(turn) {
+        let _ = s.close(turn)
+        s.queue.retain({ item => item.turn() != .Some(turn) })
+        latest = .Some(turn)
+    }
+    latest
+}
+
+priv fn Session.first_dictated(s: Session) -> Option<u32> {
+    for rank in 0..s.queue.len {
+        if s.queue.slots[s.queue.slot(rank)].dictated() is .Some(turn) { return .Some(turn) }
+    }
+    .None
+}
+
+/// The message of the phone that this fragment completes, to give to `parse`.
+pub fn Session.received(mut s: Session, fragment: [u8]) -> Option<str> {
+    s.reassembly.add(fragment)
+}
+
+/// `accept` for a message of the link `number`: nothing once that link has ended.
+pub fn Session.accept_from(mut s: Session, number: u32, move incoming: Incoming) -> Vec<badge.messages.FromPhone> {
+    if number != s.number { return [] }
+    s.accept(move incoming)
+}
+
+/// Applies a message of the phone and gives what the badge has to learn from it.
+pub fn Session.accept(mut s: Session, move incoming: Incoming) -> Vec<badge.messages.FromPhone> {
+    let out: Vec<badge.messages.FromPhone> = []
+    if s.forgotten { return out }
+    match incoming {
+        .Hello(version) => {
+            // A hello left over from a closed link opens nothing.
+            if s.mtu.is_none() { return out }
+            if version == badge.wire.VERSION {
+                s.ready = true
+            } else {
+                let outdated: badge.messages.Failure =
+                    if version > badge.wire.VERSION { .BadgeOutdated } else { .PhoneOutdated }
+                out.push(.Incompatible(outdated))
+            }
+        }
+        .Message(message) => if s.ready {
+            if message is .Link(true) { s.heard_link = true }
+            out.push(move message)
+        }
+    }
+    out
+}
+
+pub fn Session.push(mut s: Session, move message: badge.messages.ToPhone) {
+    let about: About = match message {
+        .Start(turn) => s.open_take(turn)
+        .Dictate { turn, .. } => {
+            // Not opened: its voice is refused and its `Send` dropped.
+            if !s.ready { return }
+            let _ = s.open_take(turn)
+            .Dictate(turn)
+        }
+        .Decide { .. } | .Choose { .. } => {
+            if !s.ready { return }
+            .Decision
+        }
+        .Awake(_) => {
+            s.queue.retain({ item => !item.is_about(.Awake) })
+            .Awake
+        }
+        .Send(turn) => {
+            // A take lost with its link has nothing left to send.
+            if !s.close(turn) { return }
+            .Send(turn)
+        }
+        .Discard(turn) => {
+            if !s.drop_take(turn) { return }
+            .Discard(turn)
+        }
+        .Mute(turn) => .Mute(turn)
+        // Nothing that waited is for another phone, and an offline one is not told later.
+        .ForgetPhone => {
+            s.queue.clear()
+            s.open = .None
+            s.started = .None
+            s.forgotten = true
+            // The next phone does not know the charge.
+            s.battery = .None
+            if !s.ready { return }
+            .Other
+        }
+        // One of each waits at most, so that the queue keeps to its allocation offline.
+        .NewConversation => {
+            if s.waits(.NewConversation) { return }
+            .NewConversation
+        }
+        .Select(_) => .Select
+        .AskMessages => {
+            if s.waits(.AskMessages) { return }
+            .AskMessages
+        }
+        _ => .Other
+    }
+    s.enqueue(about, message)
+}
+
+/// Accepts the voice of a new take.
+priv fn Session.open_take(mut s: Session, turn: u32) -> About {
+    s.open = .Some(turn)
+    s.seq = 0
+    .Start(turn)
+}
+
+priv fn Session.enqueue(mut s: Session, about: About, message: badge.messages.ToPhone) {
+    let text = badge.wire.encode(message)
+    s.queue.push_back(.Message { about, text })
+}
+
+/// Whether such a message already waits since the last take or chosen conversation: one asked
+/// after either counts again.
+priv fn Session.waits(s: Session, about: About) -> bool {
+    for back in 0..s.queue.len {
+        let at = s.queue.slot(s.queue.len - 1 - back)
+        if s.queue.slots[at] is .Message { about: found, .. } {
+            if found == about { return true }
+            if found is .Start(_) | .Dictate(_) | .Select { return false }
+        }
+    }
+    false
+}
+
+/// Ends the voice of a take. Tells whether it was open.
+priv fn Session.close(mut s: Session, turn: u32) -> bool {
+    if s.open != .Some(turn) { return false }
+    s.open = .None
+    true
+}
+
+/// Drops what waits of a take. Tells whether the phone has heard of it, and so must be told.
+priv fn Session.drop_take(mut s: Session, turn: u32) -> bool {
+    let _ = s.close(turn)
+    // The loss of the link has already queued it.
+    if s.queue.any({ item => item.is_about(.Discard(turn)) }) { return false }
+    let unheard = s.queue.any({ item => item.is_about(.Start(turn)) || item.is_about(.Dictate(turn)) })
+    // Unless nothing of the take is known to the phone, a waiting `Mute` may still cut the voice
+    // of its answer.
+    s.queue.retain({ item => item.turn() != .Some(turn) || (!unheard && item.is_about(.Mute(turn))) })
+    !unheard && s.started == .Some(turn)
+}
+
+/// Keeps a block of the take `turn`. Refused when that take is not open.
+@overflow(wrap)
+pub fn Session.voice(mut s: Session, turn: u32, block: VoiceBlock) -> bool {
+    if s.open != .Some(turn) { return false }
+    if s.queue.len >= RESERVE { s.make_room() }
+    let seq = s.seq
+    s.seq += 1
+    s.queue.push_back(.Voice { turn, seq, block })
+    true
+}
+
+/// Drops the oldest block of a full reserve. The numbers show the phone the gap.
+priv fn Session.make_room(mut s: Session) {
+    let blocks: u64 = 0
+    let oldest: u64 = 0
+    for rank in 0..s.queue.len {
+        if s.queue.slots[s.queue.slot(rank)].is_voice() {
+            if blocks == 0 { oldest = rank }
+            blocks += 1
+        }
+    }
+    if blocks >= RESERVE { s.queue.remove(oldest) }
+}
+
+/// Tells the phone the charge when it changed. Only the latest value waits.
+pub fn Session.battery(mut s: Session, percent: u8) {
+    if std.mem.replace(mut s.battery, .Some(percent)) == .Some(percent) { return }
+    s.queue.retain({ item => !item.is_about(.Battery) })
+    s.enqueue(.Battery, .Battery(percent))
+}
+
+/// Whether nothing more can leave on this link.
+pub fn Session.drained(s: Session) -> bool {
+    s.mtu.is_none()
+        || (s.refused.is_none() && s.fragments.is_empty() && (!s.ready || s.queue.len == 0))
+}
+
+/// The next notification, if the link lets one leave.
+pub fn Session.next(mut s: Session) -> Option<Out> {
+    let .Some(mtu) = s.mtu else { return .None }
+    if std.mem.replace(mut s.refused, .None) is .Some(out) { return .Some(out) }
+    if s.fragments.pop_front() is .Some(fragment) { return .Some(.Message(fragment)) }
+    if !s.ready { return .None }
+    let .Some(item) = s.queue.pop_front() else { return .None }
+    match item {
+        .Message { about, text } => {
+            s.under = about
+            match about {
+                .Start(turn) | .Dictate(turn) => {
+                    s.started = .Some(turn)
+                    s.ended = false
+                    s.awaited = false
+                }
+                .Send(turn) | .Discard(turn) => if s.started == .Some(turn) {
+                    s.ended = true
+                    if about is .Send(_) { s.awaited = true }
+                }
+                _ => {}
+            }
+            s.cut(text, mtu)
+            let .Some(first) = s.fragments.pop_front() else { return .None }
+            .Some(.Message(first))
+        }
+        .Voice { turn, seq, block } => {
+            let state = badge.adpcm.Adpcm { predictor: block.predictor, index: block.index }
+            .Some(.Voice(badge.wire.voice_frame(turn, seq, state, block.data)))
+        }
+        .Free => .None
+    }
+}
+
+/// Takes back what could not be sent: it leaves first.
+pub fn Session.unsent(mut s: Session, move out: Out) {
+    if s.mtu.is_some() { s.refused = .Some(out) }
+}

@@ -1,0 +1,7 @@
+namespace chip.gpio
+
+test "gpio: esp-hal's level interrupt words, the open drain kept" {
+    assert armed(4, false) == 4 | (1 << 13) | (1 << 10) | (4 << 7)
+    assert armed(armed(4, false), true) == 4 | (1 << 13) | (1 << 10) | (5 << 7)
+    assert disarmed(armed(4, true)) == 4
+}

@@ -1,0 +1,116 @@
+namespace chip.wifi
+
+// Lecture des éléments RSN et WPA d'une balise : la bibliothèque la demande pour annoncer la sécurité.
+
+/// `wifi_wpa_ie_t`, sans les PMKID.
+@derive(Copy)
+pub struct Security {
+    /// 1 WPA, 2 RSN.
+    pub proto: u32
+    /// `wifi_cipher_type_t`.
+    pub pairwise: u32
+    pub group: u32
+    /// Bits `WPA_KEY_MGMT_*`.
+    pub key_mgmt: u32
+    pub capabilities: u32
+    pub group_mgmt: u32
+}
+
+const CIPHER_NONE: u32 = 0
+const CIPHER_TKIP: u32 = 3
+const CIPHER_CCMP: u32 = 4
+const CIPHER_BOTH: u32 = 5
+const CIPHER_UNKNOWN: u32 = 12
+
+/// Bits de chiffrement de `net.wpa` vers `wifi_cipher_type_t`.
+fn public_cipher(bits: u32) -> u32 {
+    match bits {
+        0x1 => CIPHER_NONE,
+        0x80 => 1,
+        0x100 => 2,
+        0x2 => CIPHER_TKIP,
+        0x8 => CIPHER_CCMP,
+        0xa => CIPHER_BOTH,
+        0x20 => 6,
+        0x2000 => 10,
+        0x4000 => 11,
+        _ => CIPHER_UNKNOWN,
+    }
+}
+
+/// Suite au format OUI puis type, en un mot.
+fn suite(ie: [u8], at: u64) -> u32 {
+    (ie[at].to_u32() << 24) | (ie[at + 1].to_u32() << 16) | (ie[at + 2].to_u32() << 8) | ie[at + 3].to_u32()
+}
+
+/// Bit d'un chiffrement de l'ancien élément WPA.
+fn wpa_cipher(value: u32) -> u32 {
+    match value {
+        0x0050f200 => 0x1,
+        0x0050f201 => 0x80,
+        0x0050f202 => 0x2,
+        0x0050f204 => 0x8,
+        0x0050f205 => 0x100,
+        _ => 0,
+    }
+}
+
+/// Lit un élément entier (identifiant, longueur, corps) : RSN par `net.wpa`, ou l'ancien élément WPA
+/// (vendeur 00:50:f2), que `net.wpa` ne porte pas.
+pub fn parse_ie(ie: [u8]) -> Option<Security> {
+    if ie.len() < 2 || ie.len() < 2 + ie[1].to_u64() { return .None }
+    let end = 2 + ie[1].to_u64()
+    if ie[0] == 48 {
+        let found = net.wpa.parse_rsn(ie[0..end]) catch { net.wpa.RsnError { .. } => return .None }
+        return .Some(Security {
+            proto: 2, pairwise: public_cipher(found.pairwise), group: public_cipher(found.group),
+            key_mgmt: found.key_mgmt, capabilities: found.capabilities.to_u32(),
+            group_mgmt: public_cipher(found.mgmt_group),
+        })
+    }
+    if ie[0] != 221 || end < 8 || suite(ie, 2) != 0x0050f201 || ie[6] != 1 || ie[7] != 0 { return .None }
+    let group = if end >= 12 { wpa_cipher(suite(ie, 8)) } else { 0x2 }
+    let pairwise: u32 = 0x2
+    let key_mgmt: u32 = 1
+    let at: u64 = 12
+    if at + 2 <= end {
+        let count = ie[at].to_u64()
+        if ie[at + 1] != 0 || at + 2 + count * 4 > end { return .None }
+        pairwise = loop (i: u64 = 0, all: u32 = 0) {
+            if i >= count { break all }
+            continue(i + 1, all | wpa_cipher(suite(ie, at + 2 + i * 4)))
+        }
+        at = at + 2 + count * 4
+    }
+    if at + 2 <= end {
+        let count = ie[at].to_u64()
+        if ie[at + 1] != 0 || at + 2 + count * 4 > end { return .None }
+        key_mgmt = loop (i: u64 = 0, all: u32 = 0) {
+            if i >= count { break all }
+            let value = suite(ie, at + 2 + i * 4)
+            continue(i + 1, all | (if value == 0x0050f201 { 1u32 } else if value == 0x0050f202 { 2 } else { 0 }))
+        }
+    }
+    .Some(Security {
+        proto: 1, pairwise: public_cipher(pairwise), group: public_cipher(group), key_mgmt: key_mgmt,
+        capabilities: 0, group_mgmt: CIPHER_NONE,
+    })
+}
+
+/// Conversion hexadécimale que la bibliothèque prend d'ordinaire à wpa_supplicant ; -1 hors de `[0-9a-fA-F]`.
+fn nibble_of(c: u32) -> u32 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    let low = c | 32
+    if low >= 97 && low <= 102 { low - 87 } else { 0xffffffff }
+}
+
+pub fn hexstr2bin(text: u32, out: u32, len: u32) -> u32 needs { chip.Radio } {
+    for i in 0..len {
+        let high = nibble_of(chip.Radio.load8(text + i * 2))
+        if high == 0xffffffff { return 0xffffffff }
+        let low = nibble_of(chip.Radio.load8(text + i * 2 + 1))
+        if low == 0xffffffff { return 0xffffffff }
+        chip.Radio.store8(out + i, high * 16 + low)
+    }
+    0
+}

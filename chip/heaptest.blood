@@ -1,0 +1,367 @@
+namespace chip.heaptest
+
+// Essai de contrainte du tas de Blood : lié seulement quand l'entrée de la construction est
+// `board.heaptest.main`. Trois tâches de même priorité allouent, agrandissent, réduisent, copient et
+// libèrent pendant 60 s, et relisent tout. Des blocs et des tables de textes passent de l'une à
+// l'autre par des files du noyau : la suivante les contrôle et les rend. Une interruption toutes les
+// 61 µs les fait alterner n'importe où, y compris dans l'allocateur. À la fin, le tas est parcouru
+// bloc par bloc et doit occuper autant d'octets qu'au départ. Sans `lock_heap` (tool/ir.blood), la
+// puce s'arrête en quelques secondes.
+
+/// Le tas de Blood lui-même : un bloc rendu par une autre tâche que la sienne.
+pub extern service Heap {
+    fn take(bytes: u32) -> u32 = "malloc"
+    fn resize(at: u32, bytes: u32) -> u32 = "realloc"
+    fn give(at: u32) = "free"
+}
+
+const DURATION_US: u64 = 60000000
+const PERIOD_US: u32 = 61
+/// Comparateur 1 du SYSTIMER, sur une entrée de niveau 1 que le noyau n'emploie pas.
+const SOURCE: u32 = 58
+const INPUT: u32 = 13
+
+const TASKS: u32 = 3
+/// Pile de la troisième tâche, parmi celles des pilotes.
+const STACK_BYTES: u32 = 24000
+
+// Bloc partagé (octets) : interruptions, puis tours, erreurs, fin, file, échanges et état du tirage
+// de chaque tâche.
+const TICKS: u32 = 0
+const SIDES: u32 = 32
+const SIDE: u32 = 32
+const ROUNDS: u32 = 0
+const ERRORS: u32 = 4
+const DONE: u32 = 8
+const QUEUE: u32 = 12
+const TAKEN: u32 = 16
+const SEED: u32 = 20
+const BYTES: u32 = 128
+
+// Élément de file : adresse, octets, graine du contenu ou nombre d'entrées de la table, genre.
+const ITEM: u32 = 16
+const PLACES: u32 = 8
+const RAW: u32 = 0
+const TABLE: u32 = 1
+/// Blocs bruts que chaque tâche garde d'un tour à l'autre.
+const HELD: u64 = 24
+
+// Tas de Blood : début, forme des en-têtes, et une demande qui ne tient qu'à la fin.
+const HEAP: u32 = 0x3d8a0000
+const USED: u32 = 1
+const BEFORE_USED: u32 = 2
+
+/// Un arbre, dont la copie et la destruction passent par les listes de travail du runtime.
+struct Node {
+    name: str
+    kids: Vec<Node>
+}
+
+fn label(side: u32, round: u64, i: u64) -> str { "tache $side, tour $round, morceau $i, plus long qu'un texte court" }
+
+fn tree(side: u32, round: u64, depth: u64) -> Node {
+    let kids: Vec<Node> = []
+    if depth > 0 {
+        for _ in 0..3u64 { kids.push(tree(side, round, depth - 1)) }
+    }
+    Node { name: label(side, round, depth), kids }
+}
+
+fn sound(node: Node, side: u32, round: u64, depth: u64) -> bool {
+    if node.name != label(side, round, depth) || node.kids.len() != (if depth > 0 { 3 } else { 0 }) { return false }
+    for kid in node.kids { if !sound(kid, side, round, depth - 1) { return false } }
+    true
+}
+
+/// Un tour : `kept` garde des textes de tours passés, relus avant d'être remplacés.
+fn turn(side: u32, round: u64, mut kept: Vec<str>) -> bool {
+    let parts: Vec<str> = []
+    for i in 0..3 + round % 23 { parts.push(label(side, round, i)) }
+    let joined = std.text.join(parts, ";")
+    let copies = parts.clone()
+    let numbers: Vec<u64> = []
+    for i in 0..100 + round % 300 { numbers.push(i * round + side.to_u64()) }
+    let made = tree(side, round, 2)
+    let twin = made.clone()
+    let good = sound(made, side, round, 2) && sound(twin, side, round, 2)
+    let at: u64 = 0
+    for i in 0..parts.len() {
+        let wanted = label(side, round, i)
+        good = good && parts[i] == wanted && copies[i] == wanted && joined[at..at + wanted.len()] == wanted
+        at += wanted.len() + 1
+    }
+    for i in 0..numbers.len() { good = good && numbers[i] == i * round + side.to_u64() }
+    let slot = round % 40
+    if round >= 40 {
+        good = good && kept[slot] == label(side, round - 40, slot)
+        kept[slot] = label(side, round, slot)
+    } else {
+        kept.push(label(side, round, slot))
+    }
+    good
+}
+
+/// Un tirage reproductible, propre à chaque tâche.
+fn draw(mine: u32) -> u32 needs { chip.Chip } {
+    let x = chip.Chip.read(mine + SEED)
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x = x ^ (x << 5)
+    chip.Chip.write(mine + SEED, x)
+    x
+}
+
+/// Le plus souvent de petits blocs, parfois plusieurs dizaines de Kio ; toujours des mots entiers.
+fn size_of(x: u32) -> u32 {
+    let most: u32 = if x % 61 == 0 { 40000 } else if x % 7 == 0 { 4000 } else { 300 }
+    ((x >> 8) % most + 4) & 0xfffffffc
+}
+
+fn fill(at: u32, from: u32, bytes: u32, seed: u32) needs { chip.Chip } {
+    loop (i: u32 = from) {
+        if i >= bytes { break }
+        chip.Chip.write(at + i, seed ^ (i * 65521))
+        continue(i + 4)
+    }
+}
+
+fn holds(at: u32, bytes: u32, seed: u32) -> bool needs { chip.Chip } {
+    loop (i: u32 = 0) {
+        if i >= bytes { break true }
+        if chip.Chip.read(at + i) != seed ^ (i * 65521) { break false }
+        continue(i + 4)
+    }
+}
+
+/// Un bloc gardé change de taille, est rendu, ou part à la tâche suivante.
+struct Block {
+    at: u32
+    bytes: u32
+    seed: u32
+}
+
+fn raw_turn(mine: u32, next: u32, mut held: Vec<Block>) -> bool needs { chip.Chip, Heap } {
+    let x = draw(mine)
+    if held.len() < HELD {
+        let bytes = size_of(x)
+        let at = Heap.take(bytes)
+        if at == 0 { return false }
+        fill(at, 0, bytes, x)
+        held.push(Block { at, bytes, seed: x })
+        return true
+    }
+    let i = (x % HELD.to_u32()).to_u64()
+    let old = held[i].clone()
+    if !holds(old.at, old.bytes, old.seed) { return false }
+    let way = (x >> 5) % 4
+    if way < 2 {
+        let bytes = size_of(draw(mine))
+        let at = Heap.resize(old.at, bytes)
+        if at == 0 { return false }
+        let common = if bytes < old.bytes { bytes } else { old.bytes }
+        fill(at, common, bytes, old.seed)
+        held[i] = Block { at, bytes, seed: old.seed }
+        return holds(at, bytes, old.seed)
+    }
+    let _ = held.swap_remove(i) ?? old
+    if way == 2 || !send(next, old.at, old.bytes, old.seed, RAW) { Heap.give(old.at) }
+    true
+}
+
+/// Faux quand la file est pleine : le bloc reste à l'appelant.
+fn send(to: u32, at: u32, bytes: u32, word: u32, kind: u32) -> bool needs { chip.Chip } {
+    let item = chip.kernel.calloc(ITEM)
+    if item == 0 { return false }
+    chip.Chip.write(item, at)
+    chip.Chip.write(item + 4, bytes)
+    chip.Chip.write(item + 8, word)
+    chip.Chip.write(item + 12, kind)
+    let sent = chip.kernel.queue_send(chip.Chip.read(to + QUEUE), item, 0)
+    chip.kernel.free(item)
+    sent
+}
+
+fn entry(seed: u64, i: u64) -> str { "cle $i de la table $seed" }
+
+fn table(seed: u64, count: u64) -> Map<str, u64> {
+    let made: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..count { made.insert(entry(seed, i), seed * 1000 + i) }
+    made
+}
+
+/// Une table part en octets dans un bloc : `cle=valeur` par ligne, après sa graine.
+fn send_table(mine: u32, next: u32) needs { chip.Chip, Heap } {
+    let x = draw(mine)
+    let seed = (x >> 8).to_u64()
+    let count = (x % 40).to_u64()
+    let text = "$seed"
+    for (key, value) in table(seed, count).entries() { text.push("\n$key=$value") }
+    let bytes = std.bytes.of_str(text)
+    let len = bytes.len().to_u32()
+    let at = Heap.take((len + 3) & 0xfffffffc)
+    if at == 0 { return }
+    loop (i: u32 = 0) {
+        if i >= len { break }
+        let word: u32 = 0
+        for j in 0..4u32 {
+            if i + j < len { word |= bytes[(i + j).to_u64()].to_u32() << (8 * j) }
+        }
+        chip.Chip.write(at + i, word)
+        continue(i + 4)
+    }
+    if !send(next, at, len, count.to_u32(), TABLE) { Heap.give(at) }
+}
+
+/// Refait la table reçue et la compare, entrée par entrée, à celle que sa graine donne.
+fn same_table(at: u32, len: u32, count: u64) -> bool needs { chip.Chip } {
+    let bytes: Vec<u8> = []
+    for i in 0..len { bytes.push(((chip.Chip.read(at + (i & 0xfffffffc)) >> (8 * (i & 3))) & 255).to_u8()) }
+    let text = str.from_utf8(bytes) catch { std.Malformed => return false }
+    let lines = text.split("\n")
+    let seed = lines[0].parse_u64() ?? 0
+    let got: Map<str, u64> = Map.new<str, u64>()
+    for i in 1..lines.len() {
+        let equals = lines[i].find("=") catch { NotFound => return false }
+        got.insert(lines[i][..equals].clone(), lines[i][equals + 1..].parse_u64() ?? 0)
+    }
+    let wanted = table(seed, count)
+    let good = got.len() == count && wanted.len() == count
+    for (key, value) in wanted.entries() { good = good && got.get_cloned(key) == .Some(value) }
+    good
+}
+
+/// Contrôle et rend ce que la tâche précédente a envoyé.
+fn receive(mine: u32) -> bool needs { chip.Chip, Heap } {
+    let item = chip.kernel.calloc(ITEM)
+    let good = item != 0
+    while good && chip.kernel.queue_recv(chip.Chip.read(mine + QUEUE), item, 0) {
+        let at = chip.Chip.read(item)
+        let bytes = chip.Chip.read(item + 4)
+        let word = chip.Chip.read(item + 8)
+        good = if chip.Chip.read(item + 12) == RAW { holds(at, bytes, word) } else { same_table(at, bytes, word.to_u64()) }
+        Heap.give(at)
+        chip.Chip.write(mine + TAKEN, chip.Chip.read(mine + TAKEN) + 1)
+    }
+    chip.kernel.free(item)
+    good
+}
+
+fn work(block: u32, side: u32) needs { chip.Chip, Heap } {
+    let mine = block + SIDES + side * SIDE
+    let next = block + SIDES + (side + 1) % TASKS * SIDE
+    let kept: Vec<str> = []
+    let held: Vec<Block> = []
+    let until = chip.kernel.now_us() + DURATION_US
+    loop (round: u64 = 0) {
+        if chip.kernel.now_us() >= until { break }
+        let good = turn(side, round, mut kept)
+        for _ in 0..20u64 { good = raw_turn(mine, next, mut held) && good }
+        send_table(mine, next)
+        good = receive(mine) && good
+        if !good { chip.Chip.write(mine + ERRORS, chip.Chip.read(mine + ERRORS) + 1) }
+        chip.Chip.write(mine + ROUNDS, round.to_u32())
+        continue(round + 1)
+    }
+    for old in held { Heap.give(old.at) }
+}
+
+/// Une autre tâche : la fin n'est dite qu'après la libération de tout ce que `work` gardait.
+pub fn other(at: u32) needs { chip.Chip, Heap } {
+    let side = at & 3
+    let block = at - side
+    work(block, side)
+    chip.Chip.write(block + SIDES + side * SIDE + DONE, 1)
+}
+
+/// Octets occupés du tas, bloc à bloc jusqu'à `end`, le dernier bloc ; 0 si la chaîne est rompue.
+fn occupied(end: u32) -> u32 needs { chip.Chip } {
+    loop (at: u32 = HEAP, sum: u32 = 0, before: u32 = USED) {
+        if at == end { break sum }
+        let tag = chip.Chip.read(at)
+        let bytes = tag & 0xfffffff0
+        let used = tag & USED
+        let linked = if tag & BEFORE_USED != 0 { before == USED } else { before == 0 }
+        // Deux blocs libres voisins auraient dû fusionner, et un bloc libre finit par sa taille.
+        let closed = used == USED || (before == USED && chip.Chip.read(at + bytes - 4) == bytes)
+        if bytes < 32 || at + bytes > end || !linked || !closed { break 0 }
+        continue(at + bytes, sum + if used == USED { bytes } else { 0 }, used)
+    }
+}
+
+/// `probe` octets d'un seul tenant, plus que tout bloc libre : le bloc est au bout du tas.
+fn census(probe: u32) -> u32 needs { chip.Chip, Heap } {
+    let last = Heap.take(probe)
+    let sum = if last == 0 { 0 } else { occupied(last - 16) }
+    Heap.give(last)
+    sum
+}
+
+pub fn tick(block: u32) needs { chip.Chip } {
+    chip.Chip.write(0x6002306c, 2)
+    chip.Chip.write(block + TICKS, chip.Chip.read(block + TICKS) + 1)
+}
+
+fn say_number(name: str, value: u32) needs { chip.Chip } {
+    chip.kernel.say("tas: ")
+    chip.kernel.say(name)
+    chip.kernel.say(" ")
+    chip.kernel.say_num(value.to_u64())
+    chip.kernel.say("\n")
+}
+
+/// Les trois tâches, celle-ci comprise ; faux si l'une n'a pas pu naître.
+fn race(block: u32) -> bool needs { chip.Chip, Heap } {
+    for side in 0..TASKS {
+        let at = block + SIDES + side * SIDE
+        chip.Chip.write(at + QUEUE, chip.kernel.queue_new_outer(PLACES, ITEM))
+        chip.Chip.write(at + SEED, 0x9e3779b9 + side * 77777)
+    }
+    if chip.kernel.task_spawn_outer(chip.Chip.entry(20), block + 1, chip.kernel.MAIN_PRIORITY) == 0 { return false }
+    if chip.kernel.task_spawn_driver(chip.Chip.entry(20), block + 2, chip.kernel.MAIN_PRIORITY, STACK_BYTES) == 0 { return false }
+    work(block, 0)
+    for side in 1..TASKS {
+        while chip.Chip.read(block + SIDES + side * SIDE + DONE) == 0 { chip.kernel.sleep_ms(10) }
+    }
+    // Les derniers envois, restés dans les files.
+    for side in 0..TASKS {
+        let at = block + SIDES + side * SIDE
+        if !receive(at) { chip.Chip.write(at + ERRORS, chip.Chip.read(at + ERRORS) + 1) }
+    }
+    true
+}
+
+pub fn run() needs { chip.Chip, Heap } {
+    let block = chip.kernel.calloc(BYTES)
+    chip.kernel.irq_register(INPUT, chip.Chip.entry(8), block)
+    chip.kernel.irq_route(SOURCE, INPUT)
+    // Comparateur 1 périodique, sur l'unité 0.
+    chip.Chip.write(0x60023038, 0x40000000 | (PERIOD_US * 16))
+    chip.Chip.write(0x60023054, 1)
+    chip.Chip.write(0x60023000, chip.Chip.read(0x60023000) | 0x00800000)
+    chip.Chip.write(0x60023064, chip.Chip.read(0x60023064) | 2)
+    // Un témoin, pour que le compte ne soit pas nul quand tout est rendu.
+    let witness = Heap.take(1000)
+    let before = census(1000000)
+    chip.Chip.ints_on(1u32 << INPUT)
+    let switched = chip.kernel.switches()
+    if !race(block) {
+        chip.kernel.say("tas: ECHEC tache\n")
+        return
+    }
+    chip.Chip.ints_off(1u32 << INPUT)
+    let after = census(4000000)
+    Heap.give(witness)
+    say_number("interruptions", chip.Chip.read(block + TICKS))
+    say_number("commutations", chip.kernel.switches() - switched)
+    let errors: u32 = 0
+    for side in 0..TASKS {
+        let at = block + SIDES + side * SIDE
+        say_number("tours", chip.Chip.read(at + ROUNDS))
+        say_number("recus", chip.Chip.read(at + TAKEN))
+        say_number("tours faux", chip.Chip.read(at + ERRORS))
+        errors += chip.Chip.read(at + ERRORS)
+    }
+    say_number("octets avant", before)
+    say_number("octets apres", after)
+    chip.kernel.say(if errors == 0 && before == after && before != 0 { "tas: OK\n" } else { "tas: ECHEC\n" })
+}

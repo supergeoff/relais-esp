@@ -1,0 +1,26 @@
+namespace chip.imu
+
+// Le QMI8658 : le firmware ne fait que l'arrêter avant de dormir (`imu_stop` de
+// src/bin/main/power.rs).
+
+const WHO_AM_I: u8 = 0x00
+const CTRL1: u8 = 0x02
+const CTRL7: u8 = 0x08
+const ID: u8 = 0x05
+
+/// Coupe les capteurs puis l'oscillateur. Faux sans puce à 0x6B ni 0x6A. Un refus à la lecture de
+/// l'identité passe à l'adresse suivante ; les erreurs d'après remontent.
+pub fn stop() -> bool needs { chip.i2c.Bus } fails { chip.i2c.I2cError } {
+    for address in [0x6bu8, 0x6a] {
+        let id: [u8; 1] = [0]
+        let found = (try chip.i2c.Bus.write_read(address, [WHO_AM_I], mut id)) is .Ok(_)
+        if found && id[0] == ID {
+            chip.i2c.Bus.write(address, [CTRL7, 0x00])?
+            let ctrl1: [u8; 1] = [0]
+            chip.i2c.Bus.write_read(address, [CTRL1], mut ctrl1)?
+            chip.i2c.Bus.write(address, [CTRL1, ctrl1[0] | 1])?
+            return true
+        }
+    }
+    false
+}

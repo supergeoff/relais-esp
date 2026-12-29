@@ -1,0 +1,44 @@
+namespace badge.text
+
+test "text: markdown goes and french stays" {
+    assert printable("**Oui**, l'œuf coûte 3 €") == "Oui, l'œuf coûte 3 €"
+    assert printable("## Titre\n`code` *ici* __là__") == "Titre\ncode ici là"
+    assert printable("2 * 3, voir [le guide](http://x)") == "2 * 3, voir le guide"
+}
+
+test "text: a multiplication keeps its asterisk" {
+    assert printable("3*4 = 12") == "3*4 = 12"
+    assert printable("2*3*4") == "2*3*4"
+    assert printable("*3* et a*b") == "3 et ab"
+    assert printable("a*4") == "a4"
+    // Once the underscores are gone, the asterisk stands alone near the start.
+    assert printable("__ * b") == "* b"
+}
+
+test "text: missing signs are spelled out" {
+    assert printable("a ≤ b ≥ c ≠ d") == "a <= b >= c != d"
+    assert printable("½ litre, 2½ h") == "1/2 litre, 2 1/2 h"
+    for c: u32 in "<=>!/12".chars() { assert drawn(c) }
+}
+
+test "text: unknown characters go" {
+    assert printable("a → b 🙂") == "a - b"
+    assert printable("12\u{a0}h\u{202f}?\tOui") == "12 h ? Oui"
+}
+
+test "text: lines stay and blanks shrink" {
+    assert printable("- un\n- deux") == "- un\n- deux"
+    assert printable("* un\r\n\n\n\n  deux  \n") == "- un\n\ndeux"
+}
+
+test "text: exact text keeps everything or says so" {
+    let kept = "# a **b**\n\n\n  c  "
+    assert exact(kept) == (kept, true)
+    assert exact("a\r\n\tb") == ("a\n    b", true)
+    assert exact("a\rb 🙂") == ("a?b ?", false)
+}
+
+test "text: an empty title has a name" {
+    assert title(" 🙂 ") == "Sans titre"
+    assert title("Un\ntitre") == "Un titre"
+}

@@ -1,0 +1,346 @@
+namespace scene
+
+// The one scrolled area, as Slint 1.19.1 moves it for a mouse on the chip
+// (bench/cases/scene/MOTEUR.md, "Toucher et défilement"): presses held back, capture past 8 px,
+// then the fling of Android's OverScroller.
+
+const DELAY: u64 = 100
+const CAPTURE_DISTANCE: f32 = 8.0
+const CAPTURE_DURATION: u64 = 500
+const STILL: u64 = 40
+/// The next frame of a fling.
+const FRAME: u64 = 16
+
+/// ln(0.78) / ln(0.9), and the friction of a fling.
+const RATE: f32 = 2.3582017
+const COEFFICIENT: f32 = 9.80665 * 39.37 * 160.0 * 0.84
+const FRICTION: f32 = 0.015
+
+@derive(Copy)
+struct Sample {
+    at: u64 = 0
+    delta: f32 = 0.0
+}
+
+@derive(Copy)
+struct Fling {
+    since: u64
+    duration: u64
+    distance: f32
+    /// The position already applied to the content.
+    done: f32 = 0.0
+    /// It goes to the end of the content, which it reaches as if the area kept its `height`.
+    down: bool
+    height: f32 = 0.0
+}
+
+/// The finger is down, at `y` from the top of the scrolled area.
+@derive(Copy)
+struct Press {
+    at: u64
+    y: f32
+}
+
+/// A press kept from the elements under it. It outlives a cancel, as in Slint: an element can
+/// then be pressed by no finger, until the next release.
+@derive(Copy)
+struct Held {
+    at: u64
+    x: f32
+    y: f32
+    /// Still to be given at the end of the delay. An element that is not there then can only
+    /// get it at the release.
+    waits: bool = true
+}
+
+/// The finger on a screen: the areas it touches and the area it scrolls.
+pub struct Flick {
+    /// Android's spline: the position, of 1, at each hundredth of the duration.
+    spline: Vec<f32>
+    press: Option<Press> = .None
+    held: Option<Held> = .None
+    /// What the area that got the press does.
+    pub grabbed: Option<Action> = .None
+    /// The finger moves the content.
+    captured: bool = false
+    /// Where the finger was at the last sample, from the top of the scrolled area.
+    last: Option<f32> = .None
+    /// The last four samples of the finger, oldest first.
+    samples: [Sample; 4] = [Sample {}, Sample {}, Sample {}, Sample {}]
+    count: u64 = 0
+    fling: Option<Fling> = .None
+    /// Whether the content was out of its bounds when last seen, and where the area was then.
+    out: bool = false
+    place: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    /// Slint wrote to the scroll again, even with the same value: it draws a frame for that.
+    pub redraw: bool = false
+}
+
+fn spline() -> Vec<f32> {
+    let table: Vec<f32> = Vec.with_capacity(101)
+    let low: f32 = 0.0
+    for i in 0..100 {
+        let alpha = i.to_f32() / 100.0
+        let high: f32 = 1.0
+        loop {
+            let x = (low + high) / 2.0
+            let coefficient = 3.0 * x * (1.0 - x)
+            let tx = coefficient * ((1.0 - x) * 0.175 + x * 0.35) + x * x * x
+            let error = tx - alpha
+            if error > -0.00001 && error < 0.00001 {
+                table.push(coefficient * ((1.0 - x) * 0.5 + x) + x * x * x)
+                break
+            }
+            if tx > alpha { high = x } else { low = x }
+        }
+    }
+    table.push(1.0)
+    table
+}
+
+pub fn Flick.new() -> Flick {
+    Flick { spline: spline() }
+}
+
+fn position(f: Flick, fling: Fling, now: u64) -> f32 {
+    let elapsed = now - fling.since
+    if elapsed == 0 { return 0.0 }
+    if elapsed >= fling.duration { return fling.distance }
+    // Seconds in f32 on both sides, as the original divides them.
+    let t = seconds(elapsed) / seconds(fling.duration)
+    let index = (100.0 * t).to_i32()
+    if index >= 100 { return fling.distance }
+    let at = index.to_u64()
+    let lower = index.to_f32() / 100.0
+    let upper = (index + 1).to_f32() / 100.0
+    let slope = (f.spline[at + 1] - f.spline[at]) / (upper - lower)
+    fling.distance * (f.spline[at] + (t - lower) * slope)
+}
+
+fn seconds(ms: u64) -> f32 {
+    (ms / 1000).to_f32() + ((ms % 1000) * 1_000_000).to_f32() / 1_000_000_000.0
+}
+
+/// `content` within its bounds.
+fn bounded(screen: Screen, content: f32) -> f32 {
+    std.f32.max(std.f32.min(content, 0.0), -screen.scroll_max())
+}
+
+/// Whether a point is over an area, `content` being the scroll.
+fn inside(a: Touchable, x: f32, y: f32, content: f32) -> bool {
+    let top = if a.scrolled { a.y + content } else { a.y }
+    x >= a.x && x < a.x + a.w && y >= top && y < top + a.h
+}
+
+fn in_scroll(screen: Screen, x: f32, y: f32) -> bool {
+    match screen.scroll {
+        .Some(v) => x >= v.x && x < v.x + v.w && y >= v.y && y < v.y + v.h
+        .None => false
+    }
+}
+
+/// `y` from the top of the scrolled area: when the area moves under a still finger, so does the
+/// content, as in Slint.
+fn from_top(screen: Screen, y: f32) -> f32 {
+    match screen.scroll {
+        .Some(v) => y - v.y
+        .None => y
+    }
+}
+
+/// What the area under a point does: the last declared is on top.
+fn hit(screen: Screen, x: f32, y: f32, content: f32) -> Option<Action> {
+    for back in 0..screen.areas.len() {
+        let area = screen.areas[screen.areas.len() - 1 - back]
+        if inside(area, x, y, content) && (!area.scrolled || in_scroll(screen, x, y)) { return .Some(area.action.clone()) }
+    }
+    .None
+}
+
+/// Takes the fling to where `now` puts it. It adds to the scroll, even to one set since.
+fn Flick.coast(mut f: Flick, now: u64, screen: Screen, mut content: f32) {
+    let .Some(fling) = f.fling else { return }
+    let to = position(f, fling, now)
+    content += to - fling.done
+    if to != fling.done { f.redraw = true }
+    let height = if screen.scroll is .Some(area) { std.f32.max(area.content, area.h) } else { 0.0 }
+    let limit = if fling.down { std.f32.min(fling.height - height, 0.0) } else { 0.0 }
+    let stopped = if fling.down { content <= limit } else { content >= limit }
+    if stopped { content = limit }
+    f.fling = if stopped || now - fling.since >= fling.duration {
+        .None
+    } else {
+        .Some(Fling { done: to, ..fling })
+    }
+}
+
+/// Runs the clock: the held press reaches its area, the fling advances.
+pub fn Flick.advance(mut f: Flick, now: u64, screen: Screen, mut content: f32) {
+    f.coast(now, screen, mut content)
+    if f.held is .Some(held) && held.waits && now >= held.at + DELAY {
+        f.grabbed = hit(screen, held.x, held.y, content)
+        f.held = if f.grabbed.is_some() { .None } else { .Some(Held { waits: false, ..held }) }
+    }
+}
+
+/// When `advance` has something to do.
+pub fn Flick.next_deadline(f: Flick, now: u64) -> Option<u64> {
+    let frame: Option<u64> = if f.fling.is_some() { .Some(now + FRAME) } else { .None }
+    if f.held is .Some(held) && held.waits {
+        let due = held.at + DELAY
+        return .Some(if frame is .Some(at) { std.num.min(at, due) } else { due })
+    }
+    frame
+}
+
+/// The content comes back within its bounds when it leaves them or when the area moves, unless a
+/// fling is moving it.
+pub fn Flick.settle(mut f: Flick, screen: Screen, mut content: f32) {
+    let place: [f32; 4] = match screen.scroll {
+        .Some(v) => [v.x, v.y, v.w, v.h]
+        .None => [0.0, 0.0, 0.0, 0.0]
+    }
+    let within = bounded(screen, content)
+    let out = content != within
+    if out == f.out && place == f.place { return }
+    f.out = out && f.fling.is_some()
+    f.place = place
+    if !f.out { content = within }
+}
+
+/// The screen changed: an area that is no longer there cannot be clicked.
+pub fn Flick.forget_missing(mut f: Flick, screen: Screen) {
+    let .Some(action) = f.grabbed else { return }
+    for area in screen.areas {
+        if area.action == action { return }
+    }
+    f.grabbed = .None
+}
+
+fn track(mut f: Flick, sample: Sample) {
+    if f.count == 4 {
+        for i in 0..3 { f.samples[i] = f.samples[i + 1] }
+        f.count = 3
+    }
+    f.samples[f.count] = sample
+    f.count += 1
+}
+
+/// The finger lands. The press is held back over content that scrolls.
+pub fn Flick.press(mut f: Flick, now: u64, x: f32, y: f32, screen: Screen, mut content: f32) {
+    // A press that never ended, for a release that came while nothing scrolled, is renewed anywhere.
+    let scrolls = screen.scroll_max() > 0.0 && (in_scroll(screen, x, y) || f.press.is_some())
+    if scrolls {
+        f.redraw = true
+        f.press = .Some(Press { at: now, y: from_top(screen, y) })
+        // The fling stops where the finger finds it.
+        f.coast(now, screen, mut content)
+        f.fling = .None
+        f.last = .None
+        f.count = 0
+        track(mut f, Sample { at: now })
+        // A release that came while nothing scrolled left the area with the finger.
+        if f.captured { return }
+    }
+    // An area pressed by no finger takes this one.
+    if f.grabbed.is_some() { return }
+    if scrolls {
+        f.held = .Some(Held { at: now, x, y })
+    } else {
+        f.grabbed = hit(screen, x, y, content)
+    }
+}
+
+pub fn Flick.moved(mut f: Flick, now: u64, x: f32, y: f32, screen: Screen, mut content: f32) {
+    let .Some(press) = f.press else { return }
+    if screen.scroll_max() == 0.0 { return }
+    let local = from_top(screen, y)
+    let far = std.f32.max(local - press.y, press.y - local) > CAPTURE_DISTANCE
+    // Slint forgets its time limit when no area is under the finger.
+    let taken = f.captured || (far && now - press.at <= CAPTURE_DURATION)
+    if !taken && (f.grabbed.is_some() || hit(screen, x, y, content).is_some()) { return }
+    let delta = local - (f.last ?? press.y)
+    track(mut f, Sample { at: now, delta })
+    f.last = .Some(local)
+    if f.captured {
+        content = bounded(screen, content + delta)
+    } else if far {
+        // Slint tells an area that takes the finger from outside itself that the finger left.
+        let lost = f.grabbed.is_none() && !in_scroll(screen, x, y)
+        f.captured = true
+        f.grabbed = .None
+        f.held = .None
+        // Everything since the press: these are mouse events, no threshold is taken off.
+        content = bounded(screen, content + (local - press.y))
+        if lost { let_go(mut f, now, screen, mut content) }
+    }
+}
+
+fn speed(f: Flick, now: u64) -> f32 {
+    if f.count == 0 || now - f.samples[f.count - 1].at > STILL { return 0.0 }
+    let total: f32 = 0.0
+    // The last three segments, the oldest weighing the most.
+    let weights: [f32; 3] = [0.6, 0.35, 0.05]
+    for k in 0..3 {
+        // Sample `count - 3 + k` and the one before it.
+        if f.count + k < 4 { continue }
+        let i = f.count + k - 3
+        let duration = f.samples[i].at - f.samples[i - 1].at
+        if duration > 0 {
+            total += weights[k] * (f.samples[i].delta / (seconds(duration)))
+        }
+    }
+    total
+}
+
+fn throw_at(velocity: f32, now: u64, height: f32) -> Option<Fling> {
+    let magnitude = std.f32.max(velocity, -velocity)
+    if magnitude < 50.0 { return .None }
+    let deceleration = std.f64.ln((0.35 * magnitude / (FRICTION * COEFFICIENT)).to_f64())
+    let rate = RATE.to_f64()
+    let duration = (1000.0 * std.f64.exp(deceleration / (rate - 1.0))).to_u64()
+    let distance = (FRICTION * COEFFICIENT).to_f64() * std.f64.exp(rate / (rate - 1.0) * deceleration)
+    let signed = if velocity < 0.0 { -distance } else { distance }
+    if duration == 0 { return .None }
+    .Some(Fling { since: now, duration, distance: signed.to_i32().to_f32(), down: velocity < 0.0, height })
+}
+
+/// Ends a drag, by a release or a cancel: both throw the content.
+fn let_go(mut f: Flick, now: u64, screen: Screen, mut content: f32) {
+    let .Some(area) = screen.scroll else { return }
+    if screen.scroll_max() == 0.0 { return }
+    f.press = .None
+    if f.captured {
+        f.captured = false
+        f.fling = throw_at(speed(f, now), now, area.h)
+        if f.fling.is_some() { f.redraw = true }
+        // One that starts at the end it goes to is over.
+        f.coast(now, screen, mut content)
+    } else if f.fling.is_none() {
+        content = bounded(screen, content)
+    }
+}
+
+/// The finger lifts, and clicks the area that it pressed if it is still over it.
+pub fn Flick.release(mut f: Flick, now: u64, x: f32, y: f32, screen: Screen, mut content: f32, mut clicked: Vec<Action>) {
+    let_go(mut f, now, screen, mut content)
+    if f.held is .Some(held) {
+        f.held = .None
+        // The press is given again to the scrolled area too.
+        if screen.scroll_max() > 0.0 { f.redraw = true }
+        f.grabbed = hit(screen, held.x, held.y, content)
+    }
+    let .Some(action) = f.grabbed else { return }
+    for area in screen.areas {
+        if area.action == action && inside(area, x, y, content) {
+            clicked.push(action.clone())
+            break
+        }
+    }
+    f.grabbed = .None
+}
+
+pub fn Flick.cancel(mut f: Flick, now: u64, screen: Screen, mut content: f32) {
+    let_go(mut f, now, screen, mut content)
+    f.grabbed = .None
+}

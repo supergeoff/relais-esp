@@ -1,0 +1,19 @@
+namespace chip.wifi
+
+// La station vue par la pile IP : le câble, l'horloge et le hasard que `net.drive` demande.
+
+pub layer StationLink: net.Link needs { chip.Chip, chip.Radio } {
+    fn mac() -> [u8; 6] { station_mac() }
+    fn is_up() -> bool { connected() }
+    fn send(frame: [u8]) { let _ = transmit(frame) }
+    fn receive(mut into: Vec<u8>) -> bool { receive(mut into) }
+}
+
+pub layer StationClock: net.Clock needs { chip.Chip } {
+    fn now_ms() -> u64 { chip.kernel.now_us() / 1000 }
+}
+
+/// Le générateur matériel est aléatoire tant que la radio tourne.
+pub layer StationEntropy: net.Entropy needs { chip.Chip } {
+    fn random_u32() -> u32 { chip.kernel.random() }
+}

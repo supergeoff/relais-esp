@@ -1,0 +1,35 @@
+//! The flash as the updater sees it: `otadata` and the inactive slot, through the partition table.
+namespace net.ota
+
+/// A flash call that failed, with the name that the log gives the cause.
+@derive(Show)
+pub struct SlotFault {
+    pub name: str
+}
+
+pub service Slots {
+    /// Whether the partition table allows an update at all.
+    fn open() fails { net.ota.SlotFault };
+    /// The application partition that runs, when the table lists it.
+    fn booted() -> Option<flash.partitions.AppPartitionSubType> fails { net.ota.SlotFault };
+    fn selected() -> flash.partitions.AppPartitionSubType fails { net.ota.SlotFault };
+    fn state() -> badge.ota_logic.SlotState fails { net.ota.SlotFault };
+    fn set_state(state: badge.ota_logic.SlotState) fails { net.ota.SlotFault };
+    /// The inactive slot, where the next image goes, and its size.
+    fn next() -> (flash.partitions.AppPartitionSubType, u32) fails { net.ota.SlotFault };
+    /// Erases and writes inside the inactive slot.
+    fn erase(from: u32, to: u32) fails { net.ota.SlotFault };
+    fn write(at: u32, data: [u8]) fails { net.ota.SlotFault };
+    fn activate_next() fails { net.ota.SlotFault };
+    fn select(slot: flash.partitions.AppPartitionSubType) fails { net.ota.SlotFault };
+    fn read_head(slot: flash.partitions.AppPartitionSubType, len: u32) -> Vec<u8> fails { net.ota.SlotFault };
+}
+
+/// The slot as the log names it.
+pub fn slot_name(slot: flash.partitions.AppPartitionSubType) -> str {
+    match slot {
+        .Factory => "Factory"
+        .Ota(n) => "Ota$n"
+        _ => "Test"
+    }
+}

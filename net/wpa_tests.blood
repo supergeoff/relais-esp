@@ -1,0 +1,214 @@
+namespace net.wpa
+
+priv fn bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len() / 2 {
+        let high = hex_nibble(text.byte(2 * i)).unwrap_or(0)
+        out.push((high << 4) | hex_nibble(text.byte(2 * i + 1)).unwrap_or(0))
+    }
+    out
+}
+
+// The capture `wpa2.eapol.cap` of aircrack-ng: network « Harkonen », passphrase « 12345678 ».
+const BEACON_IE: str = "30140100000fac040100000fac040100000fac020100"
+const M1: str = "0103005f02008a00100000000000000001225854b0444de3af06d1492b852984f04cf6274c0e3218b8681756864db7a0550000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+const M2: str = "0103007502010a0010000000000000000159168bc3a5df18d71efb6423f340088dab9e1ba2bbc58659e07b3764b0de85700000000000000000000000000000000000000000000000000000000000000000d5355382b8a9b806dcaf99cdaf564eb6001630140100000fac040100000fac040100000fac020100"
+const M3: str = "010300970213ca00100000000000000002225854b0444de3af06d1492b852984f04cf6274c0e3218b8681756864db7a055192eeef7fd968ec80aee3dfb875e8222370000000000000000000000000000001e228672d2dee930714f688c5746028d00383ca9185462eca4ab7ff51cd3a3e6179a8391f5ad824c9e09763794c680902ad3bf0703452fbb7c1f5f1ee9f5bbd388ae559e78d27e6b121f"
+
+priv fn harkonen() -> Supplicant {
+    let cache = PskCache.new()
+    let psk = loop () {
+        match cache.advance(std.bytes.of_str("Harkonen").view_of(), std.bytes.of_str("12345678").view_of(), 512) {
+            .More => {}
+            .Ready(key) => { break key }
+            .Invalid => { break [0u8; 32] }
+        }
+        continue()
+    }
+    Supplicant.new(Config {
+        own: [0x00, 0x13, 0x46, 0xfe, 0x32, 0x0c],
+        bssid: [0x00, 0x14, 0x6c, 0x7e, 0x40, 0x80],
+        psk,
+        akm: .Psk,
+        group: .Ccmp,
+        mgmt: .None,
+        ap_rsn_ie: bytes(BEACON_IE),
+        ap_rsnxe: [],
+    })
+}
+
+priv fn snonce() -> [u8; 32] {
+    let frame = bytes(M2)
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = frame[17 + i] }
+    out
+}
+
+test "the PSK is derived in slices and kept until the network changes" {
+    let cache = PskCache.new()
+    let ssid = std.bytes.of_str("IEEE")
+    let phrase = std.bytes.of_str("password")
+    let slices: u64 = loop (n: u64 = 1) {
+        if cache.advance(ssid.view_of(), phrase.view_of(), 1000) is .Ready(key) {
+            assert key[0] == 0xf4 && key[31] == 0x2e
+            break n
+        }
+        continue(n + 1)
+    }
+    // 2 blocks of 4096 rounds.
+    assert slices == 9
+    assert cache.advance(ssid.view_of(), phrase.view_of(), 0) is .Ready(_)
+    assert cache.advance(std.bytes.of_str("other").view_of(), phrase.view_of(), 1) is .More
+}
+
+test "our RSN element is the one of the capture, with 802.11w it grows" {
+    let plain = build_rsn_ie(.Psk, .Ccmp, .None)
+    assert plain.len() == 22 && plain[20] == 0
+    let protected = build_rsn_ie(.PskSha256, .Tkip, .Some(.Cmac))
+    assert protected.len() == 28
+    let info = try parse_rsn(protected.view_of())
+    assert info.is_ok()
+    let .Ok(found) = info else { return }
+    assert found.group == CIPHER_TKIP && found.pairwise == CIPHER_CCMP && found.key_mgmt == MGMT_PSK_SHA256
+    assert found.capabilities == CAPABILITY_MFPC && found.mgmt_group == CIPHER_CMAC
+}
+
+priv fn code_of(ie: str) -> i32 {
+    let data = bytes(ie)
+    try {
+        let _ = parse_rsn(data.view_of())?
+        0
+    } catch {
+        RsnError { code } => code
+    }
+}
+
+test "RSN elements are refused with the library's codes" {
+    assert code_of("3000") == -1
+    assert code_of("30020200") == -2
+    assert code_of("30040100000f") == -3
+    assert code_of("300801000000000000") == -2
+    assert code_of("30080100000fac040000") == -4
+    assert code_of("30070100000fac0401") == -5
+    assert code_of(BEACON_IE) == 0
+    // SAE is not known: the transition network keeps its PSK bit only.
+    let transition = bytes("30180100000fac040100000fac040200000fac02000fac088000")
+    let info = try parse_rsn(transition.view_of())
+    assert info.is_ok()
+    let .Ok(found) = info else { return }
+    assert found.key_mgmt == MGMT_PSK
+}
+
+test "the captured handshake passes and the keys wait for message 4" {
+    let s = harkonen()
+    let first = s.rx_eapol(bytes(M1).view_of(), snonce())
+    assert first.len() == 1 && s.state == .FirstHalf && s.in_4way_handshake()
+    let third = s.rx_eapol(bytes(M3).view_of(), [0u8; 32])
+    assert third.len() == 1 && s.state == .LastHalf
+    assert third[0] is .Send(_)
+    let .Send(frame) = third[0] else { return }
+    // A failed transmission installs nothing.
+    assert s.tx_done(frame[14..frame.len()], true).len() == 0
+    assert s.tx_done(frame[14..frame.len()], false).len() == 3
+    assert s.state == .Completed && !s.in_4way_handshake()
+}
+
+test "an incomplete RSN element stops after the group cipher" {
+    let short = build_short_rsn_ie(.Tkip)
+    assert short.len() == 8 && short[1] == 6 && short[2] == 1 && short[7] == 2
+}
+
+test "only the exact MIC matches" {
+    let kck: [u8; 16] = [3u8; 16]
+    let data = std.bytes.of_str("frame")
+    for version in 1..4u64 {
+        let mic = key_mic(kck, version.to_u16(), data.view_of())
+        assert mic_matches(kck, version.to_u16(), data.view_of(), mic)
+        for i in 0..16u64 {
+            let bad = mic
+            bad[i] = bad[i] ^ 0x80
+            assert !mic_matches(kck, version.to_u16(), data.view_of(), bad)
+        }
+    }
+}
+
+test "a wiped supplicant holds no key and answers nothing" {
+    let s = harkonen_after_1()
+    let third = s.rx_eapol(bytes(M3).view_of(), [0u8; 32])
+    assert third.len() == 1
+    let .Send(frame) = third[0] else { return }
+    let _ = s.tx_done(frame[14..frame.len()], false)
+    assert s.last_gtk is .Some(_)
+    s.wipe()
+    assert s.config.psk == [0u8; 32]
+    assert s.ptk is .Some(p) && p.kck == [0u8; 16] && p.kek == [0u8; 16] && p.tk == [0u8; 16]
+    assert s.last_gtk is .Some(g) && g.key == [0u8; 32]
+    for i in 0..4u64 { assert s.held[i] is .Some(h) && h.key == [0u8; 32] }
+    // A message 3 signed with the zero key must not pass.
+    let info: u16 = INFO_PAIRWISE | INFO_MIC | INFO_ACK | 2
+    let forged = build_key_frame(info, 99, [0u8; 32], [], .Some([0u8; 16]))
+    assert s.rx_eapol(forged.view_of(), [0u8; 32]).len() == 0
+    assert s.rx_eapol(bytes(M1).view_of(), snonce()).len() == 0
+    assert s.tx_done(frame[14..frame.len()], false).len() == 0
+    assert s.michael_mic_failure(false, 0).len() == 0
+}
+
+test "a replayed frame and a wrong MIC are ignored" {
+    let s = harkonen()
+    let _ = s.rx_eapol(bytes(M1).view_of(), snonce())
+    let bad = bytes(M3)
+    bad[90] = bad[90] ^ 1
+    assert s.rx_eapol(bad.view_of(), [0u8; 32]).len() == 0 && s.state == .FirstHalf
+    assert s.rx_eapol(bytes(M3).view_of(), [0u8; 32]).len() == 1
+    assert s.rx_eapol(bytes(M3).view_of(), [0u8; 32]).len() == 0
+}
+
+test "every truncation and random frames are survived" {
+    let s = harkonen()
+    let _ = s.rx_eapol(bytes(M1).view_of(), snonce())
+    let third = bytes(M3)
+    for len in 0..third.len() {
+        assert s.rx_eapol(third[0..len], [0u8; 32]).len() == 0
+        let _ = s.tx_done(third[0..len], false)
+    }
+    // Each byte of a real message 3 spoiled in turn, then noise with a plausible header.
+    for at in 0..third.len() {
+        let spoiled = bytes(M3)
+        spoiled[at] = spoiled[at] ^ 0x5a
+        let fresh = harkonen_after_1()
+        let _ = fresh.rx_eapol(spoiled.view_of(), [0u8; 32])
+    }
+    loop (round: u64 = 0, seed: [u8; 20] = [7u8; 20]) {
+        if round >= 400 { break }
+        let noise: Vec<u8> = []
+        let state = seed
+        for i in 0..8u64 {
+            state = std.crypto.sha1(state)
+            for b in state { noise.push(b) }
+        }
+        noise[1] = 3
+        noise[2] = 0
+        noise[4] = 2
+        let _ = s.rx_eapol(noise.view_of(), [1u8; 32])
+        let _ = parse_kde(noise.view_of())
+        noise[0] = 48
+        noise[1] = (round % 60).to_u8()
+        let _ = code_of_bytes(noise[0..2 + round % 60])
+        continue(round + 1, state)
+    }
+}
+
+priv fn harkonen_after_1() -> Supplicant {
+    let s = harkonen()
+    let _ = s.rx_eapol(bytes(M1).view_of(), snonce())
+    s
+}
+
+priv fn code_of_bytes(ie: [u8]) -> i32 {
+    try {
+        let _ = parse_rsn(ie)?
+        0
+    } catch {
+        RsnError { code } => code
+    }
+}

@@ -1,0 +1,310 @@
+namespace net.wpa
+
+// Dérivations de la norme IEEE 802.11 (12.7.1) telles que `libwpa_supplicant` les fait.
+
+pub const PMK_LEN: u64 = 32
+const PBKDF2_ROUNDS: u32 = 4096
+const PAIRWISE_LABEL: str = "Pairwise key expansion"
+
+/// HMAC-SHA1 dont les deux états de clé sont faits une fois : 4096 tours coûtent 2 compressions chacun.
+@derive(Copy)
+struct KeyedSha1 {
+    inner: std.crypto.Sha1
+    outer: std.crypto.Sha1
+}
+
+fn keyed_sha1(key: [u8]) -> KeyedSha1 {
+    let short: [u8; 64] = [0u8; 64]
+    if key.len > 64 {
+        let digest = std.crypto.sha1(key)
+        for i in 0..20u64 { short[i] = digest[i] }
+    } else {
+        for i in 0..key.len { short[i] = key[i] }
+    }
+    let pad: [u8; 64] = [0u8; 64]
+    for i in 0..64u64 { pad[i] = short[i] ^ 0x36 }
+    let inner = std.crypto.Sha1.new()
+    inner.update(pad)
+    for i in 0..64u64 { pad[i] = short[i] ^ 0x5c }
+    let outer = std.crypto.Sha1.new()
+    outer.update(pad)
+    KeyedSha1 { inner, outer }
+}
+
+fn keyed_mac(k: KeyedSha1, data: [u8]) -> [u8; 20] {
+    let inner = k.inner
+    inner.update(data)
+    let digest = inner.finish()
+    let outer = k.outer
+    outer.update(digest)
+    outer.finish()
+}
+
+/// PBKDF2-HMAC-SHA1 en tranches, pour que la boucle du badge ne soit pas retenue.
+pub struct Pbkdf2 {
+    key: KeyedSha1
+    salt: Vec<u8>
+    iterations: u32
+    len: u64
+    block: u32
+    done: u32
+    u: [u8; 20]
+    t: [u8; 20]
+    out: Vec<u8>
+}
+
+pub fn Pbkdf2.new(password: [u8], salt: [u8], iterations: u32, len: u64) -> Pbkdf2 {
+    let kept: Vec<u8> = Vec.with_capacity<u8>(salt.len + 4)
+    for b in salt { kept.push(b) }
+    Pbkdf2 {
+        key: keyed_sha1(password),
+        salt: kept,
+        iterations,
+        len,
+        block: 1,
+        done: 0,
+        u: [0u8; 20],
+        t: [0u8; 20],
+        out: Vec.with_capacity<u8>(len),
+    }
+}
+
+/// Fait au plus `budget` tours. Rend la clé quand elle est entière.
+pub fn Pbkdf2.step(mut p: Pbkdf2, budget: u32) -> Option<Vec<u8>> {
+    let left: u32 = budget
+    while p.out.len() < p.len {
+        if left == 0 { return .None }
+        left -= 1
+        if p.done == 0 {
+            let at: u64 = p.salt.len()
+            net.ip.put32(mut p.salt, p.block)
+            p.u = keyed_mac(p.key, p.salt.view_of())
+            p.salt.truncate(at)
+            p.t = p.u
+        } else {
+            p.u = keyed_mac(p.key, p.u)
+            for i in 0..20u64 { p.t[i] = p.t[i] ^ p.u[i] }
+        }
+        p.done += 1
+        if p.done >= p.iterations {
+            for i in 0..20u64 {
+                if p.out.len() < p.len { p.out.push(p.t[i]) }
+            }
+            p.block += 1
+            p.done = 0
+        }
+    }
+    .Some(p.out.slice(0, p.len))
+}
+
+fn hex_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+fn hex_psk(text: [u8]) -> Option<[u8; 32]> {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        let high = hex_nibble(text[i * 2])
+        let low = hex_nibble(text[i * 2 + 1])
+        let .Some(h) = high else { return .None }
+        let .Some(l) = low else { return .None }
+        out[i] = (h << 4) | l
+    }
+    .Some(out)
+}
+
+/// La dernière PSK calculée, gardée tant que le SSID et la phrase ne changent pas.
+pub struct PskCache {
+    ssid: Vec<u8> = []
+    phrase: Vec<u8> = []
+    psk: Option<[u8; 32]> = .None
+    /// Le calcul en cours, sans objet tant que `running` est faux.
+    run: Pbkdf2
+    running: bool = false
+}
+
+pub fn PskCache.new() -> PskCache { PskCache { run: Pbkdf2.new([], [], 0, 0) } }
+
+fn same(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn copied(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len)
+    for b in data { out.push(b) }
+    out
+}
+
+@derive(Copy)
+pub enum PskStep {
+    /// Rappeler `advance`.
+    More
+    Ready([u8; 32])
+    /// 64 caractères qui ne sont pas de l'hexadécimal.
+    Invalid
+}
+
+/// Avance d'au plus `budget` tours la PSK de ce réseau : 64 caractères sont la clé elle-même, sinon
+/// c'est une phrase. Un autre réseau ou une autre phrase recommence.
+pub fn PskCache.advance(mut c: PskCache, ssid: [u8], phrase: [u8], budget: u32) -> PskStep {
+    if !same(c.ssid.view_of(), ssid) || !same(c.phrase.view_of(), phrase) {
+        c.phrase.zeroize()
+        c.ssid = copied(ssid)
+        c.phrase = copied(phrase)
+        c.psk = .None
+        c.running = false
+    }
+    if c.psk is .Some(ready) { return .Ready(ready) }
+    if phrase.len == 64 {
+        let .Some(key) = hex_psk(phrase) else { return .Invalid }
+        c.psk = .Some(key)
+        return .Ready(key)
+    }
+    if !c.running {
+        c.run = Pbkdf2.new(phrase, ssid, PBKDF2_ROUNDS, PMK_LEN)
+        c.running = true
+    }
+    let found = c.run.step(budget)
+    let .Some(bytes) = found else { return .More }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { key[i] = bytes[i] }
+    bytes.zeroize()
+    c.run.out.zeroize()
+    c.running = false
+    c.psk = .Some(key)
+    .Ready(key)
+}
+
+/// PRF de la norme (HMAC-SHA1) : `label`, un octet nul, `data`, un compteur.
+pub fn prf_sha1(key: [u8], label: str, data: [u8], len: u64) -> Vec<u8> {
+    let keyed = keyed_sha1(key)
+    let message: Vec<u8> = copied(std.bytes.of_str(label).view_of())
+    message.push(0)
+    net.ip.put(mut message, data)
+    message.push(0)
+    let counter_at: u64 = message.len() - 1
+    let out: Vec<u8> = Vec.with_capacity<u8>(len + 20)
+    loop (counter: u8 = 0) {
+        if out.len() >= len { break }
+        message[counter_at] = counter
+        net.ip.put(mut out, keyed_mac(keyed, message.view_of()))
+        continue(counter + 1)
+    }
+    out.truncate(len)
+    out
+}
+
+/// KDF de la norme (HMAC-SHA256) des AKM à SHA-256.
+pub fn kdf_sha256(key: [u8], label: str, data: [u8], len: u64) -> Vec<u8> {
+    let bits: u64 = len * 8
+    let tail: [u8; 2] = [bits.to_u8(), (bits >> 8).to_u8()]
+    let out: Vec<u8> = Vec.with_capacity<u8>(len + 32)
+    loop (counter: u8 = 1) {
+        if out.len() >= len { break }
+        let mac = std.crypto.HmacSha256.new(key)
+        let head: [u8; 2] = [counter, 0]
+        mac.update(head)
+        mac.update(std.bytes.of_str(label).view_of())
+        mac.update(data)
+        mac.update(tail)
+        net.ip.put(mut out, mac.finish())
+        continue(counter + 1)
+    }
+    out.truncate(len)
+    out
+}
+
+/// Les trois clés d'un appairage CCMP.
+@derive(Copy)
+pub struct Ptk {
+    pub kck: [u8; 16]
+    pub kek: [u8; 16]
+    pub tk: [u8; 16]
+}
+
+fn part(data: [u8], at: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { out[i] = data[at + i] }
+    out
+}
+
+/// `a` avant `b` octet par octet.
+fn less(a: [u8], b: [u8]) -> bool {
+    for i in 0..a.len {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    false
+}
+
+pub fn derive_ptk(pmk: [u8; 32], akm: Akm, own: [u8; 6], bssid: [u8; 6], snonce: [u8; 32], anonce: [u8; 32]) -> Ptk {
+    let data: Vec<u8> = Vec.with_capacity<u8>(76)
+    if less(own, bssid) {
+        net.ip.put(mut data, own)
+        net.ip.put(mut data, bssid)
+    } else {
+        net.ip.put(mut data, bssid)
+        net.ip.put(mut data, own)
+    }
+    if less(snonce, anonce) {
+        net.ip.put(mut data, snonce)
+        net.ip.put(mut data, anonce)
+    } else {
+        net.ip.put(mut data, anonce)
+        net.ip.put(mut data, snonce)
+    }
+    let keys: Vec<u8> = match akm {
+        .Psk => prf_sha1(pmk, PAIRWISE_LABEL, data.view_of(), 48),
+        .PskSha256 => kdf_sha256(pmk, PAIRWISE_LABEL, data.view_of(), 48),
+    }
+    let ptk = Ptk { kck: part(keys.view_of(), 0), kek: part(keys.view_of(), 16), tk: part(keys.view_of(), 32) }
+    keys.zeroize()
+    ptk
+}
+
+/// HMAC-MD5 (RFC 2104), le MIC des descripteurs de version 1.
+pub fn hmac_md5(key: [u8; 16], data: [u8]) -> [u8; 16] {
+    let inner: Vec<u8> = Vec.with_capacity<u8>(64 + data.len)
+    let outer: Vec<u8> = Vec.with_capacity<u8>(80)
+    for i in 0..64u64 {
+        let k: u8 = if i < 16 { key[i] } else { 0 }
+        inner.push(k ^ 0x36)
+        outer.push(k ^ 0x5c)
+    }
+    net.ip.put(mut inner, data)
+    net.ip.put(mut outer, std.crypto.md5(inner.view_of()))
+    std.crypto.md5(outer.view_of())
+}
+
+/// RC4 dont les `skip` premiers octets sont jetés : les Key Data d'un descripteur de version 1.
+pub fn rc4_skip(key: [u8], skip: u64, mut data: Vec<u8>) {
+    let s: [u8; 256] = [0u8; 256]
+    for i in 0..256u64 { s[i] = i.to_u8() }
+    loop (i: u64 = 0, j: u64 = 0) {
+        if i >= 256 { break }
+        let next: u64 = (j + s[i].to_u64() + key[i % key.len].to_u64()) % 256
+        let kept = s[i]
+        s[i] = s[next]
+        s[next] = kept
+        continue(i + 1, next)
+    }
+    loop (n: u64 = 0, i: u64 = 0, j: u64 = 0) {
+        if n >= skip + data.len() { break }
+        let a: u64 = (i + 1) % 256
+        let b: u64 = (j + s[a].to_u64()) % 256
+        let kept = s[a]
+        s[a] = s[b]
+        s[b] = kept
+        if n >= skip {
+            let stream = s[(s[a].to_u64() + s[b].to_u64()) % 256]
+            data[n - skip] = data[n - skip] ^ stream
+        }
+        continue(n + 1, a, b)
+    }
+}

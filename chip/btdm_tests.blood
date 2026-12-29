@@ -1,0 +1,133 @@
+namespace chip.btdm
+
+// La place de chaque fonction est prouvée contre l'ordre des membres de `struct osi_funcs_t`.
+priv const MEMBERS: [(str, str); 61] = [
+    ("interrupt_alloc", "chip_b_int_alloc"),
+    ("interrupt_free", "chip_b_unused"),
+    ("interrupt_handler_set_rsv", "chip_b_int_handler_set"),
+    ("global_intr_disable", "chip_b_int_disable"),
+    ("global_intr_restore", "chip_b_int_restore"),
+    ("task_yield", "chip_b_yield"),
+    ("task_yield_from_isr", "chip_w_yield_from_isr"),
+    ("semphr_create", "chip_w_sem_create"),
+    ("semphr_delete", "chip_w_obj_delete"),
+    ("semphr_take_from_isr", "chip_w_sem_take_isr"),
+    ("semphr_give_from_isr", "chip_w_sem_give_isr"),
+    ("semphr_take", "chip_w_sem_take"),
+    ("semphr_give", "chip_w_sem_give"),
+    ("mutex_create", "chip_w_mutex_create"),
+    ("mutex_delete", "chip_w_obj_delete"),
+    ("mutex_lock", "chip_w_mutex_lock"),
+    ("mutex_unlock", "chip_w_mutex_unlock"),
+    ("queue_create", "chip_w_queue_create"),
+    ("queue_delete", "chip_w_obj_delete"),
+    ("queue_send", "chip_w_queue_send"),
+    ("queue_send_from_isr", "chip_w_queue_send_isr"),
+    ("queue_recv", "chip_w_queue_recv"),
+    ("queue_recv_from_isr", "chip_b_queue_recv_isr"),
+    ("task_create", "chip_b_task_create"),
+    ("task_delete", "chip_w_task_delete"),
+    ("is_in_isr", "chip_w_in_isr"),
+    ("cause_sw_intr_to_core", "null"),
+    ("malloc", "chip_w_malloc"),
+    ("malloc_internal", "chip_w_malloc"),
+    ("free", "chip_w_free"),
+    ("read_efuse_mac", "chip_b_read_mac"),
+    ("srand", "chip_bt_nop"),
+    ("rand", "chip_w_rand"),
+    ("btdm_lpcycles_2_hus", "chip_b_cycles_to_hus"),
+    ("btdm_hus_2_lpcycles", "chip_b_hus_to_cycles"),
+    ("btdm_sleep_check_duration", "chip_b_sleep_check"),
+    ("btdm_sleep_enter_phase1", "chip_b_sleep_plan"),
+    ("btdm_sleep_enter_phase2", "chip_b_sleep_enter"),
+    ("btdm_sleep_exit_phase1", "chip_bt_nop"),
+    ("btdm_sleep_exit_phase2", "chip_bt_nop"),
+    ("btdm_sleep_exit_phase3", "chip_b_sleep_exit"),
+    ("coex_wifi_sleep_set", "chip_bt_nop"),
+    ("coex_core_ble_conn_dyn_prio_get", "coex_core_ble_conn_dyn_prio_get"),
+    ("coex_schm_register_btdm_callback", "chip_b_coex_register"),
+    ("coex_schm_status_bit_set", "coex_schm_status_bit_set"),
+    ("coex_schm_status_bit_clear", "coex_schm_status_bit_clear"),
+    ("coex_schm_interval_get", "coex_schm_interval_get"),
+    ("coex_schm_curr_period_get", "coex_schm_curr_period_get"),
+    ("coex_schm_curr_phase_get", "coex_schm_curr_phase_get"),
+    ("interrupt_enable", "chip_bt_zero"),
+    ("interrupt_disable", "chip_b_unused"),
+    ("esp_hw_power_down", "chip_bt_nop"),
+    ("esp_hw_power_up", "chip_bt_nop"),
+    ("ets_backup_dma_copy", "ets_backup_dma_copy"),
+    ("malloc_retention", "chip_bt_zero"),
+    ("ets_delay_us", "ets_delay_us"),
+    ("btdm_rom_table_ready", "chip_bt_rom_tables"),
+    ("coex_bt_wakeup_request", "chip_b_coex_wake"),
+    ("coex_bt_wakeup_request_end", "chip_bt_nop"),
+    ("get_time_us", "chip_w_time_us"),
+    ("assert", "chip_b_assert")
+]
+
+test "btdm the system table holds every member of osi_funcs_t at its place" {
+    let prefix = "@chip_bt_osi = constant { "
+    let checked = false
+    for line in BTDM_LL.lines() {
+        if !line.starts_with(prefix) { continue }
+        let entries = line.split("} { ")[1].split("}, align")[0].trim().split(", ")
+        assert entries.len() == MEMBERS.len() + 2
+        assert entries[0].trim() == "i32 4208901805" && entries[1].trim() == "i32 65547"
+        for i in 0..MEMBERS.len() {
+            let symbol = MEMBERS[i].1
+            let wanted = if symbol == "null" { "ptr null" } else { "ptr @$symbol" }
+            assert entries[i + 2].trim() == wanted
+        }
+        checked = true
+    }
+    assert checked
+}
+
+test "btdm the configuration is the default of esp-radio" {
+    assert CONFIG[0] == 0x5A5AA5A5 && CONFIG[1] == 0x02509280
+    assert (CONFIG[2] & 0xffff) == 8192 && ((CONFIG[2] >> 16) & 0xff) == 29
+    assert (CONFIG[7] >> 16) == 11 && CONFIG[11] == 0x02010000
+}
+
+test "btdm the sleep clock counts microseconds" {
+    let (hus, carry) = cycles_to_hus(1000, 0)
+    assert hus == 2000 && carry == 0
+    let (next, left) = cycles_to_hus(3, 5)
+    assert next == 6 && left == 5
+    assert hus_to_cycles(2000) == 1000
+}
+
+test "btdm the controller sleeps from 24 slots and keeps 8 to wake" {
+    assert sleep_slots(23).is_none()
+    assert sleep_slots(24) == .Some(16)
+    assert sleep_slots(0).is_none()
+}
+
+test "btdm the chip wakes before the controller, by 7 % and 1.8 ms at least" {
+    assert chip_wake_at(1000, 2_000_000) == 1000 + 930_000
+    assert chip_wake_at(1000, 20_000) == 1000 + 8_200
+    // Trop court pour dormir : l'instant est déjà passé, et jamais 0 qui veut dire « éveillé ».
+    assert chip_wake_at(1000, 3000) == 1000
+    assert chip_wake_at(0, 0) == 1
+    assert chip_wake_at(0, 0xffffffff) == 2_147_483_647 - 150_323_855
+}
+
+test "btdm the light sleep waits for the PHY, the host's packet and the controller's wake" {
+    assert nap_us(true, false, 5000, 1000) == .Some(4000)
+    assert nap_us(false, false, 5000, 1000).is_none()
+    assert nap_us(true, true, 5000, 1000).is_none()
+    assert nap_us(true, false, 0, 1000).is_none()
+    assert nap_us(true, false, 1000, 1000).is_none()
+}
+
+test "BLE-004 the address of the badge is the local one of the chip, plus one, made static" {
+    assert chip.wifi.mac_of(0x441bf675dce0, 0) == 0x441bf675dce0
+    assert chip.wifi.mac_of(0x441bf675dce0, 1) == 0x461bf675dce0
+    assert chip.wifi.mac_of(0x441bf675dce0, 2) == 0x461bf675dce1
+    // Une adresse déjà locale en donne une autre, et le dernier octet ne déborde pas.
+    assert chip.wifi.mac_of(0x461bf675dcff, 1) == 0x421bf675dcff
+    assert chip.wifi.mac_of(0x461bf675dcff, 2) == 0x421bf675dc00
+    let address = badge.ble_logic.static_address([0x46, 0x1b, 0xf6, 0x75, 0xdc, 0xe1])
+    let wanted: [u8; 6] = [0xe1, 0xdc, 0x75, 0xf6, 0x1b, 0xc6]
+    for i in 0..6u64 { assert address[i] == wanted[i] }
+}

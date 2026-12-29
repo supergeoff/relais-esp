@@ -1,0 +1,212 @@
+//! The voice of an answer, from the frames of the phone to blocks for the speaker: a reserve of
+//! encoded frames. No hardware, and the time is an argument.
+namespace badge.playback
+
+/// Blocks of 20 ms that the reserve holds: 3 s.
+pub const CAPACITY: u64 = 150
+/// Blocks in reserve before the voice starts: 200 ms.
+priv const START: u64 = 10
+/// A stream with nothing new for this long has ended, or starts with what it has.
+priv const SILENT_MS: u64 = 200
+/// The longest silence that stands for lost frames, in blocks.
+priv const MAX_GAP: u16 = 10
+/// A stream whose first frame comes this soon after a local stop was on its way at that stop, and
+/// is stopped too: the phone has not yet heard that it must be silent.
+priv const STOP_HOLD_MS: u64 = 1_000
+
+/// One block of sound, still encoded.
+pub struct Block {
+    priv state: badge.adpcm.Adpcm
+    priv data: [u8; 160]
+}
+
+pub fn Block.samples(b: Block, mut pcm: [i16; 320]) {
+    let state = b.state
+    state.decode_into(b.data, mut pcm)
+}
+
+/// What the player gets when it asks for the next 20 ms.
+pub enum Pull {
+    /// The block to play, `None` for 20 ms of silence in the place of a lost frame.
+    Sound(Option<Block>)
+    /// Nothing yet: ask again in a moment.
+    Wait
+    /// There is nothing to play until another frame arrives.
+    Over
+}
+
+/// Counts since the start.
+@derive(Copy, Eq)
+pub struct Counters {
+    /// Frames with sound.
+    pub received: u32 = 0
+    /// Frames missing from the sequence.
+    pub lost: u32 = 0
+    /// Times the reserve ran dry before its stream went on.
+    pub underruns: u32 = 0
+    /// Frames that found the reserve full.
+    pub dropped: u32 = 0
+}
+
+/// The reserve of one stream at a time.
+pub struct Playback {
+    /// A ring of `CAPACITY` places once a sound came, none before. `std.VecDeque` would take more
+    /// than three times this room.
+    priv places: Vec<Option<Block>>
+    /// The place of the next block to play, and how many wait.
+    priv first: u64
+    priv waiting: u64
+    priv stream: Option<u32>
+    priv next_seq: u16
+    /// Nothing of this stream is played any more.
+    priv stopped: bool
+    priv started: bool
+    priv starved: bool
+    /// The stream was given up as over.
+    priv ended: bool
+    /// Until then, a stream that begins is stopped.
+    priv held_until_ms: u64
+    /// Nothing is taken until the link is gone.
+    priv closed: bool
+    priv last_ms: u64
+    priv counters: Counters
+}
+
+pub fn Playback.new() -> Playback {
+    Playback {
+        places: [],
+        first: 0,
+        waiting: 0,
+        stream: .None,
+        next_seq: 0,
+        stopped: false,
+        started: false,
+        starved: false,
+        ended: false,
+        held_until_ms: 0,
+        closed: false,
+        last_ms: 0,
+        counters: Counters {},
+    }
+}
+
+/// Whether sound waits to be played.
+pub fn Playback.pending(p: Playback) -> bool {
+    p.waiting > 0
+}
+
+pub fn Playback.counters(p: Playback) -> Counters {
+    p.counters
+}
+
+/// Takes a frame as the phone wrote it. The room for the whole reserve is taken once, with
+/// the first sound.
+pub fn Playback.push(mut p: Playback, frame: [u8], now_ms: u64) {
+    let .Some(heard) = badge.wire.speaker_frame(frame) else { return }
+    if p.closed { return }
+    let current = p.stream == .Some(heard.stream)
+    let .Some(sound) = heard.sound else {
+        if current { p.silence() }
+        return
+    }
+    p.counters.received = p.counters.received.wrapping_add(1)
+    if !current {
+        p.reset()
+        p.stopped = now_ms < p.held_until_ms
+        if p.places.is_empty() {
+            p.places = Vec.with_capacity(CAPACITY)
+            for _ in 0..CAPACITY { p.places.push(.None) }
+        }
+        p.stream = .Some(heard.stream)
+        p.next_seq = heard.seq
+    }
+    let gap = heard.seq.wrapping_sub(p.next_seq)
+    // Half of the numbers are ahead, the other half late or already heard.
+    if p.stopped || gap > 32767 { return }
+    p.next_seq = heard.seq.wrapping_add(1)
+    p.last_ms = now_ms
+    p.counters.lost = p.counters.lost.wrapping_add(gap.to_u32())
+    // Both are a hole in what is heard.
+    if p.starved || p.ended { p.counters.underruns = p.counters.underruns.wrapping_add(1) }
+    p.starved = false
+    p.ended = false
+    let silences = if gap < MAX_GAP { gap } else { MAX_GAP }
+    for _ in 0..silences { let _ = p.keep(.None) }
+    if !p.keep(.Some(Block { state: sound.0, data: sound.1 })) {
+        p.counters.dropped = p.counters.dropped.wrapping_add(1)
+    }
+}
+
+/// Puts `block` after those that wait. `false` when the reserve is full.
+priv fn Playback.keep(mut p: Playback, move block: Option<Block>) -> bool {
+    if p.waiting >= p.places.len() { return false }
+    p.places[(p.first + p.waiting) % CAPACITY] = block
+    p.waiting += 1
+    true
+}
+
+/// The next 20 ms. The player asks once for each block that it plays.
+pub fn Playback.pull(mut p: Playback, now_ms: u64) -> Pull {
+    let silent = now_ms.saturating_sub(p.last_ms) >= SILENT_MS
+    if !p.started {
+        if p.waiting == 0 { return .Over }
+        if p.waiting < START && !silent { return .Wait }
+        p.started = true
+    }
+    if p.waiting > 0 {
+        let block = std.mem.replace(mut p.places[p.first], .None)
+        p.first = (p.first + 1) % CAPACITY
+        p.waiting -= 1
+        .Sound(block)
+    } else if silent {
+        // What may still come gathers a reserve again.
+        p.started = false
+        p.starved = false
+        p.ended = true
+        .Over
+    } else {
+        p.starved = true
+        .Wait
+    }
+}
+
+/// Silences for good the current stream, and one that was on its way, as a button does.
+pub fn Playback.stop(mut p: Playback, now_ms: u64) {
+    p.held_until_ms = now_ms.saturating_add(STOP_HOLD_MS)
+    p.silence()
+}
+
+/// Lifts the hold of a stop: the phone is asked to say something again. What was stopped
+/// stays so.
+pub fn Playback.release(mut p: Playback) {
+    p.held_until_ms = 0
+}
+
+/// Silences the current stream for good.
+priv fn Playback.silence(mut p: Playback) {
+    p.waiting = 0
+    p.stopped = true
+    p.started = false
+    p.starved = false
+    p.ended = false
+}
+
+/// Takes nothing more until `clear`: the link is being dropped, with frames still on the air.
+pub fn Playback.close(mut p: Playback) {
+    p.silence()
+    p.closed = true
+}
+
+/// Nothing of a stream is left.
+priv fn Playback.reset(mut p: Playback) {
+    p.silence()
+    p.stream = .None
+    p.stopped = false
+}
+
+/// Forgets the stream, when its link ends: any stream may follow.
+pub fn Playback.clear(mut p: Playback) {
+    p.reset()
+    p.closed = false
+    p.held_until_ms = 0
+}

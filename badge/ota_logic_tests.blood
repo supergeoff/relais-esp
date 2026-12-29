@@ -1,0 +1,258 @@
+namespace badge.ota_logic
+
+/// Header of a valid ESP32-S3 image: byte 12 holds the chip id 9.
+priv const VALID_HEADER: [u8; 14] = [0xE9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0]
+
+priv fn header_error(first: [u8], size: u32) -> Option<ImageError> {
+    (try check_header(first, size, 1_000)).err()
+}
+
+priv fn accept(mut w: Writer, len: u64) -> Option<u32> {
+    (try w.accept(len)).ok()
+}
+
+priv fn finished(move w: Writer, hash: [u8; 32]) -> Option<WriteError> {
+    let digest: [u8; 32] = [7; 32]
+    (try w.finish(digest, hash)).err()
+}
+
+priv fn step(waiting: bool, passed: bool, screen: bool, touch: bool, time: bool, elapsed_secs: u64, check_at: Option<u64>) -> Step {
+    self_test_step(SelfTest { waiting, passed, screen, touch, time, elapsed_secs, check_at })
+}
+
+test "badge-network pending verify on own slot" {
+    assert boot_report(true, .PendingVerify) == .PendingVerify
+}
+
+test "badge-network rolled back is reported" {
+    assert boot_report(false, .Aborted) == .RolledBack
+    assert boot_report(false, .Invalid) == .RolledBack
+    assert boot_report(false, .PendingVerify) == .Normal
+}
+
+test "badge-network blank otadata is normal" {
+    assert boot_report(true, .Blank) == .Normal
+    assert boot_report(false, .Blank) == .Normal
+}
+
+test "badge-network other states are normal" {
+    assert boot_report(true, .New) == .Normal
+    assert boot_report(true, .Valid) == .Normal
+    assert boot_report(false, .Valid) == .Normal
+    assert boot_report(true, .Invalid) == .Normal
+    assert boot_report(true, .Aborted) == .Normal
+    assert boot_report(true, .Undefined) == .Normal
+    assert boot_report(false, .Undefined) == .Normal
+}
+
+test "badge-network failure texts" {
+    assert failure_text(.NotReady) == "Échec : pas encore prêt"
+    assert failure_text(.Network) == "Échec : réseau"
+    assert failure_text(.Tls) == "Échec : TLS"
+    assert failure_text(.Http) == "Échec : HTTP"
+    assert failure_text(.Release) == "Échec : release"
+    assert failure_text(.Image) == "Échec : image"
+    assert failure_text(.Digest) == "Échec : empreinte"
+    assert failure_text(.Flash) == "Échec : flash"
+}
+
+test "badge-network failure texts are distinct" {
+    let all: [UpdateFailure; 8] = [.NotReady, .Network, .Tls, .Http, .Release, .Image, .Digest, .Flash]
+    for i in 0..8u64 {
+        assert failure_text(all[i]).starts_with("Échec : ")
+        for j in i + 1..8 { assert failure_text(all[i]) != failure_text(all[j]) }
+    }
+}
+
+test "badge-network verdict rules" {
+    assert verdict(true, true, true, 5) == .Valid
+    assert verdict(true, false, true, 5) == .Wait
+    assert verdict(true, true, false, 89) == .Wait
+    assert verdict(true, true, false, 90) == .Invalid
+    assert verdict(true, true, true, VERIFY_SECS) == .Valid
+}
+
+test "badge-network header checks" {
+    assert header_error(VALID_HEADER, 500).is_none()
+    assert header_error(VALID_HEADER, 1_000).is_none()
+    let magic = VALID_HEADER
+    magic[0] = 0xE8
+    assert header_error(magic, 500) == .Some(.Magic)
+    let chip = VALID_HEADER
+    chip[12] = 5
+    assert header_error(chip, 500) == .Some(.Chip)
+    let chip_high = VALID_HEADER
+    chip_high[13] = 1
+    assert header_error(chip_high, 500) == .Some(.Chip)
+    assert header_error(VALID_HEADER, 1_001) == .Some(.TooBig)
+    assert header_error(VALID_HEADER, 0) == .Some(.Empty)
+    let whole = VALID_HEADER
+    assert header_error(whole[0..13], 500) == .Some(.Magic)
+}
+
+test "badge-network writer rejects overflow" {
+    let writer = Writer.new(10)
+    assert accept(mut writer, 6) == .Some(0)
+    assert (try writer.accept(6)).err() == .Some(.TooLong)
+    assert accept(mut writer, 0xffff_ffff_ffff_ffff).is_none()
+    // The refused chunks left the count unchanged, so the next one starts at 6.
+    assert accept(mut writer, 4) == .Some(6)
+}
+
+test "badge-network writer rejects short and digest" {
+    let expected: [u8; 32] = [7; 32]
+    let other: [u8; 32] = [8; 32]
+    let short = Writer.new(10)
+    assert accept(mut short, 9).is_some()
+    assert finished(short, expected) == .Some(.TooShort)
+    let wrong = Writer.new(10)
+    assert accept(mut wrong, 10).is_some()
+    assert finished(wrong, other) == .Some(.Digest)
+    let whole = Writer.new(10)
+    assert accept(mut whole, 10).is_some()
+    assert finished(whole, expected).is_none()
+}
+
+test "badge-network percent rounds down" {
+    let writer = Writer.new(3)
+    assert accept(mut writer, 1).is_some()
+    assert writer.percent() == 33
+    assert accept(mut writer, 1).is_some()
+    assert writer.percent() == 66
+    assert accept(mut writer, 1).is_some()
+    assert writer.percent() == 100
+    assert Writer.new(0).percent() == 100
+}
+
+test "badge-network install refused while pending verify" {
+    assert !install_allowed(.PendingVerify)
+    assert install_allowed(.Normal)
+    assert install_allowed(.RolledBack)
+}
+
+test "badge-network installable rule" {
+    assert installable(true, .Idle, false)
+    assert installable(true, .Available, false)
+    assert installable(true, .UpToDate, false)
+    assert installable(true, .Failed(.Network), false)
+    assert !installable(false, .Idle, false)
+    assert !installable(true, .Checking, false)
+    assert !installable(true, .Downloading(42), false)
+    assert !installable(true, .Verifying, false)
+    assert !installable(true, .Restarting, false)
+}
+
+test "badge-network installable refused while pending" {
+    assert !installable(true, .Idle, true)
+    assert !installable(true, .Available, true)
+    assert installable(true, .Idle, false)
+}
+
+test "badge-network rejected release is not offered" {
+    assert !installable(true, .Rejected((0, 2, 1)), false)
+}
+
+test "badge-network self test step rules" {
+    let never: Option<u64> = .Some(0xffff_ffff_ffff_ffff)
+    // No self-test: no verdict, and the first update check starts with the network time.
+    assert step(false, false, true, true, true, 5, .None) == Step { confirm: .None, check: true }
+    assert step(false, false, true, true, true, 5, never) == Step { confirm: .None, check: false }
+    assert step(false, false, false, false, false, 200, .None) == Step { confirm: .None, check: false }
+    // Waiting, every check passes: the image is confirmed.
+    assert step(true, false, true, true, true, 5, .None) == Step { confirm: .Some(true), check: true }
+    // Waiting, a check is missing: the verdict waits until the time is over, then rejects.
+    assert step(true, false, true, false, true, 89, never) == Step { confirm: .None, check: false }
+    assert step(true, false, true, false, true, 90, never) == Step { confirm: .Some(false), check: false }
+    // Without the network time, the update check does not start.
+    assert step(true, false, true, true, false, 10, .None) == Step { confirm: .None, check: false }
+    // A verdict that was Valid once is retried as Valid after the deadline.
+    assert step(true, true, true, true, false, 200, never) == Step { confirm: .Some(true), check: false }
+    // Without a waiting self-test, `passed` changes nothing.
+    assert step(false, true, true, true, true, 5, never) == Step { confirm: .None, check: false }
+}
+
+test "badge-network wake at rules" {
+    assert wake_at(0, .None, .None, .None).is_none()
+    assert wake_at(10, .Some(30), .None, .None) == .Some(30)
+    // While the self-test waits, the task wakes each second, or at its deadline when that is first.
+    assert wake_at(0, .None, .Some(90_000_000), .None) == .Some(VERDICT_POLL_US)
+    assert wake_at(0, .None, .Some(500_000), .None) == .Some(500_000)
+    assert wake_at(0, .Some(200_000), .Some(90_000_000), .None) == .Some(200_000)
+    assert wake_at(0, .Some(3_000_000), .Some(90_000_000), .None) == .Some(VERDICT_POLL_US)
+    // Once the deadline has passed, a retried confirmation waits one poll interval.
+    assert wake_at(95_000_000, .None, .Some(90_000_000), .None) == .Some(95_000_000 + VERDICT_POLL_US)
+    assert wake_at(90_000_000, .None, .Some(90_000_000), .None) == .Some(90_000_000 + VERDICT_POLL_US)
+    let max: u64 = 0xffff_ffff_ffff_ffff
+    assert wake_at(max - 1, .None, .Some(max), .None) == .Some(max)
+}
+
+test "badge-network wake at includes the check retry" {
+    assert wake_at(0, .None, .None, .Some(600_000_000)) == .Some(600_000_000)
+    assert wake_at(0, .Some(30), .None, .Some(600_000_000)) == .Some(30)
+    assert wake_at(0, .None, .Some(90_000_000), .Some(600_000_000)) == .Some(VERDICT_POLL_US)
+    // A retry instant that has passed, or is due now, adds no wake-up of its own.
+    assert wake_at(700_000_000, .None, .None, .Some(600_000_000)).is_none()
+    assert wake_at(600_000_000, .None, .None, .Some(600_000_000)).is_none()
+}
+
+test "badge-network check retry is ten minutes" {
+    assert CHECK_RETRY_SECS == 600
+}
+
+test "badge-network check waits for its retry" {
+    assert step(false, false, false, false, true, 5, .None).check
+    assert !step(false, false, false, false, true, CHECK_RETRY_SECS - 1, .Some(CHECK_RETRY_SECS)).check
+    assert step(false, false, false, false, true, CHECK_RETRY_SECS, .Some(CHECK_RETRY_SECS)).check
+    assert !step(false, false, false, false, false, 1_000, .None).check
+}
+
+test "badge-network percent does not overflow" {
+    let writer = Writer.new(0xffff_ffff)
+    assert accept(mut writer, 2_000_000_000).is_some()
+    assert writer.percent() == 46
+}
+
+/// Image that holds the application descriptor, with `version` in its version field.
+priv fn image_with_version(version: str) -> Vec<u8> {
+    let image = Vec.filled<u8>(0x50, 0)
+    let magic: [u8; 4] = [0x32, 0x54, 0xCD, 0xAB]
+    for i in 0..4 { image[0x20 + i] = magic[i] }
+    for i in 0..version.len() { image[0x30 + i] = version.byte(i) }
+    image
+}
+
+priv fn of_image(version: str) -> Option<(u16, u16, u16)> {
+    app_version(image_with_version(version).view_of())
+}
+
+test "badge-network app version reads the descriptor" {
+    assert of_image("0.2.1") == .Some((0, 2, 1))
+    assert of_image("65535.0.10") == .Some((65_535, 0, 10))
+}
+
+test "badge-network app version needs the magic word" {
+    let image = image_with_version("0.2.1")
+    image[0x20] = image[0x20] ^ 1
+    assert app_version(image.view_of()).is_none()
+    // The big-endian bytes do not match.
+    let big = image_with_version("0.2.1")
+    let magic: [u8; 4] = [0xAB, 0xCD, 0x54, 0x32]
+    for i in 0..4 { big[0x20 + i] = magic[i] }
+    assert app_version(big.view_of()).is_none()
+}
+
+test "badge-network app version refuses other text" {
+    for text in ["v0.2.1", "0.2", "0.2.1-rc1", "", "0.2.1.4", "65536.0.0", "0..1", "00.2.1", "0.02.1"] {
+        assert of_image(text).is_none()
+    }
+}
+
+test "badge-network app version ends at the nul" {
+    assert of_image("0.2.1\0junk") == .Some((0, 2, 1))
+}
+
+test "badge-network app version needs the whole descriptor" {
+    let image = image_with_version("0.2.1")
+    assert app_version(image.view_of()[0..0x2f]).is_none()
+    assert app_version(image.view_of()[0..0x23]).is_none()
+}

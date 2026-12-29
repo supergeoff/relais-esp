@@ -1,0 +1,100 @@
+namespace chip.btdm
+
+/// Généré d'après `struct osi_funcs_t` d'ESP-IDF (components/bt/controller/esp32c3/bt.c, version 0x0001000B,
+/// commune à l'ESP32-S3) : la table des fonctions système du contrôleur, les rappels VHCI et l'état partagé.
+/// Les références aux exports Blood sont faibles : l'outil ne lie ce module que si le Bluetooth est utilisé.
+pub const BTDM_LL: str = r#"
+target datalayout = "e-m:e-p:32:32-v1:8:8-i64:64-i128:128-n32"
+target triple = "xtensa-esp-unknown-elf"
+declare extern_weak void @chip_b_int_alloc()
+declare extern_weak void @chip_b_unused()
+declare extern_weak void @chip_b_int_handler_set()
+declare extern_weak void @chip_b_int_disable()
+declare extern_weak void @chip_b_int_restore()
+declare extern_weak void @chip_b_yield()
+declare extern_weak void @chip_w_yield_from_isr()
+declare extern_weak void @chip_w_sem_create()
+declare extern_weak void @chip_w_obj_delete()
+declare extern_weak void @chip_w_sem_take_isr()
+declare extern_weak void @chip_w_sem_give_isr()
+declare extern_weak void @chip_w_sem_take()
+declare extern_weak void @chip_w_sem_give()
+declare extern_weak void @chip_w_mutex_create()
+declare extern_weak void @chip_w_mutex_lock()
+declare extern_weak void @chip_w_mutex_unlock()
+declare extern_weak void @chip_w_queue_create()
+declare extern_weak void @chip_w_queue_send()
+declare extern_weak void @chip_w_queue_send_isr()
+declare extern_weak void @chip_w_queue_recv()
+declare extern_weak void @chip_b_queue_recv_isr()
+declare extern_weak void @chip_b_task_create()
+declare extern_weak void @chip_w_task_delete()
+declare extern_weak void @chip_w_in_isr()
+declare extern_weak void @chip_w_malloc()
+declare extern_weak void @chip_w_free()
+declare extern_weak void @chip_b_read_mac()
+declare extern_weak void @chip_w_rand()
+declare extern_weak void @chip_b_cycles_to_hus()
+declare extern_weak void @chip_b_hus_to_cycles()
+declare extern_weak void @chip_b_sleep_check()
+declare extern_weak void @chip_b_sleep_plan()
+declare extern_weak void @chip_b_sleep_hook()
+declare extern_weak void @chip_b_sleep_enter()
+declare extern_weak void @chip_b_sleep_exit()
+declare extern_weak void @chip_b_coex_register()
+declare extern_weak void @chip_b_coex_wake()
+declare extern_weak void @chip_w_time_us()
+declare extern_weak void @chip_b_assert()
+declare extern_weak void @chip_b_host_send_available()
+declare extern_weak void @chip_b_host_recv()
+declare void @coex_core_ble_conn_dyn_prio_get()
+declare void @coex_schm_status_bit_set()
+declare void @coex_schm_status_bit_clear()
+declare void @coex_schm_interval_get()
+declare void @coex_schm_curr_period_get()
+declare void @coex_schm_curr_phase_get()
+declare void @ets_backup_dma_copy()
+declare void @ets_delay_us()
+declare void @ble_base_funcs_reset()
+declare void @ble_42_adv_funcs_reset()
+declare void @ble_ext_adv_funcs_reset()
+declare void @ble_dtm_funcs_reset()
+declare void @ble_scan_funcs_reset()
+declare void @ble_ext_scan_funcs_reset()
+declare void @ble_enc_funcs_reset()
+declare void @ble_init_funcs_reset()
+declare void @ble_con_funcs_reset()
+@chip_bt_osi = constant { i32, i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr } { i32 4208901805, i32 65547, ptr @chip_b_int_alloc, ptr @chip_b_unused, ptr @chip_b_int_handler_set, ptr @chip_b_int_disable, ptr @chip_b_int_restore, ptr @chip_b_yield, ptr @chip_w_yield_from_isr, ptr @chip_w_sem_create, ptr @chip_w_obj_delete, ptr @chip_w_sem_take_isr, ptr @chip_w_sem_give_isr, ptr @chip_w_sem_take, ptr @chip_w_sem_give, ptr @chip_w_mutex_create, ptr @chip_w_obj_delete, ptr @chip_w_mutex_lock, ptr @chip_w_mutex_unlock, ptr @chip_w_queue_create, ptr @chip_w_obj_delete, ptr @chip_w_queue_send, ptr @chip_w_queue_send_isr, ptr @chip_w_queue_recv, ptr @chip_b_queue_recv_isr, ptr @chip_b_task_create, ptr @chip_w_task_delete, ptr @chip_w_in_isr, ptr null, ptr @chip_w_malloc, ptr @chip_w_malloc, ptr @chip_w_free, ptr @chip_b_read_mac, ptr @chip_bt_nop, ptr @chip_w_rand, ptr @chip_b_cycles_to_hus, ptr @chip_b_hus_to_cycles, ptr @chip_b_sleep_check, ptr @chip_b_sleep_plan, ptr @chip_b_sleep_enter, ptr @chip_bt_nop, ptr @chip_bt_nop, ptr @chip_b_sleep_exit, ptr @chip_bt_nop, ptr @coex_core_ble_conn_dyn_prio_get, ptr @chip_b_coex_register, ptr @coex_schm_status_bit_set, ptr @coex_schm_status_bit_clear, ptr @coex_schm_interval_get, ptr @coex_schm_curr_period_get, ptr @coex_schm_curr_phase_get, ptr @chip_bt_zero, ptr @chip_b_unused, ptr @chip_bt_nop, ptr @chip_bt_nop, ptr @ets_backup_dma_copy, ptr @chip_bt_zero, ptr @ets_delay_us, ptr @chip_bt_rom_tables, ptr @chip_b_coex_wake, ptr @chip_bt_nop, ptr @chip_w_time_us, ptr @chip_b_assert }, align 4
+@chip_bt_vhci = constant { ptr, ptr } { ptr @chip_b_host_send_available, ptr @chip_b_host_recv }, align 4
+@chip_bt_state = global [32 x i32] zeroinitializer, align 4
+define void @chip_bt_nop() {
+  ret void
+}
+define i32 @chip_bt_zero() {
+  ret i32 0
+}
+define void @chip_bt_rom_tables() {
+  call void @ble_base_funcs_reset()
+  call void @ble_42_adv_funcs_reset()
+  call void @ble_ext_adv_funcs_reset()
+  call void @ble_dtm_funcs_reset()
+  call void @ble_scan_funcs_reset()
+  call void @ble_ext_scan_funcs_reset()
+  call void @ble_enc_funcs_reset()
+  call void @ble_init_funcs_reset()
+  call void @ble_con_funcs_reset()
+  ret void
+}
+define i32 @chip_bt_mem() {
+  ret i32 ptrtoint (ptr @chip_bt_state to i32)
+}
+define i32 @chip_bt_table() {
+  ret i32 ptrtoint (ptr @chip_bt_osi to i32)
+}
+define i32 @chip_bt_hook() {
+  ret i32 ptrtoint (ptr @chip_b_sleep_hook to i32)
+}
+define i32 @chip_bt_callbacks() {
+  ret i32 ptrtoint (ptr @chip_bt_vhci to i32)
+}
+"#

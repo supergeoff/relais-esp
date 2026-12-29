@@ -1,0 +1,52 @@
+namespace badge.button
+
+priv fn idle_button(idle_high: bool) -> Button {
+    Button.starting(idle_high, idle_high)
+}
+
+test "button: a bounce returns to idle" {
+    let boot = idle_button(true)
+    assert !boot.target_high()
+    assert boot.confirm(true) == .None
+    assert boot.confirm(false) == .Some(.Press)
+}
+
+test "button: hold and release bounce" {
+    let boot = idle_button(true)
+    assert boot.confirm(false) == .Some(.Press)
+    assert boot.target_high()
+    assert boot.confirm(false) == .None
+    assert boot.confirm(true) == .Some(.Release)
+    assert boot.confirm(true) == .None
+    assert boot.confirm(false) == .Some(.Press)
+}
+
+test "button: either PWR polarity" {
+    for idle in [false, true] {
+        let pwr = idle_button(idle)
+        assert pwr.confirm(idle) == .None
+        assert pwr.target_high() == !idle
+        assert pwr.confirm(!idle) == .Some(.Press)
+        assert pwr.confirm(idle) == .Some(.Release)
+    }
+}
+
+test "button: independent inputs" {
+    let boot = idle_button(true)
+    let pwr = idle_button(false)
+    assert boot.confirm(false) == .Some(.Press)
+    assert pwr.confirm(true) == .Some(.Press)
+    assert pwr.confirm(false) == .Some(.Release)
+    assert boot.confirm(false) == .None
+    assert boot.confirm(true) == .Some(.Release)
+}
+
+test "button: held at start is not a press" {
+    for idle in [false, true] {
+        let held = Button.starting(idle, !idle)
+        assert held.target_high() == idle
+        assert held.confirm(!idle) == .None
+        assert held.confirm(idle) == .Some(.Release)
+        assert held.confirm(!idle) == .Some(.Press)
+    }
+}

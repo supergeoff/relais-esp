@@ -1,0 +1,9 @@
+namespace badge.tone
+
+test "tone: requires ALDO1 enabled with the exact setpoint" {
+    assert powered(true, .Some(3300))
+    assert !powered(false, .Some(3300))
+    assert !powered(true, .None)
+    assert !powered(true, .Some(3200))
+    assert !powered(true, .Some(3400))
+}

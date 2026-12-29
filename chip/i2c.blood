@@ -1,0 +1,394 @@
+namespace chip.i2c
+
+// Le bus I2C1 partagé (AXP2101, codecs, IMU, tactile) : mêmes registres et mêmes temps qu'esp-hal 1.3.
+
+/// Pourquoi une transaction a échoué.
+@derive(Copy, Eq)
+pub enum I2cError {
+    Nack
+    ArbitrationLost
+    Timeout
+    /// Commandes non finies ou octets manquants après la fin annoncée.
+    Incomplete
+    TooLong
+}
+
+pub fn I2cError.name(e: I2cError) -> str {
+    match e {
+        I2cError.Nack => "AcknowledgeCheckFailed",
+        I2cError.ArbitrationLost => "ArbitrationLost",
+        I2cError.Timeout => "Timeout",
+        I2cError.Incomplete => "ExecutionIncomplete",
+        I2cError.TooLong => "FifoExceeded",
+    }
+}
+
+/// Les transactions vers un périphérique du bus, adresse sur 7 bits.
+pub service Bus {
+    fn write(address: u8, data: [u8]) fails { I2cError }
+    fn read(address: u8, mut into: [u8]) fails { I2cError }
+    /// Écriture puis lecture, reliées par un départ répété.
+    fn write_read(address: u8, data: [u8], mut into: [u8]) fails { I2cError }
+}
+
+// --- Réglages. ---
+
+pub const XTAL_HZ: u32 = 40000000
+pub const BUS_HZ: u32 = 100000
+pub const SDA_PIN: u32 = 15
+pub const SCL_PIN: u32 = 14
+/// Limite d'une transaction entière, comme le délai logiciel de l'original.
+pub const TIMEOUT_US: u64 = 5000
+/// Demi-période des impulsions qui libèrent le bus, et limite de sa libération.
+const HALF_PERIOD_US: u32 = 5
+const CLEAR_BUS_US: u64 = 50000
+const BUS_CLEAR_BITS: u32 = 9
+/// Une transaction tient dans la FIFO de 32 octets, adresse comprise. Les puces de la carte échangent
+/// 10 octets au plus, et une demande plus longue est refusée.
+pub const MAX_BYTES: u64 = 31
+
+@derive(Copy, Eq)
+pub struct Timing {
+    divider: u32
+    low: u32
+    high: u32
+    sda_hold: u32
+    sda_sample: u32
+    start_hold: u32
+    setup: u32
+    stop_hold: u32
+}
+
+/// Valeurs des registres de temps, calculées comme `set_frequency` d'esp-hal pour l'ESP32-S3.
+pub fn timing(source_hz: u32, bus_hz: u32) -> Timing {
+    let divider = source_hz / (bus_hz * 1024) + 1
+    let half = source_hz / divider / bus_hz / 2
+    let wait_high = if bus_hz >= 80000 { half / 2 - 2 } else { half / 4 }
+    Timing {
+        divider: divider - 1,
+        low: half - 1,
+        high: (half - wait_high) | (wait_high << 9),
+        sda_hold: half / 4 - 1,
+        sda_sample: half / 2 - 1,
+        start_hold: half - 1,
+        setup: half - 1,
+        stop_hold: half - 1,
+    }
+}
+
+// --- Liste de commandes : opcode en 13..11, ACK à envoyer bit 10, ACK vérifié bit 8, longueur. ---
+
+pub const CMD_START: u32 = 6 << 11
+const OP_WRITE: u32 = 1 << 11
+const OP_READ: u32 = 3 << 11
+pub const CMD_STOP: u32 = 2 << 11
+pub const CMD_END: u32 = 4 << 11
+const ACK_CHECK: u32 = 1 << 8
+const SEND_NACK: u32 = 1 << 10
+
+pub fn cmd_write(bytes: u32) -> u32 { OP_WRITE | ACK_CHECK | bytes }
+pub fn cmd_read(bytes: u32, last: bool) -> u32 { OP_READ | bytes | (if last { SEND_NACK } else { 0 }) }
+
+/// Les commandes d'une lecture : le dernier octet seul n'est pas acquitté.
+pub fn read_commands(bytes: u32, mut into: [u32; 8]) {
+    into[0] = CMD_START
+    into[1] = cmd_write(1)
+    if bytes > 1 {
+        into[2] = cmd_read(bytes - 1, false)
+        into[3] = cmd_read(1, true)
+        into[4] = CMD_STOP
+    } else {
+        into[2] = cmd_read(1, true)
+        into[3] = CMD_STOP
+    }
+}
+
+// --- Puce. ---
+
+const I2C: u32 = 0x60027000
+const CTR: u32 = I2C + 0x04
+const SR: u32 = I2C + 0x08
+const FIFO_CONF: u32 = I2C + 0x18
+const DATA: u32 = I2C + 0x1c
+const INT_RAW: u32 = I2C + 0x20
+const INT_CLR: u32 = I2C + 0x24
+const INT_ENA: u32 = I2C + 0x28
+const COMD0: u32 = I2C + 0x58
+/// Maître, sorties à drain ouvert, horloge active, comme `init_master` d'esp-hal.
+const MASTER: u32 = 0x118
+const CONF_UPGATE: u32 = 1 << 11
+const TRANS_START: u32 = 1 << 5
+const BUS_BUSY: u32 = 1 << 4
+const COMMAND_DONE: u32 = 1 << 31
+const ALL_INTS: u32 = 0x3ffff
+const END_DETECT: u32 = 1 << 3
+const ARBITRATION: u32 = 1 << 5
+const COMPLETE: u32 = 1 << 7
+const NACK: u32 = 1 << 10
+const TIMEOUTS: u32 = (1 << 8) | (1 << 13) | (1 << 14)
+
+const SOURCE: u32 = 43
+const CPU_INT: u32 = 9
+const SDA_SIGNAL: u32 = 92
+const SCL_SIGNAL: u32 = 91
+/// Signal d'une broche pilotée par GPIO_OUT.
+const GPIO_SIGNAL: u32 = 0x100
+
+// Bloc du bus : mutex des tâches, sémaphore de l'interruption.
+const LOCK: u32 = 0
+const WAKE: u32 = 4
+
+fn update() needs { chip.Chip } { chip.Chip.write(CTR, MASTER | CONF_UPGATE) }
+
+/// Ce que disent les interruptions brutes, dans l'ordre de `check_errors` d'esp-hal.
+pub fn error_of(raw: u32, acked: bool) -> Option<I2cError> {
+    if raw & NACK != 0 { return .Some(I2cError.Nack) }
+    if raw & ARBITRATION != 0 { return .Some(I2cError.ArbitrationLost) }
+    if raw & COMPLETE != 0 && !acked { return .Some(I2cError.Nack) }
+    if raw & TIMEOUTS != 0 { return .Some(I2cError.Timeout) }
+    .None
+}
+
+/// Vrai si toutes les commandes jusqu'à STOP ou END sont faites ; END n'est jamais marquée.
+pub fn commands_done(commands: [u32; 8]) -> bool {
+    for command in commands {
+        let op = command & (7 << 11)
+        if op == CMD_END { return true }
+        if command != 0 && command & COMMAND_DONE == 0 { return false }
+        if op == CMD_STOP { return true }
+    }
+    true
+}
+
+/// Relie une broche à un signal, à drain ouvert avec le tirage interne.
+fn open_drain(pin: u32, signal: u32) needs { chip.sleep.Soc } {
+    let bit = 1u32 << pin
+    chip.sleep.Soc.write(0x60004008, bit)
+    chip.sleep.Soc.write(0x60004074 + pin * 4, 1 << 2)
+    // GPIO, entrée active, tirage haut, force 2.
+    chip.sleep.Soc.write(0x60009004 + pin * 4, (1 << 12) | (2 << 10) | (1 << 9) | (1 << 8))
+    chip.sleep.Soc.write(0x60004024, bit)
+    chip.sleep.Soc.write(0x60004154 + signal * 4, (1 << 7) | pin)
+    chip.sleep.Soc.write(0x60004554 + pin * 4, signal)
+}
+
+pub fn pins() needs { chip.sleep.Soc } {
+    open_drain(SDA_PIN, SDA_SIGNAL)
+    open_drain(SCL_PIN, SCL_SIGNAL)
+}
+
+/// Ouvre I2C1 à 100 kHz et rend le bloc qui le partage entre les tâches ; `None` si impossible.
+pub fn open() -> Option<u32> needs { chip.Chip } {
+    let block = chip.kernel.calloc(8)
+    let lock = chip.kernel.mutex_new(false)
+    let wake = chip.kernel.sem_new(1, 0)
+    let handler = chip.Chip.entry(17)
+    if block == 0 || lock == 0 || wake == 0 || handler == 0 { return .None }
+    chip.Chip.write(block + LOCK, lock)
+    chip.Chip.write(block + WAKE, wake)
+    chip.Chip.write(0x600c0018, chip.Chip.read(0x600c0018) | (1 << 18))
+    provide { chip.sleep.Soc.Live } { pins() }
+    reset()
+    chip.kernel.irq_register(CPU_INT, handler, wake)
+    chip.kernel.irq_route(SOURCE, CPU_INT)
+    chip.Chip.ints_on(1u32 << CPU_INT)
+    .Some(block)
+}
+
+/// Remet I2C1 à zéro et le règle : l'automate du S3 ne se remet pas sûrement par son propre bit.
+fn reset() needs { chip.Chip } {
+    // Registre partagé avec les autres périphériques.
+    let ps = chip.Chip.lock()
+    let resets = chip.Chip.read(0x600c0020)
+    chip.Chip.write(0x600c0020, resets | (1 << 18))
+    chip.Chip.write(0x600c0020, resets & ((1u32 << 18) ^ 0xffffffff))
+    chip.Chip.unlock(ps)
+    provide { chip.sleep.Soc.Live } { configure() }
+}
+
+/// Maître à `BUS_HZ` depuis le quartz.
+pub fn configure() needs { chip.sleep.Soc } {
+    let t = timing(XTAL_HZ, BUS_HZ)
+    chip.sleep.Soc.write(CTR, MASTER)
+    // Filtres de 7 cycles sur SDA et SCL.
+    chip.sleep.Soc.write(I2C + 0x50, 7 | (7 << 4) | (1 << 8) | (1 << 9))
+    // Quartz, horloge de fonction active.
+    chip.sleep.Soc.write(I2C + 0x54, t.divider | (1 << 21))
+    chip.sleep.Soc.write(I2C, t.low)
+    chip.sleep.Soc.write(I2C + 0x38, t.high)
+    chip.sleep.Soc.write(I2C + 0x30, t.sda_hold)
+    chip.sleep.Soc.write(I2C + 0x34, t.sda_sample)
+    chip.sleep.Soc.write(I2C + 0x44, t.setup)
+    chip.sleep.Soc.write(I2C + 0x4c, t.setup)
+    chip.sleep.Soc.write(I2C + 0x40, t.start_hold)
+    chip.sleep.Soc.write(I2C + 0x48, t.stop_hold)
+    // Pas de délai de bus ; délais de l'automate au maximum.
+    chip.sleep.Soc.write(I2C + 0x0c, 1)
+    chip.sleep.Soc.write(I2C + 0x78, 23)
+    chip.sleep.Soc.write(I2C + 0x7c, 23)
+    chip.sleep.Soc.write(CTR, MASTER | CONF_UPGATE)
+}
+
+fn drive(pin: u32, high: bool) needs { chip.Chip } {
+    chip.Chip.write(if high { 0x60004008 } else { 0x6000400c }, 1u32 << pin)
+}
+
+fn sda_high() -> bool needs { chip.Chip } { chip.Chip.read(0x6000403c) & (1u32 << SDA_PIN) != 0 }
+
+fn select(sda: u32, scl: u32) needs { chip.Chip } {
+    chip.Chip.write(0x60004554 + SCL_PIN * 4, scl)
+    chip.Chip.write(0x60004554 + SDA_PIN * 4, sda)
+}
+
+/// Libère un bus qu'une puce tient : jusqu'à 9 impulsions à la main puis un STOP, comme esp-hal.
+fn clear_bus() needs { chip.Chip } {
+    let limit = chip.kernel.now_us() + CLEAR_BUS_US
+    drive(SDA_PIN, true)
+    drive(SCL_PIN, false)
+    select(GPIO_SIGNAL, GPIO_SIGNAL)
+    chip.Chip.delay_us(HALF_PERIOD_US)
+    for i in 0..BUS_CLEAR_BITS {
+        drive(SCL_PIN, true)
+        if sda_high() { break }
+        chip.Chip.delay_us(HALF_PERIOD_US)
+        drive(SCL_PIN, false)
+        chip.Chip.delay_us(HALF_PERIOD_US)
+    }
+    drive(SDA_PIN, false)
+    drive(SCL_PIN, true)
+    chip.Chip.delay_us(HALF_PERIOD_US)
+    drive(SDA_PIN, true)
+    while !sda_high() && chip.kernel.now_us() < limit { chip.kernel.sleep_ms(1) }
+    reset()
+    select(SDA_SIGNAL, SCL_SIGNAL)
+    chip.Chip.write(INT_CLR, ALL_INTS)
+}
+
+/// Un délai passé laisse peut-être une puce au milieu d'un octet : le bus est libéré aussi.
+fn recover(e: I2cError) needs { chip.Chip } {
+    if e == I2cError.Timeout { clear_bus() } else { reset() }
+}
+
+/// Un départ répété garde le bus occupé : son repos n'est vérifié qu'au début de la transaction.
+fn begin() -> u64 needs { chip.Chip } {
+    if chip.Chip.read(SR) & BUS_BUSY != 0 { clear_bus() }
+    chip.kernel.now_us() + TIMEOUT_US
+}
+
+fn prepare() needs { chip.Chip } {
+    chip.Chip.write(INT_CLR, ALL_INTS)
+    // Vide les deux FIFO, seuils d'esp-hal.
+    let conf = 1u32 | (8 << 5) | (1 << 14)
+    chip.Chip.write(FIFO_CONF, conf | (1 << 12) | (1 << 13))
+    chip.Chip.write(FIFO_CONF, conf)
+    for i in 0..8u32 { chip.Chip.write(COMD0 + i * 4, 0) }
+}
+
+pub fn i2c_isr(wake: u32) needs { chip.Chip } {
+    chip.Chip.write(INT_ENA, 0)
+    let _ = chip.kernel.sem_give(wake)
+}
+
+fn error_now(raw: u32) -> Option<I2cError> needs { chip.Chip } { error_of(raw, chip.Chip.read(SR) & 1 != 0) }
+
+/// Dort jusqu'à la fin, une erreur ou l'échéance.
+fn ended(wake: u32, deadline: u64) -> Option<I2cError> needs { chip.Chip } {
+    let _ = chip.kernel.sem_take(wake, 0)
+    let outcome: Option<I2cError> = loop {
+        // L'heure d'abord : une tâche écartée longtemps ne doit pas croire à un retard.
+        let now = chip.kernel.now_us()
+        let raw = chip.Chip.read(INT_RAW)
+        let failure = error_now(raw)
+        if raw & (END_DETECT | COMPLETE) != 0 { break if failure == .Some(I2cError.Timeout) { .None } else { failure } }
+        if failure.is_some() { break failure }
+        if now > deadline { break .Some(I2cError.Timeout) }
+        chip.Chip.write(INT_ENA, END_DETECT | COMPLETE | ARBITRATION | NACK | TIMEOUTS)
+        let _ = chip.kernel.sem_take(wake, ((deadline - now) / 1000).to_u32() + 1)
+    }
+    chip.Chip.write(INT_ENA, 0)
+    outcome
+}
+
+/// L'interruption de fin peut précéder la marque des commandes et une dernière erreur.
+fn confirmed(deadline: u64) -> Option<I2cError> needs { chip.Chip } {
+    loop {
+        let now = chip.kernel.now_us()
+        let failure = error_now(chip.Chip.read(INT_RAW))
+        if failure.is_some() { break failure }
+        let commands: [u32; 8] = [0; 8]
+        for i in 0..8u32 { commands[i.to_u64()] = chip.Chip.read(COMD0 + i * 4) }
+        if commands_done(commands) { break error_now(chip.Chip.read(INT_RAW)) }
+        if now > deadline { break .Some(I2cError.Incomplete) }
+    }
+}
+
+fn run(wake: u32, deadline: u64) needs { chip.Chip } fails { I2cError } {
+    update()
+    chip.Chip.write(CTR, MASTER | TRANS_START)
+    if ended(wake, deadline) is .Some(e) { fail e }
+    if confirmed(deadline) is .Some(e) { fail e }
+}
+
+fn send(wake: u32, deadline: u64, address: u8, data: [u8], stop: bool) needs { chip.Chip } fails { I2cError } {
+    prepare()
+    chip.Chip.write(DATA, address.to_u32() << 1)
+    for i in 0..data.len() { chip.Chip.write(DATA, data[i].to_u32()) }
+    chip.Chip.write(COMD0, CMD_START)
+    chip.Chip.write(COMD0 + 4, cmd_write(data.len().to_u32() + 1))
+    chip.Chip.write(COMD0 + 8, if stop { CMD_STOP } else { CMD_END })
+    run(wake, deadline)?
+}
+
+fn receive(wake: u32, deadline: u64, address: u8, mut into: [u8]) needs { chip.Chip } fails { I2cError } {
+    let n = into.len()
+    prepare()
+    chip.Chip.write(DATA, (address.to_u32() << 1) | 1)
+    let commands: [u32; 8] = [0; 8]
+    read_commands(n.to_u32(), mut commands)
+    for i in 0..8u32 { chip.Chip.write(COMD0 + i * 4, commands[i.to_u64()]) }
+    run(wake, deadline)?
+    if ((chip.Chip.read(SR) >> 8) & 0x3f).to_u64() < n { fail I2cError.Incomplete }
+    for i in 0..n { into[i] = chip.Chip.read(DATA).to_u8() }
+}
+
+/// Une transaction entière, bus pris : écriture si `sends`, puis lecture. Une lecture vide n'a pas lieu.
+fn transact(block: u32, address: u8, sends: bool, data: [u8], mut into: [u8]) needs { chip.Chip } fails { I2cError } {
+    if data.len() > MAX_BYTES || into.len() > MAX_BYTES { fail I2cError.TooLong }
+    let lock = chip.Chip.read(block + LOCK)
+    let wake = chip.Chip.read(block + WAKE)
+    let _ = chip.kernel.mutex_lock(lock, chip.kernel.NO_TIMEOUT)
+    defer { let _ = chip.kernel.mutex_unlock(lock) }
+    // La veille légère couperait l'horloge du contrôleur au milieu d'un octet.
+    chip.kernel.awake_acquire()
+    defer { chip.kernel.awake_release() }
+    let deadline = begin()
+    try {
+        if sends { send(wake, deadline, address, data, into.len() == 0)? }
+        if into.len() > 0 { receive(wake, deadline, address, mut into)? }
+    } catch {
+        e => {
+            recover(e)
+            fail e
+        }
+    }
+}
+
+/// Prend le bus pour toujours, avant la veille profonde ; faux après `timeout_ms`.
+pub fn freeze(block: u32, timeout_ms: u32) -> bool needs { chip.Chip } {
+    chip.kernel.mutex_lock(chip.Chip.read(block + LOCK), timeout_ms)
+}
+
+/// Le bus de la puce ; `block` vient d'`open`.
+pub layer Bus.Live(block: u32): Bus needs { chip.Chip } {
+    fn write(address: u8, data: [u8]) fails { I2cError } {
+        let none: [u8; 0] = []
+        transact(block, address, true, data, mut none)?
+    }
+    fn read(address: u8, mut into: [u8]) fails { I2cError } {
+        let none: [u8; 0] = []
+        transact(block, address, false, none, mut into)?
+    }
+    fn write_read(address: u8, data: [u8], mut into: [u8]) fails { I2cError } {
+        transact(block, address, true, data, mut into)?
+    }
+}

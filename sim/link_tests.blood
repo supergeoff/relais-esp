@@ -1,0 +1,358 @@
+// The link against a real WebSocket server on the loopback interface.
+namespace sim.link
+
+const WAIT_MS: u64 = 10_000
+const LINKED: str = "{\"type\":\"link\",\"on\":true}"
+
+/// Answers the upgrade of a client, telling whether the page's `Origin` came.
+fn upgrade(mut sock: http.Socket, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let key: str = ""
+    let origin = false
+    loop {
+        let .Some(line) = sock.read_line_str(4096, deadline)? else { break }
+        if line.len() == 0 { break }
+        if line.starts_with("Sec-WebSocket-Key: ") { key = line[19..line.len()].clone() }
+        if line == "Origin: http://127.0.0.1:8765" { origin = true }
+    }
+    let reply = std.bytes.Bytes.new()
+    reply.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    reply.push_str(http.websocket_accept_key(key))
+    reply.push_str("\r\n\r\n")
+    sock.write_all(reply.view_of(), deadline)?
+    origin
+}
+
+/// Reads frames until one holds `wanted`, or is binary when `wanted` is empty. Returns what came,
+/// a text as itself and a binary frame as its length.
+fn read_until(mut sock: http.Socket, mut rx: std.bytes.Bytes, wanted: str, deadline: u64) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let seen: Vec<str> = []
+    try {
+        loop {
+            match move http.ws_decode_frame(rx.view_of(), 65_536) {
+                .Frame { frame, consumed } => {
+                    rx.consume(consumed)
+                    if !frame.masked { break }
+                    if frame.opcode == http.WS_OPCODE_BINARY {
+                        seen.push("binaire ${frame.payload.len()}")
+                        if wanted == "" { break }
+                    } else if frame.opcode == http.WS_OPCODE_TEXT {
+                        let text = std.bytes.Bytes.new()
+                        text.push_bytes(frame.payload.view_of())
+                        let said: str = text.to_str() ?? ""
+                        let found = wanted != "" && said.contains(wanted)
+                        seen.push(said)
+                        if found { break }
+                    }
+                }
+                .Incomplete => {
+                    let chunk = std.bytes.Bytes.new()
+                    if sock.read(mut chunk, 4096, deadline)? == 0 { break }
+                    rx.push_bytes(chunk.view_of())
+                }
+                _ => break
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => { seen.push("erreur de lecture") }
+        tls.Error.Cert { .. }
+            | tls.Error.Alert { .. }
+            | tls.Error.Protocol { .. }
+            | tls.Error.Truncated { .. }
+            | tls.Error.Io { .. } => { seen.push("erreur TLS") }
+    }
+    seen
+}
+
+fn write(mut sock: http.Socket, data: [u8], deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try { sock.write_all(data, deadline)? } catch {
+        std.sys.IoError { .. } => { return false }
+        tls.Error.Cert { .. }
+            | tls.Error.Alert { .. }
+            | tls.Error.Protocol { .. }
+            | tls.Error.Truncated { .. }
+            | tls.Error.Io { .. } => { return false }
+    }
+    true
+}
+
+fn say(mut sock: http.Socket, text: str, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let bytes = std.bytes.of_str(text)
+    let frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, bytes.view_of(), .None)
+    write(mut sock, frame.view_of(), deadline)
+}
+
+fn any(seen: Vec<str>, word: str) -> bool {
+    for said in seen {
+        if said.contains(word) { return true }
+    }
+    false
+}
+
+/// Five connections: cut, message too long, invalid frame, text that is not UTF-8, then replaced.
+/// Empty when all went as expected.
+fn relay_rounds(listener: std.os.Fd, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    for round in 0..5 {
+        let fd: std.os.Fd = std.sys.Net.accept(listener)?
+        let sock: http.Socket = http.Socket.from_fd(move fd)?
+        defer sock.close_before(deadline)
+        if !upgrade(mut sock, deadline)? { return "Origin absent" }
+        let rx = std.bytes.Bytes.new()
+        let hello = read_until(mut sock, mut rx, "hello", deadline)
+        if !any(hello, "\"version\":1,\"session\":\"") { return "pas de hello $round" }
+        if round == 0 {
+            let output = read_until(mut sock, mut rx, "output", deadline)
+            if !any(output, "\"ear\":true") { return "pas de sortie" }
+            // Neither a binary message nor a text that says nothing closes the socket.
+            let binary: Vec<u8> = [0x82, 0x03, 0xff, 0x00, 0xc3]
+            if !write(mut sock, binary.view_of(), deadline) { return "binaire non envoyé" }
+            for text in ["", "{", "[]", "null", "{\"type\":\"answer\",\"turn\":-1}"] {
+                if !say(mut sock, text, deadline) { return "texte non envoyé" }
+            }
+            if !say(mut sock, LINKED, deadline) { return "link non envoyé" }
+            let voice = read_until(mut sock, mut rx, "", deadline)
+            if !any(voice, "\"type\":\"start\"") { return "pas de start avant la voix" }
+            if !any(voice, "binaire 8") { return "pas de voix" }
+            // The socket is cut without a close frame.
+        } else {
+            if round == 1 {
+                // A text of 2 MiB is announced, over the 1 MiB a frame may hold.
+                let huge: Vec<u8> = [0x81, 0x7f, 0, 0, 0, 0, 0, 0x20, 0, 0]
+                if !write(mut sock, huge.view_of(), deadline) { return "annonce non envoyée" }
+            } else if round == 2 {
+                // A reserved bit is set.
+                let invalid: Vec<u8> = [0x91, 0x00]
+                if !write(mut sock, invalid.view_of(), deadline) { return "trame non envoyée" }
+            } else if round == 3 {
+                let text: Vec<u8> = [0x81, 0x02, 0xc3, 0x28]
+                if !write(mut sock, text.view_of(), deadline) { return "texte non envoyé" }
+            } else {
+                // Close 4002: replaced.
+                let replaced: Vec<u8> = [0x88, 0x02, 0x0f, 0xa2]
+                if !write(mut sock, replaced.view_of(), deadline) { return "fermeture non envoyée" }
+            }
+            // Holds the socket until the client leaves.
+            let _ = read_until(mut sock, mut rx, "jamais", deadline)
+        }
+    }
+    ""
+}
+
+fn relay_server(listener: std.os.Fd, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let report: str = ""
+    try { report = relay_rounds(listener, deadline)? } catch {
+        std.sys.IoError { .. } => { report = "erreur réseau du serveur" }
+        std.io.TooLong { .. } => { report = "en-tête trop long" }
+        std.Malformed { .. } => { report = "en-tête invalide" }
+        tls.Error.Cert { .. }
+            | tls.Error.Alert { .. }
+            | tls.Error.Protocol { .. }
+            | tls.Error.Truncated { .. }
+            | tls.Error.Io { .. } => { report = "erreur TLS" }
+    }
+    report
+}
+
+test "the_link_connects_returns_after_a_cut_and_drops_what_it_cannot_read" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        sim.glass.LiveGlass(data),
+        sim.glass.GlassSurface,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let deadline = http.read_deadline(std.sys.Clock.now(), WAIT_MS)
+        let url: str = "ws://127.0.0.1:$port/badge"
+
+        let states: Vec<str> = []
+        let waits: Vec<u64> = []
+        let report: str = scope {
+            let server: std.tasks.Task<str, std.tasks.NoError> = fork { relay_server(listener, deadline) }
+            let runtime = sim.runtime.Runtime.new(0)
+            runtime.use_phone(true)
+            runtime.output(true, false)
+            let link = Link.new(url)
+            link.start(mut runtime)
+            let now: u64 = 0
+            let turn: u32 = 0
+            let before: str = ""
+            let since: u64 = 0
+            while link.state() != "replaced" && std.sys.Clock.now() < deadline {
+                let state = link.state()
+                if state != before {
+                    states.push(state.clone())
+                    if before == "down" { waits.push(now - since) }
+                    since = now
+                    before = state
+                }
+                // Once, the microphone opens: a press before the relay said `link` opens nothing,
+                // so it is made again until it does.
+                if states.len() == 1 && turn == 0 && now % 1_000 == 500 {
+                    // PWR twice opens the microphone.
+                    runtime.press(false)
+                    runtime.press(false)
+                }
+                now += 100
+                let _ = runtime.frame(now)
+                if runtime.relay_turn() != turn {
+                    turn = runtime.relay_turn()
+                    link.begin(turn)
+                }
+                link.turn(mut runtime, now)
+                if turn != 0 && states.len() == 1 { link.voice(mut runtime, turn, [0.5, 0.5], now) }
+            }
+            states.push(link.state())
+            // A final code leaves no alarm: nothing dials again.
+            link.turn(mut runtime, now + 60_000)
+            states.push(link.state())
+            link.stop(mut runtime)
+            match std.tasks.Task.join<str, std.tasks.NoError>(move server) {
+                .Ok(said) => said
+                .Err { .. } => "le serveur a échoué"
+            }
+        }
+        assert report == ""
+        let want: Vec<str> = ["open", "down", "open", "down", "open", "down", "open", "down", "open", "replaced", "replaced"]
+        assert states == want
+        // Each new try comes two seconds after the loss.
+        let delays: Vec<u64> = [2_000, 2_000, 2_000, 2_000]
+        assert waits == delays
+    }
+}
+
+test "a_relay_that_is_not_there_is_tried_again" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        sim.glass.LiveGlass(data),
+        sim.glass.GlassSurface,
+    } {
+        // Port 1 is reserved: nothing answers there.
+        let runtime = sim.runtime.Runtime.new(0)
+        runtime.use_phone(true)
+        let link = Link.new("ws://127.0.0.1:1/badge")
+        link.start(mut runtime)
+        assert link.state() == "down"
+        link.turn(mut runtime, 1_999)
+        link.turn(mut runtime, 2_000)
+        assert link.state() == "down"
+        link.stop(mut runtime)
+    }
+}
+
+/// Takes one connection and never answers its close.
+fn silent_server(listener: std.os.Fd, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let fd: std.os.Fd = std.sys.Net.accept(listener)?
+        let sock: http.Socket = http.Socket.from_fd(move fd)?
+        defer sock.close_before(deadline)
+        let _ = upgrade(mut sock, deadline)?
+        let rx = std.bytes.Bytes.new()
+        let _ = read_until(mut sock, mut rx, "jamais", deadline)
+    } catch {
+        std.sys.IoError { .. } => { return "erreur réseau du serveur" }
+        std.io.TooLong { .. } => { return "en-tête trop long" }
+        std.Malformed { .. } => { return "en-tête invalide" }
+        tls.Error.Cert { .. }
+            | tls.Error.Alert { .. }
+            | tls.Error.Protocol { .. }
+            | tls.Error.Truncated { .. }
+            | tls.Error.Io { .. } => { return "erreur TLS" }
+    }
+    ""
+}
+
+test "a_silent_relay_does_not_hold_the_stop" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        sim.glass.LiveGlass(data),
+        sim.glass.GlassSurface,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let deadline = http.read_deadline(std.sys.Clock.now(), WAIT_MS)
+        let spent: u64 = 0
+        let report: str = scope {
+            let server: std.tasks.Task<str, std.tasks.NoError> = fork { silent_server(listener, deadline) }
+            let runtime = sim.runtime.Runtime.new(0)
+            runtime.use_phone(true)
+            let link = Link.new("ws://127.0.0.1:$port/badge")
+            link.start(mut runtime)
+            assert link.state() == "open"
+            let before = std.sys.Clock.now()
+            link.stop(mut runtime)
+            spent = (std.sys.Clock.now() - before) / 1_000_000
+            match std.tasks.Task.join<str, std.tasks.NoError>(move server) {
+                .Ok(said) => said
+                .Err { .. } => "le serveur a échoué"
+            }
+        }
+        assert report == ""
+        assert spent < SEND_MS / 2
+    }
+}
+
+test "a_session_is_a_random_uuid" {
+    provide { std.sys.Random.Live } {
+        let id = session()
+        assert id.len() == 36
+        assert id.byte(14) == '4'
+        assert id != session()
+    }
+}
+
+test "a_deferred_dial_is_handed_out_once_and_its_socket_taken_back" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        sim.glass.LiveGlass(data),
+        sim.glass.GlassSurface,
+    } {
+        let runtime = sim.runtime.Runtime.new(0)
+        runtime.use_phone(true)
+        // Port 1 is reserved: nothing answers there.
+        let link = Link.new("ws://127.0.0.1:1/badge")
+        link.defer_dial()
+        link.start(mut runtime)
+        assert link.state() == "connecting"
+        let url = link.take_dial()
+        assert url == .Some("ws://127.0.0.1:1/badge")
+        assert link.take_dial() is .None
+        link.dialed(mut runtime, connect("ws://127.0.0.1:1/badge"), 0)
+        assert link.state() == "down"
+        // The next try asks again instead of dialing.
+        link.turn(mut runtime, 2_000)
+        assert link.take_dial() is .Some(_)
+        link.discard()
+    }
+}

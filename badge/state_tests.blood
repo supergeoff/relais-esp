@@ -1,0 +1,1120 @@
+namespace badge.state
+
+/// Helpers that the tests of the alerts and of the browsing share.
+fn drain(mut b: Badge) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    while b.take_effect() is .Some(effect) { out.push(effect.clone()) }
+    out
+}
+
+fn bonded_memory() -> badge.memory.Memory {
+    let bond: [u8; 40] = [0; 40]
+    badge.memory.Memory { bond: .Some(bond), notes: badge.memory.Notes.default() }
+}
+
+fn linked() -> Badge needs { badge.network.Radio } {
+    let b = Badge.new(0, bonded_memory())
+    b.phone(0, .Link(true))
+    let _ = drain(mut b)
+    b
+}
+
+/// Take 1 opened, spoken and sent.
+fn working() -> Badge needs { badge.network.Radio } {
+    let b = linked()
+    b.button(0, .Pwr)
+    b.level(100, 0.5)
+    b.button(200, .Pwr)
+    let _ = drain(mut b)
+    b
+}
+
+fn answer(turn: u32) -> badge.messages.FromPhone {
+    .Answer { turn, text: "Oui.", cut: false }
+}
+
+fn answered() -> Badge needs { badge.network.Radio } {
+    let b = working()
+    b.phone(300, answer(1))
+    b
+}
+
+fn speak(mut b: Badge) needs { badge.network.Radio } {
+    b.phone(300, .Speaking(1, true))
+}
+
+priv fn phone_effect(move message: badge.messages.ToPhone) -> Effect { .Phone(message) }
+priv fn mute() -> Effect { .Phone(.Mute(1)) }
+priv fn sent() -> Effect { .Chime(.Sent) }
+priv fn cancelled() -> Effect { .Chime(.Cancelled) }
+
+priv fn conversations(title: str) -> badge.messages.FromPhone {
+    let list: Vec<badge.messages.Conversation> = []
+    list.push(badge.messages.Conversation { id: "c1", title: title.clone(), when: "Hier" })
+    .Conversations(list)
+}
+
+priv fn edges() -> badge.browse.ScrollEdge { badge.browse.ScrollEdge { top: true, bottom: true } }
+
+priv fn listening() -> Badge needs { badge.network.Radio } {
+    let b = linked()
+    b.button(0, .Pwr)
+    let _ = drain(mut b)
+    b
+}
+
+priv fn current(id: Option<str>) -> badge.messages.FromPhone {
+    .Current { id: id.clone(), title: "Titre" }
+}
+
+/// Take 1 answered in conversation `id`, the badge plugged in.
+priv fn answered_in(id: Option<str>) -> Badge needs { badge.network.Radio } {
+    let b = linked()
+    b.set_usb(0, true)
+    b.phone(0, current(id))
+    b.button(0, .Pwr)
+    b.level(100, 0.5)
+    b.button(200, .Pwr)
+    b.phone(300, answer(1))
+    let _ = drain(mut b)
+    b
+}
+
+/// Take 1 whose voice goes on after its failure.
+priv fn speaking_after_failure(speaking_first: bool) -> Badge needs { badge.network.Radio } {
+    let b = working()
+    if speaking_first {
+        speak(mut b)
+        b.phone(400, .Failed(1, .ModelFailed))
+    } else {
+        b.phone(400, .Failed(1, .ModelFailed))
+        speak(mut b)
+    }
+    let _ = drain(mut b)
+    b
+}
+
+/// Take 1 answered and said by the badge's own speaker.
+priv fn aloud() -> Badge needs { badge.network.Radio } {
+    let b = answered()
+    speak(mut b)
+    b.playing(400, true)
+    let _ = drain(mut b)
+    b
+}
+
+priv fn said() -> Badge needs { badge.network.Radio } {
+    let b = aloud()
+    // The phone has sent it all, the badge still plays its reserve.
+    b.phone(500, .Speaking(1, false))
+    b
+}
+
+priv fn press_in_order(mut b: Badge, button: Button, speech: bool) needs { badge.network.Radio } {
+    b.button(0, button)
+    if speech { b.level(0, 0.5) }
+}
+
+test "state: a new badge shows nothing left over" {
+    provide { badge.network.NoRadio } {
+        let b = Badge.new(0, bonded_memory())
+        let view = b.view(0)
+        assert !view.cancelled && !view.muted && !view.cut && !view.confirm_forget
+        assert view.listening_ms == 0
+    }
+}
+
+test "state: a take opened at the first instant is not shown as cancelled" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.button(0, .Pwr)
+        assert !b.view(0).cancelled
+    }
+}
+
+test "state: the end of another voice does not end this one" {
+    provide { badge.network.NoRadio } {
+        let b = answered()
+        b.phone(400, .Speaking(1, true))
+        b.phone(500, .Speaking(99, false))
+        assert b.view(500).speaking
+        b.phone(600, .Speaking(99, true))
+        assert b.view(600).speaking
+    }
+}
+
+test "state: the flash may be written outside a take and a call" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        assert b.quiet()
+        b.button(0, .Pwr)
+        assert !b.quiet()
+        // The phone closes the call while the microphone is still open.
+        b.phone(10, .CallClosed(1))
+        assert !b.quiet()
+        b.button(20, .Boot)
+        assert b.quiet()
+    }
+}
+
+test "state: the flash waits for the speaker and the call" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.sounding(10, true)
+        assert !b.quiet()
+        b.sounding(20, false)
+        assert b.quiet()
+        // Sent, so the call goes on until the phone closes it.
+        let w = working()
+        assert !w.quiet()
+        w.phone(400, .CallClosed(1))
+        assert w.quiet()
+    }
+}
+
+test "state: pwr opens then sends" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.button(0, .Pwr)
+        assert b.screen() == .Listening
+        assert drain(mut b) == [.Chime(.Open), phone_effect(.Start(1))]
+        b.level(500, SPEECH_LEVEL)
+        assert b.view(700).level == SPEECH_LEVEL
+        assert b.view(700).listening_ms == 700
+        b.button(900, .Pwr)
+        assert b.screen() == .Working
+        assert drain(mut b) == [phone_effect(.Send(1)), sent()]
+    }
+}
+
+test "state: settings turn the beep off" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.phone(0, .Settings { beep: false })
+        b.button(0, .Pwr)
+        assert drain(mut b) == [phone_effect(.Start(1))]
+        // A new link keeps the setting.
+        b.button(10, .Boot)
+        b.phone(20, .Link(false))
+        b.phone(30, .Link(true))
+        let _ = drain(mut b)
+        b.button(40, .Pwr)
+        assert drain(mut b) == [phone_effect(.Start(2))]
+        b.button(50, .Boot)
+        b.phone(60, .Settings { beep: true })
+        let _ = drain(mut b)
+        b.button(70, .Pwr)
+        assert drain(mut b) == [.Chime(.Open), phone_effect(.Start(3))]
+    }
+}
+
+test "state: a silent take is not sent" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.button(0, .Pwr)
+        let _ = drain(mut b)
+        b.level(10, SPEECH_LEVEL - 0.01)
+        b.button(20, .Pwr)
+        assert b.screen() == .Home
+        assert drain(mut b) == [phone_effect(.Discard(1)), cancelled()]
+    }
+}
+
+test "state: boot discards the phrase" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.button(0, .Pwr)
+        b.level(100, 0.5)
+        let _ = drain(mut b)
+        b.button(1_000, .Boot)
+        assert b.screen() == .Home
+        assert drain(mut b) == [phone_effect(.Discard(1)), cancelled()]
+        assert b.view(1_000 + CANCELLED_NOTE_MS - 1).cancelled
+        assert !b.view(1_000 + CANCELLED_NOTE_MS).cancelled
+        b.phone(1_100, answer(1))
+        assert b.screen() == .Home
+    }
+}
+
+test "state: boot mutes the coming answer" {
+    provide { badge.network.NoRadio } {
+        let b = working()
+        b.button(300, .Boot)
+        assert drain(mut b) == [.Hush, mute()]
+        assert b.screen() == .Working
+        assert b.view(300).muted
+        b.button(400, .Boot)
+        assert drain(mut b).len() == 0
+        b.phone(500, answer(1))
+        b.phone(500, .Speaking(1, true))
+        assert b.screen() == .Answer
+        assert b.text == "Oui."
+        assert !b.view(500).speaking
+    }
+}
+
+test "state: boot cuts the voice then starts over" {
+    provide { badge.network.NoRadio } {
+        let b = answered()
+        b.phone(400, .Speaking(1, true))
+        b.button(500, .Boot)
+        assert drain(mut b) == [.Hush, mute()]
+        assert b.screen() == .Answer
+        b.button(600, .Boot)
+        assert drain(mut b) == [phone_effect(.NewConversation)]
+        assert b.screen() == .Home
+        assert b.title == "Nouvelle conversation"
+        b.phone(700, answer(1))
+        assert b.screen() == .Home
+    }
+}
+
+test "state: boot starts over from any idle screen" {
+    provide { badge.network.NoRadio } {
+        let failed = working()
+        failed.phone(300, .Failed(1, .NoNetwork))
+        let approval = working()
+        approval.phone(300, .Approval(1))
+        assert approval.screen() == .Approval
+        let idle = linked()
+        for i in 0..3 {
+            let b = if i == 0 { std.mem.replace(mut idle, linked()) } else if i == 1 { std.mem.replace(mut failed, linked()) } else { std.mem.replace(mut approval, linked()) }
+            b.button(400, .Boot)
+            assert drain(mut b) == [phone_effect(.NewConversation)]
+            assert b.screen() == .Home
+        }
+    }
+}
+
+test "state: boot does nothing while pairing" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.phone(0, .PairingCode(.Some(482_915)))
+        assert b.screen() == .Pairing
+        b.button(100, .Boot)
+        assert drain(mut b).len() == 0
+        assert b.screen() == .Pairing
+        b.phone(200, .PairingCode(.None))
+        assert b.screen() == .Home
+    }
+}
+
+test "state: a bonded phone is listened to" {
+    provide { badge.network.NoRadio } {
+        let b = Badge.new(0, badge.memory.Memory.default())
+        b.bonded(10)
+        b.phone(20, .Phone { name: "Poche", can_replay: false })
+        assert b.phone_name == "Poche"
+        assert b.screen() == .Home
+    }
+}
+
+test "state: a bond leaves another screen and a shown code" {
+    provide { badge.network.NoRadio } {
+        let a = answered()
+        a.bonded(500)
+        assert a.screen() == .Answer
+        let pairing = linked()
+        pairing.phone(0, .PairingCode(.Some(482_915)))
+        pairing.bonded(10)
+        assert pairing.screen() == .Pairing
+    }
+}
+
+test "state: a new list of conversations is kept" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        let _ = b.take_notes()
+        b.phone(10, conversations("Courses"))
+        let titles: Vec<str> = []
+        if b.take_notes() is .Some(notes) { titles = notes.titles.clone() }
+        assert titles == ["Courses"]
+    }
+}
+
+test "state: a turn that speaks twice is shown and cut again" {
+    provide { badge.network.NoRadio } {
+        let b = answered()
+        for on in [true, false, true] { b.phone(400, .Speaking(1, on)) }
+        assert b.view(400).speaking
+        let _ = drain(mut b)
+        b.button(500, .Pwr)
+        assert drain(mut b) == [.Hush, mute(), .Chime(.Open), phone_effect(.Start(2))]
+    }
+}
+
+test "state: pwr interrupts the answer" {
+    provide { badge.network.NoRadio } {
+        let b = answered()
+        b.phone(400, .Speaking(1, true))
+        b.button(500, .Pwr)
+        assert drain(mut b) == [.Hush, mute(), .Chime(.Open), phone_effect(.Start(2))]
+        assert b.screen() == .Listening
+    }
+}
+
+test "state: forgotten mic closes" {
+    provide { badge.network.NoRadio } {
+        let silent = linked()
+        silent.button(0, .Pwr)
+        let _ = drain(mut silent)
+        silent.tick(SILENCE_MS - 1)
+        assert silent.screen() == .Listening
+        silent.tick(SILENCE_MS)
+        assert drain(mut silent) == [phone_effect(.Discard(1)), cancelled()]
+        assert silent.screen() == .Home
+
+        let spoken = linked()
+        spoken.button(0, .Pwr)
+        spoken.level(5_000, 0.5)
+        let _ = drain(mut spoken)
+        spoken.tick(5_000 + SILENCE_MS - 1)
+        assert spoken.screen() == .Listening
+        spoken.tick(5_000 + SILENCE_MS)
+        assert drain(mut spoken) == [phone_effect(.Send(1)), sent()]
+        assert spoken.screen() == .Working
+    }
+}
+
+test "state: boot on the frame of the silence drops the phrase" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.button(0, .Pwr)
+        b.level(5_000, 0.5)
+        let _ = drain(mut b)
+        b.button(5_000 + SILENCE_MS, .Boot)
+        assert drain(mut b) == [phone_effect(.Discard(1)), cancelled()]
+        assert b.screen() == .Home
+        assert b.view(5_000 + SILENCE_MS).cancelled
+    }
+}
+
+test "state: an answer goes with the conversation the phone leaves" {
+    provide { badge.network.NoRadio } {
+        for i in 0..2 {
+            let next: Option<str> = if i == 0 { .None } else { .Some("b") }
+            let b = answered_in(.Some("a"))
+            b.phone(600_000, current(next))
+            assert b.screen() == .Home
+            assert b.current == next
+            assert b.title == "Titre"
+            assert b.text == ""
+            assert drain(mut b).len() == 0
+        }
+    }
+}
+
+test "state: naming the conversation of the exchange keeps the answer" {
+    provide { badge.network.NoRadio } {
+        for i in 0..3 {
+            let before: Option<str> = if i == 1 { .Some("a") } else { .None }
+            let after: Option<str> = if i == 0 { .Some("n1") } else if i == 1 { .Some("a") } else { .None }
+            let b = answered_in(before)
+            b.phone(400, current(after))
+            assert b.screen() == .Answer
+            assert b.current == after
+            assert b.title == "Titre"
+            assert b.text == "Oui."
+        }
+    }
+}
+
+test "state: another conversation does not interrupt an exchange" {
+    provide { badge.network.NoRadio } {
+        let speaking = answered_in(.Some("a"))
+        speak(mut speaking)
+        speaking.phone(400, current(.None))
+        assert speaking.screen() == .Answer
+
+        let consulting = answered_in(.Some("a"))
+        consulting.browsing = .Some(.Settings)
+        consulting.phone(400, current(.None))
+        assert consulting.screen() == .Settings
+        assert consulting.text == "Oui."
+    }
+}
+
+test "state: only the start of the sent turn makes a voice" {
+    provide { badge.network.NoRadio } {
+        for i in 0..2 {
+            let message: badge.messages.FromPhone = if i == 0 { .Speaking(0, true) } else { .Speaking(1, false) }
+            let b = answered()
+            b.phone(400, message)
+            assert !b.view(400).speaking
+            b.button(500, .Boot)
+            assert drain(mut b) == [phone_effect(.NewConversation)]
+        }
+    }
+}
+
+test "state: a button applies the deadlines that passed first" {
+    provide { badge.network.NoRadio } {
+        // The phone is missing: PWR on that very frame does not send the phrase.
+        let listening_badge = Badge.new(0, bonded_memory())
+        listening_badge.button(0, .Pwr)
+        listening_badge.level(100, 0.5)
+        let _ = drain(mut listening_badge)
+        listening_badge.button(PHONE_TIMEOUT_MS, .Pwr)
+        assert drain(mut listening_badge) == [phone_effect(.Discard(1))]
+        assert listening_badge.screen() == .Failure(.PhoneMissing)
+
+        // BOOT then starts over from the failure instead of muting the request.
+        let waiting = Badge.new(0, bonded_memory())
+        waiting.button(0, .Pwr)
+        waiting.level(100, 0.5)
+        waiting.button(200, .Pwr)
+        let _ = drain(mut waiting)
+        waiting.button(PHONE_TIMEOUT_MS, .Boot)
+        assert drain(mut waiting) == [phone_effect(.Discard(1)), phone_effect(.NewConversation)]
+    }
+}
+
+test "state: missing phone drops the phrase" {
+    provide { badge.network.NoRadio } {
+        let b = Badge.new(0, bonded_memory())
+        b.button(1_000, .Pwr)
+        b.level(2_000, 0.5)
+        b.button(3_000, .Pwr)
+        let _ = drain(mut b)
+        b.tick(1_000 + PHONE_TIMEOUT_MS - 1)
+        assert b.screen() == .Working
+        b.tick(1_000 + PHONE_TIMEOUT_MS)
+        assert b.screen() == .Failure(.PhoneMissing)
+        assert drain(mut b) == [phone_effect(.Discard(1))]
+        b.phone(20_000, .Link(true))
+        b.tick(25_000)
+        assert drain(mut b) == [phone_effect(.Awake(true))]
+        assert b.screen() == .Failure(.PhoneMissing)
+
+        let open = Badge.new(0, bonded_memory())
+        open.button(0, .Pwr)
+        let _ = drain(mut open)
+        open.tick(PHONE_TIMEOUT_MS)
+        assert open.screen() == .Failure(.PhoneMissing)
+        assert drain(mut open) == [phone_effect(.Discard(1))]
+    }
+}
+
+test "state: a link in time keeps the phrase" {
+    provide { badge.network.NoRadio } {
+        let b = Badge.new(0, bonded_memory())
+        b.button(0, .Pwr)
+        b.phone(PHONE_TIMEOUT_MS - 1, .Link(true))
+        b.tick(PHONE_TIMEOUT_MS)
+        assert b.screen() == .Listening
+    }
+}
+
+test "state: lost link is shown" {
+    provide { badge.network.NoRadio } {
+        let b = working()
+        b.phone(300, .Link(false))
+        assert b.screen() == .Failure(.LinkLost)
+    }
+}
+
+test "state: stale turns are ignored" {
+    provide { badge.network.NoRadio } {
+        let b = working()
+        b.button(300, .Pwr)
+        b.level(400, 0.5)
+        b.button(500, .Pwr)
+        let _ = drain(mut b)
+        b.phone(600, .Understood(1, "ancien"))
+        b.phone(600, answer(1))
+        b.phone(600, .Failed(1, .ModelFailed))
+        b.phone(600, .Speaking(1, true))
+        b.phone(600, .Approval(1))
+        assert b.screen() == .Working
+        assert b.heard == ""
+        assert b.text == ""
+        assert !b.view(600).speaking
+        b.phone(700, .Understood(2, "neuf"))
+        assert b.heard == "neuf"
+    }
+}
+
+test "state: pwr cuts a voice that outlives the failure" {
+    provide { badge.network.NoRadio } {
+        for speaking_first in [true, false] {
+            let b = speaking_after_failure(speaking_first)
+            b.button(500, .Pwr)
+            assert drain(mut b) == [.Hush, mute(), .Chime(.Open), phone_effect(.Start(2))]
+        }
+    }
+}
+
+test "state: boot cuts a voice that outlives the failure" {
+    provide { badge.network.NoRadio } {
+        for speaking_first in [true, false] {
+            let b = speaking_after_failure(speaking_first)
+            let screen = b.screen()
+            b.button(500, .Boot)
+            assert drain(mut b) == [.Hush, mute()]
+            assert b.screen() == screen
+            b.button(600, .Boot)
+            assert drain(mut b) == [phone_effect(.NewConversation)]
+        }
+    }
+}
+
+test "state: a lost link does not forget the voice" {
+    provide { badge.network.NoRadio } {
+        let b = answered()
+        speak(mut b)
+        b.phone(400, .Link(false))
+        b.phone(500, .Link(true))
+        b.button(600, .Boot)
+        assert drain(mut b) == [phone_effect(.Awake(true)), .Hush, mute()]
+    }
+}
+
+test "state: a voice that ended is not cut" {
+    provide { badge.network.NoRadio } {
+        for i in 0..2 {
+            let end: badge.messages.FromPhone = if i == 0 { .Speaking(1, false) } else { .CallClosed(1) }
+            let b = answered()
+            speak(mut b)
+            b.phone(400, end)
+            b.button(500, .Boot)
+            assert drain(mut b) == [phone_effect(.NewConversation)]
+        }
+    }
+}
+
+test "state: pwr does nothing while pairing but cuts the voice" {
+    provide { badge.network.NoRadio } {
+        for i in 0..2 {
+            let button: Button = if i == 0 { .Pwr } else { .Boot }
+            let b = answered()
+            speak(mut b)
+            b.phone(400, .PairingCode(.Some(482_915)))
+            b.button(500, button)
+            assert drain(mut b) == [.Hush, mute()]
+            b.button(600, button)
+            assert drain(mut b).len() == 0
+            assert b.screen() == .Pairing
+        }
+    }
+}
+
+test "state: a failure while listening drops the take" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.button(0, .Pwr)
+        let _ = drain(mut b)
+        b.phone(100, .Failed(1, .VoiceUnavailable))
+        assert drain(mut b) == [phone_effect(.Discard(1))]
+        assert b.screen() == .Failure(.VoiceUnavailable)
+    }
+}
+
+test "state: a new conversation shows nothing of the old one" {
+    provide { badge.network.NoRadio } {
+        let b = working()
+        b.phone(300, .Understood(1, "Une question"))
+        b.phone(400, .Answer { turn: 1, text: "Oui.", cut: true })
+        b.button(500, .Boot)
+        assert b.heard == ""
+        assert b.text == ""
+        assert !b.cut
+    }
+}
+
+test "state: without a bond pwr opens nothing and sleep waits two minutes" {
+    provide { badge.network.NoRadio } {
+        let b = Badge.new(0, badge.memory.Memory.default())
+        assert b.screen() == .Pairing
+        b.button(100, .Pwr)
+        assert b.screen() == .Pairing
+        assert drain(mut b).len() == 0
+        b.tick(100 + badge.browse.UNPAIRED_SLEEP_MS - 1)
+        assert b.screen() == .Pairing
+        b.tick(100 + badge.browse.UNPAIRED_SLEEP_MS)
+        assert b.screen() == .Asleep
+        // PWR wakes it, still without a microphone.
+        b.button(200_000, .Pwr)
+        assert b.screen() == .Pairing
+        assert drain(mut b).len() == 0
+    }
+}
+
+test "state: a completed pairing opens the badge" {
+    provide { badge.network.NoRadio } {
+        let b = Badge.new(0, badge.memory.Memory.default())
+        b.phone(10, .PairingCode(.Some(482_915)))
+        b.tick(badge.browse.UNPAIRED_SLEEP_MS * 2)
+        assert b.screen() == .Pairing
+        // A failed pairing leaves the badge without a phone.
+        b.phone(300_000, .PairingCode(.None))
+        assert b.screen() == .Pairing
+        b.bonded(300_100)
+        assert b.screen() == .Home
+        b.tick(300_100 + badge.browse.SLEEP_MS)
+        assert b.screen() == .Asleep
+    }
+}
+
+test "state: with a bond sleep comes after 15 seconds" {
+    provide { badge.network.NoRadio } {
+        let b = Badge.new(0, bonded_memory())
+        b.tick(badge.browse.SLEEP_MS)
+        assert b.screen() == .Asleep
+    }
+}
+
+test "state: reloaded titles are offline and cannot be chosen" {
+    provide { badge.network.NoRadio } {
+        let memory = bonded_memory()
+        memory.notes.titles = ["Thé"]
+        memory.notes.phone_name = "Poco"
+        let b = Badge.new(0, memory)
+        b.gesture(10, .Left, edges())
+        assert b.view(10).offline
+        assert b.phone_name == "Poco"
+        assert b.conversations[0].title == "Thé"
+        b.phone(20, .Link(true))
+        b.choose(30, 1)
+        assert b.screen() == .Conversations
+        assert drain(mut b) == [phone_effect(.Awake(true))]
+    }
+}
+
+test "state: an outdated side is shown at once and again on pwr" {
+    provide { badge.network.NoRadio } {
+        let b = Badge.new(0, bonded_memory())
+        b.button(0, .Pwr)
+        b.level(100, 0.5)
+        let _ = drain(mut b)
+        let failure: Screen = .Failure(.BadgeOutdated)
+        b.phone(200, .Incompatible(.BadgeOutdated))
+        assert b.screen() == failure
+        assert drain(mut b) == [phone_effect(.Discard(1))]
+        b.button(300, .Boot)
+        let _ = drain(mut b)
+        b.tick(300 + badge.browse.SLEEP_MS)
+        assert b.screen() == .Asleep
+        b.button(100_000, .Pwr)
+        assert b.screen() == failure
+        assert drain(mut b).len() == 0
+        // An updated phone links.
+        b.phone(100_100, .Link(true))
+        b.button(100_200, .Pwr)
+        assert b.screen() == .Listening
+    }
+}
+
+test "state: a phrase waiting for the phone is dropped by an outdated side" {
+    provide { badge.network.NoRadio } {
+        let b = Badge.new(0, bonded_memory())
+        b.button(0, .Pwr)
+        b.level(100, 0.5)
+        b.button(200, .Pwr)
+        let _ = drain(mut b)
+        b.phone(300, .Incompatible(.PhoneOutdated))
+        assert drain(mut b) == [phone_effect(.Discard(1))]
+    }
+}
+
+test "state: notes are given once changed and never during a call" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        assert b.take_notes().is_none()
+        let long = "éééééééééé".repeat(7)
+        b.phone(10, conversations(long))
+        b.phone(10, .Settings { beep: false })
+        b.button(20, .Pwr)
+        assert b.take_notes().is_none()
+        b.button(30, .Boot)
+        b.phone(40, .CallClosed(1))
+        let beep = true
+        let titles: Vec<str> = []
+        if b.take_notes() is .Some(notes) {
+            beep = notes.beep
+            titles = notes.titles.clone()
+        }
+        assert !beep
+        assert titles.len() == 1 && titles[0] == "éééééééééé".repeat(6)
+        assert b.take_notes().is_none()
+        // The same list again changes nothing.
+        b.phone(10, conversations(long))
+        assert b.take_notes().is_none()
+    }
+}
+
+test "state: notes wait for the microphone even once the call closed" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.button(0, .Pwr)
+        b.phone(10, .Settings { beep: false })
+        b.phone(20, .CallClosed(1))
+        assert b.take_notes().is_none()
+        b.button(30, .Boot)
+        assert b.take_notes().is_some()
+    }
+}
+
+test "state: an unpaired badge learns nothing and only a pairing opens it" {
+    provide { badge.network.NoRadio } {
+        let b = Badge.new(0, badge.memory.Memory.default())
+        b.phone(10, .Phone { name: "Poco", can_replay: true })
+        b.phone(10, conversations("Thé"))
+        b.phone(20, current(.Some("c1")))
+        b.phone(20, .Messages([badge.messages.Message { mine: true, text: "Bonjour" }]))
+        assert b.phone_name == "" && b.current.is_none() && !b.can_replay
+        assert b.title == NEW_CONVERSATION
+        assert b.conversations.len() == 0 && b.messages.len() == 0
+        assert b.take_notes().is_none()
+        b.phone(30, .Link(true))
+        b.phone(40, .Incompatible(.BadgeOutdated))
+        assert b.screen() == .Pairing
+        b.button(50, .Pwr)
+        assert b.screen() == .Pairing
+        assert drain(mut b) == [phone_effect(.Awake(true))]
+    }
+}
+
+test "state: a phrase not sent when the link drops never leaves" {
+    provide { badge.network.NoRadio } {
+        let b = working()
+        b.phone(300, .Link(false))
+        assert drain(mut b) == [phone_effect(.Discard(1))]
+        // Its voice may still start if the phone had it all.
+        b.phone(400, .Link(true))
+        b.phone(500, .Speaking(1, true))
+        b.button(600, .Boot)
+        assert drain(mut b) == [phone_effect(.Awake(true)), .Hush, mute()]
+    }
+}
+
+test "state: forgetting empties the notes" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.phone(10, conversations("Thé"))
+        b.phone(10, .Phone { name: "Poco", can_replay: false })
+        assert b.take_notes().is_some()
+        b.gesture(20, .Down, edges())
+        b.ask_forget(30)
+        b.answer_forget(40, true)
+        let name = "?"
+        let count: u64 = 9
+        if b.take_notes() is .Some(notes) {
+            name = notes.phone_name.clone()
+            count = notes.titles.len()
+        }
+        assert name == "" && count == 0
+    }
+}
+
+test "state: pwr on a mic that just closed does not reopen it" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.button(0, .Pwr)
+        b.level(5_000, 0.5)
+        let _ = drain(mut b)
+        b.button(5_000 + SILENCE_MS, .Pwr)
+        assert drain(mut b) == [phone_effect(.Send(1)), sent()]
+        assert b.screen() == .Working
+    }
+}
+
+test "state: a link lost while listening or waiting for approval" {
+    provide { badge.network.NoRadio } {
+        let open = linked()
+        open.button(0, .Pwr)
+        let _ = drain(mut open)
+        open.phone(100, .Link(false))
+        assert open.screen() == .Failure(.LinkLost)
+        assert drain(mut open) == [phone_effect(.Discard(1))]
+
+        let approval = working()
+        approval.phone(300, .Approval(1))
+        approval.phone(400, .Link(false))
+        assert approval.screen() == .Failure(.LinkLost)
+    }
+}
+
+test "state: buttons in the same millisecond" {
+    provide { badge.network.NoRadio } {
+        for sequence in 0..32u32 {
+            let speech = sequence >= 16
+            let b = linked()
+            for n in 0..4u32 {
+                let boot = sequence & (1u32 << n) != 0
+                press_in_order(mut b, if boot { .Boot } else { .Pwr }, speech)
+            }
+            press_in_order(mut b, .Pwr, speech)
+            if b.screen() != .Listening { press_in_order(mut b, .Pwr, speech) }
+            assert b.screen() == .Listening
+            press_in_order(mut b, .Pwr, speech)
+
+            let open: Option<u32> = .None
+            for effect in drain(mut b) {
+                match effect {
+                    .Phone(.Start(turn)) => {
+                        assert open.is_none()
+                        open = .Some(turn)
+                    }
+                    .Phone(.Send(turn)) => {
+                        assert speech
+                        assert open == .Some(turn)
+                        open = .None
+                    }
+                    .Phone(.Discard(turn)) => {
+                        assert open == .Some(turn)
+                        open = .None
+                    }
+                    _ => {}
+                }
+            }
+            assert open.is_none()
+        }
+    }
+}
+
+test "state: two presses of pwr open the microphone and one sends" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.press(1_000, 1_000, .Pwr)
+        assert b.screen() == .Home
+        assert drain(mut b).len() == 0
+        b.press(1_000 + DOUBLE_MS, 1_000 + DOUBLE_MS, .Pwr)
+        assert b.screen() == .Listening
+        b.level(1_600, 0.5)
+        let _ = drain(mut b)
+        b.press(1_700, 1_700, .Pwr)
+        assert drain(mut b) == [phone_effect(.Send(1)), sent()]
+        // The press that sent is not the first of two.
+        b.press(1_800, 1_800, .Pwr)
+        assert b.screen() == .Working
+    }
+}
+
+test "state: presses too far apart or split by boot open nothing" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.press(1_000, 1_000, .Pwr)
+        b.press(1_001 + DOUBLE_MS, 1_001 + DOUBLE_MS, .Pwr)
+        assert b.screen() == .Home
+        b.press(1_600, 1_600, .Boot)
+        b.press(1_700, 1_700, .Pwr)
+        assert b.screen() == .Home
+        // The late press was itself a first one.
+        b.press(1_800, 1_800, .Pwr)
+        assert b.screen() == .Listening
+    }
+}
+
+test "state: the time of the hand counts rather than that of the screen" {
+    provide { badge.network.NoRadio } {
+        let slow = linked()
+        slow.press(1_000, 1_000, .Pwr)
+        slow.press(3_000, 1_300, .Pwr)
+        assert slow.screen() == .Listening
+        let late = linked()
+        late.press(3_000, 1_000, .Pwr)
+        late.press(3_000, 2_000, .Pwr)
+        assert late.screen() == .Home
+    }
+}
+
+test "state: one press of pwr only lights a sleeping badge" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.tick(badge.browse.SLEEP_MS)
+        assert b.screen() == .Asleep
+        let _ = drain(mut b)
+        b.press(20_000, 20_000, .Pwr)
+        assert b.screen() == .Home
+        assert drain(mut b) == [phone_effect(.Awake(true))]
+        // It counts as an activity.
+        b.tick(20_000 + badge.browse.SLEEP_MS - 1)
+        assert b.screen() == .Home
+        b.tick(20_000 + badge.browse.SLEEP_MS)
+        b.press(50_000, 50_000, .Pwr)
+        b.press(50_200, 50_200, .Pwr)
+        assert b.screen() == .Listening
+    }
+}
+
+test "state: one press of pwr leaves the voice" {
+    provide { badge.network.NoRadio } {
+        let b = aloud()
+        b.press(600, 600, .Pwr)
+        assert drain(mut b).len() == 0
+        assert b.screen() == .Answer
+        b.press(700, 700, .Pwr)
+        let effects = drain(mut b)
+        assert effects[0] == .Hush && effects[1] == mute()
+        assert b.screen() == .Listening
+    }
+}
+
+test "state: the wake by pwr is the first press" {
+    provide { badge.network.NoRadio } {
+        let b = Badge.new(700, bonded_memory())
+        b.woken_by_pwr()
+        b.tick(700)
+        assert b.screen() == .Home
+        assert drain(mut b).len() == 0
+        // It waited for the screen.
+        b.press(700, 400, .Pwr)
+        assert b.screen() == .Listening
+
+        let unpaired = Badge.new(700, badge.memory.Memory.default())
+        unpaired.woken_by_pwr()
+        unpaired.press(700, 400, .Pwr)
+        assert unpaired.screen() == .Pairing
+    }
+}
+
+test "state: boot silences the badge at once" {
+    provide { badge.network.NoRadio } {
+        for i in 0..2 {
+            let b = if i == 0 { aloud() } else { said() }
+            b.button(600, .Boot)
+            assert drain(mut b) == [.Hush, mute()]
+            assert b.screen() == .Answer
+        }
+    }
+}
+
+test "state: pwr silences the badge before the take opens" {
+    provide { badge.network.NoRadio } {
+        let b = aloud()
+        b.button(600, .Pwr)
+        assert drain(mut b) == [.Hush, mute(), .Chime(.Open), phone_effect(.Start(2))]
+        let s = said()
+        s.button(600, .Pwr)
+        assert drain(mut s) == [.Hush, .Chime(.Open), phone_effect(.Start(2))]
+    }
+}
+
+test "state: the badge shows that it speaks until its speaker is done" {
+    provide { badge.network.NoRadio } {
+        let b = said()
+        assert b.view(600).speaking
+        b.playing(700, false)
+        assert !b.view(700).speaking
+    }
+}
+
+test "state: a change of conversation leaves the answer being said" {
+    provide { badge.network.NoRadio } {
+        let b = said()
+        b.phone(550, current(.Some("a")))
+        b.phone(600, current(.None))
+        assert b.screen() == .Answer
+    }
+}
+
+test "state: the badge does not sleep while its speaker plays" {
+    provide { badge.network.NoRadio } {
+        let b = said()
+        b.phone(600, .CallClosed(1))
+        b.tick(badge.browse.SLEEP_MS * 3)
+        b.playing(badge.browse.SLEEP_MS * 3, true)
+        assert b.screen() != .Asleep
+        b.playing(badge.browse.SLEEP_MS * 3, false)
+        b.tick(badge.browse.SLEEP_MS * 4 - 1)
+        assert b.screen() != .Asleep
+        b.tick(badge.browse.SLEEP_MS * 4)
+        assert b.screen() == .Asleep
+    }
+}
+
+test "state: a stuck speaker does not keep the badge awake" {
+    provide { badge.network.NoRadio } {
+        let b = said()
+        b.phone(600, .CallClosed(1))
+        b.tick(400 + PLAYING_LIMIT_MS - 1)
+        b.playing(400 + PLAYING_LIMIT_MS - 1, true)
+        assert b.screen() != .Asleep
+        b.tick(400 + PLAYING_LIMIT_MS)
+        assert b.screen() == .Asleep
+    }
+}
+
+test "state: a cut before the first frame silences the speaker too" {
+    provide { badge.network.NoRadio } {
+        let b = answered()
+        speak(mut b)
+        b.button(400, .Boot)
+        assert drain(mut b) == [.Hush, mute()]
+        // Muted ahead, before the phone has said anything.
+        let w = working()
+        w.button(400, .Boot)
+        assert drain(mut w) == [.Hush, mute()]
+    }
+}
+
+test "state: a take that is sent chimes after the send" {
+    provide { badge.network.NoRadio } {
+        let b = listening()
+        b.level(100, 0.5)
+        b.button(200, .Pwr)
+        assert drain(mut b) == [phone_effect(.Send(1)), sent()]
+        let t = listening()
+        t.level(100, 0.5)
+        t.tick(100 + SILENCE_MS)
+        assert drain(mut t) == [phone_effect(.Send(1)), sent()]
+    }
+}
+
+test "state: a take that is dropped chimes so" {
+    provide { badge.network.NoRadio } {
+        for i in 0..2 {
+            let button: Button = if i == 0 { .Pwr } else { .Boot }
+            let b = listening()
+            b.button(200, button)
+            assert drain(mut b) == [phone_effect(.Discard(1)), cancelled()]
+        }
+        let t = listening()
+        t.tick(SILENCE_MS)
+        assert drain(mut t) == [phone_effect(.Discard(1)), cancelled()]
+    }
+}
+
+test "state: a failure and a mute do not chime" {
+    provide { badge.network.NoRadio } {
+        let b = listening()
+        b.phone(100, .Link(false))
+        assert !drain(mut b).contains(cancelled())
+        let w = working()
+        w.button(400, .Boot)
+        assert drain(mut w) == [.Hush, mute()]
+    }
+}
+
+test "state: no chime when the beep is off" {
+    provide { badge.network.NoRadio } {
+        for i in 0..2 {
+            let button: Button = if i == 0 { .Pwr } else { .Boot }
+            let b = linked()
+            b.phone(0, .Settings { beep: false })
+            b.button(0, .Pwr)
+            b.level(100, 0.5)
+            b.button(200, button)
+            for effect in drain(mut b) { assert !(effect is .Chime(_)) }
+        }
+    }
+}
+
+test "state: the flash waits for the speaker" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.phone(10, .Settings { beep: false })
+        b.sounding(20, true)
+        assert !b.quiet()
+        assert b.take_notes().is_none()
+        b.sounding(30, false)
+        assert b.quiet()
+        assert b.take_notes().is_some()
+        // A stuck speaker does not hold it for ever.
+        b.sounding(40, true)
+        b.sounding(40 + PLAYING_LIMIT_MS - 1, true)
+        assert !b.quiet()
+        b.sounding(40 + PLAYING_LIMIT_MS, true)
+        assert b.quiet()
+    }
+}

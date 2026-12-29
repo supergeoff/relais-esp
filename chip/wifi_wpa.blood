@@ -1,0 +1,158 @@
+namespace chip.wifi
+
+// Rappels `wpa_funcs` de la bibliothèque, à la place de wpa_supplicant (voir `net/wpa.blood`).
+// Ils tournent dans la tâche Wi-Fi, n'allouent pas et rangent tout dans une file de taille fixe, que la
+// tâche applicative vide dans `Station.poll`, où vit le demandeur `net.wpa`.
+
+/// Genres des éléments de la file : longueur à 0, genre à 4, contenu à 8.
+pub const WPA_CONNECT: u32 = 1
+pub const WPA_FRAME: u32 = 2
+pub const WPA_SENT: u32 = 3
+pub const WPA_NOT_SENT: u32 = 4
+pub const WPA_GONE: u32 = 5
+pub const WPA_MIC_FAILURE: u32 = 6
+pub const ITEM_HEADER: u32 = 8
+
+/// `wifi_auth_mode` interne : WPA2-PSK et WPA2-PSK-SHA256.
+const AUTHMODE_PSK: u32 = 5
+const AUTHMODE_PSK_SHA256: u32 = 8
+/// Emplacements de l'IE RSN : deux AKM, deux chiffrements de groupe, quatre protections de gestion, puis
+/// les deux éléments courts (un par chiffrement de groupe).
+pub const IE_SLOTS: u32 = 18
+pub const IE_SHORT: u32 = 16
+pub const IE_SLOT: u32 = 32
+
+const APPIE_RSN: u32 = 4
+const WPA_WORDS: u32 = 27
+
+/// La table est prise au tas radio : la bibliothèque la libère à la fermeture.
+fn register_wpa() needs { chip.Chip, chip.Radio } fails { RadioError } {
+    let table = zeroed(WPA_WORDS * 4)
+    chip.Chip.copy(table, chip.Radio.table(4), WPA_WORDS * 4)
+    expect(chip.Radio.register_wpa(table), "rappels WPA")?
+}
+
+pub fn wpa_init() -> u32 needs { chip.Radio } {
+    // Vrai : un `false` ferait échouer le démarrage de la station.
+    let _ = chip.Radio.register_eapol_done(chip.Radio.table(6))
+    1
+}
+
+pub fn wpa_deinit() -> u32 needs { chip.Chip } { 1 }
+
+/// Range un élément dont le contenu est déjà dans le tampon.
+fn post(kind: u32, len: u32) -> bool needs { chip.Chip, chip.Radio } {
+    if peek(EAPOL) == 0 { return false }
+    let item = peek(EAPOL_BUFFER)
+    chip.Chip.write(item, len)
+    chip.Chip.write(item + 4, kind)
+    chip.kernel.queue_send(peek(EAPOL), item, 0)
+}
+
+fn copy_radio(to: u32, from: u32, len: u32) needs { chip.Radio } {
+    for i in 0..len { chip.Radio.store8(to + i, chip.Radio.load8(from + i)) }
+}
+
+/// L'élément `element` de la balise, copié à `to` ; rend sa longueur, au plus `room`.
+fn beacon_ie(bssid: u32, element: u32, to: u32, room: u32) -> u32 needs { chip.Radio } {
+    let ie = chip.Radio.sta_ie(bssid, element)
+    if ie == 0 { return 0 }
+    let len = 2 + chip.Radio.load8(ie + 1)
+    if len > room { return 0 }
+    copy_radio(to, ie, len)
+    len
+}
+
+/// Choisit l'IE préparé par `join`, l'annonce, et transmet à la tâche ce que le demandeur doit savoir :
+/// BSSID, AKM, groupe, protection, élément complet ou court, longueurs des éléments de la balise, puis les éléments.
+fn secure(bssid: u32) -> bool needs { chip.Chip, chip.Radio } {
+    let auth = chip.Radio.sta_authmode() & 255
+    if auth != AUTHMODE_PSK && auth != AUTHMODE_PSK_SHA256 { return false }
+    let akm: u32 = if auth == AUTHMODE_PSK { 0 } else { 1 }
+    // Indices de chiffrement du demandeur : 1 TKIP, 3 CCMP.
+    let cipher = chip.Radio.sta_group_cipher() & 255
+    if cipher != 1 && cipher != 3 { return false }
+    let group: u32 = if cipher == 3 { 0 } else { 1 }
+    let mgmt: u32 = if chip.Radio.sta_pmf() & 0xffff == 0 {
+        0
+    } else {
+        match chip.Radio.sta_mgmt_cipher() {
+            6 => 1,
+            10 => 2,
+            11 => 3,
+            // Comme l'original : 802.11w avec un chiffrement inconnu fait refuser le point d'accès.
+            _ => return false,
+        }
+    }
+    let complete = chip.Radio.sta_rsne_complete() & 255 != 0
+    let which = if complete { akm * 8 + group * 4 + mgmt } else { IE_SHORT + group }
+    // La bibliothèque attend deux octets libres avant l'élément.
+    let slot = peek(IE_BUFFER) + which * IE_SLOT
+    let len = chip.Radio.load8(slot + 3) + 2
+    if chip.Radio.set_appie(APPIE_RSN, slot, len, 1) != 0 { return false }
+    let body = peek(EAPOL_BUFFER) + ITEM_HEADER
+    copy_radio(body, bssid, 6)
+    chip.Radio.store8(body + 6, akm)
+    chip.Radio.store8(body + 7, group)
+    chip.Radio.store8(body + 8, mgmt)
+    chip.Radio.store8(body + 9, flag(complete))
+    let rsn = beacon_ie(bssid, 48, body + 16, 257)
+    let extended = beacon_ie(bssid, 244, body + 16 + rsn, 200)
+    chip.Chip.write(body + 12, rsn | (extended << 16))
+    post(WPA_CONNECT, 16 + rsn + extended)
+}
+
+pub fn wpa_connect(bssid: u32) -> u32 needs { chip.Chip, chip.Radio } {
+    poke(FOUR_WAY, 0)
+    if peek(SECURED) == 0 {
+        let _ = chip.Radio.unset_appie(APPIE_RSN)
+    } else if !secure(bssid) {
+        return 0xffffffff
+    }
+    chip.Radio.sta_connect(bssid)
+}
+
+pub fn wpa_connected(bssid: u32) needs { chip.Chip } {}
+
+pub fn wpa_disconnected(reason: u32) needs { chip.Chip, chip.Radio } {
+    poke(FOUR_WAY, 0)
+    let _ = post(WPA_GONE, 0)
+}
+
+pub fn wpa_rx_eapol(source: u32, buffer: u32, len: u32) -> u32 needs { chip.Chip, chip.Radio } {
+    let _ = source
+    if len > EAPOL_ITEM - ITEM_HEADER || peek(EAPOL) == 0 { return 0xffffffff }
+    copy_radio(peek(EAPOL_BUFFER) + ITEM_HEADER, buffer, len)
+    poke(FOUR_WAY, 1)
+    if post(WPA_FRAME, len) { 0 } else { 0xffffffff }
+}
+
+pub fn wpa_in_4way() -> u32 needs { chip.Chip, chip.Radio } { peek(FOUR_WAY) }
+
+pub fn wpa_parse_ie(ie: u32, len: u32, out: u32) -> u32 needs { chip.Chip, chip.Radio } {
+    if len < 2 || len > 257 { return 0xffffffff }
+    let data: [u8; 257] = [0u8; 257]
+    for i in 0..len { data[i.to_u64()] = (chip.Radio.load8(ie + i) & 255).to_u8() }
+    let .Some(found) = parse_ie(data[0..len.to_u64()]) else { return 0xffffffff }
+    let words: [u32; 9] = [found.proto, found.pairwise, found.group, found.key_mgmt, found.capabilities, 0, 0, found.group_mgmt, 0]
+    for i in 0..9u32 { chip.Chip.write(out + i * 4, words[i.to_u64()]) }
+    0
+}
+
+pub fn wpa_mic_failure(unicast: u32) -> u32 needs { chip.Chip, chip.Radio } {
+    chip.Radio.store8(peek(EAPOL_BUFFER) + ITEM_HEADER, unicast & 1)
+    let _ = post(WPA_MIC_FAILURE, 1)
+    0
+}
+
+pub fn wpa_config_done() -> u32 needs { chip.Chip } { 0 }
+
+pub fn wpa_clear_pmksa() needs { chip.Chip } {}
+
+pub fn wpa_config_reload() needs { chip.Chip } {}
+
+pub fn w_eapol_tx_done(buffer: u32, len: u32, failed: u32) needs { chip.Chip, chip.Radio } {
+    if len > EAPOL_ITEM - ITEM_HEADER || peek(EAPOL) == 0 { return }
+    copy_radio(peek(EAPOL_BUFFER) + ITEM_HEADER, buffer, len)
+    let _ = post(if failed & 255 == 0 { WPA_SENT } else { WPA_NOT_SENT }, len)
+}

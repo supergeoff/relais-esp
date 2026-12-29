@@ -1,0 +1,217 @@
+namespace chip.screen
+
+// SPI2 en QSPI à 40 MHz, DMA par GDMA canal 0 : réglages d'esp-hal 1.3 et de son adaptateur CO5300.
+
+const SPI: u32 = 0x60024000
+const CMD: u32 = SPI
+const ADDR: u32 = SPI + 0x04
+const CTRL: u32 = SPI + 0x08
+const CLOCK: u32 = SPI + 0x0c
+const USER: u32 = SPI + 0x10
+const USER1: u32 = SPI + 0x14
+const USER2: u32 = SPI + 0x18
+const MS_DLEN: u32 = SPI + 0x1c
+const MISC: u32 = SPI + 0x20
+const DMA_CONF: u32 = SPI + 0x30
+const DMA_INT_CLR: u32 = SPI + 0x38
+const CLK_GATE: u32 = SPI + 0xe8
+const UPDATE: u32 = 1 << 23
+const USR: u32 = 1 << 24
+/// Erreurs de FIFO du DMA (0, 1, 17, 18) et fin de transfert (12).
+const DMA_INTS: u32 = 0x61003
+const GDMA: u32 = 0x6003f000
+const OUT_CONF0: u32 = GDMA + 0x60
+const OUT_CONF1: u32 = GDMA + 0x64
+const OUT_INT_RAW: u32 = GDMA + 0x68
+const OUT_INT_CLR: u32 = GDMA + 0x74
+const OUT_FIFO: u32 = GDMA + 0x78
+const FIFO_EMPTY: u32 = 1 << 5
+const DESCRIPTOR_ERROR: u32 = 1 << 2
+const OUT_LINK: u32 = GDMA + 0x80
+const OUT_PERI_SEL: u32 = GDMA + 0xa8
+
+const RESET_PIN: u32 = 1
+const BUFFER_BYTES: u32 = 4096
+/// Un descripteur porte au plus 4 095 octets ; 4 092 garde le second aligné.
+const DESCRIPTOR_BYTES: u32 = 4092
+const TIMEOUT_US: u64 = 100000
+
+// Bloc en RAM interne : tampon suivant, transfert en cours, deux tampons et leurs deux descripteurs.
+const NEXT: u32 = 0
+const BUSY: u32 = 4
+const DESCRIPTORS: u32 = 8
+const BUFFERS: u32 = 56
+const BLOCK_BYTES: u32 = BUFFERS + 2 * BUFFER_BYTES
+
+fn set(at: u32, bits: u32) needs { chip.sleep.Soc } { chip.sleep.Soc.write(at, chip.sleep.Soc.read(at) | bits) }
+
+fn clear(at: u32, bits: u32) needs { chip.sleep.Soc } { chip.sleep.Soc.write(at, chip.sleep.Soc.read(at) & (bits ^ 0xffffffff)) }
+
+/// Relie une broche à un signal de SPI2 ; le périphérique pilote la sortie.
+fn route(pin: u32, signal: u32) needs { chip.sleep.Soc } {
+    chip.sleep.Soc.write(0x60009004 + pin * 4, (1 << 12) | (2 << 10) | (1 << 9))
+    chip.sleep.Soc.write(0x60004554 + pin * 4, signal)
+    let bank = if pin < 32 { 0x60004024u32 } else { 0x60004030u32 }
+    chip.sleep.Soc.write(bank, 1u32 << (pin % 32))
+}
+
+/// Prend les broches, SPI2 et le DMA ; rend le bloc à donner à `Panel.Qspi`, `None` sans mémoire.
+pub fn open() -> Option<u32> needs { chip.Chip } {
+    let block = chip.kernel.calloc(BLOCK_BYTES)
+    if block == 0 { return .None }
+    provide { chip.sleep.Soc.Live } { power() }
+    chip.gdma.open()
+    provide { chip.sleep.Soc.Live } { configure() }
+    .Some(block)
+}
+
+pub fn power() needs { chip.sleep.Soc } {
+    // Reset haut avant de devenir une sortie : la dalle n'est pas remise à zéro ici.
+    chip.gpio.reset_line(RESET_PIN)
+    // Horloge puis reset de SPI2.
+    set(0x600c0018, 1 << 6)
+    set(0x600c0020, 1 << 6)
+    clear(0x600c0020, 1 << 6)
+}
+
+/// SPI2 en mode 0 à 40 MHz, ses broches et son canal de DMA.
+pub fn configure() needs { chip.sleep.Soc } {
+    set(CLK_GATE, 7)
+    // APB 80 MHz divisé par 2.
+    chip.sleep.Soc.write(CLOCK, (1 << 12) | 1)
+    clear(CTRL, (1 << 18) | (1 << 19) | (1 << 20))
+    chip.sleep.Soc.write(MISC, 0)
+    chip.sleep.Soc.write(SPI + 0xe0, 0)
+    // SCK, CS, puis SIO0 à SIO3.
+    route(38, 101)
+    route(12, 110)
+    route(4, 103)
+    route(5, 102)
+    route(6, 105)
+    route(7, 104)
+    // Canal de sortie : rafales de données et de descripteurs, vers SPI2.
+    chip.sleep.Soc.write(OUT_CONF0, (1 << 3) | (1 << 4) | (1 << 5))
+    chip.sleep.Soc.write(OUT_PERI_SEL, 0)
+    // Le DMA vérifie qu'un descripteur lui appartient.
+    set(OUT_CONF1, 1 << 12)
+}
+
+fn finish(block: u32) -> bool needs { chip.Chip } {
+    if chip.Chip.read(block + BUSY) == 0 { return true }
+    let limit = chip.kernel.now_us() + TIMEOUT_US
+    let done = loop {
+        // L'heure d'abord : une tâche écartée longtemps ne doit pas croire à un retard.
+        let late = chip.kernel.now_us() > limit
+        if chip.Chip.read(CMD) & USR == 0 { break true }
+        if late { break false }
+    }
+    chip.Chip.write(block + BUSY, 0)
+    done
+}
+
+/// Chaîne les descripteurs du tampon `n` pour `bytes` octets et arme le DMA.
+fn arm(block: u32, n: u32, bytes: u32) needs { chip.Chip, chip.sleep.Soc } {
+    let descriptor = block + DESCRIPTORS + n * 24
+    let buffer = block + BUFFERS + n * BUFFER_BYTES
+    let first = if bytes > DESCRIPTOR_BYTES { DESCRIPTOR_BYTES } else { bytes }
+    let size = (first + 3) & 0xfffffffc
+    let last = first == bytes
+    // Propriété au DMA ; fin de trame sur le dernier.
+    chip.Chip.write(descriptor, size | (first << 12) | (if last { 1u32 << 30 } else { 0 }) | (1 << 31))
+    chip.Chip.write(descriptor + 4, buffer)
+    chip.Chip.write(descriptor + 8, if last { 0 } else { descriptor + 12 })
+    if !last {
+        let rest = bytes - first
+        chip.Chip.write(descriptor + 12, ((rest + 3) & 0xfffffffc) | (rest << 12) | (1 << 30) | (1 << 31))
+        chip.Chip.write(descriptor + 16, buffer + first)
+        chip.Chip.write(descriptor + 20, 0)
+    }
+    set(OUT_CONF0, 1)
+    clear(OUT_CONF0, 1)
+    chip.Chip.write(OUT_INT_CLR, 0xffffffff)
+    chip.Chip.write(OUT_LINK, descriptor & 0xfffff)
+    chip.Chip.write(OUT_LINK, (descriptor & 0xfffff) | (1 << 21))
+}
+
+fn update() needs { chip.Chip } {
+    chip.Chip.write(CMD, UPDATE)
+    while chip.Chip.read(CMD) & UPDATE != 0 {}
+}
+
+/// Attend les premiers octets dans la FIFO du DMA ; faux si le DMA refuse ses descripteurs.
+fn filled() -> bool needs { chip.Chip } {
+    let limit = chip.kernel.now_us() + TIMEOUT_US
+    loop {
+        let late = chip.kernel.now_us() > limit
+        let events = chip.Chip.read(OUT_INT_RAW)
+        if chip.Chip.read(OUT_FIFO) & FIFO_EMPTY == 0 || events != 0 { break events & DESCRIPTOR_ERROR == 0 }
+        if late { break false }
+    }
+}
+
+/// Décrit une transaction : opcode et adresse sur une ligne, puis `bytes` octets, sur quatre si `quad`.
+pub fn describe(register: u8, bytes: u32, quad: bool) needs { chip.sleep.Soc } {
+    let lanes: u32 = if quad { 1 << 13 } else { 1 << 17 }
+    // Commande, adresse, CS préparé (valeur de reset) et tenu ; données seulement s'il y en a.
+    let phases: u32 = (1 << 31) | (1 << 30) | (1 << 7) | (1 << 6) | (if bytes > 0 { 1u32 << 27 } else { 0 })
+    chip.sleep.Soc.write(USER, phases | lanes)
+    if quad { set(CTRL, 1 << 15) } else { clear(CTRL, 1 << 15) }
+    // Le reste de USER1 et USER2 garde les valeurs de reset, comme esp-hal.
+    chip.sleep.Soc.write(USER2, (7u32 << 28) | (1 << 27) | (if quad { 0x32u32 } else { 0x02 }))
+    chip.sleep.Soc.write(USER1, (23u32 << 27) | 0x410007)
+    chip.sleep.Soc.write(ADDR, register.to_u32() << 16)
+    chip.sleep.Soc.write(MS_DLEN, if bytes > 0 { bytes * 8 - 1 } else { 0 })
+}
+
+/// Une transaction avec les données du tampon `n`.
+fn start(block: u32, n: u32, register: u8, bytes: u32, quad: bool) -> bool needs { chip.Chip, chip.sleep.Soc } {
+    describe(register, bytes, quad)
+    set(DMA_CONF, (1 << 27) | (1 << 28))
+    if bytes > 0 {
+        arm(block, n, bytes)
+        if !filled() { return false }
+    }
+    set(DMA_CONF, (1u32 << 29) | (1 << 30) | (1 << 31))
+    clear(DMA_CONF, (1u32 << 29) | (1 << 30) | (1 << 31))
+    chip.Chip.write(DMA_INT_CLR, DMA_INTS)
+    update()
+    chip.Chip.write(CMD, USR)
+    chip.Chip.write(block + BUSY, 1)
+    true
+}
+
+/// La dalle de la puce ; `block` vient d'`open`. Chaque écriture remplit un tampon pendant que
+/// l'autre part.
+pub layer Panel.Qspi(block: u32): Panel needs { chip.Chip } {
+    fn command(register: u8, data: [u8]) -> bool {
+        let n = chip.Chip.read(block + NEXT)
+        let buffer = block + BUFFERS + n * BUFFER_BYTES
+        let bytes = data.len().to_u32()
+        // Les paramètres de la dalle tiennent en un mot.
+        let word = loop (i: u64 = 0, acc: u32 = 0) {
+            if i >= data.len() { break acc }
+            continue(i + 1, acc | (data[i].to_u32() << (i.to_u32() * 8)))
+        }
+        chip.Chip.write(buffer, word)
+        if !finish(block) { return false }
+        chip.Chip.write(block + NEXT, 1 - n)
+        provide { chip.sleep.Soc.Live } { start(block, n, register, bytes, false) }
+    }
+    fn pixels(register: u8, data: [u16]) -> bool {
+        let n = chip.Chip.read(block + NEXT)
+        let buffer = block + BUFFERS + n * BUFFER_BYTES
+        chip.Chip.pixels(buffer, data)
+        if !finish(block) { return false }
+        chip.Chip.write(block + NEXT, 1 - n)
+        provide { chip.sleep.Soc.Live } { start(block, n, register, data.len().to_u32() * 2, true) }
+    }
+    fn reset(high: bool) {
+        let _ = finish(block)
+        chip.Chip.write(if high { 0x60004008 } else { 0x6000400c }, 1u32 << RESET_PIN)
+    }
+    fn delay_ms(ms: u32) {
+        let _ = finish(block)
+        chip.kernel.sleep_ms(ms)
+    }
+    fn wait() -> bool { finish(block) }
+}

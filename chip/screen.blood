@@ -1,0 +1,231 @@
+namespace chip.screen
+
+// Le pilote du CO5300 466x466, sans le matériel : commandes, contrôles et découpage des pixels.
+// Pour dessiner : `open` (screen_qspi.blood), `Screen.new`, `init`, puis `write_area` et `wait`.
+
+const SLPIN: u8 = 0x10
+const SLPOUT: u8 = 0x11
+const DISPOFF: u8 = 0x28
+const DISPON: u8 = 0x29
+const CASET: u8 = 0x2a
+const RASET: u8 = 0x2b
+const RAMWR: u8 = 0x2c
+const MADCTL: u8 = 0x36
+const COLMOD: u8 = 0x3a
+const RAMWRC: u8 = 0x3c
+const WRDISBV: u8 = 0x51
+
+pub const WIDTH: u16 = 466
+pub const HEIGHT: u16 = 466
+const COLUMN_OFFSET: u16 = 6
+const ROW_OFFSET: u16 = 0
+pub const BRIGHTNESS: u8 = 255
+/// Pixels d'un transfert : 4 096 octets.
+pub const CHUNK_PIXELS: u64 = 2048
+
+@derive(Copy, Eq)
+pub enum Rotation {
+    Deg0
+    Deg90
+    Deg180
+    Deg270
+}
+
+/// Réglage de MADCTL ; les miroirs suivent les axes logiques après rotation.
+@derive(Copy, Eq)
+pub struct Orientation {
+    rotation: Rotation
+    mirror_x: bool
+    mirror_y: bool
+    bgr: bool
+}
+
+pub fn Orientation.upright() -> Orientation {
+    Orientation { rotation: .Deg0, mirror_x: false, mirror_y: false, bgr: false }
+}
+
+pub fn Orientation.swaps_axes(o: Orientation) -> bool {
+    o.rotation == .Deg90 || o.rotation == .Deg270
+}
+
+/// Valeur du registre 0x36.
+pub fn Orientation.madctl(o: Orientation) -> u8 {
+    let my: u8 = 0x80
+    let mx: u8 = 0x40
+    let mv: u8 = 0x20
+    let value: u8 = match o.rotation {
+        Rotation.Deg0 => 0,
+        Rotation.Deg90 => my | mv,
+        Rotation.Deg180 => my | mx,
+        Rotation.Deg270 => mx | mv,
+    }
+    if o.mirror_x { value = value ^ (if o.swaps_axes() { my } else { mx }) }
+    if o.mirror_y { value = value ^ (if o.swaps_axes() { mx } else { my }) }
+    if o.bgr { value = value | 0x08 }
+    value
+}
+
+@derive(Copy, Eq)
+pub enum ScreenError {
+    /// Un transfert n'a pas fini.
+    Transfer
+    InvalidSize
+    Unaligned
+    OutOfBounds
+    InvalidDataLength
+    NotInitialized
+}
+
+pub fn ScreenError.name(e: ScreenError) -> str {
+    match e {
+        ScreenError.Transfer => "Spi",
+        ScreenError.InvalidSize => "InvalidSize",
+        ScreenError.Unaligned => "Unaligned",
+        ScreenError.OutOfBounds => "OutOfBounds",
+        ScreenError.InvalidDataLength => "InvalidDataLength",
+        ScreenError.NotInitialized => "NotInitialized",
+    }
+}
+
+/// Le câblage de la dalle. Une écriture peut rendre la main avant la fin de son transfert.
+pub service Panel {
+    fn command(register: u8, data: [u8]) -> bool
+    /// Pixels RGB565, envoyés octet fort d'abord sur quatre lignes.
+    fn pixels(register: u8, data: [u16]) -> bool
+    fn reset(high: bool)
+    fn delay_ms(ms: u32)
+    /// Attend la fin du dernier transfert commencé.
+    fn wait() -> bool
+}
+
+pub struct Screen {
+    priv initialized: bool
+    priv orientation: Orientation
+}
+
+pub fn Screen.new() -> Screen { Screen { initialized: false, orientation: Orientation.upright() } }
+
+fn command(register: u8, data: [u8]) needs { Panel } fails { ScreenError } {
+    if !Panel.command(register, data) { fail ScreenError.Transfer }
+}
+
+fn value(register: u8, byte: u8) needs { Panel } fails { ScreenError } {
+    let data: [u8; 1] = [byte]
+    command(register, data)?
+}
+
+/// Reset matériel puis séquence d'initialisation du BSP Waveshare 1.75C ; dalle allumée à la fin.
+pub fn Screen.init(mut s: Screen) needs { Panel } fails { ScreenError } {
+    s.initialized = false
+    Panel.reset(false)
+    Panel.delay_ms(10)
+    Panel.reset(true)
+    Panel.delay_ms(150)
+    s.orientation = Orientation.upright()
+    value(MADCTL, s.orientation.madctl())?
+    value(COLMOD, 0x55)?
+    // Page 0x20 du fabricant, mode SPI, TE, contrôle et valeur de la luminosité.
+    value(0xfe, 0x20)?
+    value(0x19, 0x10)?
+    value(0x1c, 0xa0)?
+    value(0xfe, 0x00)?
+    value(0xc4, 0x80)?
+    value(COLMOD, 0x55)?
+    value(0x35, 0x00)?
+    value(0x53, 0x20)?
+    value(WRDISBV, BRIGHTNESS)?
+    value(0x63, 0xff)?
+    window(s, 0, 0, WIDTH, HEIGHT)?
+    Panel.delay_ms(600)
+    let none: [u8; 0] = []
+    command(SLPOUT, none)?
+    Panel.delay_ms(600)
+    command(DISPON, none)?
+    s.initialized = true
+}
+
+fn ready(s: Screen) fails { ScreenError } {
+    if !s.initialized { fail ScreenError.NotInitialized }
+}
+
+/// Refuse avant toute écriture une région vide, impaire ou hors de la dalle ; rend son nombre de pixels.
+fn area(x: u16, y: u16, width: u16, height: u16) -> u64 fails { ScreenError } {
+    if width == 0 || height == 0 { fail ScreenError.InvalidSize }
+    if (x | y | width | height) & 1 != 0 { fail ScreenError.Unaligned }
+    if x.to_u32() + width.to_u32() > WIDTH.to_u32() || y.to_u32() + height.to_u32() > HEIGHT.to_u32() {
+        fail ScreenError.OutOfBounds
+    }
+    width.to_u64() * height.to_u64()
+}
+
+fn range(register: u8, start: u16, length: u16) needs { Panel } fails { ScreenError } {
+    let end = start + length - 1
+    let data: [u8; 4] = [(start >> 8).to_u8(), (start & 0xff).to_u8(), (end >> 8).to_u8(), (end & 0xff).to_u8()]
+    command(register, data)?
+}
+
+fn window(s: Screen, x: u16, y: u16, width: u16, height: u16) needs { Panel } fails { ScreenError } {
+    let swapped = s.orientation.swaps_axes()
+    range(CASET, x + (if swapped { ROW_OFFSET } else { COLUMN_OFFSET }), width)?
+    range(RASET, y + (if swapped { COLUMN_OFFSET } else { ROW_OFFSET }), height)?
+}
+
+/// Envoie le rectangle : `data` porte ses `width * height` pixels, ligne après ligne.
+pub fn Screen.write_area(s: Screen, x: u16, y: u16, width: u16, height: u16, data: [u16]) needs { Panel } fails { ScreenError } {
+    let expected = area(x, y, width, height)?
+    if data.len() != expected { fail ScreenError.InvalidDataLength }
+    ready(s)?
+    window(s, x, y, width, height)?
+    loop (done: u64 = 0) {
+        if done >= expected { break }
+        let end = if expected - done > CHUNK_PIXELS { done + CHUNK_PIXELS } else { expected }
+        if !Panel.pixels(if done == 0 { RAMWR } else { RAMWRC }, data[done..end]) { fail ScreenError.Transfer }
+        continue(end)
+    }
+}
+
+/// Attend que le dernier pixel soit parti.
+pub fn Screen.wait(s: Screen) needs { Panel } fails { ScreenError } {
+    let _ = s.initialized
+    if !Panel.wait() { fail ScreenError.Transfer }
+}
+
+fn control(s: Screen, register: u8, data: [u8]) needs { Panel } fails { ScreenError } {
+    ready(s)?
+    command(register, data)?
+}
+
+pub fn Screen.set_brightness(s: Screen, brightness: u8) needs { Panel } fails { ScreenError } {
+    let data: [u8; 1] = [brightness]
+    control(s, WRDISBV, data)?
+}
+
+pub fn Screen.display_on(s: Screen) needs { Panel } fails { ScreenError } {
+    let none: [u8; 0] = []
+    control(s, DISPON, none)?
+}
+
+pub fn Screen.display_off(s: Screen) needs { Panel } fails { ScreenError } {
+    let none: [u8; 0] = []
+    control(s, DISPOFF, none)?
+}
+
+/// Endort la dalle et attend les 120 ms qu'elle demande.
+pub fn Screen.sleep_in(s: Screen) needs { Panel } fails { ScreenError } {
+    let none: [u8; 0] = []
+    control(s, SLPIN, none)?
+    Panel.delay_ms(120)
+}
+
+pub fn Screen.sleep_out(s: Screen) needs { Panel } fails { ScreenError } {
+    let none: [u8; 0] = []
+    control(s, SLPOUT, none)?
+    Panel.delay_ms(120)
+}
+
+/// L'image est à redessiner en entier après un changement.
+pub fn Screen.set_orientation(mut s: Screen, orientation: Orientation) needs { Panel } fails { ScreenError } {
+    let data: [u8; 1] = [orientation.madctl()]
+    control(s, MADCTL, data)?
+    s.orientation = orientation
+}

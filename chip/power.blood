@@ -1,0 +1,392 @@
+namespace chip.power
+
+// La batterie et la veille (src/bin/main/power.rs, rest.rs) : la jauge et sa tâche, le verrou
+// d'éveil, la veille légère automatique d'esp-rtos, la veille profonde et la cause du réveil. Les
+// décisions pures sont dans `badge.power_logic` et `badge.rest`.
+
+const AWAKE_PERIOD_MS: u32 = 5000
+const REST_PERIOD_MS: u32 = 60000
+/// Attente la plus longue des broches de réveil, après quoi une broche active n'est pas armée.
+const REST_LIMIT_MS: u32 = 5000
+const REST_STEP_MS: u32 = 10
+const FREEZE_WAIT_MS: u32 = 100
+/// Attente la plus longue de la tâche du bus : repos ou retour des codecs, puis arrêt complet.
+const CODECS_WAIT_MS: u32 = 500
+const BUS_WAIT_MS: u32 = 1000
+/// Toute la descente vers la veille profonde, ses propres délais compris : au-delà, la carte redémarre.
+pub const SLEEP_LIMIT_MS: u32 = 40000
+/// Arrêt le plus long du Bluetooth avant la veille profonde.
+pub const STOP_LIMIT_MS: u32 = 5000
+/// Plus long que l'annonce du repos : le contrôleur s'est réveillé au moins une fois.
+pub const CONTROLLER_WAKE_MS: u32 = 1100
+pub const ADVERTISING_STOP_MS: u32 = 200
+/// Attente la plus longue sans échéance ; la jauge la termine avant.
+pub const IDLE_MS: u64 = 3600000
+/// Sommeil léger le plus court (`ESP_RTOS_CONFIG_LIGHT_SLEEP_MIN_US`).
+const LIGHT_SLEEP_MIN_US: u64 = 1000
+const PWR_PRESSED: u32 = 0x50575221
+/// Mot en mémoire RTC rapide, gardé à travers un redémarrage logiciel.
+const PRESSED: u32 = 0x600fe000
+const GPIO_IN: u32 = 0x6000403c
+const GPIO_PIN0: u32 = 0x60004074
+const FOREVER: u64 = 0xffffffffffffffff
+/// Comme le tactile et les boutons, au-dessus de l'écran et de l'hôte Bluetooth : leur calcul ferait
+/// dépasser le délai d'une lecture I2C.
+const PRIORITY: u32 = 3
+const STACK_BYTES: u32 = 8192
+
+// Bloc d'état : chien de garde de la descente armé, repos, échantillon (présent, charge ou 255, USB),
+// bus, sémaphore du changement de repos, sémaphore des lectures, puis la tâche du
+// bus : demande de codecs, demande d'arrêt, sémaphores de la demande, des codecs et de l'arrêt faits.
+const GUARDED: u32 = 0
+const RESTING: u32 = 4
+const SAMPLED_AT_ALL: u32 = 8
+const PERCENT: u32 = 12
+const USB: u32 = 16
+const BUS: u32 = 20
+const PACE: u32 = 24
+pub const SAMPLED: u32 = 28
+const WANT_CODECS: u32 = 32
+const WANT_STOP: u32 = 36
+const ASKED: u32 = 40
+const CODECS_DONE: u32 = 44
+const STOPPED: u32 = 48
+const BYTES: u32 = 52
+const NO_PERCENT: u32 = 255
+
+// --- Démarrage. ---
+
+/// La cause du réveil, comme `esp_hal::init` puis `woken_by` : à appeler une fois, au démarrage.
+@derive(Copy)
+pub struct Wake {
+    pub key: Option<badge.button.Key>
+    /// 1 pour PWR, 2 pour le tactile, 3 pour BOOT, 0 sinon, comme le journal les numérote.
+    pub cause: u8
+}
+
+/// Lit la cause, lâche les pads de réveil, applique les réglages de base et étalonne l'horloge lente.
+pub fn start_up() -> Wake needs { chip.sleep.Soc } {
+    let reason = chip.sleep.Soc.read(chip.sleep.RESET_STATE) & 0x3f
+    let reset: badge.power_logic.Reset = match reason {
+        5 => .DeepSleep,
+        3 | 12 => .Software,
+        _ => .Other,
+    }
+    let pressed = chip.sleep.Soc.read(PRESSED) == PWR_PRESSED
+    chip.sleep.Soc.write(PRESSED, 0)
+    // La cause du réveil n'est lue qu'après une veille profonde.
+    let deep = reset == .DeepSleep
+    let pwr = deep && chip.sleep.caused_wakeup(chip.sleep.PIN_PWR)
+    let boot = deep && chip.sleep.caused_wakeup(chip.sleep.PIN_BOOT)
+    let touch = deep && chip.sleep.caused_wakeup(chip.sleep.PIN_TOUCH)
+    let key = badge.power_logic.wake_key(reset, pressed, boot, pwr)
+    let cause: u8 = match key {
+        .Some(.Pwr) => 1,
+        .Some(.Boot) => 3,
+        .None => if touch { 2 } else { 0 },
+    }
+    if deep { chip.sleep.release_wake_pads() }
+    chip.sleep.trim_bandgap()
+    chip.sleep.base_settings()
+    chip.sleep.clear(chip.sleep.WAKEUP_STATE, 0x1ffffu32 << 15)
+    let _ = chip.sleep.calibrate_slow_clock()
+    Wake { key, cause }
+}
+
+/// L'état partagé. Prend un verrou d'éveil, que le repos rend (`chip.kernel.awake_release`) et que son
+/// retour reprend : la veille automatique n'agit que pendant le repos.
+/// `None` sans mémoire.
+pub fn open(bus: u32) -> Option<u32> needs { chip.Chip } {
+    let block = chip.kernel.calloc(BYTES)
+    if block == 0 { return .None }
+    for word in [PACE, SAMPLED, ASKED, CODECS_DONE, STOPPED] {
+        let sem = chip.kernel.sem_new(1, 0)
+        if sem == 0 { return .None }
+        chip.Chip.write(block + word, sem)
+    }
+    chip.kernel.awake_acquire()
+    chip.Chip.write(block + BUS, bus)
+    .Some(block)
+}
+
+// --- Repos. ---
+
+pub fn resting(state: u32) -> bool needs { chip.Chip } { chip.Chip.read(state + RESTING) != 0 }
+
+/// Change l'allure des tâches qui interrogent : 60 s pendant le repos.
+pub fn set_resting(state: u32, rest: bool) needs { chip.Chip } {
+    chip.Chip.write(state + RESTING, if rest { 1 } else { 0 })
+    let _ = chip.kernel.sem_give(chip.Chip.read(state + PACE))
+}
+
+// --- L'alimentation des codecs. ---
+
+/// ALDO1 est coupé après une veille profonde : le rallumer (10 ms avant de parler aux codecs), comme
+/// le début d'`init_codec` de l'original, avant la première lecture de la jauge.
+pub fn codecs_supply() needs { chip.Chip, chip.i2c.Bus, Report } {
+    match try chip.axp2101.set_aldo1(true) {
+        .Ok(wrote) => {
+            if wrote {
+                Report.line("Audio: ALDO1 switched back on")
+                chip.kernel.sleep_ms(10)
+            }
+        }
+        .Err(e) => {
+            let why = e.text()
+            Report.line("Audio: could not switch ALDO1 on: ${why}")
+        }
+    }
+}
+
+// --- La jauge. ---
+
+/// La charge en pour cent, si elle a été lue, et la présence de l'USB.
+@derive(Copy, Eq)
+pub struct Reading {
+    pub percent: Option<u8>
+    pub usb: bool
+}
+
+/// Une lecture ratée n'est pas publiée, et sans batterie la dernière charge reste.
+pub fn merge(last: Option<Reading>, t: chip.axp2101.Telemetry) -> Reading {
+    let percent: Option<u8> = match t.battery_percent {
+        .Some(p) => .Some(p),
+        .None => match last { .Some(r) => r.percent, .None => .None },
+    }
+    Reading { percent, usb: t.usb_present }
+}
+
+pub fn sample(state: u32) -> Option<Reading> needs { chip.Chip } {
+    if chip.Chip.read(state + SAMPLED_AT_ALL) == 0 { return .None }
+    let p = chip.Chip.read(state + PERCENT)
+    let percent: Option<u8> = if p == NO_PERCENT { .None } else { .Some(p.to_u8()) }
+    .Some(Reading { percent, usb: chip.Chip.read(state + USB) != 0 })
+}
+
+fn publish(state: u32, t: chip.axp2101.Telemetry) needs { chip.Chip } {
+    let r = merge(sample(state), t)
+    chip.Chip.write(state + PERCENT, match r.percent { .Some(p) => p.to_u32(), .None => NO_PERCENT })
+    chip.Chip.write(state + USB, if r.usb { 1 } else { 0 })
+    chip.Chip.write(state + SAMPLED_AT_ALL, 1)
+    let _ = chip.kernel.sem_give(chip.Chip.read(state + SAMPLED))
+    chip.kernel.app_signal()
+}
+
+/// Un tour de `poll_axp2101`. Rend vrai quand la puce a répondu à la sonde, et la lecture.
+pub fn poll(probed: bool) -> (bool, Option<chip.axp2101.Telemetry>) needs { chip.i2c.Bus, Report } {
+    let known = probed || match try chip.axp2101.probe() {
+        .Ok(_) => {
+            Report.line("AXP2101: addr=0x34 id=0x4A")
+            true
+        }
+        .Err(e) => {
+            let why = e.text()
+            Report.line("AXP2101: probe failed: ${why}")
+            false
+        }
+    }
+    if !known { return (false, .None) }
+    match try chip.axp2101.sample() {
+        .Ok(t) => {
+            let text = t.line()
+            Report.line("AXP2101: ${text}")
+            (true, .Some(t))
+        }
+        .Err(e) => {
+            let why = e.text()
+            Report.line("AXP2101: sample failed: ${why}")
+            (true, .None)
+        }
+    }
+}
+
+pub fn start_gauge(state: u32) -> bool needs { chip.Chip } {
+    chip.kernel.task_spawn_driver(chip.Chip.entry(11), state, PRIORITY, STACK_BYTES) != 0
+}
+
+pub fn gauge_task(state: u32) needs { chip.Chip } {
+    let pace = chip.Chip.read(state + PACE)
+    provide { chip.i2c.Bus.Live(chip.Chip.read(state + BUS)), Report.Live } {
+        // `state` ne vaut 0 que dans le `main` d'essai, qui ne fait qu'émettre la tâche.
+        loop (probed = false) {
+            if state == 0 { break }
+            let (known, got) = poll(probed)
+            if got is .Some(t) { publish(state, t) }
+            let _ = chip.kernel.sem_take(pace, if resting(state) { REST_PERIOD_MS } else { AWAKE_PERIOD_MS })
+            continue(known)
+        }
+    }
+}
+
+/// Vrai quand la veille doit attendre : la première lecture de la jauge, ou une activité.
+pub fn blocked(state: u32, activity: badge.power_logic.Activity) -> bool needs { chip.Chip } {
+    badge.power_logic.awaits_gauge(sample(state).is_some(), chip.kernel.now_us() / 1000)
+        || badge.power_logic.blocker(activity).is_some()
+}
+
+// --- Veille légère automatique (crochet d'inactivité d'esp-rtos). ---
+
+/// Dort jusqu'à la prochaine échéance si aucun verrou n'est tenu et qu'elle est assez loin.
+/// Faux quand elle n'a pas dormi : un verrou, une échéance trop proche ou une veille refusée.
+pub fn idle_sleep() -> bool needs { chip.Chip, chip.sleep.Soc, chip.sleep.Radio } {
+    let ps = chip.Chip.lock()
+    let slept = false
+    if !chip.kernel.awake_held() {
+        let next = chip.kernel.idle_deadline()
+        let now = chip.kernel.now_us()
+        if next == FOREVER || (next > now && next - now >= LIGHT_SLEEP_MIN_US) {
+            let wake_in_us: Option<u64> = if next == FOREVER { .None } else { .Some(next - now) }
+            let pins = chip.sleep.listening_pins()
+            slept = !chip.sleep.enter(chip.sleep.Request { deep: false, wake_in_us, pins })
+        }
+    }
+    chip.Chip.unlock(ps)
+    slept
+}
+
+/// La tâche de plus basse priorité : elle ne tourne que quand toutes les autres attendent. Sans
+/// sommeil, elle attend comme esp-rtos la prochaine interruption.
+pub fn start_light_sleep() -> bool needs { chip.Chip } {
+    chip.kernel.task_spawn(chip.Chip.entry(12), 1, 0, STACK_BYTES) != 0
+}
+
+pub fn light_sleep_task(run: u32) needs { chip.Chip } {
+    provide { chip.sleep.Soc.Live, chip.sleep.Radio.Live } {
+        // `run` ne vaut 0 que dans le `main` d'essai, qui ne fait qu'émettre la tâche.
+        loop (n = run) {
+            if n == 0 { break }
+            chip.kernel.awake_wait()
+            if !idle_sleep() { chip.Chip.waiti() }
+            continue(n)
+        }
+    }
+}
+
+// --- Veille profonde. ---
+
+/// Arme le chien de garde pour une descente vers la veille profonde : une étape qui ne finit pas
+/// redémarre la carte au lieu de la laisser éveillée, écran noir. À appeler au début de la descente
+/// (`SLEEP_LIMIT_MS`), et autour de l'arrêt du Bluetooth (`STOP_LIMIT_MS`, puis `unguard`).
+pub fn guard_sleep(state: u32, limit_ms: u32) needs { chip.Chip } {
+    chip.kernel.rwdt_arm(limit_ms)
+    chip.Chip.write(state + GUARDED, 1)
+}
+
+pub fn unguard(state: u32) needs { chip.Chip } {
+    chip.kernel.rwdt_disarm()
+    chip.Chip.write(state + GUARDED, 0)
+}
+
+/// Les files qu'il faut vider pendant la descente.
+@derive(Copy)
+pub struct Queues {
+    pub buttons: u32
+    pub touch: u32
+}
+
+/// Vide les files ; `Some` après un appui, vrai quand PWR en était.
+fn drain(q: Queues, mut press: Option<bool>) needs { chip.Chip } {
+    loop (n: u32 = 0) {
+        let Some(event) = chip.touch.next(q.touch, 0) else { break }
+        if event is .Press(_, _) && press.is_none() { press = .Some(false) }
+        continue(n)
+    }
+    loop (n: u32 = 0) {
+        let Some((key, _)) = chip.buttons.next(q.buttons, 0) else { break }
+        press = .Some((press ?? false) || key == .Pwr)
+        continue(n)
+    }
+}
+
+/// Redémarre comme le ferait un réveil ; `pwr` le fait compter comme un réveil par PWR.
+pub fn restart(pwr: bool) needs { chip.Chip } {
+    if pwr { chip.Chip.write(PRESSED, PWR_PRESSED) }
+    chip.kernel.rwdt_disarm()
+    chip.Chip.reset()
+}
+
+/// Les trois broches au repos : tactile et BOOT hauts, PWR bas.
+pub fn at_rest(levels: u32) -> [bool; 3] {
+    [levels & (1u32 << chip.sleep.PIN_TOUCH) != 0, levels & (1u32 << chip.sleep.PIN_BOOT) != 0,
+        levels & (1u32 << chip.sleep.PIN_PWR) == 0]
+}
+
+/// Attend que les broches de réveil reposent, 5 s au plus, et rend celles à armer. Un appui pendant
+/// l'attente redémarre aussitôt, pour ne pas être perdu.
+fn wait_for_rest(q: Queues) -> [bool; 3] needs { chip.Chip } {
+    let rest = badge.power_logic.Rest.new()
+    let press: Option<bool> = .None
+    loop (waited: u32 = 0) {
+        chip.kernel.sleep_ms(REST_STEP_MS)
+        let now = waited + REST_STEP_MS
+        drain(q, mut press)
+        if press is .Some(pwr) {
+            chip.kernel.say("Sleep: a press stopped it, restarting\n")
+            restart(pwr)
+        }
+        if rest.step(at_rest(chip.Chip.read(GPIO_IN))) || now >= REST_LIMIT_MS { break rest.armed() }
+        continue(now)
+    }
+}
+
+/// Les niveaux de réveil des broches armées.
+pub fn deep_pins(armed: [bool; 3]) -> chip.sleep.Pins {
+    let touch_high: Option<bool> = if armed[0] { .Some(false) } else { .None }
+    let boot_high: Option<bool> = if armed[1] { .Some(false) } else { .None }
+    let pwr_high: Option<bool> = if armed[2] { .Some(true) } else { .None }
+    chip.sleep.Pins { touch_high, boot_high, pwr_high }
+}
+
+/// GPIO 46 (amplificateur) bas, puis les resets GPIO 1 et 2 tenus hauts.
+pub fn hold_outputs() needs { chip.sleep.Soc } {
+    chip.sleep.Soc.write(0x60004018, 1u32 << (46 - 32))
+    chip.sleep.set(chip.sleep.PAD_HOLD, (1u32 << 1) | (1u32 << 2))
+}
+
+/// Arme les broches reposées et dort en veille profonde ; ne revient que si la veille est refusée.
+pub fn arm_and_sleep(armed: [bool; 3]) needs { chip.sleep.Soc, chip.sleep.Radio } {
+    hold_outputs()
+    // La mémoire RTC rapide reste alimentée : le bootloader y note l'image en cours.
+    chip.sleep.set(chip.sleep.PWC, 1u32 << 8)
+    let pins = deep_pins(armed)
+    let levels: [(u32, Option<bool>); 3] = [(chip.sleep.PIN_TOUCH, pins.touch_high),
+        (chip.sleep.PIN_BOOT, pins.boot_high), (chip.sleep.PIN_PWR, pins.pwr_high)]
+    for (pin, level) in levels {
+        let at = GPIO_PIN0 + pin * 4
+        let v = chip.sleep.Soc.read(at)
+        chip.sleep.Soc.write(at, match level {
+            .Some(high) => chip.gpio.armed(v, high),
+            .None => chip.gpio.disarmed(v),
+        })
+    }
+    let wake_in_us: Option<u64> = match badge.power_logic.timer_wake_ms(armed) {
+        .Some(ms) => Option.Some(ms * 1000),
+        .None => Option.None,
+    }
+    let _ = chip.sleep.enter(chip.sleep.Request { deep: true, wake_in_us, pins })
+}
+
+/// La veille profonde (`power::enter`), après l'arrêt du réseau, du son, du Bluetooth et de la
+/// dalle. Ne revient pas : une veille refusée redémarre la carte.
+pub fn enter(state: u32, q: Queues) needs { chip.Chip } {
+    // La descente entière partage un seul délai : un chien de garde déjà armé n'est pas relancé.
+    if chip.Chip.read(state + GUARDED) == 0 { guard_sleep(state, SLEEP_LIMIT_MS) }
+    stop_bus(state)
+    let armed = wait_for_rest(q)
+    // Le bus n'est pris qu'après l'attente : le tactile doit rester lu, sinon sa ligne reste basse.
+    if !chip.i2c.freeze(chip.Chip.read(state + BUS), FREEZE_WAIT_MS) {
+        chip.kernel.say("Sleep: the I2C bus was not frozen in 100 ms\n")
+    }
+    if !(armed[0] && armed[1] && armed[2]) {
+        chip.kernel.say("Sleep: wake pins armed (touch, BOOT, PWR): [${armed[0]}, ${armed[1]}, ${armed[2]}]\n")
+    }
+    let press: Option<bool> = .None
+    drain(q, mut press)
+    if press is .Some(pwr) { restart(pwr) }
+    let _ = chip.Chip.lock()
+    chip.kernel.rwdt_disarm()
+    provide { chip.sleep.Soc.Live, chip.sleep.Radio.Live } { arm_and_sleep(armed) }
+    chip.kernel.say("Sleep: refused, restarting\n")
+    // PWR pressé à l'instant refuse la veille ; un PWR non armé est coincé, pas pressé.
+    restart(armed[2] && chip.Chip.read(GPIO_IN) & (1u32 << chip.sleep.PIN_PWR) != 0)
+}

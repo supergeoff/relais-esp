@@ -1,0 +1,100 @@
+namespace chip.bletest
+
+// Essai de la liaison Bluetooth sur la carte (`BOARD_ENTRY=board.bletest.main`) : le contrôleur, puis
+// l'hôte et la liaison. Le journal dit ce qui se passe et le code à saisir ; RELAIS trouve le badge
+// sous son nom habituel. L'association n'est gardée que jusqu'au redémarrage.
+
+/// Un message au journal quand rien ne se passe, toutes les 5 s.
+const BEAT_MS: u64 = 5000
+
+fn say_line(text: str) needs { chip.Chip } {
+    chip.kernel.say(text)
+    chip.kernel.say("\n")
+}
+
+fn now_ms() -> u64 needs { chip.Chip } { chip.kernel.now_us() / 1000 }
+
+/// Un paquet H4 du contrôleur, octet par octet.
+fn say_packet(packet: Vec<u8>) needs { chip.Chip } {
+    chip.kernel.say("bletest : <")
+    for i in 0..packet.len() {
+        chip.kernel.say(" ")
+        chip.kernel.say_num(packet[i].to_u64())
+    }
+    chip.kernel.say("\n")
+}
+
+/// HCI Reset ; sa réponse finit par l'opcode 3 12 et l'état 0.
+fn reset() needs { chip.Chip, chip.Radio, chip.btdm.Controller } {
+    say_line("bletest : HCI Reset")
+    chip.btdm.send([0x01, 0x03, 0x0c, 0x00])
+    let answer: Vec<u8> = []
+    let end = now_ms() + 1000
+    loop {
+        if chip.btdm.receive(mut answer) {
+            say_packet(answer)
+            return
+        }
+        let now = now_ms()
+        if now >= end { break }
+        chip.btdm.wait((end - now).to_u32())
+    }
+    say_line("bletest : pas de reponse")
+}
+
+fn link() needs { chip.Chip, chip.btdm.Controller, ble.Hci } {
+    let mac = chip.wifi.interface_mac(2)
+    let bytes: [u8; 6] = [0; 6]
+    for i in 0..6u32 { bytes[i.to_u64()] = ((mac >> (40 - i * 8).to_u64()) & 255).to_u8() }
+    let badge_link = ble.Peripheral.new(badge.session.Session.new("bletest"), .None)
+    let host = ble.Host.new(badge.ble_logic.static_address(bytes))
+    host.start()
+    say_line("bletest : annonce")
+    loop (beat: u64 = 0) {
+        let now = now_ms()
+        if now == chip.kernel.FOREVER { break }
+        badge_link.turn(mut host, now)
+        for line in badge_link.log { say_line(line) }
+        badge_link.log.clear()
+        while badge_link.next_notice() is .Some(notice) {
+            match move notice {
+                .Code(code) => if code is .Some(key) {
+                    chip.kernel.say("bletest : code ")
+                    chip.kernel.say_num(key.to_u64())
+                    chip.kernel.say("\n")
+                }
+                .Bonded(_) => say_line("bletest : association faite")
+                // Un message du téléphone peut porter le mot de passe d'un réseau.
+                .Text(_, text) => say_line("bletest : message de ${text.len()} octets")
+                .Closed(_) => say_line("bletest : fin de liaison")
+            }
+        }
+        let next = if now >= beat {
+            say_line("bletest : en route ${now / 1000} s")
+            now + BEAT_MS
+        } else {
+            beat
+        }
+        let due = if badge_link.deadline(host, now) is .Some(at) { std.num.min(at, next) } else { next }
+        chip.btdm.wait(due.saturating_sub(now_ms()).to_u32())
+        continue(next)
+    }
+}
+
+pub fn chip_bletest(unused: u32) needs { chip.Chip, chip.Radio, chip.btdm.Controller } {
+    let _ = unused
+    start()
+    serve()
+}
+
+/// Allume le contrôleur, avant le Wi-Fi quand les deux tournent.
+pub fn start() needs { chip.Chip, chip.Radio, chip.btdm.Controller } {
+    say_line("bletest : allumage du controleur")
+    chip.btdm.start()
+    say_line("bletest : controleur allume, memoire libre ${chip.kernel.free_bytes()}")
+    reset()
+}
+
+pub fn serve() needs { chip.Chip, chip.Radio, chip.btdm.Controller } {
+    provide { chip.btdm.Vhci } { link() }
+}

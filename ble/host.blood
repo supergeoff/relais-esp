@@ -1,0 +1,827 @@
+//! The Bluetooth Low Energy peripheral host of the badge, over HCI: one advertiser, one link, the
+//! badge's GATT table and its pairing. It never waits: the caller gives the controller's packets
+//! and the time, and sends what `take_packets` returns (or calls `drive`). Packets are in the H4
+//! form, their type first. Behaves as trouble-host 0.8.0 did in 1.2.0.
+namespace ble
+
+/// The controller, given by the chip or by a test.
+pub service Hci {
+    /// Hands one H4 packet to the controller.
+    fn send(packet: [u8]);
+    /// Replaces `into` with the next packet of the controller; false when none waits.
+    fn receive(mut into: Vec<u8>) -> bool;
+}
+
+/// The largest ATT MTU the host agrees to.
+const MTU: u64 = 247
+const DEFAULT_MTU: u64 = 23
+/// Bytes of an L2CAP payload put back together.
+const REASSEMBLY: u64 = 251
+/// Packets that wait for the controller's credits; beyond, a notification is refused.
+const QUEUE: u64 = 32
+/// Notifications that wait for the controller: the eight of the original's queue, and the one that
+/// its sender held. The next one waits in the session, which is then not drained.
+const NOTIFIED: u64 = 9
+/// Requests of the phone kept waiting, beside the notifications.
+const REPLIES: u64 = 16
+const PUMP_PACKETS: u64 = 32
+
+pub enum Event {
+    /// The identity of the phone: the one of its bond when it is known.
+    Connected { kind: u8, address: [u8; 6] }
+    Disconnected(u8)
+    /// The interval of the link changed.
+    Params { interval_us: u64, latency: u16, timeout_ms: u64 }
+    PassKeyDisplay(u32)
+    /// A pairing succeeded, or a known phone encrypted again (then without a bond).
+    Paired { authenticated: bool, bond: Option<flash.bond.Bond> }
+    PairingFailed
+    /// A permitted write: answer it with `accept_write` or `ignore_write`, in order.
+    Write { handle: u16, request: bool, data: Vec<u8> }
+    DataLength(bool)
+    Rssi(Option<i8>)
+    /// The controller refused to advertise.
+    AdvertisingFailed
+}
+
+/// What became of a notification.
+@derive(Copy, Eq)
+pub enum Notified {
+    /// Queued, or nothing to do because the phone did not subscribe.
+    Sent
+    NoMemory
+    Failed
+}
+
+@derive(Copy)
+priv struct Link {
+    handle: u16
+    identity: ble.smp.Identity
+    /// The private address that the phone used, when the controller resolved it.
+    private: Option<[u8; 6]>
+    bondable: bool = false
+    bond_rejected: bool = false
+    /// 0 clear, 1 encrypted, 2 encrypted with a passkey.
+    level: u8 = 0
+    mtu: u64 = 23
+    closing: bool = false
+}
+
+priv struct Partial {
+    cid: u16
+    declared: u64
+    payload: Vec<u8>
+}
+
+/// The subscriptions of one phone, kept after its link when it is bonded.
+@derive(Copy)
+priv struct Client {
+    identity: ble.smp.Identity
+    cccd: [u16; 2] = [0; 2]
+}
+
+@derive(Copy)
+priv enum Resolving {
+    Add(ble.smp.Identity)
+    Remove(ble.smp.Identity)
+    Full
+}
+
+pub struct Host {
+    /// The static random address, least significant byte first.
+    priv address: [u8; 6]
+    priv security: ble.smp.Manager
+    priv seed: [u8; 32] = [0; 32]
+    priv seeded: u64 = 0
+    priv commands: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    /// A command waits for its answer.
+    priv busy: bool = false
+    priv acl_len: u64 = 27
+    priv buffers: u64 = 1
+    priv credits: u64 = 1
+    priv queue: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    priv sent: u64 = 0
+    priv out: Vec<Vec<u8>> = []
+    priv events: std.VecDeque<Event> = std.VecDeque.new()
+    priv advertising: bool = false
+    priv link: Option<Link> = .None
+    priv partial: Option<Partial> = .None
+    priv client: Option<Client> = .None
+    priv resolving: Option<Resolving> = .None
+    priv writes: std.VecDeque<ble.gatt.Write> = std.VecDeque.new()
+    priv identifier: u8 = 1
+}
+
+pub fn Host.new(address: [u8; 6]) -> Host {
+    Host { address, security: ble.smp.Manager.new() }
+}
+
+priv fn command(opcode: u16, parameters: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x01, opcode.to_u8(), (opcode >> 8).to_u8(), parameters.len().to_u8()]
+    out.push_bytes(parameters)
+    out
+}
+
+priv fn push16(mut out: Vec<u8>, value: u16) {
+    out.push(value.to_u8())
+    out.push((value >> 8).to_u8())
+}
+
+priv fn get16(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() | (data[at + 1].to_u16() << 8)
+}
+
+priv fn address_of(data: [u8], at: u64) -> [u8; 6] {
+    let out: [u8; 6] = [0; 6]
+    for i in 0..6u64 { out[i] = data[at + i] }
+    out
+}
+
+priv fn Host.command(mut h: Host, opcode: u16, parameters: [u8]) {
+    h.commands.push_back(command(opcode, parameters))
+    h.next_command()
+}
+
+priv fn Host.next_command(mut h: Host) {
+    if h.busy { return }
+    if h.commands.pop_front() is .Some(packet) {
+        h.out.push(packet)
+        h.busy = true
+    }
+}
+
+/// Resets and configures the controller. Advertising asked meanwhile starts after it.
+pub fn Host.start(mut h: Host) {
+    h.command(0x0c03, [])
+    for _ in 0..4 { h.command(0x2018, []) }
+    h.command(0x2005, h.address)
+    h.command(0x0c01, [0x9c, 0x80, 0, 0, 0, 0x80, 0, 0x20])
+    h.command(0x0c63, [0, 0, 0, 0x02, 0, 0, 0, 0])
+    h.command(0x2001, [0x57, 0x1a, 0x03, 0, 0, 0, 0, 0])
+    h.command(0x200f, [])
+    h.command(0x2002, [])
+    h.command(0x0c33, [0xff, 0, 0, 1, 0, 0, 0])
+    h.command(0x1009, [])
+    // Resolvable addresses change every 900 s.
+    h.command(0x202e, [0x84, 0x03])
+}
+
+/// Advertises the Relais service and the name, connectable, every 20 to 30 ms, or every second
+/// at rest.
+pub fn Host.advertise(mut h: Host, rest: bool) {
+    let parameters: Vec<u8> = []
+    push16(mut parameters, if rest { 1600 } else { 32 })
+    push16(mut parameters, if rest { 1600 } else { 48 })
+    // Connectable and scannable, from the random address, on the three channels.
+    parameters.push_bytes([0, 1, 0, 0, 0, 0, 0, 0, 0, 7, 0])
+    h.command(0x2006, parameters.view_of())
+    let data: Vec<u8> = [21, 2, 0x01, 0x06, 17, 0x07]
+    data.push_bytes(ble.gatt.relais_service().view_of())
+    data.resize_u8(32, 0)
+    h.command(0x2008, data.view_of())
+    let scan: Vec<u8> = [8, 7, 0x09]
+    scan.push_bytes(std.bytes.of_str("RELAIS").view_of())
+    scan.resize_u8(32, 0)
+    h.command(0x2009, scan.view_of())
+    h.command(0x200a, [1])
+    h.advertising = true
+}
+
+pub fn Host.stop_advertising(mut h: Host) {
+    if !h.advertising { return }
+    h.command(0x200a, [0])
+    h.advertising = false
+}
+
+/// The controller took everything the last advertising asked for.
+pub fn Host.on_air(h: Host) -> bool { h.advertising && !h.busy && h.commands.is_empty() }
+
+/// After a refusal: what was still to say about the advertising is dropped, then it is disabled,
+/// as the original does.
+priv fn Host.drop_advertising(mut h: Host) {
+    let kept: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    while h.commands.pop_front() is .Some(packet) {
+        let advertises = packet[2] == 0x20 && packet[1] >= 0x06 && packet[1] <= 0x0a
+        if !advertises { kept.push_back(packet) }
+    }
+    h.commands = kept
+    h.command(0x200a, [0])
+}
+
+priv fn Host.resolve(mut h: Host, update: Resolving) {
+    h.resolving = .Some(if h.resolving is .Some(_) { .Full } else { update })
+}
+
+priv fn Host.add_to_list(mut h: Host, identity: ble.smp.Identity) {
+    let .Some(irk) = identity.irk else { return }
+    let entry: Vec<u8> = [identity.kind]
+    entry.push_bytes(identity.address)
+    entry.push_bytes(irk)
+    for _ in 0..16 { entry.push(0) }
+    h.command(0x2027, entry.view_of())
+    // Device privacy: both the private and the identity address are accepted.
+    let mode: Vec<u8> = [identity.kind]
+    mode.push_bytes(identity.address)
+    mode.push(1)
+    h.command(0x204e, mode.view_of())
+}
+
+priv fn Host.remove_from_list(mut h: Host, identity: ble.smp.Identity) {
+    let entry: Vec<u8> = [identity.kind]
+    entry.push_bytes(identity.address)
+    h.command(0x2028, entry.view_of())
+}
+
+/// The controller's resolving list follows the bonds, when nothing is advertised.
+pub fn Host.sync_resolving(mut h: Host) {
+    if h.advertising { return }
+    let .Some(update) = std.mem.replace(mut h.resolving, .None) else { return }
+    h.command(0x202d, [0])
+    match update {
+        .Add(identity) => {
+            if identity.irk is .Some(_) { h.remove_from_list(identity) }
+            h.add_to_list(identity)
+        }
+        .Remove(identity) => h.remove_from_list(identity)
+        .Full => {
+            h.command(0x2029, [])
+            for i in 0..h.security.bonds.len() {
+                let identity = h.security.bonds[i].identity
+                h.add_to_list(identity)
+            }
+        }
+    }
+    h.command(0x202d, [1])
+}
+
+/// Forgets every bond.
+pub fn Host.remove_bonds(mut h: Host) {
+    for i in 0..h.security.bonds.len() {
+        let identity = h.security.bonds[i].identity
+        h.resolve(.Remove(identity))
+    }
+    h.security.bonds.clear()
+}
+
+/// Makes a stored pairing known.
+pub fn Host.add_bond(mut h: Host, bond: flash.bond.Bond) {
+    let identity = ble.smp.Identity { kind: bond.kind, address: bond.address, irk: bond.irk }
+    ble.smp.add(mut h.security.bonds, ble.smp.BondInfo { ltk: bond.ltk, identity, authenticated: true, bonded: true })
+    h.resolve(.Add(identity))
+}
+
+/// The packets to hand to the controller, in order.
+pub fn Host.take_packets(mut h: Host) -> Vec<Vec<u8>> {
+    h.sync_resolving()
+    std.mem.replace(mut h.out, [])
+}
+
+pub fn Host.next_event(mut h: Host) -> Option<Event> {
+    h.events.pop_front()
+}
+
+/// One pass of the host task: the controller's packets, the pairing's time limit, then what is
+/// to send.
+pub fn drive(mut h: Host, now_ms: u64) needs { ble.Hci } {
+    let packet: Vec<u8> = []
+    for _ in 0..PUMP_PACKETS {
+        if !ble.Hci.receive(mut packet) { break }
+        h.receive(packet.view_of(), now_ms)
+    }
+    h.poll(now_ms)
+    let out: Vec<Vec<u8>> = h.take_packets()
+    for p in out { ble.Hci.send(p.view_of()) }
+}
+
+pub fn Host.poll(mut h: Host, now_ms: u64) {
+    h.security.expire(now_ms)
+}
+
+// ACL data.
+
+priv fn Host.pump(mut h: Host) {
+    let .Some(link) = h.link else { return }
+    while h.credits > 0 && !h.queue.is_empty() {
+        let .Some(pdu) = h.queue.pop_front() else { return }
+        let left = pdu.len() - h.sent
+        let n = if left < h.acl_len { left } else { h.acl_len }
+        let packet: Vec<u8> = [0x02, link.handle.to_u8(), (link.handle >> 8).to_u8() | (if h.sent == 0 { 0x00u8 } else { 0x10 })]
+        push16(mut packet, n.to_u16())
+        packet.push_bytes(pdu.view_of()[h.sent..h.sent + n])
+        h.out.push(packet)
+        h.credits -= 1
+        h.sent += n
+        if h.sent == pdu.len() {
+            h.sent = 0
+        } else {
+            h.queue.push_front(pdu)
+        }
+    }
+}
+
+priv fn Host.send_l2cap(mut h: Host, cid: u16, payload: [u8]) {
+    let .Some(link) = h.link else { return }
+    if link.closing { return }
+    let pdu: Vec<u8> = Vec.with_capacity(4 + payload.len())
+    push16(mut pdu, payload.len().to_u16())
+    push16(mut pdu, cid)
+    pdu.push_bytes(payload)
+    h.queue.push_back(pdu)
+    h.pump()
+}
+
+priv fn Host.close(mut h: Host, reason: u8) {
+    let .Some(link) = h.link else { return }
+    if link.closing { return }
+    link.closing = true
+    h.link = .Some(link)
+    h.queue.clear()
+    h.sent = 0
+    h.command(0x0406, [link.handle.to_u8(), (link.handle >> 8).to_u8(), reason])
+}
+
+/// Drops the link.
+pub fn Host.disconnect(mut h: Host) { h.close(0x13) }
+
+// The application's view of the link.
+
+/// Whether the link is encrypted with a passkey.
+pub fn Host.authenticated(h: Host) -> bool {
+    if h.link is .Some(link) { link.level == 2 } else { false }
+}
+
+pub fn Host.att_mtu(h: Host) -> u64 {
+    if h.link is .Some(link) { link.mtu } else { DEFAULT_MTU }
+}
+
+/// Lets the phone of this link pair and keep the pairing.
+pub fn Host.set_bondable(mut h: Host, bondable: bool) {
+    if h.link is .Some(held) {
+        let link: Link = held
+        link.bondable = bondable
+        h.link = .Some(link)
+    }
+}
+
+priv fn Host.peer(h: Host, link: Link) -> ble.smp.Peer {
+    let remote = if link.private is .Some(a) { ble.smp.check_address(1, a) } else { ble.smp.check_address(link.identity.kind, link.identity.address) }
+    ble.smp.Peer { local: ble.smp.check_address(1, h.address), remote, identity: link.identity, bondable: link.bondable, bond_rejected: link.bond_rejected }
+}
+
+/// Sends the Security Manager's packets and passes its events on.
+priv fn Host.after_security(mut h: Host) {
+    let events = std.mem.replace(mut h.security.events, [])
+    for event in move events {
+        match event {
+            .PassKey(code) => h.events.push_back(.PassKeyDisplay(code))
+            .Complete { authenticated, bond } => {
+                let kept: Option<flash.bond.Bond> = if bond is .Some(b) { .Some(flash.bond.Bond { ltk: b.ltk, kind: b.identity.kind, address: b.identity.address, irk: b.identity.irk }) } else { .None }
+                h.events.push_back(.Paired { authenticated, bond: kept })
+            }
+            .Failed => h.events.push_back(.PairingFailed)
+            .Added(identity) => {
+                h.resolve(.Add(identity))
+                h.sync_resolving()
+                if h.link is .Some(held) {
+                    let link: Link = held
+                    link.identity = identity
+                    h.link = .Some(link)
+                }
+            }
+        }
+    }
+    let packets = std.mem.replace(mut h.security.out, [])
+    for p in packets { h.send_l2cap(6, p.view_of()) }
+}
+
+/// Asks the phone to encrypt the link. `false` without a link or while another pairing runs.
+pub fn Host.request_security(mut h: Host, now_ms: u64) -> bool {
+    let .Some(link) = h.link else { return false }
+    if link.closing { return false }
+    if link.level != 0 { return true }
+    let asked = h.security.request_security(h.peer(link), now_ms)
+    h.after_security()
+    asked
+}
+
+/// Refuses a pairing code. `false` when there was nothing to refuse.
+pub fn Host.pass_key_cancel(mut h: Host) -> bool {
+    let .Some(link) = h.link else { return false }
+    if link.closing { return false }
+    let done = h.security.cancel(h.peer(link))
+    h.after_security()
+    done
+}
+
+priv fn Host.cccd(h: Host, link: Link) -> Option<[u16; 2]> {
+    if h.client is .Some(client) && client.identity.matches(link.identity) { return .Some(client.cccd) }
+    .None
+}
+
+/// Whether the phone of this link asked for the notifications of `handle`.
+pub fn Host.subscribed(h: Host, handle: u16) -> bool {
+    let .Some(link) = h.link else { return false }
+    let at: u64 = if handle == ble.gatt.VOICE { 0 } else { 1 }
+    if h.cccd(link) is .Some(c) { (c[at] & 1) != 0 } else { false }
+}
+
+/// Whether a phone is connected.
+pub fn Host.has_link(h: Host) -> bool { h.link.is_some() }
+
+/// When to call `poll` again if the controller says nothing: at once when an event waits.
+pub fn Host.deadline(h: Host) -> Option<u64> { if h.events.is_empty() { h.security.deadline() } else { .Some(0) } }
+
+/// Whether one more notification may wait for the controller.
+pub fn Host.has_room(h: Host) -> bool { h.queue.len() < NOTIFIED }
+
+/// Sends a notification on `ble.gatt.VOICE` or `ble.gatt.TO_PHONE`, cut to the MTU.
+pub fn Host.notify(mut h: Host, handle: u16, data: [u8], now_ms: u64) -> Notified {
+    let .Some(link) = h.link else { return .Failed }
+    if handle != ble.gatt.VOICE && handle != ble.gatt.TO_PHONE { return .Failed }
+    if !h.subscribed(handle) { return .Sent }
+    if link.closing { return .Failed }
+    if !ble.gatt.may_notify(handle + 1, link.level == 2) {
+        // A known phone that has not encrypted yet is asked to.
+        if link.level == 0 && ble.smp.find(h.security.bonds, link.identity) is .Some(_) {
+            let _ = h.request_security(now_ms)
+        }
+        return .Failed
+    }
+    if data.len() + 3 > MTU { return .Failed }
+    if !h.has_room() { return .NoMemory }
+    let pdu: Vec<u8> = Vec.with_capacity(3 + data.len())
+    pdu.push(0x1b)
+    push16(mut pdu, handle)
+    pdu.push_bytes(data)
+    pdu.truncate(link.mtu)
+    h.send_l2cap(4, pdu.view_of())
+    .Sent
+}
+
+/// Processes the oldest write of `Event.Write` and answers it.
+pub fn Host.accept_write(mut h: Host) {
+    let .Some(write) = h.writes.pop_front() else { return }
+    let .Some(link) = h.link else { return }
+    let cccd = h.cccd(link)
+    let reply = ble.gatt.process(write, link.mtu, mut cccd)
+    if cccd is .Some(held) && h.client is .Some(known) {
+        let client: Client = known
+        client.cccd = held
+        h.client = .Some(client)
+    }
+    if reply is .Some(pdu) { h.send_l2cap(4, pdu.view_of()) }
+}
+
+/// Answers the oldest write without processing it, for data that the application took itself.
+pub fn Host.ignore_write(mut h: Host) {
+    let .Some(write) = h.writes.pop_front() else { return }
+    if write.request { h.send_l2cap(4, [0x13]) }
+}
+
+/// Asks the phone for this connection interval.
+pub fn Host.update_connection_params(mut h: Host, ms: u64) -> bool {
+    let .Some(link) = h.link else { return false }
+    if h.identifier == 0 { h.identifier = 1 }
+    let interval = (ms * 1000 / 1250).to_u16()
+    let pdu: Vec<u8> = [0x12, h.identifier, 8, 0]
+    push16(mut pdu, interval)
+    push16(mut pdu, interval)
+    push16(mut pdu, 0)
+    // Supervision after 6 s.
+    push16(mut pdu, 600)
+    h.identifier = h.identifier.wrapping_add(1)
+    if link.closing { return false }
+    h.send_l2cap(5, pdu.view_of())
+    true
+}
+
+/// Asks for packets of 251 bytes; `Event.DataLength` tells the outcome.
+pub fn Host.update_data_length(mut h: Host) {
+    if h.link is .Some(_) { h.command(0x2003, []) }
+}
+
+/// `Event.Rssi` tells the outcome.
+pub fn Host.read_rssi(mut h: Host) {
+    if h.link is .Some(link) { h.command(0x1405, [link.handle.to_u8(), (link.handle >> 8).to_u8()]) }
+}
+
+// What the controller says.
+
+/// Takes one H4 packet of the controller. A malformed packet is dropped.
+pub fn Host.receive(mut h: Host, packet: [u8], now_ms: u64) {
+    if packet.len() == 0 { return }
+    match packet[0] {
+        0x02 => h.acl(packet[1..packet.len()], now_ms)
+        0x04 => {
+            if packet.len() < 3 { return }
+            let n = packet[2].to_u64()
+            if packet.len() < 3 + n { return }
+            h.event(packet[1], packet[3..3 + n], now_ms)
+        }
+        _ => {}
+    }
+}
+
+priv fn Host.event(mut h: Host, code: u8, data: [u8], now_ms: u64) {
+    let n = data.len()
+    match code {
+        // Command Complete and Command Status; opcode 0 answers no command.
+        0x0e if n >= 3 && get16(data, 1) != 0 => {
+            h.busy = false
+            if n >= 4 { h.completed(get16(data, 1), data[3], data[4..n]) }
+            h.next_command()
+        }
+        0x0f if n >= 4 && get16(data, 2) != 0 => {
+            h.busy = false
+            h.next_command()
+        }
+        0x3e if n >= 1 => h.le_event(data[0], data[1..n], now_ms)
+        0x05 if n >= 4 => h.disconnected(get16(data, 1), if data[0] == 0 && data[3] != 0 { data[3] } else { 0x1f })
+        0x08 if n >= 4 => h.encryption(get16(data, 1), data[0] == 0, data[3] != 0, now_ms)
+        // A new key: the link stays encrypted.
+        0x30 if n >= 3 => h.encryption(get16(data, 1), data[0] == 0, true, now_ms)
+        0x13 if n >= 1 => {
+            let count = data[0].to_u64()
+            for i in 0..count {
+                if 5 + 4 * i > n { break }
+                if h.link is .Some(link) && get16(data, 1 + 4 * i) == link.handle {
+                    let back = get16(data, 3 + 4 * i).to_u64()
+                    let room = h.buffers - h.credits
+                    h.credits += if back < room { back } else { room }
+                }
+            }
+            h.pump()
+        }
+        _ => {}
+    }
+}
+
+priv fn Host.completed(mut h: Host, opcode: u16, status: u8, data: [u8]) {
+    let ok = status == 0
+    match opcode {
+        // Parameters, data or enable refused: nothing is on the air.
+        0x2006 | 0x2008 | 0x2009 | 0x200a => {
+            if !ok && h.advertising {
+                h.advertising = false
+                h.drop_advertising()
+                h.events.push_back(.AdvertisingFailed)
+            }
+        }
+        0x2018 => {
+            if ok && data.len() >= 8 && h.seeded < 4 {
+                for i in 0..8u64 { h.seed[h.seeded * 8 + i] = data[i] }
+                h.seeded += 1
+                if h.seeded == 4 { h.security.seed(h.seed) }
+            }
+        }
+        0x2002 => {
+            if ok && data.len() >= 3 && get16(data, 0) > 0 && data[2] > 0 {
+                h.acl_len = get16(data, 0).to_u64()
+                h.buffers = data[2].to_u64()
+                h.credits = h.buffers
+            }
+        }
+        0x2003 => {
+            let .Some(link) = h.link else { return }
+            if ok && data.len() >= 1 && (data[0] & 0x20) != 0 {
+                // 251 bytes, 2120 µs.
+                h.command(0x2022, [link.handle.to_u8(), (link.handle >> 8).to_u8(), 251, 0, 0x48, 0x08])
+            } else {
+                h.events.push_back(.DataLength(false))
+            }
+        }
+        0x2022 => h.events.push_back(.DataLength(ok))
+        0x1405 => h.events.push_back(.Rssi(if ok && data.len() >= 3 { .Some(data[2].to_i8()) } else { .None }))
+        _ => {}
+    }
+}
+
+priv fn Host.le_event(mut h: Host, sub: u8, data: [u8], now_ms: u64) {
+    let n = data.len()
+    match sub {
+        // Connection Complete and its enhanced form, which adds the private addresses.
+        0x01 if n >= 17 => h.connected(data, .None)
+        0x0a if n >= 29 => h.connected(data, .Some(address_of(data, 17)))
+        0x03 if n >= 9 => {
+            if data[0] == 0 && h.link is .Some(link) && get16(data, 1) == link.handle && !link.closing {
+                h.events.push_back(.Params { interval_us: get16(data, 3).to_u64() * 1250, latency: get16(data, 5), timeout_ms: get16(data, 7).to_u64() * 10 })
+            }
+        }
+        // Long Term Key Request.
+        0x05 if n >= 2 => {
+            let .Some(link) = h.link else { return }
+            if get16(data, 0) != link.handle || link.closing { return }
+            let .Some(bond) = ble.smp.find(h.security.bonds, link.identity) else {
+                h.close(0x05)
+                return
+            }
+            let reply: Vec<u8> = [link.handle.to_u8(), (link.handle >> 8).to_u8()]
+            reply.push_bytes(bond.ltk)
+            h.command(0x201a, reply.view_of())
+        }
+        _ => {}
+    }
+}
+
+priv fn Host.connected(mut h: Host, data: [u8], private: Option<[u8; 6]>) {
+    if data[0] != 0 { return }
+    let handle = get16(data, 1)
+    if h.link is .Some(_) {
+        h.command(0x0406, [handle.to_u8(), (handle >> 8).to_u8(), 0x14])
+        return
+    }
+    let seen = ble.smp.Identity { kind: data[4], address: address_of(data, 5) }
+    let identity = if ble.smp.find(h.security.bonds, seen) is .Some(bond) { bond.identity } else { seen }
+    let used: Option<[u8; 6]> = if private is .Some(a) && (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]) != 0 { .Some(a) } else { .None }
+    h.advertising = false
+    h.link = .Some(Link { handle, identity, private: used })
+    let kept = if h.client is .Some(client) { client.identity.matches(identity) } else { false }
+    if !kept { h.client = .Some(Client { identity }) }
+    h.events.push_back(.Connected { kind: identity.kind, address: identity.address })
+}
+
+priv fn Host.disconnected(mut h: Host, handle: u16, reason: u8) {
+    let .Some(link) = h.link else { return }
+    if link.handle != handle { return }
+    let bonded = if ble.smp.find(h.security.bonds, link.identity) is .Some(bond) { bond.bonded } else { false }
+    h.security.link_closed(link.identity)
+    if !bonded && h.client is .Some(client) && client.identity.matches(link.identity) { h.client = .None }
+    h.link = .None
+    h.partial = .None
+    h.queue.clear()
+    h.writes.clear()
+    h.sent = 0
+    h.credits = h.buffers
+    h.events.push_back(.Disconnected(reason))
+}
+
+/// `on` is what the controller says of the link after a success.
+priv fn Host.encryption(mut h: Host, handle: u16, ok: bool, on: bool, now_ms: u64) {
+    let .Some(link) = h.link else { return }
+    if link.handle != handle { return }
+    let bond = ble.smp.find(h.security.bonds, link.identity)
+    if !ok && bond is .Some(_) { link.bond_rejected = true }
+    match h.security.encryption(h.peer(link), ok, on, now_ms) {
+        .Unchanged => {}
+        .Now(level) => {
+            link.level = level
+            if on { link.bond_rejected = false }
+        }
+        .OfBond => if ok { link.level = if on { ble.smp.level_of(bond) } else { 0 } }
+    }
+    h.link = .Some(link)
+    h.after_security()
+}
+
+// L2CAP.
+
+priv fn Host.acl(mut h: Host, packet: [u8], now_ms: u64) {
+    if packet.len() < 4 { return }
+    let .Some(link) = h.link else { return }
+    let head = get16(packet, 0)
+    let n = get16(packet, 2).to_u64()
+    if (head & 0x0fff) != link.handle || link.closing || packet.len() < 4 + n { return }
+    let data = packet[4..4 + n]
+    let boundary = (head >> 12) & 3
+    if boundary == 2 {
+        if n < 4 { return }
+        let declared = get16(data, 0).to_u64()
+        let cid = get16(data, 2)
+        if cid != 4 && cid != 5 && cid != 6 { return }
+        let body = data[4..n]
+        if cid == 5 && body.len() == declared {
+            h.signal(body)
+            return
+        }
+        // A new packet while one is being put back together closes the link.
+        if h.partial is .Some(_) {
+            h.close(0x13)
+            return
+        }
+        if body.len() > declared || body.len() > REASSEMBLY { return }
+        if body.len() == declared {
+            h.channel(cid, body, now_ms)
+        } else {
+            let payload: Vec<u8> = []
+            payload.push_bytes(body)
+            h.partial = .Some(Partial { cid, declared, payload })
+        }
+    } else if boundary == 1 {
+        let .Some(partial) = std.mem.replace(mut h.partial, .None) else {
+            h.close(0x13)
+            return
+        }
+        let total = partial.payload.len() + n
+        if total > partial.declared || total > REASSEMBLY { return }
+        partial.payload.push_bytes(data)
+        if total == partial.declared {
+            h.channel(partial.cid, partial.payload.view_of(), now_ms)
+        } else {
+            h.partial = .Some(partial)
+        }
+    }
+}
+
+priv fn Host.channel(mut h: Host, cid: u16, payload: [u8], now_ms: u64) {
+    if cid == 4 {
+        h.att(payload)
+    } else if cid == 5 {
+        h.signal(payload)
+    } else {
+        let .Some(link) = h.link else { return }
+        let verdict = h.security.receive(h.peer(link), payload, now_ms)
+        if verdict.close {
+            // The failure packet does not leave a link that closes.
+            h.security.out.clear()
+            h.close(0x13)
+        }
+        h.after_security()
+    }
+}
+
+/// A server's packet that the original decodes; it answers the others with an error.
+priv fn known_server_packet(pdu: [u8]) -> bool {
+    match pdu[0] {
+        0x07 | 0x0b | 0x0d | 0x13 => true
+        0x01 => pdu.len() >= 5
+        0x09 | 0x11 => pdu.len() >= 2
+        0x03 | 0x1b | 0x1d => pdu.len() >= 3
+        0x05 => pdu.len() >= 2 && (pdu[1] == 1 || pdu[1] == 2)
+        _ => false
+    }
+}
+
+priv fn Host.att(mut h: Host, pdu: [u8]) {
+    let .Some(link) = h.link else { return }
+    if pdu.len() == 0 { return }
+    let opcode = pdu[0]
+    if (opcode == 0x02 || opcode == 0x03) && pdu.len() >= 3 {
+        let asked = get16(pdu, 1).to_u64()
+        let agreed = if asked < MTU { asked } else { MTU }
+        link.mtu = if agreed == 0 { DEFAULT_MTU } else { agreed }
+        h.link = .Some(link)
+        if opcode == 0x02 { h.send_l2cap(4, [0x03, link.mtu.to_u8(), (link.mtu >> 8).to_u8()]) }
+        return
+    }
+    if opcode == 0x1e { return }
+    if known_server_packet(pdu) {
+        if opcode == 0x1d { h.send_l2cap(4, [0x1e]) }
+        return
+    }
+    // The phone asks faster than it takes the answers, or than the application takes its writes:
+    // as the original, whose queues are full, drop.
+    if h.queue.len() >= QUEUE + REPLIES || h.writes.len() >= REPLIES { return }
+    match ble.gatt.request(pdu, link.mtu, link.level == 2, h.cccd(link)) {
+        .Silent => {}
+        .Reply(reply) => h.send_l2cap(4, reply.view_of())
+        .Written(write) => {
+            let data: Vec<u8> = []
+            data.push_bytes(write.data.view_of())
+            h.events.push_back(.Write { handle: write.handle, request: write.request, data })
+            h.writes.push_back(write)
+        }
+    }
+}
+
+priv fn reject(identifier: u8, reason: u8) -> Vec<u8> {
+    [0x01, identifier, 2, 0, reason, 0]
+}
+
+/// The signalling channel: a peripheral that only asks for connection parameters refuses the rest.
+priv fn Host.signal(mut h: Host, data: [u8]) {
+    let n = data.len()
+    // Every command's length is checked before any is handled.
+    let at: u64 = 0
+    while at < n {
+        if at + 4 > n { return }
+        let length = get16(data, at + 2).to_u64()
+        if at + 4 + length > n {
+            h.send_l2cap(5, reject(data[at + 1], 0).view_of())
+            return
+        }
+        at += 4 + length
+    }
+    let from: u64 = 0
+    while from < n {
+        let code = data[from]
+        let identifier = data[from + 1]
+        let length = get16(data, from + 2).to_u64()
+        let malformed = match code {
+            0x01 => length < 2
+            0x13 => length != 2
+            0x06 | 0x07 | 0x16 => length != 4
+            0x14 | 0x15 => length != 10
+            _ => false
+        }
+        match code {
+            _ if malformed => h.send_l2cap(5, reject(identifier, 0).view_of())
+            0x01 | 0x07 | 0x13 | 0x15 | 0x16 => {}
+            // No credit based channel is offered: result 2, service not supported.
+            0x14 => h.send_l2cap(5, [0x15, identifier, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0])
+            // No channel to disconnect: invalid CID.
+            0x06 => h.send_l2cap(5, reject(identifier, 2).view_of())
+            _ => h.send_l2cap(5, reject(identifier, 0).view_of())
+        }
+        from += 4 + length
+    }
+}

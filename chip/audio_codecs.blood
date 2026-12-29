@@ -1,0 +1,113 @@
+namespace chip.audio
+
+// Le réglage des deux codecs (`audio::init` de src/bin/main/audio.rs, pilotes es8311 0.1.1 et
+// es7210 0.1.0) : mêmes écritures, même ordre, mêmes valeurs.
+
+const ES8311: u8 = 0x18
+const ES7210: u8 = 0x40
+/// Gain des micros : 18 dB, aussi le code qu'attend `badge.capture.activate_pair`.
+const MIC_GAIN_18DB: u8 = 6
+
+/// Le journal et l'attente du réglage.
+pub service Setup {
+    fn line(text: str)
+    fn delay_ms(ms: u32)
+}
+
+pub layer Setup.Live: Setup needs { chip.Chip } {
+    fn line(text: str) {
+        chip.kernel.say(text)
+        chip.kernel.say("\n")
+    }
+    fn delay_ms(ms: u32) { chip.kernel.sleep_ms(ms) }
+}
+
+priv fn write(address: u8, register: u8, value: u8) needs { chip.i2c.Bus } fails { chip.i2c.I2cError } {
+    chip.i2c.Bus.write(address, [register, value])?
+}
+
+priv fn read(address: u8, register: u8) -> u8 needs { chip.i2c.Bus } fails { chip.i2c.I2cError } {
+    let value: [u8; 1] = [0]
+    chip.i2c.Bus.write_read(address, [register], mut value)?
+    value[0]
+}
+
+priv fn write_all(address: u8, pairs: [[u8; 2]]) needs { chip.i2c.Bus } fails { chip.i2c.I2cError } {
+    for pair in pairs { write(address, pair[0], pair[1])? }
+}
+
+/// ES8311 en esclave, 16 bits, MCLK de 4,096 MHz sur sa broche, 16 kHz, volume de 80 % (0xCB).
+fn setup_speaker() needs { chip.i2c.Bus, Setup } fails { chip.i2c.I2cError } {
+    write(ES8311, 0x00, 0x1f)?
+    Setup.delay_ms(20)
+    write_all(ES8311, [[0x00, 0x00], [0x00, 0x80], [0x01, 0x3f]])?
+    // Horloge série non inversée, puis les diviseurs de la table pour 4,096 MHz à 16 kHz.
+    write(ES8311, 0x06, read(ES8311, 0x06)? & 0xdf)?
+    write(ES8311, 0x02, read(ES8311, 0x02)? & 0x07)?
+    write_all(ES8311, [[0x03, 0x10], [0x04, 0x10], [0x05, 0x00]])?
+    write(ES8311, 0x06, (read(ES8311, 0x06)? & 0xe0) | 0x03)?
+    write(ES8311, 0x07, read(ES8311, 0x07)? & 0xc0)?
+    write(ES8311, 0x08, 0xff)?
+    write(ES8311, 0x00, read(ES8311, 0x00)? & 0xbf)?
+    write_all(ES8311, [
+        [0x09, 0x0c], [0x0a, 0x0c],
+        [0x0d, 0x01], [0x0e, 0x02], [0x12, 0x00], [0x13, 0x10], [0x1c, 0x6a], [0x37, 0x08],
+        // Volume du DAC.
+        [0x32, 0xcb],
+    ])?
+}
+
+/// ES7210 en I2S 16 bits, les deux micros de la carte seulement, à 18 dB.
+fn setup_mics() needs { chip.i2c.Bus } fails { chip.i2c.I2cError } {
+    write_all(ES7210, [
+        [0x00, 0xff], [0x00, 0x32], [0x09, 0x30], [0x0a, 0x30], [0x23, 0x2a], [0x22, 0x0a], [0x21, 0x2a], [0x20, 0x0a],
+        [0x11, 0x60], [0x12, 0x00], [0x40, 0xc3], [0x41, 0x40], [0x42, 0x40],
+        [0x43, 0x16], [0x44, 0x16], [0x45, 0x16], [0x46, 0x16],
+        [0x47, 0x08], [0x48, 0x08], [0x49, 0x08], [0x4a, 0x08],
+        [0x07, 0x20], [0x02, 0xc1], [0x04, 0x01], [0x05, 0x00], [0x06, 0x04], [0x4b, 0x0f], [0x4c, 0x0f],
+        [0x00, 0x71], [0x00, 0x41],
+    ])?
+    // Le pilote alimente les quatre préamplis : la sélection stéréo de la carte, puis le redémarrage.
+    badge.capture.activate_pair<chip.i2c.I2cError>(MIC_GAIN_18DB, { pair => write(ES7210, pair[0], pair[1])? })?
+    write_all(ES7210, [[0x00, 0x71], [0x00, 0x41]])?
+}
+
+/// Rallume ALDO1, coupé après une veille profonde, et dit si les codecs sont alimentés.
+priv fn powered() -> bool needs { chip.i2c.Bus, Setup } {
+    match try chip.axp2101.set_aldo1(true) {
+        .Ok(changed) => {
+            if changed {
+                Setup.line("Audio: ALDO1 switched back on")
+                Setup.delay_ms(10)
+            }
+        }
+        .Err(e) => {
+            let why = e.text()
+            Setup.line("Audio: could not switch ALDO1 on: ${why}")
+        }
+    }
+    let sampled = try {
+        let _ = chip.axp2101.probe()?
+        chip.axp2101.sample()?
+    }
+    match sampled {
+        .Ok(t) => {
+            if badge.tone.powered(t.aldo1_enabled, t.aldo1_setpoint_mv) { return true }
+            let text = t.line()
+            Setup.line("Audio: unexpected ALDO1 configuration: ${text}")
+        }
+        .Err(e) => {
+            let why = e.text()
+            Setup.line("Audio: could not read ALDO1 configuration: ${why}")
+        }
+    }
+    false
+}
+
+/// Règle le haut-parleur, s'il est alimenté, puis les micros, dans tous les cas. Un échec est dit.
+pub fn init_codecs() needs { chip.i2c.Bus, Setup } {
+    if powered() {
+        if (try setup_speaker()) is .Err(e) { Setup.line("ES8311: initialization failed: I2c(${e.name()})") }
+    }
+    if (try setup_mics()) is .Err(e) { Setup.line("ES7210: initialization failed: I2c(${e.name()})") }
+}

@@ -1,0 +1,20 @@
+namespace board.audiotest
+
+// Entrée `board.audiotest.main` du programme d'essai chip/audiotest.blood.
+
+@export("chip_with_sounds") pub fn lent_sounds(state: u32, alert: [u8], cancelled: [u8], open: [u8], sent: [u8]) needs { chip.Chip } { chip.audiotest.lent_sounds(state, alert, cancelled, open, sent) }
+@export("chip_selftest") pub fn chip_audiotest(unused: u32) needs { chip.Chip, chip.assets.Flash } { chip.audiotest.chip_audiotest(unused) }
+@export("chip_with_assets") pub fn run(letters: [u8], alert: [u8], cancelled: [u8], open: [u8], sent: [u8]) needs { chip.Chip } { chip.audiotest.run(letters, alert, cancelled, open, sent) }
+
+pub fn main() -> u8 {
+    provide { chip.Chip, chip.assets.Flash } {
+        chip_audiotest(0)
+        run([], [], [], [], [])
+        // `main` n'est jamais exécuté : il enracine les entrées que le noyau et le matériel appellent.
+        board.audio_task(0)
+        lent_sounds(0, [], [], [], [])
+        board.kernel_roots()
+        board.i2c_isr(0)
+    }
+    0
+}

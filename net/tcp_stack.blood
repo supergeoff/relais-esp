@@ -1,0 +1,157 @@
+//! `net.Tcp` over the Blood IP stack: the link is driven while a call waits.
+namespace net.ip
+
+/// Sleep between two turns of the link while a call waits.
+const TURN_MS: u32 = 1
+
+/// What the waiting calls need from the rest of the board.
+pub service Wait {
+    fn sleep_ms(ms: u32);
+    /// The board goes to sleep: a call that waits ends at once, as if the link had failed.
+    fn stopped() -> bool;
+}
+
+/// The connection that the stream holds.
+pub struct Stream {
+    pub stack: net.ip.Stack
+    socket: Option<u32> = .None
+}
+
+pub fn Stream.new(move stack: net.ip.Stack) -> Stream {
+    Stream { stack }
+}
+
+/// Where the hosts are. A service and not a value: the published image then holds no trace of the
+/// address that a test gives to every host.
+pub service Hosts {
+    /// `None` asks the DNS.
+    fn fixed() -> Option<u32>;
+}
+
+pub layer Hosts.Dns: Hosts {
+    fn fixed() -> Option<u32> { .None }
+}
+
+pub layer StackTcp(stream: view std.sync.Mutex<net.ip.Stream>): net.Tcp needs { net.Link, net.Clock, net.Entropy, net.ip.Wait, Hosts } {
+    fn resolve(host: str, deadline: u64) -> net.https.Resolved {
+        if Hosts.fixed() is .Some(address) { return .Address(address) }
+        stream.with { mut s => resolve_in(mut s, host, deadline) }
+    }
+    fn connect(address: u32, deadline: u64) -> net.https.Dialed {
+        stream.with { mut s => connect_in(mut s, address, deadline) }
+    }
+    fn send(data: [u8], deadline: u64) -> bool {
+        stream.with { mut s => send_in(mut s, data, deadline) }
+    }
+    fn receive(mut into: Vec<u8>, max: u64, deadline: u64) -> net.https.Received {
+        stream.with { mut s => receive_in(mut s, mut into, max, deadline) }
+    }
+    fn close() { stream.with { mut s => end_in(mut s, true) } }
+    fn abort() { stream.with { mut s => end_in(mut s, false) } }
+}
+
+priv fn turn(mut s: Stream) needs { net.Link, net.Clock, net.Entropy, Wait } {
+    net.drive(mut s.stack)
+    Wait.sleep_ms(TURN_MS)
+}
+
+priv fn resolve_in(mut s: Stream, host: str, deadline: u64) -> net.https.Resolved
+    needs { net.Link, net.Clock, net.Entropy, Wait }
+{
+    let id: u32 = try { s.stack.resolve(host)? } catch {
+        net.ip.BadName { .. } => return .Failed
+        net.ip.Busy { .. } => return .Failed
+        net.ip.Unreachable { .. } => return .Failed
+    }
+    loop {
+        match s.stack.resolved(id) {
+            .Done { address } => return if address == 0 { .Empty } else { .Address(address) }
+            .Failed => return .Failed
+            .Pending => {}
+        }
+        if Wait.stopped() {
+            s.stack.cancel_resolve(id)
+            return .Failed
+        }
+        if net.Clock.now_ms() >= deadline {
+            s.stack.cancel_resolve(id)
+            return .Expired
+        }
+        turn(mut s)
+    }
+}
+
+/// The instant at which a wait ends: `TIMEOUT_MS` from now, or the deadline of the request.
+priv fn until(deadline: u64) -> u64 needs { net.Clock } {
+    std.num.min(deadline, net.Clock.now_ms() + net.https.TIMEOUT_MS)
+}
+
+priv fn connect_in(mut s: Stream, address: u32, deadline: u64) -> net.https.Dialed
+    needs { net.Link, net.Clock, net.Entropy, Wait }
+{
+    end_in(mut s, false)
+    let id: u32 = try { s.stack.open(address, net.https.PORT)? } catch {
+        net.ip.Busy { .. } => return .Failed
+        net.ip.Unreachable { .. } => return .Failed
+    }
+    s.socket = .Some(id)
+    let limit = until(deadline)
+    loop {
+        let state: net.ip.TcpState = try { s.stack.state(id)? } catch { net.ip.NoSocket { .. } => return .Failed }
+        if state == .Established { return .Open }
+        if state == .Closed || Wait.stopped() { return .Failed }
+        if net.Clock.now_ms() >= limit {
+            end_in(mut s, false)
+            return if limit == deadline { .Expired } else { .TimedOut }
+        }
+        turn(mut s)
+    }
+}
+
+priv fn send_in(mut s: Stream, data: [u8], deadline: u64) -> bool needs { net.Link, net.Clock, net.Entropy, Wait } {
+    let .Some(id) = s.socket else { return false }
+    let limit = until(deadline)
+    let at: u64 = 0
+    try {
+        while at < data.len() || s.stack.unsent(id)? > 0 {
+            if at < data.len() { at += s.stack.write(id, data[at..data.len()])? }
+            if s.stack.state(id)? == .Closed || Wait.stopped() || net.Clock.now_ms() >= limit { return false }
+            turn(mut s)
+        }
+        true
+    } catch {
+        net.ip.NoSocket { .. } => false
+    }
+}
+
+priv fn receive_in(mut s: Stream, mut into: Vec<u8>, max: u64, deadline: u64) -> net.https.Received
+    needs { net.Link, net.Clock, net.Entropy, Wait }
+{
+    into.clear()
+    let .Some(id) = s.socket else { return .Failed("ConnectionClosed") }
+    let limit = until(deadline)
+    try {
+        loop {
+            // Before the read: a download whose data never stops must end too.
+            if Wait.stopped() { return .Failed("Stopped") }
+            if s.stack.read(id, mut into, max)? > 0 { return .Data }
+            if s.stack.at_eof(id)? { return .End }
+            if s.stack.state(id)? == .Closed { return .Failed("ConnectionReset") }
+            if net.Clock.now_ms() >= limit { return if limit == deadline { .Expired } else { .Silent } }
+            turn(mut s)
+        }
+    } catch {
+        net.ip.NoSocket { .. } => .Failed("ConnectionClosed")
+    }
+}
+
+/// Closes or resets the socket and frees its slot. A close leaves one turn for the FIN to go.
+priv fn end_in(mut s: Stream, clean: bool) needs { net.Link, net.Clock, net.Entropy, Wait } {
+    let .Some(id) = std.mem.take(mut s.socket) else { return }
+    let known = try {
+        if clean { s.stack.close(id)? } else { s.stack.abort(id)? }
+        true
+    } catch { net.ip.NoSocket { .. } => false }
+    if known { turn(mut s) }
+    s.stack.release(id)
+}

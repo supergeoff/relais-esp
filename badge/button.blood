@@ -1,0 +1,36 @@
+//! The debounced state of a button of the board.
+namespace badge.button
+
+/// A button of the board.
+@derive(Copy, Eq)
+pub enum Key {
+    Boot
+    Pwr
+}
+
+@derive(Copy, Eq)
+pub enum Transition {
+    Press
+    Release
+}
+
+pub struct Button {
+    priv idle_high: bool
+    priv confirmed_high: bool
+}
+
+/// A button that starts from the level read at boot. A button held at boot first reports its
+/// release, so the held press does not count.
+pub fn Button.starting(idle_high: bool, high: bool) -> Button {
+    Button { idle_high, confirmed_high: high }
+}
+
+pub fn Button.target_high(b: Button) -> bool {
+    !b.confirmed_high
+}
+
+pub fn Button.confirm(mut b: Button, high: bool) -> Option<Transition> {
+    if high == b.confirmed_high { return .None }
+    b.confirmed_high = high
+    if high == b.idle_high { .Some(.Release) } else { .Some(.Press) }
+}

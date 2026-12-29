@@ -1,0 +1,50 @@
+namespace badge.gesture
+
+priv fn swipe(x: u16, y: u16) -> Option<Gesture> {
+    let r = Recognizer.new()
+    let _ = r.touch(0, .Press(200, 200))
+    let _ = r.touch(10, .Move(x, y))
+    r.touch(20, .Release(x, y))
+}
+
+test "gesture: swipes follow the dominant axis" {
+    assert swipe(120, 200) == .Some(.Left)
+    assert swipe(280, 250) == .Some(.Right)
+    assert swipe(250, 120) == .Some(.Up)
+    assert swipe(150, 300) == .Some(.Down)
+    assert swipe(279, 200) == .None
+    assert swipe(214, 200) == .None
+    assert swipe(213, 213) == .Some(.Tap(200, 200))
+}
+
+test "gesture: an exact diagonal is horizontal" {
+    assert swipe(300, 300) == .Some(.Right)
+    assert swipe(100, 100) == .Some(.Left)
+}
+
+test "gesture: a drag back to the start is not a tap" {
+    let r = Recognizer.new()
+    let _ = r.touch(0, .Press(200, 200))
+    let _ = r.touch(10, .Move(240, 200))
+    assert r.tick(HOLD_MS) == .None
+    assert r.touch(800, .Release(200, 200)) == .None
+}
+
+test "gesture: a still finger holds once" {
+    let r = Recognizer.new()
+    let _ = r.touch(100, .Press(5, 6))
+    let _ = r.touch(200, .Move(18, 6))
+    assert r.tick(100 + HOLD_MS - 1) == .None
+    assert r.tick(100 + HOLD_MS) == .Some(.Hold(5, 6))
+    assert r.tick(2_000) == .None
+    assert r.touch(2_100, .Release(5, 6)) == .None
+    assert r.tick(5_000) == .None
+}
+
+test "gesture: cancel gives nothing" {
+    let r = Recognizer.new()
+    let _ = r.touch(0, .Press(200, 200))
+    let _ = r.touch(10, .Cancel)
+    assert r.tick(HOLD_MS) == .None
+    assert r.touch(800, .Release(400, 200)) == .None
+}

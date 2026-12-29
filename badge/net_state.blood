@@ -1,0 +1,218 @@
+//! Why the Wi-Fi is or is not up, as the pages show it.
+namespace badge.net_state
+
+/// Why a step failed. The status line shows it.
+@derive(Copy, Eq)
+pub enum Failure {
+    /// The radio, the flash or the controller could not run the step.
+    Radio
+    /// The access point refused the password.
+    Auth
+    /// The link came up without an address, or the access point did not answer.
+    Dhcp
+    /// The HTTPS time request failed. The link stays up.
+    Time
+}
+
+/// What the status line shows.
+@derive(Copy, Eq)
+pub enum Status {
+    Unconfigured
+    Connecting
+    Fetching
+    Ready
+    Failed(badge.net_state.Failure)
+}
+
+/// Kind of a screen command, without its data.
+@derive(Copy, Eq)
+pub enum Kind {
+    Scan
+    Connect
+    /// Join the saved network.
+    Rejoin
+    Forget
+}
+
+/// Something that happened: a command, a result of the radio or the time request, or a timer.
+@derive(Copy, Eq)
+pub enum Event {
+    /// Start-up, once the saved record has been read.
+    Boot { saved: bool }
+    /// The screen sent a command.
+    Command(badge.net_state.Kind)
+    /// Association and DHCP finished: the link has an address.
+    IpUp
+    /// The access point refused the connection because of the password.
+    AuthFailed
+    /// The link did not come up with an address, or the access point never answered.
+    DhcpFailed
+    /// The radio refused a call.
+    RadioFailed
+    /// The link dropped after it had been up.
+    Lost
+    /// The typed credentials were written to flash.
+    Saved
+    /// The saved record was erased.
+    Erased
+    /// The time was read and set.
+    TimeOk
+    /// The time request failed.
+    TimeFailed
+    /// A retry or refresh timer ran out.
+    Timer
+    /// « Annuler » stopped the typed join.
+    Cancelled
+}
+
+/// What the hardware layer does for a transition.
+@derive(Copy, Eq)
+pub enum Effect {
+    /// Scan the air and publish the result.
+    Scan
+    /// Join a network. `screen` is true for the network typed on the board, false for the saved one.
+    Connect { screen: bool }
+    /// Write the typed credentials to flash. Only after the link has an address.
+    Save
+    /// Erase the saved record.
+    Erase
+    /// Drop the link.
+    Disconnect
+    /// Read the time over HTTPS and set the clock.
+    FetchTime
+    /// Start a timer that sends `Event.Timer` after this many seconds.
+    RetryIn(u32)
+    /// Start the hourly time refresh that sends `Event.Timer` after this many seconds.
+    RefreshIn(u32)
+}
+
+/// Where the machine stands. `saved` tells whether a record exists, so a failed attempt knows
+/// whether the saved network is retried.
+@derive(Copy, Eq)
+pub enum Phase {
+    /// No saved network and nothing running.
+    Unconfigured
+    /// An attempt runs. `screen` is true when the screen asked for it.
+    Connecting { screen: bool, saved: bool }
+    /// The link has an address and the time request runs.
+    Fetching
+    /// The link is up and the time is known.
+    Ready
+    /// A step failed. The link is up only for `Failure.Time`.
+    Failed { failure: badge.net_state.Failure, saved: bool }
+}
+
+/// Seconds before a failed attempt or time request is tried again.
+priv const RETRY_SECS: u32 = 30
+/// Seconds between two time requests while the link stays up.
+priv const REFRESH_SECS: u32 = 3_600
+
+/// Moves to the next phase. The effect, if any, is run by the hardware layer.
+///
+/// While an attempt runs, a command is refused: the phase and the effect stay as they are. Only
+/// a typed join goes through an automatic one, which it replaces.
+pub fn Phase.next(p: Phase, event: Event) -> (Phase, Option<Effect>) {
+    let replaces = p.automatic_join() && event == .Command(.Connect)
+    if p is .Connecting { .. } && event is .Command(_) && !replaces { return (p, .None) }
+    match event {
+        .Boot { saved } => if saved { automatic() } else { (p, .None) }
+        .Command(.Scan) => (p, .Some(.Scan))
+        .Command(.Connect) => (.Connecting { screen: true, saved: p.saved() }, .Some(.Connect { screen: true }))
+        .Command(.Rejoin) => if p.saved() { automatic() } else { (p, .None) }
+        .Command(.Forget) => (.Unconfigured, .Some(.Erase))
+        .IpUp => match p {
+            .Connecting { screen, .. } => (.Fetching, if screen { .Some(.Save) } else { .Some(.FetchTime) })
+            _ => (p, .None)
+        }
+        .Cancelled => match p {
+            .Connecting { screen, saved } if screen => if saved { automatic() } else { (.Unconfigured, .None) }
+            _ => (p, .None)
+        }
+        .Saved => if p == .Fetching { (p, .Some(.FetchTime)) } else { (p, .None) }
+        .AuthFailed => p.attempt_failed(.Auth)
+        .DhcpFailed => p.attempt_failed(.Dhcp)
+        .RadioFailed => p.attempt_failed(.Radio)
+        .Lost => match p {
+            .Fetching | .Ready => automatic()
+            .Failed { saved, .. } if saved => automatic()
+            _ => (p, .None)
+        }
+        .Erased => (.Unconfigured, .Some(.Disconnect))
+        .TimeOk => if p == .Fetching { (.Ready, .Some(.RefreshIn(REFRESH_SECS))) } else { (p, .None) }
+        .TimeFailed => if p == .Fetching {
+            (.Failed { failure: .Time, saved: true }, .Some(.RetryIn(RETRY_SECS)))
+        } else {
+            (p, .None)
+        }
+        .Timer => match p {
+            .Ready => (.Fetching, .Some(.FetchTime))
+            .Failed { failure, saved } => {
+                if failure == .Time {
+                    (.Fetching, .Some(.FetchTime))
+                } else if saved {
+                    automatic()
+                } else {
+                    (p, .None)
+                }
+            }
+            _ => (p, .None)
+        }
+    }
+}
+
+/// A join of the saved network that nobody asked for, which a typed one replaces.
+pub fn Phase.automatic_join(p: Phase) -> bool {
+    match p {
+        .Connecting { screen, .. } => !screen
+        _ => false
+    }
+}
+
+/// Whether a page that opens may join the saved network, which nothing else would.
+pub fn Phase.joins_on_request(p: Phase) -> bool {
+    match p {
+        .Unconfigured => true
+        .Failed { saved, .. } => !saved
+        _ => false
+    }
+}
+
+/// The event of a tap on the saved network. `saved` tells whether a record exists, which a
+/// phase such as `Unconfigured` does not know: the scan may not have seen the network.
+pub fn Phase.rejoin_event(p: Phase, saved: bool) -> Event {
+    if saved && p.joins_on_request() { .Boot { saved: true } } else { .Command(.Rejoin) }
+}
+
+/// What the status line shows in this phase.
+pub fn Phase.status(p: Phase) -> Status {
+    match p {
+        .Unconfigured => .Unconfigured
+        .Connecting { .. } => .Connecting
+        .Fetching => .Fetching
+        .Ready => .Ready
+        .Failed { failure, .. } => .Failed(failure)
+    }
+}
+
+/// The automatic attempt, which always uses the saved record.
+priv fn automatic() -> (Phase, Option<Effect>) {
+    (.Connecting { screen: false, saved: true }, .Some(.Connect { screen: false }))
+}
+
+/// Whether a saved record exists in this phase. A link that is up always has one.
+priv fn Phase.saved(p: Phase) -> bool {
+    match p {
+        .Unconfigured => false
+        .Connecting { saved, .. } => saved
+        .Failed { saved, .. } => saved
+        .Fetching | .Ready => true
+    }
+}
+
+/// A failed attempt is retried after `RETRY_SECS` only when a saved record exists.
+priv fn Phase.attempt_failed(p: Phase, failure: Failure) -> (Phase, Option<Effect>) {
+    match p {
+        .Connecting { saved, .. } => (.Failed { failure, saved }, if saved { .Some(.RetryIn(RETRY_SECS)) } else { .None })
+        _ => (p, .None)
+    }
+}

@@ -1,0 +1,57 @@
+namespace tool
+
+fn offer_refusal(text: str) -> bool {
+    let done: [bool; 8] = [false; 8]
+    let result: Result<str, Error> = try { narrow_offer(text, mut done)? }
+    result is .Err(_)
+}
+
+test "tool: a changed body in the TLS client stops the build" {
+    for offer in OFFERS {
+        assert offer_refusal("define hidden fastcc i8 @${offer.symbol}(ptr %a) #0 {\n  ret i8 0\n}\n")
+        // A body without its end.
+        assert offer_refusal("define hidden fastcc i8 @${offer.symbol}(ptr %a) #0 {\n  ret i8 0\n")
+    }
+}
+
+test "tool: another function that reads the suites or the groups of tls stops the build" {
+    for (table, data) in [(SUITES_TABLE, SUITES_DATA), (GROUPS_TABLE, GROUPS_DATA)] {
+        assert offer_refusal("define void @f() {\n  %r = load i8, ptr $table, align 1\n  ret void\n}\n")
+        let list = "$table = hidden $data\ndefine void @f() {\n  ret void\n}"
+        let done: [bool; 8] = [false; 8]
+        assert narrow_offer(list, mut done)? == "$list\n"
+    }
+}
+
+test "tool: another order of the suites or the groups of tls stops the build" {
+    for kind in ["hidden", "available_externally hidden"] {
+        assert !offer_refusal("$SUITES_TABLE = $kind $SUITES_DATA\n$GROUPS_TABLE = $kind $GROUPS_DATA\n")
+        assert offer_refusal("$SUITES_TABLE = $kind constant [3 x i8] c\"\\01\\00\\02\", align 1\n")
+        assert offer_refusal("$GROUPS_TABLE = $kind constant [2 x i8] c\"\\01\\00\", align 1\n")
+    }
+}
+
+test "tool: an image with the TLS client must have the functions of the offer" {
+    for mark in CLIENT_MARKS {
+        let modules: Vec<(str, str)> = [("a.ll", "declare void ${mark}x()\n")]
+        check_offers(modules, [true; 8])?
+        for i in 0..OFFERS.len {
+            let missing: [bool; 8] = [true; 8]
+            missing[i] = false
+            let refused: Result<(), Error> = try { check_offers(modules, missing)? }
+            assert refused is .Err(_)
+        }
+    }
+    check_offers([("a.ll", "define void @f() {\n}\n")], [false; 8])?
+}
+
+test "tool: the loops of the offer stop after one suite and one group, P-256" {
+    let once = "  store i64 1, ptr %slot_"
+    assert narrowed(OFFERS[0], "  store i64 3, ptr %slot_11, align 8") == "${once}11, align 8"
+    assert narrowed(OFFERS[1], "  store i64 3, ptr %slot_3, align 8") == "${once}3, align 8"
+    assert narrowed(OFFERS[2], "  store i64 2, ptr %slot_15, align 8") == "${once}15, align 8"
+    assert narrowed(OFFERS[3], "  store i64 2, ptr %slot_3, align 8") == "${once}3, align 8"
+    for i in 2..5u64 { assert narrowed(OFFERS[i], "  %g = getelementptr [2 x i8], ptr $GROUPS_TABLE, i32 0") == "  %g = getelementptr [2 x i8], ptr $BADGE_GROUPS, i32 0" }
+    // `Group` numbers X25519 0 and P-256 1.
+    assert BADGE_GROUPS_DATA.contains("[2 x i8] c\"\\01\\00\"")
+}

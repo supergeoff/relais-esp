@@ -1,0 +1,665 @@
+namespace chip.audio
+
+// Le son du badge (src/bin/main/audio.rs) : une tâche qui sonne, envoie le micro à la session et dit
+// les réponses, une chose à la fois, jamais le micro avec le haut-parleur. Ni horloge ni transfert
+// entre deux. Ce qui se garde de la capture et quand un micro est mort est l'affaire de
+// `badge.capture`, ce que joue le haut-parleur celle de `badge.speaker`. Aucune voix ne va en flash,
+// dans un fichier ni dans le journal.
+//
+// Ordre d'appel, depuis la tâche de l'application :
+// 1. `amp_init` avant toute autre broche : l'ampli reste coupé ;
+// 2. le bus I2C ouvert, `init_codecs` dans `Bus.Live` et `Setup.Live`, qui rallume ALDO1 au besoin ;
+// 3. `start`, une fois : la tâche audio appelle alors l'export `chip_with_sounds` du programme, qui
+//    donne `chip.sleep.Soc.Live` et `Link` puis finit par `serve`, qui ne rend jamais la main ;
+// 4. `voice_arrived`, `open`, `close`, `discard`, `chime`… avec l'état rendu par `start`.
+//
+// `Link` tourne dans la tâche audio, qui préempte l'application : ses fonctions n'allouent rien, pour ne
+// pas l'attendre, et ne touchent aucune valeur Blood de l'application (`Session`,
+// `Playback`, `Peripheral`). Tout passe par une file du noyau ou un bloc brut sous `Chip.lock`.
+// Après `close`, l'application vide d'abord la file des blocs, puis ferme la prise dans la session.
+
+/// La conversation et la réserve de la voix, données par qui tient le Bluetooth (`ble` de l'original).
+pub service Link {
+    /// Donne un bloc de la prise à la session ; `false` quand la prise n'y est plus ouverte.
+    fn keep(turn: u32, block: badge.session.VoiceBlock) -> bool
+    /// Les 20 ms suivantes de la réponse dans `pcm`, laissé tel quel sauf pour `.Sound`.
+    fn next_voice(mut pcm: [i16; 320]) -> badge.speaker.Next
+    fn voice_pending() -> bool
+    /// Coupe la réponse, ce qui est en réserve et ce qui est en route.
+    fn stop_voice()
+    fn voice_counters() -> badge.playback.Counters
+}
+
+/// Les bips, tels qu'ils sont en flash (`chip.assets`).
+@derive(Copy)
+pub struct Sounds {
+    pub alert: [u8]
+    pub cancelled: [u8]
+    pub open: [u8]
+    pub sent: [u8]
+}
+
+const PRIORITY: u32 = 3
+const STACK_BYTES: u32 = 16384
+const QUEUE_DEPTH: u32 = 8
+const ITEM_BYTES: u32 = 8
+/// Rythme auquel la tâche regarde le DMA et ce qu'on lui demande.
+const POLL_MS: u32 = 5
+/// Un DMA qui ne prend plus rien pendant ce temps termine le son.
+const STUCK_MS: u64 = 500
+/// Le temps pour que le haut-parleur et la pièce se taisent une fois l'ampli coupé.
+const HUSH_MS: u64 = 20
+/// Ce que le DMA tient à la fermeture se lit ce temps après : un descripteur dure 16 ms.
+const TAIL_MS: u32 = 20
+/// Attente la plus longue des derniers blocs, pour que l'écran ne gèle jamais longtemps.
+const CLOSE_LIMIT_MS: u64 = 200
+/// Blocs de silence qui remplissent le tampon d'émission au départ.
+const AHEAD_BLOCKS: u32 = 5
+
+// Le bloc partagé, en RAM interne.
+const QUEUE: u32 = 0
+const WAKE: u32 = 4
+const OPEN: u32 = 8
+const CLOSED_TURN: u32 = 12
+const CLOSED_SEM: u32 = 16
+const FAULT: u32 = 20
+const PLAYING: u32 = 24
+const SPEAKING: u32 = 28
+const LEVEL_SET: u32 = 32
+const LEVEL: u32 = 36
+const VOICE: u32 = 40
+const SENT: u32 = 48
+const RECEIVED: u32 = 56
+const BUFFERS: u32 = 64
+/// Les moments du premier bip et du premier micro, en ms depuis le démarrage, 0 avant (times.rs).
+const BEEP_AT: u32 = 68
+const MIC_AT: u32 = 72
+const STATE_BYTES: u32 = 76
+
+/// Ce qu'on demande à la tâche.
+@derive(Copy, Eq)
+pub enum Command {
+    /// La prise `turn`, après son bip si `chime`.
+    Open { turn: u32, chime: bool }
+    Close(u32)
+    Discard(u32)
+    /// Coupe la voix dite.
+    Hush
+    Chime(badge.speaker.Chime)
+}
+
+/// Les deux mots d'une commande dans la file.
+pub fn Command.words(command: Command) -> (u32, u32) {
+    match command {
+        .Open { turn, chime } => (if chime { 1 } else { 0 }, turn),
+        .Close(turn) => (2, turn),
+        .Discard(turn) => (3, turn),
+        .Hush => (4, 0),
+        .Chime(chime) => (5, match chime { .Open => 0, .Sent => 1, .Cancelled => 2, .Alert => 3 }),
+    }
+}
+
+pub fn Command.of(kind: u32, value: u32) -> Command {
+    match kind {
+        0 => .Open { turn: value, chime: false },
+        1 => .Open { turn: value, chime: true },
+        2 => .Close(value),
+        3 => .Discard(value),
+        4 => .Hush,
+        _ => .Chime(match value { 0 => .Open, 1 => .Sent, 2 => .Cancelled, _ => .Alert }),
+    }
+}
+
+fn get(state: u32, at: u32) -> u32 needs { chip.Chip } { chip.Chip.read(state + at) }
+fn put(state: u32, at: u32, value: u32) needs { chip.Chip } { chip.Chip.write(state + at, value) }
+fn now_ms() -> u64 needs { chip.Chip } { chip.kernel.now_us() / 1000 }
+fn say(text: str) needs { chip.Chip } {
+    chip.kernel.say(text)
+    chip.kernel.say("\n")
+}
+/// Note un moment la première fois.
+fn mark(state: u32, at: u32) needs { chip.Chip } {
+    if get(state, at) == 0 { put(state, at, std.num.max(now_ms(), 1).to_u32()) }
+}
+/// Un nombre du journal, sans rien allouer.
+fn say_field(name: str, value: u64) needs { chip.Chip } {
+    chip.kernel.say(name)
+    chip.kernel.say_num(value)
+}
+
+/// L'I2S réglé, horloges en marche, jusqu'à `bus_off`.
+fn bus_on() needs { chip.Chip, chip.sleep.Soc } {
+    let ps = chip.Chip.lock()
+    chip.i2s.power(true)
+    chip.Chip.unlock(ps)
+    chip.i2s.open()
+}
+
+fn bus_off() needs { chip.Chip, chip.sleep.Soc } {
+    chip.i2s.close()
+    let ps = chip.Chip.lock()
+    chip.i2s.power(false)
+    chip.Chip.unlock(ps)
+}
+
+/// Lance la tâche du son ; `None` sans mémoire. L'ampli est déjà bas (`chip.i2s.amp_init`), les
+/// codecs réglés (`init_codecs`).
+pub fn start() -> Option<u32> needs { chip.Chip } {
+    let state = chip.kernel.calloc(STATE_BYTES)
+    let buffers = chip.kernel.calloc(chip.i2s.DMA_BYTES)
+    let queue = chip.kernel.queue_new(QUEUE_DEPTH, ITEM_BYTES)
+    let wake = chip.kernel.sem_new(1, 0)
+    let closed = chip.kernel.sem_new(1, 0)
+    if state == 0 || buffers == 0 || queue == 0 || wake == 0 || closed == 0 { return .None }
+    put(state, QUEUE, queue)
+    put(state, WAKE, wake)
+    put(state, CLOSED_SEM, closed)
+    put(state, BUFFERS, buffers)
+    chip.gdma.open()
+    if chip.kernel.task_spawn(chip.Chip.entry(18), state, PRIORITY, STACK_BYTES) == 0 { return .None }
+    .Some(state)
+}
+
+/// La tâche : le programme reçoit les sons dans `chip_with_sounds`, donne `Link` et appelle `serve`.
+pub fn audio_task(state: u32) needs { chip.assets.Flash } {
+    chip.assets.Flash.lend_sounds(state)
+}
+
+// --- Les demandes, faites par la tâche de l'application. ---
+
+fn ask(state: u32, command: Command) needs { chip.Chip } {
+    let (kind, value) = command.words()
+    let ps = chip.Chip.lock()
+    put(state, SENT, kind)
+    put(state, SENT + 4, value)
+    let sent = chip.kernel.queue_send(get(state, QUEUE), state + SENT, 0)
+    chip.Chip.unlock(ps)
+    if !sent { say("Audio: a request was lost") }
+    let _ = chip.kernel.sem_give(get(state, WAKE))
+}
+
+/// Ouvre le micro pour la prise `turn`, après son bip si `chime`. Rien si elle est ouverte.
+pub fn open(state: u32, turn: u32, chime: bool) needs { chip.Chip } {
+    let ps = chip.Chip.lock()
+    let before = get(state, OPEN)
+    put(state, OPEN, turn)
+    if before != turn { put(state, LEVEL_SET, 0) }
+    chip.Chip.unlock(ps)
+    if before != turn { ask(state, .Open { turn, chime }) }
+}
+
+/// Vrai si `turn` était la prise ouverte, qu'elle n'est plus.
+fn forget(state: u32, turn: u32) -> bool needs { chip.Chip } {
+    let ps = chip.Chip.lock()
+    let was = get(state, OPEN) == turn
+    if was { put(state, OPEN, 0) }
+    chip.Chip.unlock(ps)
+    was
+}
+
+/// Ferme le micro, et rend la main une fois le dernier bloc de la prise dans la session.
+pub fn close(state: u32, turn: u32) needs { chip.Chip } {
+    if !forget(state, turn) { return }
+    let done = get(state, CLOSED_SEM)
+    let _ = chip.kernel.sem_take(done, 0)
+    put(state, CLOSED_TURN, 0)
+    ask(state, .Close(turn))
+    let deadline = now_ms() + CLOSE_LIMIT_MS
+    while get(state, CLOSED_TURN) != turn {
+        let now = now_ms()
+        if now >= deadline {
+            say("Audio: the take did not close in time")
+            return
+        }
+        let _ = chip.kernel.sem_take(done, (deadline - now).to_u32())
+    }
+}
+
+/// Ferme le micro d'une prise jetée, sans attendre.
+pub fn discard(state: u32, turn: u32) needs { chip.Chip } {
+    if forget(state, turn) { ask(state, .Discard(turn)) }
+}
+
+/// Joue le bip d'une prise fermée.
+pub fn chime(state: u32, chime: badge.speaker.Chime) needs { chip.Chip } { ask(state, .Chime(chime)) }
+
+/// Fait taire la réponse : la réserve, ce qui est en route, et le haut-parleur.
+pub fn hush(state: u32) needs { chip.Chip, Link } {
+    Link.stop_voice()
+    ask(state, .Hush)
+}
+
+/// `hush`, puis attend que le haut-parleur soit coupé, bip compris, avant la veille.
+pub fn silence(state: u32) needs { chip.Chip, Link } {
+    hush(state)
+    let deadline = now_ms() + CLOSE_LIMIT_MS
+    while playing(state) {
+        if now_ms() >= deadline {
+            say("Audio: the speaker did not stop in time")
+            return
+        }
+        chip.kernel.sleep_ms(POLL_MS)
+    }
+}
+
+/// Une trame de voix est arrivée ou la réserve a changé (le signal `VOICE` de l'original).
+pub fn voice_arrived(state: u32) needs { chip.Chip } {
+    put(state, VOICE, 1)
+    let _ = chip.kernel.sem_give(get(state, WAKE))
+}
+
+/// Le haut-parleur est allumé, pour un bip ou une réponse.
+pub fn playing(state: u32) -> bool needs { chip.Chip } { get(state, PLAYING) != 0 }
+
+/// Les moments du premier bip et du premier micro, 0 pour un moment pas atteint.
+pub fn marks(state: u32) -> (u64, u64) needs { chip.Chip } {
+    (get(state, BEEP_AT).to_u64(), get(state, MIC_AT).to_u64())
+}
+
+/// Le haut-parleur dit une réponse.
+pub fn speaking(state: u32) -> bool needs { chip.Chip } { get(state, SPEAKING) != 0 }
+
+/// Le niveau le plus fort du micro depuis le dernier appel, s'il a donné un bloc.
+pub fn take_level(state: u32) -> Option<f32> needs { chip.Chip } {
+    let ps = chip.Chip.lock()
+    let level: Option<f32> = if get(state, LEVEL_SET) != 0 { .Some(std.f32.from_bits(get(state, LEVEL))) } else { .None }
+    put(state, LEVEL_SET, 0)
+    chip.Chip.unlock(ps)
+    level
+}
+
+/// La prise qu'un micro muet a terminée.
+pub fn take_fault(state: u32) -> Option<u32> needs { chip.Chip } {
+    let ps = chip.Chip.lock()
+    let turn = get(state, FAULT)
+    put(state, FAULT, 0)
+    chip.Chip.unlock(ps)
+    if turn == 0 { .None } else { .Some(turn) }
+}
+
+// --- La tâche. ---
+
+fn receive(state: u32) -> Option<Command> needs { chip.Chip } {
+    if !chip.kernel.queue_recv(get(state, QUEUE), state + RECEIVED, 0) { return .None }
+    .Some(Command.of(get(state, RECEIVED), get(state, RECEIVED + 4)))
+}
+
+fn closed(state: u32, turn: u32) needs { chip.Chip } {
+    put(state, CLOSED_TURN, turn)
+    let _ = chip.kernel.sem_give(get(state, CLOSED_SEM))
+}
+
+/// Ce qui termine une prise.
+@derive(Copy)
+enum End {
+    /// Ses derniers blocs sont voulus.
+    Close
+    /// Jetée, ou partie de la session.
+    Drop
+    /// Le micro n'a rien donné, même rouvert.
+    Dead
+    /// Une autre prise la remplace.
+    Next(Command)
+}
+
+/// Ce qu'on demande à la prise `turn`, si cela la termine.
+fn asked(state: u32, turn: u32) -> Option<End> needs { chip.Chip } {
+    while receive(state) is .Some(command) {
+        match command {
+            .Close(closing) => {
+                if closing == turn { return .Some(.Close) }
+                // Sa prise est déjà finie.
+                closed(state, closing)
+            }
+            .Discard(dropped) => { if dropped == turn { return .Some(.Drop) } }
+            .Open { turn: next, .. } => { if next != turn { return .Some(.Next(command)) } }
+            // Un bip vient après la fin de sa prise, lue avant.
+            .Hush | .Chime(_) => {}
+        }
+    }
+    .None
+}
+
+/// Ce qu'on demande pendant que le haut-parleur joue, si cela l'arrête. Un bip ne se coupe pas par
+/// `Hush` : un bouton coupe la voix.
+fn interrupted(state: u32) -> Option<Command> needs { chip.Chip } {
+    while receive(state) is .Some(command) {
+        match command {
+            .Hush => { if speaking(state) { return .Some(command) } }
+            .Open { .. } | .Chime(_) => { return .Some(command) }
+            // Sa prise est déjà finie.
+            .Close(closing) => closed(state, closing),
+            .Discard(_) => {}
+        }
+    }
+    .None
+}
+
+/// Ce que le haut-parleur joue.
+@derive(Copy)
+enum Source {
+    /// Le bip qui dit que le micro s'ouvre, avant la prise `turn`.
+    Opening { turn: u32, at: u64 }
+    /// Un bip, ou la réponse en réserve. `since` : depuis quand la réponse s'entend.
+    Sound { chime: Option<badge.speaker.Chime>, at: u64, since: Option<u64> }
+}
+
+fn sound_of(sounds: Sounds, chime: badge.speaker.Chime) -> [u8] {
+    match chime {
+        .Open => sounds.open,
+        .Sent => sounds.sent,
+        .Cancelled => sounds.cancelled,
+        .Alert => sounds.alert,
+    }
+}
+
+/// Les 20 ms suivantes de `source`, pour `Speech`.
+fn pull(state: u32, sounds: Sounds, mut source: Source, mut pcm: [i16; 320]) -> badge.speaker.Next needs { chip.Chip, Link } {
+    match source {
+        .Opening { turn, at } => {
+            if !badge.speaker.chime_block(sounds.open, at, mut pcm) { return .Over }
+            source = .Opening { turn, at: at + 1 }
+            .Ready
+        }
+        .Sound { chime, at, since } => {
+            let playing: Option<badge.speaker.Chime> = .None
+            if chime is .Some(which) {
+                // Une réponse qui arrive pendant un bip prend sa place, ampli toujours allumé.
+                if !Link.voice_pending() && badge.speaker.chime_block(sound_of(sounds, which), at, mut pcm) {
+                    source = .Sound { chime, at: at + 1, since }
+                    return .Ready
+                }
+            }
+            let next = Link.next_voice(mut pcm)
+            let heard = since
+            if next != .Over {
+                if heard is .None { heard = .Some(now_ms()) }
+                put(state, SPEAKING, 1)
+            }
+            source = .Sound { chime: playing, at, since: heard }
+            next
+        }
+    }
+}
+
+/// La réponse ne peut pas se dire : elle est jetée, plutôt que réessayée à chaque trame.
+fn give_up(state: u32) needs { chip.Chip, Link } {
+    if speaking(state) { Link.stop_voice() }
+}
+
+/// Joue `source` jusqu'à sa fin ou jusqu'à une demande, rendue. L'ampli est coupé au retour. Rend
+/// aussi le nombre de reprises d'un DMA vidé.
+fn speak(state: u32, sounds: Sounds, mut source: Source) -> (Option<Command>, Option<End>, u32) needs { chip.Chip, chip.sleep.Soc, Link } {
+    let speech = badge.speaker.Speech.new()
+    let pcm: [i16; 320] = [0; 320]
+    let block: [u8; 1280] = [0; 1280]
+    let buffers = get(state, BUFFERS)
+    let restarts: u32 = 0
+    // Le début du silence qui réveille le haut-parleur, pendant que la réserve se remplit.
+    for _ in 0..AHEAD_BLOCKS { let _ = speech.next(mut pcm, { _ => badge.speaker.Next.Wait }) }
+    if !chip.i2s.play(buffers) {
+        say("Audio: the speaker did not start")
+        give_up(state)
+        chip.i2s.stop_tx()
+        return (.None, .None, restarts)
+    }
+    put(state, PLAYING, 1)
+    chip.i2s.amp(true)
+    mark(state, BEEP_AT)
+    let next: u32 = 0
+    let fed = now_ms()
+    let request: Option<Command> = .None
+    let ending: Option<End> = .None
+    loop {
+        chip.kernel.sleep_ms(POLL_MS)
+        if source is .Opening { turn, .. } {
+            ending = asked(state, turn)
+        } else {
+            request = interrupted(state)
+        }
+        if request.is_some() || ending is .Some(_) { break }
+        // Le DMA s'est vidé avant d'être nourri : il repart, ampli toujours allumé.
+        if chip.i2s.tx_done() {
+            restarts = restarts.wrapping_add(1)
+            chip.i2s.stop_tx()
+            next = 0
+            if !chip.i2s.play(buffers) {
+                say("Audio: the speaker did not start again")
+                give_up(state)
+                break
+            }
+        }
+        let over = loop {
+            if !chip.i2s.room(buffers, next) { break false }
+            if !speech.next(mut pcm, { into => pull(state, sounds, mut source, mut into) }) { break true }
+            badge.speaker.stereo(pcm, mut block)
+            next = chip.i2s.push(buffers, next, block)
+            fed = now_ms()
+        }
+        if over { break }
+        if now_ms() - fed >= STUCK_MS {
+            say("Audio: the speaker is stuck")
+            Link.stop_voice()
+            break
+        }
+    }
+    chip.i2s.amp(false)
+    chip.i2s.stop_tx()
+    put(state, PLAYING, 0)
+    (request, ending, restarts)
+}
+
+/// Attend jusqu'à `until`, sauf si la prise se termine avant.
+fn wait(state: u32, turn: u32, until: u64) -> Option<End> needs { chip.Chip } {
+    while now_ms() < until {
+        if asked(state, turn) is .Some(end) { return .Some(end) }
+        chip.kernel.sleep_ms(POLL_MS)
+    }
+    asked(state, turn)
+}
+
+/// Le bip qui dit que le micro s'ouvre, puis le silence. Le micro n'est pas encore ouvert.
+fn open_chime(state: u32, sounds: Sounds, turn: u32) -> Option<End> needs { chip.Chip, chip.sleep.Soc, Link } {
+    let source: Source = .Opening { turn, at: 0 }
+    let (_, ending, _) = speak(state, sounds, mut source)
+    if ending is .Some(_) { return ending }
+    wait(state, turn, now_ms() + HUSH_MS)
+}
+
+/// Une capture en cours : l'émetteur envoie des zéros qui horlogent les micros.
+fn open_mic(buffers: u32) -> bool needs { chip.Chip, chip.sleep.Soc } {
+    if !chip.i2s.play_silence(buffers) {
+        say("Audio: clock start failed")
+        chip.i2s.stop_tx()
+        return false
+    }
+    if !chip.i2s.record(buffers) {
+        say("Audio: capture start failed")
+        chip.i2s.stop_rx()
+        chip.i2s.stop_tx()
+        return false
+    }
+    true
+}
+
+/// Met dans la prise ce que le DMA tient. Dit si cela venait d'un micro, et si la prise est encore
+/// ouverte dans la session.
+fn drain(state: u32, mut at: chip.i2s.Cursor, mut capture: badge.capture.Capture) -> (bool, bool) needs { chip.Chip, chip.sleep.Soc, Link } {
+    let turn = capture.turn()
+    let open = true
+    let blocks = false
+    let chunk: [u8; 512] = [0; 512]
+    while open {
+        let count = chip.i2s.pop(get(state, BUFFERS), mut at, mut chunk)
+        if count == 0 { break }
+        // 512 octets font 128 échantillons : un bloc au plus.
+        let got: Option<badge.session.VoiceBlock> = .None
+        capture.add(chunk[0..count], { block => got = .Some(block) })
+        if got is .Some(block) {
+            blocks = true
+            open = Link.keep(turn, block)
+        }
+    }
+    if blocks {
+        let peak = capture.peak()
+        let ps = chip.Chip.lock()
+        if get(state, LEVEL_SET) == 0 || std.f32.from_bits(get(state, LEVEL)) < peak { put(state, LEVEL, peak.to_bits()) }
+        put(state, LEVEL_SET, 1)
+        chip.Chip.unlock(ps)
+    }
+    (capture.heard(), open)
+}
+
+/// Envoie le micro jusqu'à la fin de la prise ; `None` pour le rouvrir.
+fn stream(state: u32, mic: bool, mut capture: badge.capture.Capture, mut watch: badge.capture.Watch) -> Option<End> needs { chip.Chip, chip.sleep.Soc, Link } {
+    let turn = capture.turn()
+    let at = chip.i2s.Cursor {}
+    loop {
+        if asked(state, turn) is .Some(end) {
+            if end is .Close {
+                // Ce qui a été entendu jusqu'ici est encore en route.
+                chip.kernel.sleep_ms(TAIL_MS)
+                if mic { let _ = drain(state, mut at, mut capture) }
+                let last: Option<badge.session.VoiceBlock> = .None
+                capture.finish({ block => last = .Some(block) })
+                if last is .Some(block) { let _ = Link.keep(turn, block) }
+            }
+            return .Some(end)
+        }
+        let full = false
+        if mic {
+            // Lu avant de vider, ce qui vide ce qu'il tient avant la réouverture.
+            full = chip.i2s.overrun()
+            let (heard, open) = drain(state, mut at, mut capture)
+            if !open { return .Some(.Drop) }
+            if heard { watch.heard(now_ms()) }
+        }
+        let now = now_ms()
+        let stalled: Option<badge.capture.Stalled> = if full { .Some(watch.overrun(now)) } else { watch.check(now) }
+        match stalled {
+            .Some(.Reopen) => {
+                chip.kernel.say("Audio: the microphone stopped (full: ")
+                chip.kernel.say(if full { "true" } else { "false" })
+                say("), reopening it")
+                return .None
+            }
+            .Some(.GiveUp) => return .Some(.Dead),
+            .None => chip.kernel.sleep_ms(POLL_MS),
+        }
+    }
+}
+
+fn thousandths(level: f32) -> u64 { (level * 1000.0).to_u32().to_u64() }
+
+/// Une prise, de son bip à la fermeture du micro.
+fn take(state: u32, sounds: Sounds, turn: u32, chiming: bool) -> End needs { chip.Chip, chip.sleep.Soc, Link } {
+    // L'I2S et son DMA perdent leurs horloges en veille légère.
+    chip.kernel.awake_acquire()
+    defer { chip.kernel.awake_release() }
+    let capture = badge.capture.Capture.new(turn)
+    let watch: Option<badge.capture.Watch> = .None
+    let bip = chiming
+    let end: End = loop {
+        bus_on()
+        if bip {
+            bip = false
+            if open_chime(state, sounds, turn) is .Some(end) {
+                bus_off()
+                break end
+            }
+            capture.after_beep()
+        }
+        if watch is .Some(_) { capture.reopened() }
+        let mic = open_mic(get(state, BUFFERS))
+        if mic { mark(state, MIC_AT) }
+        let watching = if watch is .Some(w) { move w } else { badge.capture.Watch.new(now_ms()) }
+        let ending = stream(state, mic, mut capture, mut watching)
+        watch = .Some(move watching)
+        if mic {
+            chip.i2s.stop_rx()
+            chip.i2s.stop_tx()
+        }
+        bus_off()
+        if ending is .Some(end) { break end }
+    }
+    // Des nombres seulement, pour régler le gain. Dits ici : avant le micro, ils le retarderaient.
+    let (peak, floor, echo) = capture.summary()
+    say_field("Audio: take level peak ", thousandths(peak))
+    say_field("/1000, noise floor ", thousandths(floor))
+    say_field("/1000, echo ", thousandths(echo))
+    say_field("/1000, loud blocks ", capture.loud().to_u64())
+    say("")
+    end
+}
+
+/// Joue `chime`, ou la réponse en réserve s'il y en a une, jusqu'à sa fin ou jusqu'à une autre
+/// demande, rendue.
+fn sound(state: u32, sounds: Sounds, mut logged: badge.playback.Counters, chime: Option<badge.speaker.Chime>) -> Option<Command> needs { chip.Chip, chip.sleep.Soc, Link } {
+    if chime.is_none() && !Link.voice_pending() { return .None }
+    // Comme dans `take`.
+    chip.kernel.awake_acquire()
+    defer { chip.kernel.awake_release() }
+    let since: Option<u64> = if chime.is_none() { .Some(now_ms()) } else { .None }
+    put(state, SPEAKING, if since.is_some() { 1 } else { 0 })
+    bus_on()
+    let source: Source = .Sound { chime, at: 0, since }
+    let (request, _, restarts) = speak(state, sounds, mut source)
+    bus_off()
+    put(state, SPEAKING, 0)
+    if source is .Sound { since: heard, .. } && heard is .Some(start) {
+        // Des nombres seulement, jamais ce qui a été dit.
+        let total = Link.voice_counters()
+        say_field("Audio: voice received ", total.received.wrapping_sub(logged.received).to_u64())
+        say_field(", lost ", total.lost.wrapping_sub(logged.lost).to_u64())
+        say_field(", underruns ", total.underruns.wrapping_sub(logged.underruns).to_u64())
+        say_field(", dropped ", total.dropped.wrapping_sub(logged.dropped).to_u64())
+        say_field(", DMA restarts ", restarts.to_u64())
+        say_field(", ", now_ms() - start)
+        say(" ms")
+        logged = total
+    }
+    // Le haut-parleur se tait avant que le micro puisse s'ouvrir.
+    chip.kernel.sleep_ms(HUSH_MS.to_u32())
+    request
+}
+
+/// La boucle de la tâche : une demande à la fois, sinon la réponse qui arrive.
+pub fn serve(state: u32, sounds: Sounds) needs { chip.Chip, chip.sleep.Soc, Link } {
+    let next: Option<Command> = .None
+    let logged = badge.playback.Counters {}
+    // `state` ne vaut 0 que dans le `main` d'essai, qui ne fait qu'émettre la tâche.
+    while state != 0 {
+        let command: Command = if next is .Some(c) {
+            next = .None
+            c
+        } else if receive(state) is .Some(c) {
+            c
+        } else if get(state, VOICE) != 0 {
+            put(state, VOICE, 0)
+            next = sound(state, sounds, mut logged, .None)
+            continue
+        } else {
+            let _ = chip.kernel.sem_take(get(state, WAKE), chip.kernel.NO_TIMEOUT)
+            continue
+        }
+        match command {
+            .Chime(chime) => next = sound(state, sounds, mut logged, .Some(chime)),
+            .Close(turn) => closed(state, turn),
+            .Discard(_) | .Hush => {}
+            .Open { turn, chime } => {
+                // Le micro et le haut-parleur ne servent jamais ensemble.
+                Link.stop_voice()
+                match take(state, sounds, turn, chime) {
+                    // Aussi pour un bip coupé par la fermeture, dont la prise est vide.
+                    .Close => closed(state, turn),
+                    .Drop => { let _ = forget(state, turn) }
+                    .Dead => {
+                        say("Audio: no sound from the microphone, the take ends")
+                        if forget(state, turn) { put(state, FAULT, turn) }
+                    }
+                    .Next(command) => next = .Some(command),
+                }
+            }
+        }
+    }
+}

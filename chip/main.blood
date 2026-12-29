@@ -1,0 +1,8 @@
+namespace chip
+
+/// La tâche principale, appelée par le noyau avec la taille de la PSRAM : les données en flash lui sont
+/// prêtées, et l'application (`chip.app.run`) tient pendant cet appel, qui ne finit pas. Sans PSRAM
+/// utilisable, seuls les boutons sont suivis.
+pub fn chip_app(psram: u32) needs { Chip, chip.assets.Flash } {
+    if chip.ram.usable(psram) { chip.assets.Flash.lend() } else { chip.app.without_memory(psram) }
+}

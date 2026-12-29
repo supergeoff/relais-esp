@@ -1,0 +1,12 @@
+namespace board
+
+// Les tâches et les interruptions des pilotes : une entrée n'enracine que celles qu'elle appelle.
+
+@export("chip_fn10") pub fn audio_task(state: u32) needs { chip.assets.Flash } { chip.audio.audio_task(state) }
+@export("chip_fn6") pub fn button_task(block: u32) needs { chip.Chip } { chip.buttons.button_task(block) }
+@export("chip_fn5") pub fn bus_task(state: u32) needs { chip.Chip } { chip.power.bus_task(state) }
+@export("chip_fn8") pub fn gpio_isr(table: u32) needs { chip.Chip } { chip.gpio.gpio_isr(table) }
+@export("chip_fn9") pub fn i2c_isr(wake: u32) needs { chip.Chip } { chip.i2c.i2c_isr(wake) }
+@export("chip_fn3") pub fn gauge_task(state: u32) needs { chip.Chip } { chip.power.gauge_task(state) }
+@export("chip_fn4") pub fn light_sleep_task(run: u32) needs { chip.Chip } { chip.power.light_sleep_task(run) }
+@export("chip_fn7") pub fn touch_task(block: u32) needs { chip.Chip } { chip.touch.touch_task(block) }

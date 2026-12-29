@@ -1,0 +1,304 @@
+namespace chip.wifi
+
+// Table `wpa_crypto_funcs_t`, lue par la bibliothèque : condensats par `std.crypto`, AES par `net.wpa`.
+// Les tampons sont en RAM radio ; aucune de ces fonctions n'alloue.
+
+const BAD: u32 = 0xffffffff
+
+fn load16(at: u32) -> [u8; 16] needs { chip.Radio } {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { out[i] = (chip.Radio.load8(at + i.to_u32()) & 255).to_u8() }
+    out
+}
+
+/// Un morceau d'au plus 64 octets, et sa longueur.
+fn chunk(at: u32, len: u32) -> [u8; 64] needs { chip.Radio } {
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..len.to_u64() { out[i] = (chip.Radio.load8(at + i.to_u32()) & 255).to_u8() }
+    out
+}
+
+pub fn c_sha256_vector(count: u32, parts: u32, lengths: u32, out: u32) -> u32 needs { chip.Chip, chip.Radio } {
+    let hash = std.crypto.Sha256.new()
+    for n in 0..count {
+        let at = chip.Chip.read(parts + n * 4)
+        let len = chip.Chip.read(lengths + n * 4)
+        loop (done: u32 = 0) {
+            if done >= len { break }
+            let size = if len - done < 64 { len - done } else { 64 }
+            let data = chunk(at + done, size)
+            hash.update(data[0..size.to_u64()])
+            continue(done + size)
+        }
+    }
+    let digest = hash.finish()
+    copy_in(out, digest)
+    0
+}
+
+pub fn c_hmac_sha256_vector(key: u32, key_len: u32, count: u32, parts: u32, lengths: u32, out: u32) -> u32 needs { chip.Chip, chip.Radio } {
+    // Un bloc de SHA-256, au-delà duquel une clé serait d'abord hachée : le Wi-Fi n'en passe que de 16 ou
+    // 32 octets, et une clé plus longue est refusée.
+    if key_len > 64 { return BAD }
+    let secret = chunk(key, key_len)
+    let mac = std.crypto.HmacSha256.new(secret[0..key_len.to_u64()])
+    for n in 0..count {
+        let at = chip.Chip.read(parts + n * 4)
+        let len = chip.Chip.read(lengths + n * 4)
+        loop (done: u32 = 0) {
+            if done >= len { break }
+            let size = if len - done < 64 { len - done } else { 64 }
+            let data = chunk(at + done, size)
+            mac.update(data[0..size.to_u64()])
+            continue(done + size)
+        }
+    }
+    let digest = mac.finish()
+    copy_in(out, digest)
+    0
+}
+
+pub fn c_pbkdf2_sha1(password: u32, ssid: u32, ssid_len: u32, iterations: u32, out: u32, len: u32) -> u32 needs { chip.Radio } {
+    let n = loop (i: u32 = 0) {
+        if i > 63 || chip.Radio.load8(password + i) == 0 { break i }
+        continue(i + 1)
+    }
+    if n > 63 || ssid_len > 32 || len > 64 || iterations == 0 { return BAD }
+    let pass = chunk(password, n)
+    let salt = chunk(ssid, ssid_len)
+    let key: [u8; 64] = [0u8; 64]
+    std.crypto.pbkdf2_hmac_sha1_into(pass[0..n.to_u64()], salt[0..ssid_len.to_u64()], iterations, mut key[0..len.to_u64()]) catch {
+        std.crypto.Pbkdf2Error.InvalidIterations => return BAD,
+        std.crypto.Pbkdf2Error.EmptyOutput => return BAD,
+        std.crypto.Pbkdf2Error.OutputTooLong => return BAD,
+    }
+    copy_in(out, key[0..len.to_u64()])
+    0
+}
+
+/// CBC en place ; la longueur est un multiple de 16.
+fn cbc(key: u32, iv: u32, data: u32, len: u32, decrypting: bool) -> u32 needs { chip.Radio } {
+    if len % 16 != 0 { return BAD }
+    let keys = aes.expand(load16(key))
+    loop (done: u32 = 0, chain = load16(iv)) {
+        if done >= len { break }
+        let block = load16(data + done)
+        if decrypting {
+            let plain = aes.decrypt(keys, block)
+            for i in 0..16u64 { plain[i] = plain[i] ^ chain[i] }
+            copy_in(data + done, plain)
+            continue(done + 16, block)
+        }
+        let mixed = block
+        for i in 0..16u64 { mixed[i] = mixed[i] ^ chain[i] }
+        let sealed = aes.encrypt(keys, mixed)
+        copy_in(data + done, sealed)
+        continue(done + 16, sealed)
+    }
+    0
+}
+
+pub fn c_aes128_encrypt(key: u32, iv: u32, data: u32, len: u32) -> u32 needs { chip.Radio } {
+    cbc(key, iv, data, len, false)
+}
+
+pub fn c_aes128_decrypt(key: u32, iv: u32, data: u32, len: u32) -> u32 needs { chip.Radio } {
+    cbc(key, iv, data, len, true)
+}
+
+pub fn c_omac1_aes128(key: u32, data: u32, len: u32, out: u32) -> u32 needs { chip.Radio } {
+    // La copie est sur la pile : le pilote ne signe ainsi que des trames de gestion et EAPOL, sous la
+    // taille d'une trame Ethernet, et le reste est refusé.
+    if len > 1600 { return BAD }
+    let copy: [u8; 1600] = [0u8; 1600]
+    for i in 0..len.to_u64() { copy[i] = (chip.Radio.load8(data + i.to_u32()) & 255).to_u8() }
+    let mac = aes.cmac(load16(key), copy[0..len.to_u64()])
+    copy_in(out, mac)
+    0
+}
+
+/// Emballage de clé (RFC 3394) avec une clé de 128 bits, `n` blocs de 8 octets.
+fn key_wrap(kek: u32, kek_len: u32, n: u32, from: u32, to: u32, unwrapping: bool) -> u32 needs { chip.Radio } {
+    if kek_len != 16 || n == 0 || n > 64 { return BAD }
+    let keys = aes.expand(load16(kek))
+    let a: [u8; 8] = [0u8; 8]
+    for i in 0..8u32 { a[i.to_u64()] = if unwrapping { (chip.Radio.load8(from + i) & 255).to_u8() } else { 0xa6 } }
+    let source = if unwrapping { from + 8 } else { from }
+    let blocks = if unwrapping { to } else { to + 8 }
+    for i in 0..n * 8 { chip.Radio.store8(blocks + i, chip.Radio.load8(source + i)) }
+    for step in 0..n * 6 {
+        let t = if unwrapping { n * 6 - step } else { step + 1 }
+        let at = blocks + ((t - 1) % n) * 8
+        let block: [u8; 16] = [0u8; 16]
+        for i in 0..8u32 {
+            block[i.to_u64()] = a[i.to_u64()]
+            block[(i + 8).to_u64()] = (chip.Radio.load8(at + i) & 255).to_u8()
+        }
+        if unwrapping {
+            block[6] = block[6] ^ ((t >> 8) & 255).to_u8()
+            block[7] = block[7] ^ (t & 255).to_u8()
+        }
+        let out = if unwrapping { aes.decrypt(keys, block) } else { aes.encrypt(keys, block) }
+        for i in 0..8u64 {
+            a[i] = out[i]
+            chip.Radio.store8(at + i.to_u32(), out[i + 8].to_u32())
+        }
+        if !unwrapping {
+            a[6] = a[6] ^ ((t >> 8) & 255).to_u8()
+            a[7] = a[7] ^ (t & 255).to_u8()
+        }
+    }
+    if !unwrapping {
+        copy_in(to, a)
+        return 0
+    }
+    for i in 0..8u64 {
+        if a[i] != 0xa6 { return BAD }
+    }
+    0
+}
+
+pub fn c_aes_wrap(kek: u32, kek_len: u32, n: u32, plain: u32, sealed: u32) -> u32 needs { chip.Radio } {
+    key_wrap(kek, kek_len, n, plain, sealed, false)
+}
+
+pub fn c_aes_unwrap(kek: u32, kek_len: u32, n: u32, sealed: u32, plain: u32) -> u32 needs { chip.Radio } {
+    key_wrap(kek, kek_len, n, sealed, plain, true)
+}
+
+/// `x * h` dans GF(2^128), bits de poids fort d'abord : sans table, pour la pile de la tâche Wi-Fi.
+fn ghash_mul(x: (u64, u64), h: (u64, u64)) -> (u64, u64) {
+    let high: u64 = 0
+    let low: u64 = 0
+    let v0 = h.0
+    let v1 = h.1
+    for i in 0..128u64 {
+        let word = if i < 64 { x.0 } else { x.1 }
+        if (word >> (63 - i % 64)) & 1 != 0 {
+            high = high ^ v0
+            low = low ^ v1
+        }
+        let carry = v1 & 1
+        v1 = (v1 >> 1) | ((v0 & 1) << 63)
+        v0 = (v0 >> 1) ^ (if carry != 0 { 0xe100000000000000u64 } else { 0 })
+    }
+    (high, low)
+}
+
+fn halves(block: [u8; 16]) -> (u64, u64) {
+    let high: u64 = 0
+    let low: u64 = 0
+    for i in 0..8u64 {
+        high = (high << 8) | block[i].to_u64()
+        low = (low << 8) | block[i + 8].to_u64()
+    }
+    (high, low)
+}
+
+/// GMAC : GCM sans texte clair. `AesGcmKey` de `std.crypto` demanderait 19 Ko de pile, plus que la tâche Wi-Fi.
+pub fn c_aes_gmac(key: u32, key_len: u32, iv: u32, iv_len: u32, aad: u32, aad_len: u32, out: u32) -> u32 needs { chip.Radio } {
+    if (key_len != 16 && key_len != 32) || iv_len != 12 { return BAD }
+    let first: [u8; 16] = [0u8; 16]
+    for i in 0..12u32 { first[i.to_u64()] = (chip.Radio.load8(iv + i) & 255).to_u8() }
+    first[15] = 1
+    let zero: [u8; 16] = [0u8; 16]
+    let hash = zero
+    let mask = zero
+    if key_len == 16 {
+        let keys = aes.expand(load16(key))
+        hash = aes.encrypt(keys, zero)
+        mask = aes.encrypt(keys, first)
+    } else {
+        let secret: [u8; 32] = [0u8; 32]
+        for i in 0..32u32 { secret[i.to_u64()] = (chip.Radio.load8(key + i) & 255).to_u8() }
+        let keys = aes.expand256(secret)
+        hash = aes.encrypt256(keys, zero)
+        mask = aes.encrypt256(keys, first)
+    }
+    let h = halves(hash)
+    let sum = loop (done: u32 = 0, y: (u64, u64) = (0, 0)) {
+        if done >= aad_len { break y }
+        let block: [u8; 16] = [0u8; 16]
+        let size = if aad_len - done < 16 { aad_len - done } else { 16 }
+        for i in 0..size { block[i.to_u64()] = (chip.Radio.load8(aad + done + i) & 255).to_u8() }
+        let x = halves(block)
+        continue(done + size, ghash_mul((y.0 ^ x.0, y.1 ^ x.1), h))
+    }
+    let last = ghash_mul((sum.0 ^ (aad_len.to_u64() * 8), sum.1), h)
+    for i in 0..8u64 {
+        let shift = 56 - i * 8
+        mask[i] = mask[i] ^ ((last.0 >> shift) & 255).to_u8()
+        mask[i + 8] = mask[i + 8] ^ ((last.1 >> shift) & 255).to_u8()
+    }
+    copy_in(out, mask)
+    0
+}
+
+/// En-tête d'au plus 32 octets, et le numéro de paquet lu dans l'en-tête CCMP ou fourni.
+fn header_bytes(at: u32, len: u32) -> [u8; 32] needs { chip.Radio } {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..(if len < 32 { len } else { 32 }).to_u64() { out[i] = (chip.Radio.load8(at + i.to_u32()) & 255).to_u8() }
+    out
+}
+
+/// Passe `len` octets de `from` à `to` par le CCM, et rend le MIC.
+fn ccm_run(mut c: Ccm, from: u32, to: u32, len: u32, decrypting: bool) -> [u8; 16] needs { chip.Radio } {
+    loop (done: u32 = 0) {
+        if done >= len { break }
+        let size = if len - done < 16 { len - done } else { 16 }
+        let block: [u8; 16] = [0u8; 16]
+        for i in 0..size.to_u64() { block[i] = (chip.Radio.load8(from + done + i.to_u32()) & 255).to_u8() }
+        c.block(mut block, size.to_u64(), decrypting)
+        for i in 0..size.to_u64() { chip.Radio.store8(to + done + i.to_u32(), block[i].to_u32()) }
+        continue(done + size)
+    }
+    c.tag()
+}
+
+/// `data` commence à l'en-tête CCMP. Rend le clair dans un tampon que la bibliothèque libère, ou NULL.
+pub fn c_ccmp_decrypt(tk: u32, header: u32, data: u32, len: u32, out_len: u32, espnow: u32) -> u32 needs { chip.Chip, chip.Radio } {
+    if len < 16 || len > 4096 { return 0 }
+    let tag_len: u32 = if espnow & 255 != 0 { 0 } else { 8 }
+    let pn: [u8; 6] = [0u8; 6]
+    let places: [u32; 6] = [7, 6, 5, 4, 1, 0]
+    for i in 0..6u64 { pn[i] = (chip.Radio.load8(data + places[i]) & 255).to_u8() }
+    let p = ccmp_parameters(header_bytes(header, 32), pn)
+    let nonce = p.nonce
+    if tag_len == 0 { nonce[0] = 0 }
+    let plain = chip.kernel.malloc(len + 16)
+    if plain == 0 { return 0 }
+    let size = len - 16
+    let c = ccm_new(load16(tk), nonce, p.aad, p.aad_len, size, tag_len)
+    let tag = ccm_run(mut c, data + 8, plain, size, true)
+    let differs = loop (i: u32 = 0, d: u32 = 0) {
+        if i >= tag_len { break d }
+        continue(i + 1, d | ((chip.Radio.load8(data + 8 + size + i) & 255) ^ tag[i.to_u64()].to_u32()))
+    }
+    if differs != 0 {
+        chip.kernel.free(plain)
+        return 0
+    }
+    chip.Chip.write(out_len, size)
+    plain
+}
+
+/// `frame` : l'en-tête, huit octets réservés, puis `len - header_len` octets de clair, comme l'original.
+pub fn c_ccmp_encrypt(tk: u32, frame: u32, len: u32, header_len: u32, pn: u32, key_id: u32, out_len: u32) -> u32 needs { chip.Chip, chip.Radio } {
+    if len < header_len || header_len < 24 || header_len > 32 || len > 4096 { return 0 }
+    let size = len - header_len
+    let out = chip.kernel.malloc(header_len + 8 + size + 8 + 16)
+    if out == 0 { return 0 }
+    for i in 0..header_len { chip.Radio.store8(out + i, chip.Radio.load8(frame + i)) }
+    chip.Radio.store8(out + 1, chip.Radio.load8(out + 1) | 0x40)
+    let number: [u8; 6] = [0u8; 6]
+    for i in 0..6u32 { number[i.to_u64()] = (chip.Radio.load8(pn + i) & 255).to_u8() }
+    let ccmp: [u8; 8] = [number[5], number[4], 0, 0x20 | ((key_id & 3) << 6).to_u8(), number[3], number[2], number[1], number[0]]
+    copy_in(out + header_len, ccmp)
+    let p = ccmp_parameters(header_bytes(out, header_len), number)
+    let c = ccm_new(load16(tk), p.nonce, p.aad, p.aad_len, size, 8)
+    let body = out + header_len + 8
+    let tag = ccm_run(mut c, frame + header_len + 8, body, size, false)
+    copy_in(body + size, tag[0..8])
+    chip.Chip.write(out_len, header_len + 8 + size + 8)
+    out
+}

@@ -1,0 +1,11 @@
+Package {
+    name: "tool"
+    version: "1.3.0"
+    entry: "tool.main"
+    deps: [
+        Dep { name: "badge" }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "net", caps: [.Fs, .Net] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,117 @@
+namespace board
+
+// Les rappels que les bibliothèques Wi-Fi appellent, par les tables de chip/radio.blood.
+
+@export("chip_c_sha256_vector") pub fn c_sha256_vector(count: u32, parts: u32, lengths: u32, out: u32) -> u32 needs { chip.Chip, chip.Radio } { chip.wifi.c_sha256_vector(count, parts, lengths, out) }
+@export("chip_c_hmac_sha256_vector") pub fn c_hmac_sha256_vector(key: u32, key_len: u32, count: u32, parts: u32, lengths: u32, out: u32) -> u32 needs { chip.Chip, chip.Radio } { chip.wifi.c_hmac_sha256_vector(key, key_len, count, parts, lengths, out) }
+@export("chip_c_pbkdf2_sha1") pub fn c_pbkdf2_sha1(password: u32, ssid: u32, ssid_len: u32, iterations: u32, out: u32, len: u32) -> u32 needs { chip.Radio } { chip.wifi.c_pbkdf2_sha1(password, ssid, ssid_len, iterations, out, len) }
+@export("chip_c_aes128_encrypt") pub fn c_aes128_encrypt(key: u32, iv: u32, data: u32, len: u32) -> u32 needs { chip.Radio } { chip.wifi.c_aes128_encrypt(key, iv, data, len) }
+@export("chip_c_aes128_decrypt") pub fn c_aes128_decrypt(key: u32, iv: u32, data: u32, len: u32) -> u32 needs { chip.Radio } { chip.wifi.c_aes128_decrypt(key, iv, data, len) }
+@export("chip_c_omac1_aes128") pub fn c_omac1_aes128(key: u32, data: u32, len: u32, out: u32) -> u32 needs { chip.Radio } { chip.wifi.c_omac1_aes128(key, data, len, out) }
+@export("chip_c_aes_wrap") pub fn c_aes_wrap(kek: u32, kek_len: u32, n: u32, plain: u32, sealed: u32) -> u32 needs { chip.Radio } { chip.wifi.c_aes_wrap(kek, kek_len, n, plain, sealed) }
+@export("chip_c_aes_unwrap") pub fn c_aes_unwrap(kek: u32, kek_len: u32, n: u32, sealed: u32, plain: u32) -> u32 needs { chip.Radio } { chip.wifi.c_aes_unwrap(kek, kek_len, n, sealed, plain) }
+@export("chip_c_aes_gmac") pub fn c_aes_gmac(key: u32, key_len: u32, iv: u32, iv_len: u32, aad: u32, aad_len: u32, out: u32) -> u32 needs { chip.Radio } { chip.wifi.c_aes_gmac(key, key_len, iv, iv_len, aad, aad_len, out) }
+@export("chip_c_ccmp_decrypt") pub fn c_ccmp_decrypt(tk: u32, header: u32, data: u32, len: u32, out_len: u32, espnow: u32) -> u32 needs { chip.Chip, chip.Radio } { chip.wifi.c_ccmp_decrypt(tk, header, data, len, out_len, espnow) }
+@export("chip_c_ccmp_encrypt") pub fn c_ccmp_encrypt(tk: u32, frame: u32, len: u32, header_len: u32, pn: u32, key_id: u32, out_len: u32) -> u32 needs { chip.Chip, chip.Radio } { chip.wifi.c_ccmp_encrypt(tk, frame, len, header_len, pn, key_id, out_len) }
+@export("chip_w_set_isr") pub fn w_set_isr(number: u32, handler: u32, arg: u32) needs { chip.Chip } { chip.wifi.w_set_isr(number, handler, arg) }
+@export("chip_w_ints_on") pub fn w_ints_on(mask: u32) needs { chip.Chip } { chip.wifi.w_ints_on(mask) }
+@export("chip_w_ints_off") pub fn w_ints_off(mask: u32) needs { chip.Chip } { chip.wifi.w_ints_off(mask) }
+@export("chip_w_int_disable") pub fn w_int_disable(mux: u32) -> u32 needs { chip.Chip } { chip.wifi.w_int_disable(mux) }
+@export("chip_w_int_restore") pub fn w_int_restore(mux: u32, state: u32) needs { chip.Chip } { chip.wifi.w_int_restore(mux, state) }
+@export("chip_w_pm_acquire") pub fn w_pm_acquire() needs { chip.Chip, chip.Radio } { chip.wifi.w_pm_acquire() }
+@export("chip_w_pm_release") pub fn w_pm_release() needs { chip.Chip, chip.Radio } { chip.wifi.w_pm_release() }
+@export("chip_w_yield_from_isr") pub fn w_yield_from_isr() needs { chip.Chip } { chip.wifi.w_yield_from_isr() }
+@export("chip_w_in_isr") pub fn w_in_isr() -> u32 needs { chip.Chip } { chip.wifi.w_in_isr() }
+@export("chip_w_spin_create") pub fn w_spin_create() -> u32 needs { chip.Chip } { chip.wifi.w_spin_create() }
+@export("chip_w_sem_create") pub fn w_sem_create(max: u32, initial: u32) -> u32 needs { chip.Chip } { chip.wifi.w_sem_create(max, initial) }
+@export("chip_w_obj_delete") pub fn w_obj_delete(object: u32) needs { chip.Chip } { chip.wifi.w_obj_delete(object) }
+@export("chip_w_sem_take") pub fn w_sem_take(sem: u32, ticks: u32) -> u32 needs { chip.Chip } { chip.wifi.w_sem_take(sem, ticks) }
+@export("chip_w_sem_give") pub fn w_sem_give(sem: u32) -> u32 needs { chip.Chip } { chip.wifi.w_sem_give(sem) }
+@export("chip_w_sem_take_isr") pub fn w_sem_take_isr(sem: u32, woken: u32) -> u32 needs { chip.Chip } { chip.wifi.w_sem_take_isr(sem, woken) }
+@export("chip_w_sem_give_isr") pub fn w_sem_give_isr(sem: u32, woken: u32) -> u32 needs { chip.Chip } { chip.wifi.w_sem_give_isr(sem, woken) }
+@export("chip_w_thread_sem") pub fn w_thread_sem() -> u32 needs { chip.Chip } { chip.wifi.w_thread_sem() }
+@export("chip_w_mutex_create") pub fn w_mutex_create() -> u32 needs { chip.Chip } { chip.wifi.w_mutex_create() }
+@export("chip_w_recursive_create") pub fn w_recursive_create() -> u32 needs { chip.Chip } { chip.wifi.w_recursive_create() }
+@export("chip_w_mutex_lock") pub fn w_mutex_lock(mutex: u32) -> u32 needs { chip.Chip } { chip.wifi.w_mutex_lock(mutex) }
+@export("chip_w_mutex_unlock") pub fn w_mutex_unlock(mutex: u32) -> u32 needs { chip.Chip } { chip.wifi.w_mutex_unlock(mutex) }
+@export("chip_w_queue_create") pub fn w_queue_create(length: u32, item: u32) -> u32 needs { chip.Chip } { chip.wifi.w_queue_create(length, item) }
+@export("chip_w_queue_send") pub fn w_queue_send(queue: u32, item: u32, ticks: u32) -> u32 needs { chip.Chip } { chip.wifi.w_queue_send(queue, item, ticks) }
+@export("chip_w_queue_front") pub fn w_queue_front(queue: u32, item: u32, ticks: u32) -> u32 needs { chip.Chip } { chip.wifi.w_queue_front(queue, item, ticks) }
+@export("chip_w_queue_send_isr") pub fn w_queue_send_isr(queue: u32, item: u32, woken: u32) -> u32 needs { chip.Chip } { chip.wifi.w_queue_send_isr(queue, item, woken) }
+@export("chip_w_queue_recv") pub fn w_queue_recv(queue: u32, item: u32, ticks: u32) -> u32 needs { chip.Chip } { chip.wifi.w_queue_recv(queue, item, ticks) }
+@export("chip_w_queue_waiting") pub fn w_queue_waiting(queue: u32) -> u32 needs { chip.Chip } { chip.wifi.w_queue_waiting(queue) }
+@export("chip_w_wifi_queue_create") pub fn w_wifi_queue_create(length: u32, item: u32) -> u32 needs { chip.Chip } { chip.wifi.w_wifi_queue_create(length, item) }
+@export("chip_w_wifi_queue_delete") pub fn w_wifi_queue_delete(holder: u32) needs { chip.Chip } { chip.wifi.w_wifi_queue_delete(holder) }
+@export("chip_w_task_create") pub fn w_task_create(entry: u32, name: u32, stack: u32, arg: u32, priority: u32, handle: u32) -> u32 needs { chip.Chip } { chip.wifi.w_task_create(entry, name, stack, arg, priority, handle) }
+@export("chip_w_task_delete") pub fn w_task_delete(handle: u32) needs { chip.Chip } { chip.wifi.w_task_delete(handle) }
+@export("chip_w_task_delay") pub fn w_task_delay(ticks: u32) needs { chip.Chip } { chip.wifi.w_task_delay(ticks) }
+@export("chip_w_task_current") pub fn w_task_current() -> u32 needs { chip.Chip } { chip.wifi.w_task_current() }
+@export("chip_w_malloc") pub fn w_malloc(len: u32) -> u32 needs { chip.Chip } { chip.wifi.w_malloc(len) }
+@export("chip_w_free") pub fn w_free(at: u32) needs { chip.Chip } { chip.wifi.w_free(at) }
+@export("chip_w_realloc") pub fn w_realloc(at: u32, len: u32) -> u32 needs { chip.Chip } { chip.wifi.w_realloc(at, len) }
+@export("chip_w_calloc") pub fn w_calloc(count: u32, size: u32) -> u32 needs { chip.Chip } { chip.wifi.w_calloc(count, size) }
+@export("chip_w_zalloc") pub fn w_zalloc(len: u32) -> u32 needs { chip.Chip } { chip.wifi.w_zalloc(len) }
+@export("chip_w_free_heap") pub fn w_free_heap() -> u32 needs { chip.Chip } { chip.wifi.w_free_heap() }
+@export("chip_w_rand") pub fn w_rand() -> u32 needs { chip.Chip } { chip.wifi.w_rand() }
+@export("chip_w_get_random") pub fn w_get_random(into: u32, len: u32) -> u32 needs { chip.Chip, chip.Radio } { chip.wifi.w_get_random(into, len) }
+@export("chip_w_time_us") pub fn w_time_us() -> u64 needs { chip.Chip } { chip.wifi.w_time_us() }
+@export("chip_w_time_ms") pub fn w_time_ms() -> u32 needs { chip.Chip } { chip.wifi.w_time_ms() }
+@export("chip_w_slowclk") pub fn w_slowclk() -> u32 needs { chip.Chip } { chip.wifi.w_slowclk() }
+@export("chip_w_read_mac") pub fn w_read_mac(into: u32, kind: u32) -> u32 needs { chip.Chip, chip.Radio } { chip.wifi.w_read_mac(into, kind) }
+@export("chip_w_timer_setfn") pub fn w_timer_setfn(timer: u32, function: u32, arg: u32) needs { chip.Chip } { chip.wifi.w_timer_setfn(timer, function, arg) }
+@export("chip_w_timer_done") pub fn w_timer_done(timer: u32) needs { chip.Chip } { chip.wifi.w_timer_done(timer) }
+@export("chip_w_timer_disarm") pub fn w_timer_disarm(timer: u32) needs { chip.Chip } { chip.wifi.w_timer_disarm(timer) }
+@export("chip_w_timer_arm_us") pub fn w_timer_arm_us(timer: u32, us: u32, repeat: u32) needs { chip.Chip } { chip.wifi.w_timer_arm_us(timer, us, repeat) }
+@export("chip_w_timer_arm") pub fn w_timer_arm(timer: u32, ms: u32, repeat: u32) needs { chip.Chip } { chip.wifi.w_timer_arm(timer, ms, repeat) }
+@export("chip_w_coex_status") pub fn w_coex_status() -> u32 needs { chip.Radio } { chip.wifi.w_coex_status() }
+@export("chip_w_coex_register_cb") pub fn w_coex_register_cb(kind: u32, callback: u32) -> u32 needs { chip.Radio } { chip.wifi.w_coex_register_cb(kind, callback) }
+@export("chip_w_printf") pub fn w_printf(format: u32) needs { chip.Chip, chip.Radio } { chip.wifi.w_printf(format) }
+@export("chip_w_event_post") pub fn w_event_post(base: u32, id: u32, data: u32, size: u32, ticks: u32) -> u32 needs { chip.Chip, chip.Radio } { chip.wifi.w_event_post(base, id, data, size, ticks) }
+@export("chip_w_rx") pub fn w_rx(buffer: u32, len: u32, eb: u32) -> u32 needs { chip.Chip, chip.Radio } { chip.wifi.w_rx(buffer, len, eb) }
+@export("chip_w_reset_mac") pub fn w_reset_mac() needs { chip.Chip } { chip.wifi.w_reset_mac() }
+@export("chip_w_phy_enable") pub fn w_phy_enable() needs { chip.Chip, chip.Radio } { chip.wifi.w_phy_enable() }
+@export("chip_w_phy_disable") pub fn w_phy_disable() needs { chip.Chip, chip.Radio } { chip.wifi.w_phy_disable() }
+@export("chip_w_sleep_enter") pub fn w_sleep_enter(block: u32) needs { chip.Chip, chip.Radio } { chip.wifi.w_sleep_enter(block) }
+
+/// Les adaptateurs du système et de la PHY, pour toute image qui allume le Wi-Fi ou le Bluetooth.
+pub fn wifi_roots() needs { chip.Chip, chip.Radio } {
+    w_set_isr(0, 0, 0)
+    w_ints_on(0)
+    w_ints_off(0)
+    w_int_restore(0, w_int_disable(0))
+    w_yield_from_isr()
+    w_pm_acquire()
+    w_pm_release()
+    w_sleep_enter(0)
+    let _ = w_in_isr() + w_spin_create() + w_sem_create(1, 0) + w_sem_take(0, 0) + w_sem_give(0)
+    let _ = w_sem_take_isr(0, 0) + w_sem_give_isr(0, 0) + w_thread_sem() + w_mutex_create() + w_recursive_create()
+    let _ = w_mutex_lock(0) + w_mutex_unlock(0) + w_queue_create(1, 1) + w_queue_send(0, 0, 0) + w_queue_front(0, 0, 0)
+    let _ = w_queue_send_isr(0, 0, 0) + w_queue_recv(0, 0, 0) + w_queue_waiting(0) + w_wifi_queue_create(1, 1)
+    w_obj_delete(0)
+    w_wifi_queue_delete(0)
+    let _ = w_task_create(0, 0, 0, 0, 0, 0) + w_task_current() + w_malloc(0) + w_realloc(0, 0) + w_calloc(0, 0)
+    w_task_delete(0)
+    w_task_delay(0)
+    w_free(0)
+    let _ = w_zalloc(0) + w_free_heap() + w_rand() + w_get_random(0, 0) + w_time_ms() + w_slowclk() + w_read_mac(0, 3)
+    let _ = w_time_us()
+    w_timer_setfn(0, 0, 0)
+    w_timer_done(0)
+    w_timer_disarm(0)
+    w_timer_arm(0, 0, 0)
+    w_timer_arm_us(0, 0, 0)
+    let _ = w_coex_status() + w_coex_register_cb(0, 0) + w_event_post(0, 0, 0, 0, 0) + w_rx(0, 0, 0)
+    w_printf(0)
+    w_reset_mac()
+    w_phy_enable()
+    w_phy_disable()
+}
+
+/// La cryptographie que libnet80211 et TLS demandent.
+pub fn crypto_roots() needs { chip.Chip, chip.Radio } {
+    board.gcm_roots()
+    let _ = c_sha256_vector(0, 0, 0, 0) + c_hmac_sha256_vector(0, 0, 0, 0, 0, 0) + c_pbkdf2_sha1(0, 0, 0, 0, 0, 0)
+    let _ = c_aes128_encrypt(0, 0, 0, 0) + c_aes128_decrypt(0, 0, 0, 0) + c_omac1_aes128(0, 0, 0, 0)
+    let _ = c_aes_wrap(0, 0, 0, 0, 0) + c_aes_unwrap(0, 0, 0, 0, 0) + c_aes_gmac(0, 0, 0, 0, 0, 0, 0)
+    let _ = c_ccmp_decrypt(0, 0, 0, 0, 0, 0) + c_ccmp_encrypt(0, 0, 0, 0, 0, 0, 0)
+}

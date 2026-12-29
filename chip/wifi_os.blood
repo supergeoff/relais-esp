@@ -1,0 +1,336 @@
+namespace chip.wifi
+
+// Adaptateur système des bibliothèques radio (`wifi_osi_funcs_t`, comme esp-radio), sur le noyau.
+// Ces fonctions sont appelées par les tâches et l'interruption radio : aucune n'alloue dans le tas Blood.
+
+/// Mots de l'état partagé avec les rappels (`chip.Radio.mem`), en RAM interne.
+pub const EVENTS: u32 = 0
+pub const RX: u32 = 1
+pub const PHY_REFS: u32 = 2
+pub const PHY_CALIBRATED: u32 = 3
+pub const PHY_CAL_DATA: u32 = 4
+pub const PHY_BACKUP: u32 = 5
+pub const LINK: u32 = 6
+pub const REASON: u32 = 7
+pub const INITIALISED: u32 = 8
+pub const EAPOL: u32 = 9
+pub const RX_DROPPED: u32 = 10
+pub const LOG: u32 = 11
+pub const FOUR_WAY: u32 = 13
+pub const RSSI: u32 = 14
+pub const EVENTS_LOST: u32 = 15
+
+pub fn peek(word: u32) -> u32 needs { chip.Chip, chip.Radio } { chip.Chip.read(chip.Radio.mem() + word * 4) }
+
+pub fn poke(word: u32, value: u32) needs { chip.Chip, chip.Radio } { chip.Chip.write(chip.Radio.mem() + word * 4, value) }
+
+/// L'entrée du processeur, de niveau 1, que partagent les sources Wi-Fi MAC et alimentation.
+const WIFI_INT: u32 = 1
+const SOURCE_MAC: u32 = 0
+const SOURCE_PWR: u32 = 2
+/// Attente en tics des bibliothèques : un tic vaut une milliseconde, et ce maximum veut dire « sans limite ».
+const STACK_MARGIN: u32 = 4096
+
+pub fn w_set_isr(number: u32, handler: u32, arg: u32) needs { chip.Chip } {
+    if number > 1 { chip.kernel.panic("set_isr : interruption inconnue") }
+    chip.kernel.irq_register(WIFI_INT, handler, arg)
+    chip.kernel.irq_route(SOURCE_MAC, WIFI_INT)
+    chip.kernel.irq_route(SOURCE_PWR, WIFI_INT)
+}
+
+/// Coupe l'interruption radio et détache ses sources.
+pub fn unroute() needs { chip.Chip } {
+    chip.Chip.ints_off(1u32 << WIFI_INT)
+    chip.kernel.irq_route(SOURCE_MAC, 16)
+    chip.kernel.irq_route(SOURCE_PWR, 16)
+}
+
+pub fn w_ints_on(mask: u32) needs { chip.Chip } {
+    if mask != 0 { chip.Chip.ints_on(1u32 << WIFI_INT) }
+}
+
+pub fn w_ints_off(mask: u32) needs { chip.Chip } {
+    if mask != 0 { chip.Chip.ints_off(1u32 << WIFI_INT) }
+}
+
+pub fn w_int_disable(mux: u32) -> u32 needs { chip.Chip } {
+    let _ = mux
+    chip.Chip.lock()
+}
+
+pub fn w_int_restore(mux: u32, state: u32) needs { chip.Chip } {
+    let _ = mux
+    chip.Chip.unlock(state)
+}
+
+/// La bibliothèque doit rester éveillée : une recherche, l'attente d'une balise.
+pub fn w_pm_acquire() needs { chip.Chip, chip.Radio } {
+    let ps = chip.Chip.lock()
+    poke(SLEEP_LOCKS, peek(SLEEP_LOCKS) + 1)
+    chip.Chip.unlock(ps)
+}
+
+pub fn w_pm_release() needs { chip.Chip, chip.Radio } {
+    let ps = chip.Chip.lock()
+    let held = peek(SLEEP_LOCKS)
+    if held > 0 { poke(SLEEP_LOCKS, held - 1) }
+    chip.Chip.unlock(ps)
+}
+
+/// Depuis une interruption, l'interruption logicielle du noyau : la commutation suit la sortie.
+pub fn w_yield_from_isr() needs { chip.Chip } { chip.Chip.ints_set(1u32 << 7) }
+
+pub fn w_in_isr() -> u32 needs { chip.Chip } {
+    if chip.Chip.isr_depth() > 0 || chip.Chip.intlevel() > 0 { 1 } else { 0 }
+}
+
+fn flag(ok: bool) -> u32 { if ok { 1 } else { 0 } }
+
+pub fn w_spin_create() -> u32 needs { chip.Chip } { chip.kernel.sem_new(1, 1) }
+
+pub fn w_sem_create(max: u32, initial: u32) -> u32 needs { chip.Chip } {
+    chip.kernel.sem_new(max, initial)
+}
+
+/// Sert aussi aux mutex et aux files.
+pub fn w_obj_delete(object: u32) needs { chip.Chip } { chip.kernel.obj_delete(object) }
+
+pub fn w_sem_take(sem: u32, ticks: u32) -> u32 needs { chip.Chip } {
+    flag(chip.kernel.sem_take(sem, ticks))
+}
+
+pub fn w_sem_give(sem: u32) -> u32 needs { chip.Chip } { flag(chip.kernel.sem_give(sem)) }
+
+pub fn w_sem_take_isr(sem: u32, woken: u32) -> u32 needs { chip.Chip } {
+    // Le noyau demande lui-même la commutation : `woken` reste à faux.
+    let _ = woken
+    flag(chip.kernel.sem_take(sem, 0))
+}
+
+pub fn w_sem_give_isr(sem: u32, woken: u32) -> u32 needs { chip.Chip } {
+    let _ = woken
+    flag(chip.kernel.sem_give(sem))
+}
+
+pub fn w_thread_sem() -> u32 needs { chip.Chip } { chip.kernel.thread_semaphore() }
+
+pub fn w_mutex_create() -> u32 needs { chip.Chip } { chip.kernel.mutex_new(false) }
+
+pub fn w_recursive_create() -> u32 needs { chip.Chip } { chip.kernel.mutex_new(true) }
+
+pub fn w_mutex_lock(mutex: u32) -> u32 needs { chip.Chip } {
+    flag(chip.kernel.mutex_lock(mutex, chip.kernel.NO_TIMEOUT))
+}
+
+pub fn w_mutex_unlock(mutex: u32) -> u32 needs { chip.Chip } {
+    flag(chip.kernel.mutex_unlock(mutex))
+}
+
+pub fn w_queue_create(length: u32, item: u32) -> u32 needs { chip.Chip } {
+    chip.kernel.queue_new(length, item)
+}
+
+pub fn w_queue_send(queue: u32, item: u32, ticks: u32) -> u32 needs { chip.Chip } {
+    flag(chip.kernel.queue_send(queue, item, ticks))
+}
+
+pub fn w_queue_front(queue: u32, item: u32, ticks: u32) -> u32 needs { chip.Chip } {
+    flag(chip.kernel.queue_send_front(queue, item, ticks))
+}
+
+pub fn w_queue_send_isr(queue: u32, item: u32, woken: u32) -> u32 needs { chip.Chip } {
+    let _ = woken
+    flag(chip.kernel.queue_send(queue, item, 0))
+}
+
+pub fn w_queue_recv(queue: u32, item: u32, ticks: u32) -> u32 needs { chip.Chip } {
+    flag(chip.kernel.queue_recv(queue, item, ticks))
+}
+
+pub fn w_queue_waiting(queue: u32) -> u32 needs { chip.Chip } {
+    chip.kernel.queue_len(queue)
+}
+
+/// La bibliothèque attend un `wifi_static_queue_t` : un pointeur vers la file.
+pub fn w_wifi_queue_create(length: u32, item: u32) -> u32 needs { chip.Chip } {
+    let holder = chip.kernel.calloc(8)
+    if holder != 0 { chip.Chip.write(holder, chip.kernel.queue_new(length, item)) }
+    holder
+}
+
+pub fn w_wifi_queue_delete(holder: u32) needs { chip.Chip } {
+    chip.kernel.obj_delete(chip.Chip.read(holder))
+    chip.kernel.free(holder)
+}
+
+pub fn w_task_create(entry: u32, name: u32, stack: u32, arg: u32, priority: u32, handle: u32) -> u32 needs { chip.Chip } {
+    let _ = name
+    let id = chip.kernel.task_spawn(entry, arg, priority, stack + STACK_MARGIN)
+    if handle != 0 { chip.Chip.write(handle, id) }
+    flag(id != 0)
+}
+
+pub fn w_task_delete(handle: u32) needs { chip.Chip } { chip.kernel.task_delete(handle) }
+
+pub fn w_task_delay(ticks: u32) needs { chip.Chip } { chip.kernel.sleep_ms(ticks) }
+
+pub fn w_task_current() -> u32 needs { chip.Chip } { chip.kernel.task_current() }
+
+pub fn w_malloc(len: u32) -> u32 needs { chip.Chip } { chip.kernel.malloc(len) }
+
+pub fn w_free(at: u32) needs { chip.Chip } { chip.kernel.free(at) }
+
+pub fn w_realloc(at: u32, len: u32) -> u32 needs { chip.Chip } { chip.kernel.realloc(at, len) }
+
+pub fn w_calloc(count: u32, size: u32) -> u32 needs { chip.Chip } {
+    if size != 0 && count > 0x100000 / size { return 0 }
+    chip.kernel.calloc(count * size)
+}
+
+pub fn w_zalloc(len: u32) -> u32 needs { chip.Chip } { chip.kernel.calloc(len) }
+
+pub fn w_free_heap() -> u32 needs { chip.Chip } { chip.kernel.free_bytes() }
+
+pub fn w_rand() -> u32 needs { chip.Chip } { chip.kernel.random() }
+
+pub fn w_get_random(into: u32, len: u32) -> u32 needs { chip.Chip, chip.Radio } {
+    loop (i: u32 = 0, word: u32 = 0) {
+        if i >= len { break }
+        let fresh = if i % 4 == 0 { chip.kernel.random() } else { word }
+        chip.Radio.store8(into + i, fresh >> ((i % 4) * 8))
+        continue(i + 1, fresh)
+    }
+    0
+}
+
+pub fn w_time_us() -> u64 needs { chip.Chip } { chip.kernel.now_us() }
+
+pub fn w_time_ms() -> u32 needs { chip.Chip } {
+    ((chip.kernel.now_us() / 1000) & 0xffffffff).to_u32()
+}
+
+/// Période mesurée de l'horloge lente, ramenée de 19 aux 12 bits de fraction qu'attend le Wi-Fi.
+pub fn w_slowclk() -> u32 needs { chip.Chip } { chip.Chip.read(chip.sleep.STORE1) >> 7 }
+
+/// Adresse de l'interface `kind` d'après celle de la puce, comme `interface_mac_address` d'esp-hal :
+/// station, point d'accès (adresse locale) ou Bluetooth (la même, dernier octet plus un).
+pub fn mac_of(base: u64, kind: u32) -> u64 {
+    if kind == 0 { return base }
+    let local = if base & 0x020000000000 == 0 { base | 0x020000000000 } else { base ^ 0x040000000000 }
+    if kind == 1 { local } else { (local & 0xffffffffff00) | ((local + 1) & 0xff) }
+}
+
+pub fn interface_mac(kind: u32) -> u64 needs { chip.Chip } { mac_of(chip.kernel.mac(), kind) }
+
+pub fn w_read_mac(into: u32, kind: u32) -> u32 needs { chip.Chip, chip.Radio } {
+    if kind > 2 { return 0xffffffff }
+    let mac = interface_mac(kind)
+    for i in 0..6u32 { chip.Radio.store8(into + i, ((mac >> (40 - i * 8).to_u64()) & 255).to_u32()) }
+    0
+}
+
+// --- Minuteries `ets_timer` : suivant 0, échéance 4, période 8, fonction 12, poignée du noyau 16. ---
+
+/// La poignée rangée dans un `ets_timer`, ou 0 si le mot n'en est pas une.
+fn timer_of(timer: u32) -> u32 needs { chip.Chip } {
+    let handle = chip.Chip.read(timer + 16)
+    let first = chip.Chip.area(0) + 2048
+    if handle < first || handle >= first + chip.kernel.MAX_TIMERS * chip.kernel.TIMER { return 0 }
+    handle
+}
+
+pub fn w_timer_setfn(timer: u32, function: u32, arg: u32) needs { chip.Chip } {
+    w_timer_done(timer)
+    let handle = chip.kernel.timer_new(function, arg)
+    if handle == 0 { chip.kernel.panic("table des minuteries pleine") }
+    for offset in [0u32, 4, 8, 12] { chip.Chip.write(timer + offset, 0) }
+    chip.Chip.write(timer + 16, handle)
+}
+
+pub fn w_timer_done(timer: u32) needs { chip.Chip } {
+    let handle = timer_of(timer)
+    if handle != 0 { chip.kernel.timer_delete(handle) }
+    chip.Chip.write(timer + 16, 0)
+}
+
+pub fn w_timer_disarm(timer: u32) needs { chip.Chip } {
+    let handle = timer_of(timer)
+    if handle != 0 { chip.kernel.timer_stop(handle) }
+}
+
+pub fn w_timer_arm_us(timer: u32, us: u32, repeat: u32) needs { chip.Chip } {
+    let handle = timer_of(timer)
+    if handle != 0 { chip.kernel.timer_start(handle, us, repeat & 0xff != 0) }
+}
+
+pub fn w_timer_arm(timer: u32, ms: u32, repeat: u32) needs { chip.Chip } {
+    w_timer_arm_us(timer, if ms > 4294967 { 0xffffffff } else { ms * 1000 }, repeat)
+}
+
+pub fn w_coex_status() -> u32 needs { chip.Radio } { chip.Radio.coex_status(1) }
+
+pub fn w_coex_register_cb(kind: u32, callback: u32) -> u32 needs { chip.Radio } {
+    chip.Radio.coex_register(kind, callback)
+}
+
+/// Format seul des messages des bibliothèques, pour la mise au point (`LOG`).
+pub fn w_printf(format: u32) needs { chip.Chip, chip.Radio } {
+    if peek(LOG) == 0 { return }
+    chip.kernel.say("radio: ")
+    loop (i: u32 = 0) {
+        let byte = chip.Radio.load8(format + i)
+        if byte == 0 || i >= 160 { break }
+        chip.kernel.put(byte)
+        continue(i + 1)
+    }
+    chip.kernel.say("\n")
+}
+
+/// Genres des événements `wifi_event_t` gardés.
+pub const EVENT_SCAN_DONE: u32 = 1
+pub const EVENT_CONNECTED: u32 = 4
+pub const EVENT_DISCONNECTED: u32 = 5
+
+/// Appelé par la tâche Wi-Fi : l'événement part dans une file de taille fixe, sans attente.
+pub fn w_event_post(base: u32, id: u32, data: u32, size: u32, ticks: u32) -> u32 needs { chip.Chip, chip.Radio } {
+    let _ = base
+    let _ = ticks
+    let arg = if id == EVENT_DISCONNECTED && size >= 41 {
+        // `wifi_event_sta_disconnected_t` : raison à 39, signal à 40.
+        poke(LINK, 0)
+        poke(REASON, chip.Radio.load8(data + 39))
+        chip.Radio.load8(data + 39) | (chip.Radio.load8(data + 40) << 8)
+    } else if id == EVENT_CONNECTED && size >= 44 {
+        poke(LINK, 1)
+        chip.Radio.load8(data + 39) | (chip.Radio.load8(data + 40) << 8)
+    } else {
+        0
+    }
+    let queue = peek(EVENTS)
+    if queue != 0 {
+        let item = chip.Radio.mem() + 32 * 4
+        let ps = chip.Chip.lock()
+        chip.Chip.write(item, id)
+        chip.Chip.write(item + 4, arg)
+        if !chip.kernel.queue_send(queue, item, 0) { poke(EVENTS_LOST, peek(EVENTS_LOST) + 1) }
+        chip.Chip.unlock(ps)
+    }
+    0
+}
+
+/// Réception d'une trame : la bibliothèque garde le tampon `eb` jusqu'à sa lecture par la tâche.
+pub fn w_rx(buffer: u32, len: u32, eb: u32) -> u32 needs { chip.Chip, chip.Radio } {
+    let queue = peek(RX)
+    let item = chip.Radio.mem() + 40 * 4
+    let ps = chip.Chip.lock()
+    chip.Chip.write(item, buffer)
+    chip.Chip.write(item + 4, len & 0xffff)
+    chip.Chip.write(item + 8, eb)
+    let kept = queue != 0 && chip.kernel.queue_send(queue, item, 0)
+    chip.Chip.unlock(ps)
+    if kept { return 0 }
+    poke(RX_DROPPED, peek(RX_DROPPED) + 1)
+    chip.Radio.free_rx(eb)
+    // ESP_ERR_NO_MEM
+    0x101
+}

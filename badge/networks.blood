@@ -1,0 +1,92 @@
+//! A network seen by a scan, and the order of a scan's results.
+namespace badge.networks
+
+priv const MAX_SSID: u64 = 32
+
+/// Most networks the board lists after a scan.
+pub const MAX_NETWORKS: u64 = 8
+
+/// Security mode of a scanned network, as the radio reports it.
+@derive(Copy, Eq)
+pub enum Auth {
+    Open
+    Wpa2
+    Wpa2Wpa3
+    Wpa3
+    Unsupported
+}
+
+/// The SSID is stored inline, so no allocation is needed.
+@derive(Copy, Eq)
+pub struct Network {
+    priv bytes: [u8; 32]
+    priv len: u8
+    pub rssi: i8
+    pub auth: Auth
+}
+
+/// Accepts an SSID of 1 to 32 bytes. An empty or longer SSID gives `None`.
+pub fn Network.new(ssid: [u8], rssi: i8, auth: Auth) -> Option<Network> {
+    if ssid.len() == 0 || ssid.len() > MAX_SSID { return .None }
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..ssid.len() { bytes[i] = ssid[i] }
+    .Some(Network { bytes, len: ssid.len().to_u8(), rssi, auth })
+}
+
+/// An entry without an SSID, which `rank` drops: the filler of an array of networks.
+pub fn Network.empty() -> Network {
+    Network { bytes: [0; 32], len: 0, rssi: 0, auth: .Open }
+}
+
+pub fn Network.ssid(n: Network) -> [u8] {
+    n.bytes[0..n.len.to_u64()]
+}
+
+pub fn same_ssid(a: Network, b: Network) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len.to_u64() {
+        if a.bytes[i] != b.bytes[i] { return false }
+    }
+    true
+}
+
+priv fn exchange(mut found: [Network], a: u64, b: u64) {
+    let kept = found[a]
+    found[a] = found[b]
+    found[b] = kept
+}
+
+/// Sorts the scanned networks by signal, strongest first, keeps one entry per SSID and drops
+/// the entries without an SSID. It returns how many entries are valid, at most `MAX_NETWORKS`,
+/// and they sit at the front of `found`. The rest of the slice is left in no particular order.
+/// Networks with the same signal keep the order they had in `found`.
+pub fn rank(mut found: [Network]) -> u64 {
+    // Move the entries that have an SSID to the front, keeping their relative order.
+    let valid: u64 = 0
+    for i in 0..found.len() {
+        if found[i].len > 0 {
+            exchange(mut found, valid, i)
+            valid += 1
+        }
+    }
+    // Insertion sort by signal, strongest first: networks with the same signal keep their order.
+    for i in 1..valid {
+        let j = i
+        while j > 0 && found[j - 1].rssi < found[j].rssi {
+            exchange(mut found, j - 1, j)
+            j -= 1
+        }
+    }
+    // After sorting, the first entry of each SSID is its strongest one.
+    let kept: u64 = 0
+    for i in 0..valid {
+        if kept == MAX_NETWORKS { break }
+        let duplicate = false
+        for k in 0..kept { duplicate = duplicate || same_ssid(found[k], found[i]) }
+        if !duplicate {
+            found[kept] = found[i]
+            kept += 1
+        }
+    }
+    kept
+}

@@ -1,0 +1,752 @@
+namespace badge.state
+
+/// The radio of the tests, which the tests of the app share.
+struct TestRadio {
+    calls: std.cell.Cell<u64>
+    status: std.cell.Cell<badge.net_state.Status>
+    update: std.cell.Cell<badge.network.UpdateStatus>
+    available: std.cell.Cell<Option<badge.release.Version>>
+    accept: std.cell.Cell<bool>
+    scan: std.cell.Cell<[badge.networks.Network; 8]>
+    scanned: std.cell.Cell<Option<u64>>
+    saved: std.cell.Cell<Option<badge.networks.Network>>
+}
+
+fn TestRadio.new() -> TestRadio {
+    TestRadio {
+        calls: std.cell.Cell.new(0u64),
+        status: std.cell.Cell.new(badge.net_state.Status.Unconfigured),
+        update: std.cell.Cell.new(badge.network.UpdateStatus.Idle),
+        available: std.cell.Cell.new(Option<badge.release.Version>.None),
+        accept: std.cell.Cell.new(true),
+        scan: std.cell.Cell.new([badge.networks.Network.empty(); 8]),
+        scanned: std.cell.Cell.new(Option<u64>.None),
+        saved: std.cell.Cell.new(Option<badge.networks.Network>.None),
+    }
+}
+
+priv fn TestRadio.call(f: TestRadio, code: u64) { f.calls.set(f.calls.get() * 16 + code) }
+
+/// The calls since the last read, in order.
+fn TestRadio.taken(f: TestRadio) -> str {
+    let left = f.calls.replace(0)
+    let out: str = ""
+    let names = ["on", "off", "cancel", "scan", "connect", "rejoin", "forget", "check", "install"]
+    let shift: u32 = 60
+    loop {
+        let code = (left >> shift) % 16
+        if code > 0 {
+            if !out.is_empty() { out.push(" ") }
+            out.push(names[code - 1])
+        }
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out
+}
+
+fn TestRadio.finds(f: TestRadio, found: Vec<badge.networks.Network>) {
+    let list: [badge.networks.Network; 8] = [badge.networks.Network.empty(); 8]
+    for i in 0..found.len() { list[i] = found[i] }
+    f.scan.set(list)
+    f.scanned.set(.Some(found.len()))
+}
+
+layer FakeRadio(fake: view TestRadio): badge.network.Radio {
+    fn on() { fake.call(1) }
+    fn off() { fake.call(2) }
+    fn cancel() { fake.call(3) }
+    fn request(move command: badge.network.Command) -> bool {
+        fake.call(match command {
+            .Scan => 4u64
+            .Connect(_, _) => 5
+            .Rejoin => 6
+            .Forget => 7
+            .CheckUpdate => 8
+            .Install => 9
+        })
+        fake.accept.get()
+    }
+    fn status() -> badge.net_state.Status { fake.status.get() }
+    fn take_scan(mut out: [badge.networks.Network; 8]) -> Option<u64> {
+        let .Some(count) = fake.scanned.replace(.None) else { return .None }
+        let list = fake.scan.get()
+        for i in 0..count { out[i] = list[i] }
+        .Some(count)
+    }
+    fn saved() -> Option<badge.networks.Network> { fake.saved.get() }
+    fn update() -> badge.network.UpdateStatus { fake.update.get() }
+    fn available() -> Option<badge.release.Version> { fake.available.get() }
+    fn boot_info() -> badge.network.BootInfo {
+        badge.network.BootInfo {
+            version: badge.release.Version { major: 1, minor: 0, patch: 0 },
+            slot: 0,
+            rolled_back: false,
+            rejected: .None,
+        }
+    }
+    fn awaiting_verdict() -> bool { false }
+}
+
+fn test_network(name: str, auth: badge.networks.Auth) -> badge.networks.Network {
+    badge.networks.Network.new(std.bytes.of_str(name).view_of(), -50, auth) ?? badge.networks.Network.empty()
+}
+
+priv const NEWER: badge.release.Version = badge.release.Version { major: 1, minor: 1, patch: 0 }
+
+priv fn maison() -> Option<badge.networks.Network> { .Some(test_network("maison", .Wpa2)) }
+
+priv fn seen(b: Badge) -> badge.network.NetworkView needs { badge.network.Radio } { b.network_view() }
+
+priv fn on_settings(move b: Badge, f: TestRadio) -> Badge needs { badge.network.Radio } {
+    b.gesture(0, .Down, edges())
+    let _ = drain(mut b)
+    assert b.screen() == .Settings
+    let _ = f.taken()
+    b
+}
+
+priv fn settings(f: TestRadio) -> Badge needs { badge.network.Radio } { on_settings(linked(), f) }
+
+/// The list with a protected, an open and a WPA3 network.
+priv fn listed(f: TestRadio) -> Badge needs { badge.network.Radio } {
+    let b = settings(f)
+    b.open_wifi(10)
+    f.finds([test_network("maison", .Wpa2), test_network("cafe", .Open), test_network("neuf", .Wpa3)])
+    b.tick(20)
+    let _ = f.taken()
+    b
+}
+
+/// The list, with « maison » saved and the radio as `status`.
+priv fn listed_saved(f: TestRadio, status: badge.net_state.Status) -> Badge needs { badge.network.Radio } {
+    let b = listed(f)
+    f.saved.set(maison())
+    f.status.set(status)
+    b
+}
+
+priv fn type_text(mut b: Badge, now: u64, keys: [str]) needs { badge.network.Radio } {
+    for key in keys { b.key(now, key) }
+}
+
+priv fn typed(f: TestRadio) -> Badge needs { badge.network.Radio } {
+    let b = listed(f)
+    b.pick(30, 0)
+    for key in ["f", "a", "u", "x", "-", "m", "o", "t"] { b.key(40, key) }
+    b
+}
+
+priv fn offer(f: TestRadio) {
+    f.saved.set(maison())
+    f.status.set(.Ready)
+    f.update.set(.Available(NEWER))
+    f.available.set(.Some(NEWER))
+}
+
+/// The update page with a release offered.
+priv fn offered(f: TestRadio) -> Badge needs { badge.network.Radio } {
+    let b = settings(f)
+    offer(f)
+    b.open_update(10)
+    let _ = f.taken()
+    b
+}
+
+priv fn installs(f: TestRadio) -> Badge needs { badge.network.Radio } {
+    let b = settings(f)
+    offer(f)
+    b.open_update(10)
+    b.install(20)
+    f.update.set(.Downloading(40))
+    b.tick(30)
+    let _ = drain(mut b)
+    let _ = f.taken()
+    b
+}
+
+priv fn hushed(effects: Vec<Effect>) -> bool {
+    effects.len() == 2 && effects[0] == .Hush && effects[1] == mute()
+}
+
+test "badge-network opening wifi turns the radio on once and scans" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = settings(f)
+        b.open_wifi(10)
+        b.tick(20)
+        b.tick(30)
+        assert b.screen() == .Networks
+        assert f.taken() == "on scan"
+    }
+}
+
+test "badge-network leaving the network pages turns the radio off" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = listed(f)
+        b.pick(30, 0)
+        b.cancel(40)
+        assert b.screen() == .Networks
+        assert f.taken() == ""
+        b.gesture(50, .Right, edges())
+        assert b.screen() == .Settings
+        assert f.taken() == "off"
+        b.gesture(60, .Right, edges())
+        assert b.screen() == .Home
+        assert f.taken() == ""
+    }
+}
+
+test "badge-network a swipe does not leave the keyboard" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = typed(f)
+        b.gesture(50, .Right, edges())
+        assert b.screen() == .Password
+    }
+}
+
+test "badge-network pwr leaves the network pages and listens" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = typed(f)
+        b.button(50, .Pwr)
+        assert b.screen() == .Listening
+        assert f.taken() == "off"
+    }
+}
+
+test "badge-network an install ignores the buttons and delays sleep" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = installs(f)
+        b.button(40, .Pwr)
+        b.button(50, .Boot)
+        b.gesture(60, .Right, edges())
+        b.phone(70, .PairingCode(.Some(482_915)))
+        b.phone(80, .PairingCode(.None))
+        b.tick(1_000_000)
+        assert b.screen() == .Update
+        assert drain(mut b).len() == 0
+        assert f.taken() == ""
+        f.update.set(.Failed(.Network))
+        b.button(1_000_100, .Pwr)
+        assert b.screen() == .Listening
+    }
+}
+
+test "badge-network without a saved network the update leads to the list" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = settings(f)
+        b.open_update(10)
+        assert b.screen() == .Networks
+        assert f.taken() == "on scan"
+
+        let c = settings(f)
+        f.saved.set(maison())
+        c.open_update(10)
+        assert c.screen() == .Update
+        assert f.taken() == "on"
+        c.open_networks(20)
+        assert c.screen() == .Networks
+        assert f.taken() == "scan"
+    }
+}
+
+test "badge-network a network page leaves two minutes before sleep" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = typed(f)
+        b.tick(40 + badge.browse.SLEEP_MS)
+        assert b.screen() == .Password
+        b.tick(40 + badge.browse.NETWORK_SLEEP_MS)
+        assert b.screen() == .Asleep
+        assert f.taken() == "off"
+    }
+}
+
+test "badge-network a refused scan is asked again" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = settings(f)
+        f.accept.set(false)
+        b.open_wifi(10)
+        b.tick(20)
+        f.accept.set(true)
+        b.tick(30)
+        b.tick(40)
+        assert f.taken() == "on scan scan scan"
+    }
+}
+
+test "badge-network an accepted password returns to the list" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = typed(f)
+        f.status.set(.Connecting)
+        b.connect(100)
+        assert f.taken() == "connect"
+        assert seen(b).password_note == "Connexion…"
+        b.tick(150)
+        f.status.set(.Ready)
+        b.tick(200)
+        assert b.screen() == .Networks
+        assert seen(b).password == ""
+    }
+}
+
+test "badge-network a refused password keeps the keyboard" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = typed(f)
+        f.status.set(.Connecting)
+        b.connect(100)
+        b.tick(150)
+        f.status.set(.Failed(.Auth))
+        b.tick(200)
+        assert b.screen() == .Password
+        assert seen(b).password_note == "Mot de passe refusé"
+    }
+}
+
+test "badge-network a busy radio says so" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = typed(f)
+        f.accept.set(false)
+        b.connect(100)
+        assert seen(b).password_note == "Occupé, réessaie"
+    }
+}
+
+test "badge-network a failure without connecting waits one second" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = typed(f)
+        b.connect(100)
+        f.status.set(.Failed(.Dhcp))
+        b.tick(1_099)
+        assert seen(b).password_note == "Connexion…"
+        b.tick(1_100)
+        assert seen(b).password_note == "Échec de connexion"
+    }
+}
+
+test "badge-network the password shows only when asked" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = typed(f)
+        assert seen(b).password == "••••••••"
+        b.toggle_shown(50)
+        assert seen(b).password == "faux-mot"
+        b.erase(60)
+        assert seen(b).password == "faux-mo"
+        assert !seen(b).can_connect
+    }
+}
+
+test "badge-network open and unsupported networks" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = listed(f)
+        b.pick(30, 2)
+        assert seen(b).note == "Réseau non pris en charge"
+        b.pick(40, 1)
+        assert b.screen() == .Networks
+        assert f.taken() == "connect"
+    }
+}
+
+test "badge-network an available update can be installed" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = settings(f)
+        f.saved.set(maison())
+        f.status.set(.Ready)
+        b.open_update(10)
+        assert seen(b).action == .Check
+        f.update.set(.Available(NEWER))
+        f.available.set(.Some(NEWER))
+        let view = seen(b)
+        assert view.headline == "Version 1.1.0 disponible"
+        assert view.action == .Install
+        assert view.update_row == "Version 1.0.0, 1.1.0 disponible"
+    }
+}
+
+test "badge-network a refused update command says why" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = settings(f)
+        f.saved.set(maison())
+        f.accept.set(false)
+        b.open_update(10)
+        b.check_update(20)
+        assert seen(b).detail == "Échec : pas encore prêt"
+        assert seen(b).failed
+    }
+}
+
+test "badge-network a network page cuts the voice" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = on_settings(answered(), f)
+        speak(mut b)
+        b.open_wifi(500)
+        assert hushed(drain(mut b))
+    }
+}
+
+test "badge-network a failed install does not lock the next offer" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = installs(f)
+        f.update.set(.Failed(.Network))
+        b.tick(40)
+        // The check that is tried again offers the release once more.
+        f.update.set(.Available(NEWER))
+        b.tick(50)
+        b.gesture(60, .Right, edges())
+        assert b.screen() == .Settings
+        b.button(70, .Pwr)
+        assert b.screen() == .Listening
+    }
+}
+
+test "badge-network a late failure stays long enough to be read" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = installs(f)
+        b.tick(1_000_000)
+        f.update.set(.Failed(.Network))
+        b.tick(1_000_100)
+        assert b.screen() == .Update
+        b.tick(1_000_000 + badge.browse.NETWORK_SLEEP_MS)
+        assert b.screen() == .Asleep
+    }
+}
+
+test "badge-network a retried install says so" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = installs(f)
+        f.update.set(.Failed(.Network))
+        b.tick(40)
+        assert seen(b).action == .Retry
+        // A check that failed has nothing to install.
+        f.available.set(.None)
+        assert seen(b).action == .Check
+    }
+}
+
+test "badge-network an awaited voice is muted by a network page" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        // An exchange whose answer is awaited, on the settings.
+        let b = on_settings(working(), f)
+        b.open_wifi(500)
+        assert hushed(drain(mut b))
+        b.phone(600, .Speaking(1, true))
+        assert !b.speaks()
+    }
+}
+
+test "badge-network an install refused during a call keeps the sound" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = on_settings(answered(), f)
+        offer(f)
+        b.open_update(500)
+        let _ = drain(mut b)
+        let _ = f.taken()
+        b.playing(510, true)
+        b.install(520)
+        assert drain(mut b).len() == 0
+        assert f.taken() == ""
+        assert seen(b).detail == "Attends la fin de l'appel"
+    }
+}
+
+test "badge-network no other line is picked while a network is joined" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = listed(f)
+        b.pick(30, 1)
+        b.pick(40, 0)
+        assert b.screen() == .Networks
+        assert f.taken() == "connect"
+    }
+}
+
+test "badge-network a radio that cannot start says so" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = settings(f)
+        b.open_wifi(10)
+        f.status.set(.Failed(.Radio))
+        f.finds([])
+        b.tick(20)
+        assert seen(b).note == "Wi-Fi indisponible"
+    }
+}
+
+test "badge-network cancelling stops the join" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = typed(f)
+        b.connect(100)
+        let _ = f.taken()
+        b.cancel(200)
+        assert f.taken() == "cancel"
+        assert b.screen() == .Networks
+        // Without a join, there is nothing to stop.
+        b.pick(300, 0)
+        b.cancel(400)
+        assert f.taken() == ""
+    }
+}
+
+test "badge-network nothing is installed without a link" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = settings(f)
+        offer(f)
+        f.status.set(.Connecting)
+        b.open_update(10)
+        assert seen(b).action == .None
+    }
+}
+
+test "badge-network the connected network ignores a tap" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = listed_saved(f, .Ready)
+        b.pick(30, 0)
+        assert b.screen() == .Networks
+        assert f.taken() == ""
+    }
+}
+
+test "badge-network the saved network is joined without the keyboard" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = listed_saved(f, .Unconfigured)
+        b.pick(30, 0)
+        assert b.screen() == .Networks
+        assert f.taken() == "rejoin"
+        assert seen(b).note == "Connexion…"
+        f.status.set(.Connecting)
+        b.tick(100)
+        f.status.set(.Ready)
+        b.tick(200)
+        assert b.screen() == .Networks
+        assert seen(b).note == ""
+    }
+}
+
+test "badge-network a refused saved password opens the keyboard" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = listed_saved(f, .Unconfigured)
+        b.pick(30, 0)
+        f.status.set(.Connecting)
+        b.tick(100)
+        f.status.set(.Failed(.Auth))
+        b.tick(200)
+        assert b.screen() == .Password
+        let view = seen(b)
+        assert view.ssid == "maison" && view.password_note == "Mot de passe refusé"
+        b.key(300, "a")
+        assert seen(b).password == "•"
+    }
+}
+
+test "badge-network a tap waits for the join under way" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = listed_saved(f, .Connecting)
+        b.pick(30, 0)
+        assert b.screen() == .Networks
+        assert f.taken() == ""
+        f.status.set(.Failed(.Auth))
+        b.tick(200)
+        assert b.screen() == .Password
+    }
+}
+
+test "badge-network another network is picked while the saved one is joined" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = listed_saved(f, .Unconfigured)
+        b.pick(30, 0)
+        f.status.set(.Connecting)
+        b.tick(100)
+        let _ = f.taken()
+        b.pick(200, 1)
+        assert f.taken() == "connect"
+    }
+}
+
+test "badge-network the settings name the saved network while the radio is off" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = settings(f)
+        f.saved.set(maison())
+        assert seen(b).wifi_row == "Enregistré : maison"
+    }
+}
+
+test "badge-network nothing is listed before the first scan returns" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = settings(f)
+        b.open_wifi(10)
+        assert seen(b).lines.len() == 0
+        assert f.taken() == "on scan"
+    }
+}
+
+test "badge-network leaving the keyboard forgets the password and the attempt" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = typed(f)
+        b.connect(100)
+        b.cancel(110)
+        let _ = f.taken()
+        b.pick(120, 1)
+        assert f.taken() == "connect"
+        let c = typed(f)
+        c.cancel(100)
+        c.pick(110, 0)
+        assert seen(c).password == ""
+    }
+}
+
+test "badge-network a page button counts only on its page" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = settings(f)
+        b.rescan(10)
+        b.forget_network(20)
+        b.check_update(30)
+        b.install(40)
+        assert f.taken() == ""
+    }
+}
+
+test "badge-network keys do nothing while the network is joined" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = typed(f)
+        b.connect(100)
+        b.key(110, "a")
+        b.erase(120)
+        b.erase(130)
+        assert seen(b).password == "••••••••"
+    }
+}
+
+test "badge-network a short password is not sent" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = listed(f)
+        b.pick(30, 0)
+        // Nothing typed, which only an open network allows.
+        b.connect(40)
+        b.key(50, "a")
+        b.connect(60)
+        assert f.taken() == ""
+    }
+}
+
+test "badge-network an accepted install locks the page before the download starts" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = offered(f)
+        b.install(20)
+        b.tick(30)
+        assert seen(b).installing
+    }
+}
+
+test "badge-network a refused install locks nothing" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = offered(f)
+        f.accept.set(false)
+        b.install(20)
+        b.tick(30)
+        assert !seen(b).installing
+    }
+}
+
+test "badge-network leaving an offer locks nothing on the way back" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = offered(f)
+        b.gesture(20, .Left, edges())
+        assert b.screen() == .Settings
+        b.open_update(30)
+        b.tick(40)
+        assert !seen(b).installing
+    }
+}
+
+test "badge-network only the saved network is marked" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = listed_saved(f, .Unconfigured)
+        let lines = seen(b).lines
+        assert lines.len() == 3 && lines[0].sub == "Enregistré" && !lines[0].joined
+        assert lines[1].sub == "Ouvert" && !lines[1].joined
+        assert lines[2].sub == "Non pris en charge" && !lines[2].joined
+        f.status.set(.Ready)
+        let linked_lines = seen(b).lines
+        assert linked_lines[0].sub == "Connecté" && linked_lines[0].joined
+        assert linked_lines[1].sub == "Ouvert" && !linked_lines[1].joined
+    }
+}
+
+test "badge-network the update page offers the networks without a link" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = offered(f)
+        assert !seen(b).offers_networks
+        f.status.set(.Unconfigured)
+        assert seen(b).offers_networks
+        let c = installs(f)
+        f.status.set(.Unconfigured)
+        assert !seen(c).offers_networks
+    }
+}
+
+test "badge-network an install says not to unplug until the restart" {
+    let f = TestRadio.new()
+    provide { FakeRadio(f) } {
+        let b = installs(f)
+        assert seen(b).detail == "Ne débranche pas le badge."
+        f.update.set(.Restarting)
+        assert seen(b).detail == "Le badge redémarre."
+    }
+}
+
+/// An SSID is any bytes: its name is the one of `from_utf8_lossy`.
+test "badge-network an ssid that is not utf 8 is named" {
+    let f = TestRadio.new()
+    let samples: [u8; 20] = [0x41, 0x7f, 0x80, 0x9f, 0xa0, 0xbf, 0xc0, 0xc2, 0xdf, 0xe0, 0xe2, 0xed, 0xee, 0xf0, 0xf1, 0xf4, 0xf5, 0xff, 0x90, 0x8f]
+    provide { FakeRadio(f) } {
+        let b = linked()
+        let row = badge.network.NetworkView {}
+        for i in 0..160_000u64 {
+            let bytes: [u8; 5] = [samples[i % 20], samples[i / 20 % 20], samples[i / 400 % 20], samples[i / 8_000 % 20], 0x41]
+            let made = badge.networks.Network.new(bytes, -50, .Open)
+            assert made.is_some()
+            f.saved.set(made)
+            b.write_network_view(mut row)
+            let name = std.text.from_utf8_lossy(bytes)
+            assert row.wifi_row == "Enregistré : $name"
+        }
+    }
+}

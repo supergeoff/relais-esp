@@ -1,0 +1,16 @@
+{"id":"www.cloudflare.com-version","covers":[],"in":{"host":"www.cloudflare.com","field":"version"},"out":"0303"}
+{"id":"www.cloudflare.com-002b","covers":[],"in":{"host":"www.cloudflare.com","field":"002b"},"out":"020304"}
+{"id":"www.cloudflare.com-0000","covers":[],"in":{"host":"www.cloudflare.com","field":"0000"},"out":"00150000127777772e636c6f7564666c6172652e636f6d"}
+{"id":"www.cloudflare.com-alpn","covers":[],"in":{"host":"www.cloudflare.com","field":"alpn"},"out":"none"}
+{"id":"api.github.com-version","covers":[],"in":{"host":"api.github.com","field":"version"},"out":"0303"}
+{"id":"api.github.com-002b","covers":[],"in":{"host":"api.github.com","field":"002b"},"out":"020304"}
+{"id":"api.github.com-0000","covers":[],"in":{"host":"api.github.com","field":"0000"},"out":"001100000e6170692e6769746875622e636f6d"}
+{"id":"api.github.com-alpn","covers":[],"in":{"host":"api.github.com","field":"alpn"},"out":"none"}
+{"id":"github.com-version","covers":[],"in":{"host":"github.com","field":"version"},"out":"0303"}
+{"id":"github.com-002b","covers":[],"in":{"host":"github.com","field":"002b"},"out":"020304"}
+{"id":"github.com-0000","covers":[],"in":{"host":"github.com","field":"0000"},"out":"000d00000a6769746875622e636f6d"}
+{"id":"github.com-alpn","covers":[],"in":{"host":"github.com","field":"alpn"},"out":"none"}
+{"id":"release-assets.githubusercontent.com-version","covers":[],"in":{"host":"release-assets.githubusercontent.com","field":"version"},"out":"0303"}
+{"id":"release-assets.githubusercontent.com-002b","covers":[],"in":{"host":"release-assets.githubusercontent.com","field":"002b"},"out":"020304"}
+{"id":"release-assets.githubusercontent.com-0000","covers":[],"in":{"host":"release-assets.githubusercontent.com","field":"0000"},"out":"002700002472656c656173652d6173736574732e67697468756275736572636f6e74656e742e636f6d"}
+{"id":"release-assets.githubusercontent.com-alpn","covers":[],"in":{"host":"release-assets.githubusercontent.com","field":"alpn"},"out":"none"}

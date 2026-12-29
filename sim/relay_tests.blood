@@ -1,0 +1,211 @@
+namespace sim.relay
+
+fn taken(mut phone: RelayPhone) -> Vec<str> {
+    let found: Vec<str> = []
+    while phone.take() is .Some(text) { found.push(text) }
+    found
+}
+
+fn same(got: Vec<str>, want: Vec<str>) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if got[i] != want[i] { return false }
+    }
+    true
+}
+
+/// The socket opens, then the relay says that it is linked.
+fn ready(mut phone: RelayPhone) {
+    phone.link(true)
+    assert phone.receive(LINKED)
+}
+
+const LINKED: str = "{\"on\":true,\"type\":\"link\"}"
+
+fn linked() -> RelayPhone {
+    let phone = RelayPhone.new()
+    ready(mut phone)
+    assert phone.poll(0) == .Some(.Link(true))
+    phone
+}
+
+fn send(mut phone: RelayPhone, move messages: Vec<badge.messages.ToPhone>) {
+    for message in messages { phone.send(0, message.clone()) }
+}
+
+fn nine() -> Vec<badge.messages.ToPhone> {
+    [.Start(3), .Send(3), .Discard(4), .Mute(5), .Replay, .Select("c2"), .NewConversation, .AskMessages, .ForgetPhone]
+}
+
+fn nine_written() -> Vec<str> {
+    [
+        "{\"turn\":3,\"type\":\"start\"}",
+        "{\"turn\":3,\"type\":\"send\"}",
+        "{\"turn\":4,\"type\":\"discard\"}",
+        "{\"turn\":5,\"type\":\"mute\"}",
+        "{\"type\":\"replay\"}",
+        "{\"id\":\"c2\",\"type\":\"select\"}",
+        "{\"type\":\"new_conversation\"}",
+        "{\"type\":\"ask_messages\"}",
+        "{\"type\":\"forget_phone\"}",
+    ]
+}
+
+fn reads(mut phone: RelayPhone, text: str, move message: badge.messages.FromPhone) {
+    assert phone.receive(text)
+    assert phone.poll(0) == .Some(message)
+}
+
+fn held(move messages: Vec<badge.messages.ToPhone>) -> Vec<str> {
+    let phone = RelayPhone.new()
+    send(mut phone, messages)
+    ready(mut phone)
+    taken(mut phone)
+}
+
+fn drain(mut phone: RelayPhone) {
+    while phone.poll(0) is .Some(_) {}
+}
+
+fn dictate(turn: u32) -> badge.messages.ToPhone {
+    .Dictate { turn, id: "a1", question: 0 }
+}
+
+test "every_message_of_the_badge_is_written" {
+    let phone = linked()
+    send(mut phone, nine())
+    phone.output(true, false)
+    let want = nine_written()
+    want.push("{\"ear\":true,\"speaker\":false,\"type\":\"output\"}")
+    assert same(taken(mut phone), want)
+    assert phone.turn() == 3
+}
+
+test "every_message_of_the_relay_is_read" {
+    let phone = linked()
+    reads(mut phone, "{\"on\":true,\"type\":\"link\"}", .Link(true))
+    reads(mut phone, "{\"can_replay\":true,\"name\":\"Mac\",\"type\":\"phone\"}", .Phone { name: "Mac", can_replay: true })
+    reads(mut phone, "{\"id\":null,\"title\":\"T\",\"type\":\"current\"}", .Current { id: .None, title: "T" })
+    reads(mut phone, "{\"id\":\"a\",\"title\":\"T\",\"type\":\"current\"}", .Current { id: .Some("a"), title: "T" })
+    reads(mut phone, "{\"items\":[{\"id\":\"a\",\"title\":\"T\",\"when\":\"Hier\"}],\"type\":\"conversations\"}", .Conversations([badge.messages.Conversation { id: "a", title: "T", when: "Hier" }]))
+    reads(mut phone, "{\"items\":[{\"mine\":true,\"text\":\"Oui\"}],\"type\":\"messages\"}", .Messages([badge.messages.Message { mine: true, text: "Oui" }]))
+    reads(mut phone, "{\"text\":\"Q\",\"turn\":2,\"type\":\"understood\"}", .Understood(2, "Q"))
+    reads(mut phone, "{\"cut\":true,\"text\":\"R\",\"turn\":2,\"type\":\"answer\"}", .Answer { turn: 2, text: "R", cut: true })
+    reads(mut phone, "{\"on\":false,\"turn\":2,\"type\":\"speaking\"}", .Speaking(2, false))
+    reads(mut phone, "{\"turn\":2,\"type\":\"approval\"}", .Approval(2))
+    reads(mut phone, "{\"turn\":2,\"type\":\"call_closed\"}", .CallClosed(2))
+    reads(mut phone, "{\"code\":123456,\"type\":\"pairing_code\"}", .PairingCode(.Some(123_456)))
+    reads(mut phone, "{\"code\":null,\"type\":\"pairing_code\"}", .PairingCode(.None))
+    reads(mut phone, "{\"failure\":\"phone_missing\",\"turn\":1,\"type\":\"failed\"}", .Failed(1, .PhoneMissing))
+    reads(mut phone, "{\"failure\":\"no_network\",\"turn\":1,\"type\":\"failed\"}", .Failed(1, .NoNetwork))
+    reads(mut phone, "{\"failure\":\"link_lost\",\"turn\":1,\"type\":\"failed\"}", .Failed(1, .LinkLost))
+    reads(mut phone, "{\"failure\":\"voice_unavailable\",\"turn\":1,\"type\":\"failed\"}", .Failed(1, .VoiceUnavailable))
+    reads(mut phone, "{\"failure\":\"not_understood\",\"turn\":1,\"type\":\"failed\"}", .Failed(1, .NotUnderstood))
+    reads(mut phone, "{\"failure\":\"model_failed\",\"turn\":1,\"type\":\"failed\"}", .Failed(1, .ModelFailed))
+    reads(mut phone, "{\"failure\":\"session_expired\",\"turn\":1,\"type\":\"failed\"}", .Failed(1, .SessionExpired))
+}
+
+test "an_invalid_text_is_ignored" {
+    let phone = linked()
+    let texts: Vec<str> = [
+        "",
+        "{",
+        "[]",
+        "{\"type\":\"hello\",\"version\":1}",
+        "{\"type\":\"answer\",\"turn\":-1,\"text\":\"R\",\"cut\":false}",
+        "{\"type\":\"answer\",\"turn\":1,\"cut\":false}",
+        "{\"type\":\"current\",\"id\":7,\"title\":\"T\"}",
+        "{\"type\":\"failed\",\"turn\":1,\"failure\":\"other\"}",
+        "{\"type\":\"conversations\",\"items\":[{\"id\":\"a\"}]}",
+        "{\"type\":\"speaking\",\"turn\":4294967296,\"on\":true}",
+    ]
+    for text in texts { assert !phone.receive(text) }
+    assert phone.poll(0) == .None
+}
+
+test "nothing_leaves_without_a_link_then_the_output_goes_first" {
+    let phone = RelayPhone.new()
+    phone.output(false, true)
+    send(mut phone, [.Start(1), .Send(1)])
+    assert phone.take() == .None
+    ready(mut phone)
+    assert same(taken(mut phone), ["{\"ear\":false,\"speaker\":true,\"type\":\"output\"}", "{\"turn\":1,\"type\":\"start\"}", "{\"turn\":1,\"type\":\"send\"}"])
+}
+
+test "held_phrases_follow_the_rules" {
+    assert same(held([.Start(1), .Send(1), .Replay, .Start(2)]), ["{\"type\":\"replay\"}", "{\"turn\":2,\"type\":\"start\"}"])
+    assert held([.Send(1)]).is_empty()
+    assert same(held([.Start(1), .Send(1), .Discard(1)]), ["{\"turn\":1,\"type\":\"discard\"}"])
+}
+
+test "a_lost_link_tells_the_badge_and_keeps_what_was_not_taken" {
+    let phone = linked()
+    send(mut phone, [.Send(1), .Start(2)])
+    phone.link(false)
+    phone.link(false)
+    assert phone.poll(0) == .Some(.Link(false))
+    assert phone.poll(0) == .None
+    assert phone.take() == .None
+    ready(mut phone)
+    assert same(taken(mut phone), ["{\"turn\":2,\"type\":\"start\"}"])
+}
+
+test "only_the_output_leaves_before_the_relay_is_linked" {
+    let phone = RelayPhone.new()
+    phone.output(true, false)
+    send(mut phone, [.Start(1), .Send(1)])
+    phone.link(true)
+    assert same(taken(mut phone), ["{\"ear\":true,\"speaker\":false,\"type\":\"output\"}"])
+    let _ = phone.receive(LINKED)
+    assert taken(mut phone).len() == 2
+}
+
+test "a_link_lost_during_a_pairing_ends_it_when_it_returns" {
+    let phone = linked()
+    let _ = phone.receive("{\"code\":123456,\"type\":\"pairing_code\"}")
+    phone.link(false)
+    drain(mut phone)
+    ready(mut phone)
+    assert phone.poll(0) == .Some(.Link(true))
+    assert phone.poll(0) == .Some(.PairingCode(.None))
+    // Once only.
+    phone.link(false)
+    drain(mut phone)
+    ready(mut phone)
+    assert phone.poll(0) == .Some(.Link(true))
+    assert phone.poll(0) == .None
+}
+
+test "every_untaken_message_waits_again_when_the_link_is_lost" {
+    let phone = linked()
+    send(mut phone, nine())
+    phone.link(false)
+    ready(mut phone)
+    assert same(taken(mut phone), nine_written())
+}
+
+test "the_relay_saying_it_lost_the_phone_holds_what_was_not_taken" {
+    let phone = linked()
+    send(mut phone, [.Replay])
+    assert phone.receive("{\"on\":false,\"type\":\"link\"}")
+    assert phone.take() == .None
+    assert phone.poll(0) == .Some(.Link(false))
+    assert phone.receive(LINKED)
+    assert same(taken(mut phone), ["{\"type\":\"replay\"}"])
+}
+
+test "a_dictated_take_numbers_its_voice" {
+    let phone = linked()
+    send(mut phone, [dictate(4)])
+    assert phone.turn() == 4
+}
+
+test "an_answer_to_an_alert_never_waits_for_the_link" {
+    let phone = linked()
+    // Not taken by the page yet, then asked while the link is down.
+    send(mut phone, [.Decide { id: "a1", allow: true }])
+    phone.link(false)
+    send(mut phone, [.Decide { id: "a1", allow: true }, .Choose { id: "a1", question: 0, choice: 0 }, dictate(5), .Send(5)])
+    ready(mut phone)
+    assert taken(mut phone).is_empty()
+}

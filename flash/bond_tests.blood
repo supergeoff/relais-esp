@@ -1,0 +1,29 @@
+namespace flash.bond
+
+priv fn sample(irk: bool) -> [u8; 40] {
+    let out: [u8; 40] = [0; 40]
+    for i in 0..23u64 { out[i] = (i + 1).to_u8() }
+    if irk {
+        out[23] = 1
+        for i in 24..40u64 { out[i] = i.to_u8() }
+    }
+    out
+}
+
+test "flash-store a pairing comes back byte for byte" {
+    for irk in [false, true] {
+        let bytes = sample(irk)
+        let bond = Bond.decode(bytes)
+        assert bond.ltk[0] == 1 && bond.ltk[15] == 16 && bond.kind == 17
+        assert bond.address[0] == 18 && bond.address[5] == 23
+        assert bond.irk.is_some() == irk
+        let again = bond.encode()
+        for i in 0..40u64 { assert again[i] == bytes[i] }
+    }
+}
+
+test "flash-store a zero resolving key is no key" {
+    let bytes = sample(false)
+    bytes[23] = 1
+    assert Bond.decode(bytes).irk.is_none()
+}

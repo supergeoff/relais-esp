@@ -1,0 +1,132 @@
+namespace chip.wifi
+
+// PHY, horloges et domaine d'alimentation du modem : mêmes registres qu'esp-radio et esp-phy sur ESP32-S3.
+
+const DIG_PWC: u32 = 0x60008090
+const DIG_ISO: u32 = 0x60008094
+const WIFI_CLK_EN: u32 = 0x60026014
+const WIFI_RST_EN: u32 = 0x60026018
+/// `SYSTEM_WIFI_CLK_EN` d'esp-radio, sans l'I2C (bit 5) ni l'hôte SDIO (bit 13).
+const COMMON_CLOCKS: u32 = 0x00fb9fcf
+const PHY_CLOCKS: u32 = 0x0078078f
+/// Bits de remise à zéro des bases, MAC, RF et registres Wi-Fi et Bluetooth.
+const MODEM_RESET: u32 = 0x2a1f
+/// `esp_phy_calibration_data_t`.
+const CALIBRATION_BYTES: u32 = 1904
+/// Registres numériques sauvés par `phy_dig_reg_backup`.
+const BACKUP_BYTES: u32 = 84
+const FULL_CALIBRATION: u32 = 2
+
+fn set_bits(at: u32, set: u32, clear: u32) needs { chip.Chip } {
+    chip.Chip.write(at, (chip.Chip.read(at) | set) & (clear ^ 0xffffffff))
+}
+
+/// Utilisateurs du domaine d'alimentation du modem, le Wi-Fi et le Bluetooth.
+const MODEM_REFS: u32 = 24
+
+/// Horloges du modem et mise sous tension du domaine Wi-Fi.
+pub fn modem_power_up() needs { chip.Chip, chip.Radio } {
+    // La remise à zéro des registres du modem couperait la radio déjà en marche.
+    let refs = peek(MODEM_REFS)
+    poke(MODEM_REFS, refs + 1)
+    if refs > 0 { return }
+    // La veille du modem compte les balises avec l'horloge lente.
+    let period = provide { chip.sleep.Soc.Live } { chip.sleep.calibrate_slow_clock() }
+    if period == 0 { chip.kernel.panic("etalonnage de l'horloge lente") }
+    let ps = chip.Chip.lock()
+    set_bits(WIFI_CLK_EN, COMMON_CLOCKS, (1u32 << 5) | (1u32 << 13))
+    set_bits(DIG_PWC, 0, 1u32 << 17)
+    chip.Chip.delay_us(10)
+    set_bits(WIFI_RST_EN, MODEM_RESET, 0)
+    set_bits(WIFI_RST_EN, 0, MODEM_RESET)
+    set_bits(DIG_ISO, 0, 1u32 << 28)
+    chip.Chip.unlock(ps)
+}
+
+pub fn modem_power_down() needs { chip.Chip, chip.Radio } {
+    let refs = peek(MODEM_REFS)
+    if refs > 1 {
+        poke(MODEM_REFS, refs - 1)
+        return
+    }
+    poke(MODEM_REFS, 0)
+    let ps = chip.Chip.lock()
+    set_bits(DIG_ISO, 1u32 << 28, 0)
+    set_bits(DIG_PWC, 1u32 << 17, 0)
+    chip.Chip.unlock(ps)
+}
+
+pub fn w_reset_mac() needs { chip.Chip } {
+    set_bits(WIFI_RST_EN, 1u32 << 2, 0)
+    set_bits(WIFI_RST_EN, 0, 1u32 << 2)
+}
+
+/// Étalonnage complet au premier allumage, comme l'original qui ne garde pas les données en flash.
+fn calibrate() needs { chip.Chip, chip.Radio } {
+    let data = chip.kernel.calloc(CALIBRATION_BYTES)
+    if data == 0 { chip.kernel.panic("pas de memoire pour l'etalonnage") }
+    poke(PHY_CAL_DATA, data)
+    chip.Radio.phy_param(1)
+    // Garde le journal USB pendant que la radio tourne.
+    chip.Radio.phy_usb(1)
+    let _ = chip.Radio.phy_register(chip.Radio.table(3), data, FULL_CALIBRATION)
+}
+
+/// Prend le PHY : horloges, puis étalonnage ou réveil pour le premier utilisateur.
+pub fn phy_take() needs { chip.Chip, chip.Radio } {
+    let ps = chip.Chip.lock()
+    let refs = peek(PHY_REFS)
+    if refs == 0 {
+        set_bits(WIFI_CLK_EN, PHY_CLOCKS, 0)
+        if peek(PHY_CALIBRATED) == 0 {
+            calibrate()
+            poke(PHY_CALIBRATED, 1)
+        } else {
+            chip.Radio.phy_wakeup()
+            chip.Radio.phy_registers(0, peek(PHY_BACKUP))
+        }
+    }
+    poke(PHY_REFS, refs + 1)
+    chip.Chip.unlock(ps)
+}
+
+pub fn w_phy_enable() needs { chip.Chip, chip.Radio } {
+    let ps = chip.Chip.lock()
+    phy_take()
+    chip.Radio.phy_wifi(1)
+    chip.Chip.unlock(ps)
+}
+
+pub fn w_phy_disable() needs { chip.Chip, chip.Radio } {
+    let ps = chip.Chip.lock()
+    chip.Radio.phy_wifi(0)
+    phy_give()
+    chip.Chip.unlock(ps)
+}
+
+/// Rend le PHY ; le dernier utilisateur le ferme et coupe ses horloges.
+pub fn phy_give() needs { chip.Chip, chip.Radio } {
+    let ps = chip.Chip.lock()
+    let refs = peek(PHY_REFS)
+    if refs == 0 { chip.kernel.panic("PHY deja eteint") }
+    poke(PHY_REFS, refs - 1)
+    if refs == 1 {
+        if peek(PHY_BACKUP) == 0 { poke(PHY_BACKUP, chip.kernel.calloc(BACKUP_BYTES)) }
+        chip.Radio.phy_registers(1, peek(PHY_BACKUP))
+        chip.Radio.phy_close()
+        chip.Radio.phy_tsens_off()
+        // Couper les horloges pendant un saut de fréquence matériel bloquerait la radio.
+        chip.Radio.phy_hop_done()
+        set_bits(WIFI_CLK_EN, 0, PHY_CLOCKS)
+    }
+    chip.Chip.unlock(ps)
+}
+
+/// Avant la veille profonde, éteint la partie radio encore allumée (`__esp_phy_deep_sleep_prepare`).
+pub fn phy_deep_sleep() needs { chip.Chip, chip.Radio } {
+    if peek(PHY_REFS) == 0 { return }
+    // Le Wi-Fi et le Bluetooth l'appellent tous deux : une seule fermeture.
+    poke(PHY_REFS, 0)
+    chip.Radio.phy_close()
+    chip.Radio.phy_tsens_off()
+}

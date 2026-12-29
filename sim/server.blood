@@ -1,0 +1,595 @@
+//! The local server of the page: its files, the actions of htmx, and one WebSocket per tab, which
+//! carries the pointer and the microphone in, the images and what the elements hold out.
+//!
+//! It listens on the loopback interface only. Any page open in the browser can reach it, so each
+//! request names this server in `Host` (which defeats a name rebound to 127.0.0.1), and each one
+//! that acts, the WebSocket included, comes from this server's own page (`Origin`).
+namespace sim.server
+
+/// How long a turn of the loop waits for the network.
+const WAIT_MS: u64 = 4
+const FRAME_MS: u64 = 16
+const MAX_TABS: u64 = 8
+/// Dials that wait: each page has one link, which may start again before its last one ended.
+const MAX_DIALS: u64 = 64
+/// The largest message of a tab: a block of the microphone is 4 KiB.
+const MAX_MESSAGE: u64 = 65_536
+/// A tab that reads nothing is dropped past this.
+const MAX_QUEUED: u64 = 8_000_000
+const THEME_COOKIE: str = "badge-sim-theme"
+const CSP: str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+
+/// A file of the page, at its path.
+pub struct Asset {
+    pub path: str
+    pub content_type: str
+    pub data: Vec<u8>
+}
+
+/// The files of the page, read from the repository at `root`.
+pub fn assets(root: str) -> Vec<Asset> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = [
+        ("/sim.js", "text/javascript; charset=utf-8", "sim/www/sim.js"),
+        ("/htmx.min.js", "text/javascript; charset=utf-8", "sim/www/htmx.min.js"),
+        ("/badge.css", "text/css; charset=utf-8", "sim/www/badge.css"),
+        ("/stack-ui/tokens.css", "text/css; charset=utf-8", "ui/stack-ui/tokens.css"),
+        ("/stack-ui/bundle.css", "text/css; charset=utf-8", "ui/stack-ui/bundle.css"),
+        ("/stack-ui/Figtree-Variable.ttf", "font/ttf", "ui/stack-ui/Figtree-Variable.ttf"),
+    ]
+    let out: Vec<Asset> = []
+    for file in files {
+        let data = std.sys.Fs.read("$root/${file.2}")?
+        out.push(Asset { path: file.0.clone(), content_type: file.1.clone(), data })
+    }
+    out
+}
+
+/// The theme that the browser keeps, as `/theme/…` wrote it.
+pub fn theme_of(cookies: str) -> str {
+    for pair in cookies.split(";") {
+        for theme in sim.page.THEMES {
+            if pair.trim() == "$THEME_COOKIE=$theme" { return theme.clone() }
+        }
+    }
+    "system"
+}
+
+/// Keeps `theme` in the browser, or forgets it for the one of the system.
+fn theme_cookie(theme: str) -> str {
+    let age: str = if theme == "system" { "0" } else { "31536000" }
+    "$THEME_COOKIE=$theme; Path=/; Max-Age=$age; HttpOnly; SameSite=Lax"
+}
+
+/// What a request may do, from what it says of itself.
+@derive(Copy, Eq, Show)
+pub enum Access {
+    Refused
+    /// From the address that the relay accepts, or else from another name of this server.
+    Allowed(bool)
+}
+
+/// `acts` marks a request that does something: it must come from this server's page.
+pub fn access(port: u16, host: Option<str>, origin: Option<str>, acts: bool) -> Access {
+    let .Some(named) = host else { return .Refused }
+    let numeric = named == "127.0.0.1:$port"
+    if !numeric && named != "localhost:$port" { return .Refused }
+    if acts {
+        let .Some(from) = origin else { return .Refused }
+        if from != "http://$named" { return .Refused }
+    }
+    .Allowed(numeric)
+}
+
+/// A request that acts, waiting for the loop.
+struct Action {
+    tab: u64
+    path: str
+    body: str
+}
+
+/// A socket that the reactor has handed over.
+struct Joined {
+    tab: u64
+    reachable: bool
+    theme: str
+    fd: i32
+    early: std.bytes.Bytes
+}
+
+/// An upgrade answered, until its socket is handed over.
+struct Upgrade {
+    conn: u64
+    tab: u64
+    reachable: bool
+    theme: str
+}
+
+struct Front {
+    assets: Vec<Asset>
+    port: u16
+    /// Starts at the clock: a page left open by an earlier server must not act on a new one.
+    next_tab: u64
+    actions: Vec<Action> = []
+    upgrades: Vec<Upgrade> = []
+    joined: Vec<Joined> = []
+}
+
+struct Client {
+    hub: sim.page.Hub
+    fd: i32
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    sent_bytes: u64 = 0
+    /// The image as the tab has it, empty before the first one.
+    shown: Vec<u8> = []
+    version: u64 = 0
+    /// What each element of the tab holds, by id and name.
+    elements: Map<str, str>
+    gone: bool = false
+}
+
+fn header(req: http.WireRequest, rx: [u8], name: str) -> Option<str> {
+    http.request_header(req, rx, name)
+}
+
+fn answer(mut tx: std.bytes.Bytes, status: u16, content_type: str, body: [u8], date: [u8], close: bool) {
+    let w = http.begin_response(mut tx, status, date)
+    let _ = w.header(mut tx, "Content-Type", content_type)
+    let _ = w.header(mut tx, "Content-Security-Policy", CSP)
+    let _ = w.header(mut tx, "X-Content-Type-Options", "nosniff")
+    let _ = w.header(mut tx, "Cache-Control", "no-store")
+    if close { let _ = w.header(mut tx, "Connection", "close") }
+    let out = w.begin_body_sized(mut tx, body.len())
+    tx.push_bytes(body)
+    out.finish(mut tx)
+}
+
+fn refuse(mut tx: std.bytes.Bytes, status: u16, date: [u8], close: bool) {
+    let none: Vec<u8> = []
+    answer(mut tx, status, "text/plain; charset=utf-8", none.view_of(), date, close)
+}
+
+impl http.StreamHandler for Front {
+    fn check_head(mut h: Front, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        true
+    }
+
+    fn handle(mut h: Front, id: http.ConnId, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+        let at = req.head.target.off.to_u64()
+        let whole = std.text.from_utf8_slice(rx[at..at + req.head.target.len.to_u64()]) ?? ""
+        let cut = whole.find("?") ?? whole.len()
+        let path: str = whole[0..cut].clone()
+        let query: str = if cut < whole.len() { whole[cut + 1..whole.len()].clone() } else { "" }
+        let upgrade = path == "/ws"
+        let acts = upgrade || req.head.method != .Get
+        let .Allowed(reachable) = access(h.port, header(req, rx, "Host"), header(req, rx, "Origin"), acts) else {
+            refuse(mut tx, 403, date, close)
+            return .Respond
+        }
+        if upgrade {
+            let key = header(req, rx, "Sec-WebSocket-Key") ?? ""
+            let tab = number(query.replace("page=", ""))
+            if tab == 0 || !req.head.upgrade || !http.write_websocket_upgrade(mut tx, key, "", date) {
+                refuse(mut tx, 400, date, close)
+                return .Respond
+            }
+            h.upgrades.push(Upgrade { conn: id.raw(), tab, reachable, theme: theme_of(header(req, rx, "Cookie") ?? "") })
+            return .UpgradeDetach
+        }
+        if req.head.method == .Post {
+            let tab = number(header(req, rx, "X-Page") ?? "")
+            let off = req.body.off.to_u64()
+            let body = std.text.from_utf8_slice(rx[off..off + req.body.len.to_u64()]) ?? ""
+            let w = http.begin_response(mut tx, 204, date)
+            for theme in sim.page.THEMES {
+                if path == "/theme/$theme" { let _ = w.header(mut tx, "Set-Cookie", theme_cookie(theme)) }
+            }
+            if close { let _ = w.header(mut tx, "Connection", "close") }
+            w.begin_body_sized(mut tx, 0).finish(mut tx)
+            h.actions.push(Action { tab, path, body })
+        } else if req.head.method != .Get {
+            refuse(mut tx, 405, date, close)
+        } else if path == "/" {
+            let tab = h.next_tab
+            h.next_tab += 1
+            let page = std.bytes.of_str(sim.page.render(tab, theme_of(header(req, rx, "Cookie") ?? "")))
+            answer(mut tx, 200, "text/html; charset=utf-8", page.view_of(), date, close)
+        } else {
+            for asset in h.assets {
+                if asset.path == path {
+                    answer(mut tx, 200, asset.content_type, asset.data.view_of(), date, close)
+                    return .Respond
+                }
+            }
+            refuse(mut tx, 404, date, close)
+        }
+        .Respond
+    }
+
+    fn on_stream_close(mut h: Front, id: http.ConnId, reason: http.StreamCloseReason) {}
+
+    fn on_upgrade_detach(mut h: Front, move detached: http.DetachedConn) {
+        let (id, fd, early) = detached.into_raw()
+        for upgrade in h.upgrades {
+            if upgrade.conn == id.raw() {
+                h.joined.push(Joined { tab: upgrade.tab, reachable: upgrade.reachable, theme: upgrade.theme.clone(), fd, early: early.clone() })
+            }
+        }
+        h.upgrades.retain({ u => u.conn != id.raw() })
+    }
+}
+
+fn number(text: str) -> u64 {
+    std.num.parse_u64(text) ?? 0
+}
+
+/// The value of `name` in a form body.
+pub fn field(body: str, name: str) -> u64 {
+    for pair in body.split("&") {
+        if pair.starts_with("$name=") { return number(pair[name.len() + 1..pair.len()].clone()) }
+    }
+    0
+}
+
+/// Does what the element that posts to `path` asks. Tells whether it is known.
+pub fn act(mut hub: sim.page.Hub, path: str, body: str) -> bool
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    match path {
+        "/press/pwr" => hub.press(false)
+        "/press/boot" => hub.press(true)
+        "/fault" => hub.fault(std.num.min(field(body, "failure"), 8).to_u8())
+        "/battery" => hub.battery(std.num.min(field(body, "battery"), 100).to_u8())
+        "/usb" => hub.toggle_usb()
+        "/ear" => hub.toggle_ear()
+        "/output/quiet" => hub.speaker(false)
+        "/output/speaker" => hub.speaker(true)
+        "/phone/fake" => hub.choose_phone(false)
+        "/phone/relay" => hub.choose_phone(true)
+        "/resume" => hub.resume()
+        "/mic" => hub.toggle_mic()
+        "/theme/light" => hub.choose_theme("light")
+        "/theme/dark" => hub.choose_theme("dark")
+        "/theme/system" => hub.choose_theme("system")
+        _ => {
+            if !path.starts_with("/alert/") { return false }
+            hub.alert(std.num.min(number(path[7..path.len()].clone()), 255).to_u8())
+        }
+    }
+    true
+}
+
+/// A message of the script of a tab, in JSON.
+fn told(mut hub: sim.page.Hub, text: str)
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
+    let .Some(said) = parsed else { return }
+    let relay = flag_of(said, "relay")
+    if said.get_view("p") is .Some(kind) {
+        hub.runtime.pointer(std.num.min(kind.as_u64() ?? 3, 3).to_u8(), place(said, "x"), place(said, "y"))
+    } else if said.get_view("mic") is .Some(state) {
+        match state.as_str() ?? "" {
+            "on" => hub.mic_on(relay)
+            "lost" => hub.mic_lost()
+            "fail" => {
+                let why = if said.get_view("why") is .Some(found) { found.as_str() ?? "" } else { "" }
+                hub.mic_failed(why, relay)
+            }
+            _ => {}
+        }
+    } else if said.get_view("done") is .Some(turn) {
+        hub.voice_done(std.num.min(turn.as_u64() ?? 0, 0xffff_fffe).to_u32())
+    } else if said.get_view("hidden") is .Some(_) {
+        hub.hidden(flag_of(said, "hidden"))
+    }
+}
+
+fn flag_of(said: std.json.Value, name: str) -> bool {
+    said.get_view(name) is .Some(value) && value.encode() == "true"
+}
+
+fn place(said: std.json.Value, name: str) -> f32 {
+    let .Some(value) = said.get_view(name) else { return 0.0 }
+    (std.num.parse_f64(value.encode()) ?? 0.0).to_f32()
+}
+
+/// A block of the microphone: its turn on 4 bytes, then 32-bit samples, all little-endian.
+fn heard(mut hub: sim.page.Hub, data: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if data.len() < 4 || data.len() % 4 != 0 { return }
+    let samples: Vec<f32> = Vec.with_capacity(data.len() / 4 - 1)
+    for i in 1..data.len() / 4 {
+        let sample = std.f32.from_bits(std.bytes.load_u32_le(data, i * 4))
+        // Not a number would spoil the level.
+        samples.push(if sample == sample { sample } else { 0.0 })
+    }
+    hub.voice(std.bytes.load_u32_le(data, 0), samples.view_of())
+}
+
+/// Takes what the tab sent. A frame that a browser would not send ends the tab.
+fn Client.read(mut c: Client, t: http.SocketTransport)
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    for _ in 0..64 {
+        match t.read(c.fd, mut c.rx) {
+            .Moved { n } => { if n == 0 { break } }
+            .Blocked => break
+            .Ended | .Failed => {
+                c.gone = true
+                break
+            }
+        }
+        if c.rx.len() > MAX_MESSAGE * 2 { break }
+    }
+    loop {
+        match http.ws_decode_frame(c.rx.view_of(), MAX_MESSAGE) {
+            .Frame { frame, consumed } => {
+                c.rx.consume(consumed)
+                if !frame.masked || !frame.fin {
+                    c.gone = true
+                    return
+                }
+                if frame.opcode == http.WS_OPCODE_TEXT {
+                    told(mut c.hub, std.text.from_utf8_slice(frame.payload.view_of()) ?? "")
+                } else if frame.opcode == http.WS_OPCODE_BINARY {
+                    heard(mut c.hub, frame.payload.view_of())
+                } else if frame.opcode == http.WS_OPCODE_PING {
+                    http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
+                } else if frame.opcode != http.WS_OPCODE_PONG {
+                    c.gone = true
+                    return
+                }
+            }
+            .Incomplete => return
+            _ => {
+                c.gone = true
+                return
+            }
+        }
+    }
+}
+
+fn Client.say(mut c: Client, text: str) {
+    let bytes = std.bytes.of_str(text)
+    http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_TEXT, bytes.view_of(), .None)
+}
+
+/// Queues the commands and the elements that changed.
+fn Client.update(mut c: Client) {
+    for command in c.hub.take_outbox() { c.say(command) }
+    let changed = std.bytes.Bytes.new()
+    for patch in c.hub.show() {
+        let value: str = match patch.value {
+            .Some(v) => std.json.Value.Str(v.clone()).encode()
+            .None => "null"
+        }
+        let key: str = "${patch.id} ${patch.name}"
+        if c.elements.lookup(key) == .Some(value.clone()) { continue }
+        changed.push_str(if changed.is_empty() { "{\"patch\":[" } else { "," })
+        changed.push_str("[\"${patch.id}\",\"${patch.name}\",$value]")
+        c.elements.insert(key, value)
+    }
+    if !changed.is_empty() {
+        changed.push_str("]}")
+        c.say(changed.to_str() ?? "")
+    }
+}
+
+/// The part of `image` that differs from `shown`: left, top, width, height.
+pub fn changed_area(shown: [u8], image: [u8]) -> Option<(u64, u64, u64, u64)> {
+    let side = sim.runtime.SIZE
+    if shown.len() != image.len() { return .Some((0, 0, side, side)) }
+    let left = side
+    let right: u64 = 0
+    let top = side
+    let bottom: u64 = 0
+    for y in 0..side {
+        let start = y * side * 4
+        if shown[start..start + side * 4] == image[start..start + side * 4] { continue }
+        if top == side { top = y }
+        bottom = y + 1
+        for x in 0..side {
+            let at = start + x * 4
+            if shown[at..at + 4] != image[at..at + 4] {
+                left = std.num.min(left, x)
+                right = std.num.max(right, x + 1)
+            }
+        }
+    }
+    if top == side { return .None }
+    .Some((left, top, right - left, bottom - top))
+}
+
+/// Queues the changed part of the image once the tab has taken the one before: a slow tab skips
+/// images and never falls behind.
+fn Client.picture(mut c: Client) {
+    if c.version == c.hub.image_version || !c.tx.is_empty() { return }
+    c.version = c.hub.image_version
+    let image = c.hub.runtime.image()
+    let .Some(area) = changed_area(c.shown.view_of(), image) else { return }
+    let side = sim.runtime.SIZE
+    let message = std.bytes.Bytes.with_capacity(8 + area.2 * area.3 * 4)
+    for n in [area.0, area.1, area.2, area.3] { message.push_u16_le(n.to_u16()) }
+    for y in area.1..area.1 + area.3 {
+        let start = (y * side + area.0) * 4
+        message.push_bytes(image[start..start + area.2 * 4])
+    }
+    http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_BINARY, message.view_of(), .None)
+    c.shown.clear()
+    c.shown.push_bytes(image)
+}
+
+fn Client.flush(mut c: Client, t: http.SocketTransport) needs { std.sys.Net } {
+    while c.sent_bytes < c.tx.len() {
+        match t.write(c.fd, c.tx, c.sent_bytes) {
+            .Moved { n } => {
+                if n == 0 { break }
+                c.sent_bytes += n
+            }
+            .Blocked => break
+            .Ended | .Failed => {
+                c.gone = true
+                return
+            }
+        }
+    }
+    if c.sent_bytes == c.tx.len() {
+        c.tx.clear()
+        c.sent_bytes = 0
+    } else if c.tx.len() > MAX_QUEUED {
+        c.gone = true
+    }
+}
+
+/// A dial of the relay, and what it gave.
+struct Dialed {
+    page: u64
+    generation: u64
+    conn: Option<http.WsConn>
+}
+
+/// Dials the relay away from the loop, which a silent relay would otherwise freeze.
+fn dialer(wanted: std.sync.Channel<sim.page.Dial>, done: std.sync.Channel<Dialed>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    loop {
+        let dial = wanted.recv() catch { std.sync.ChannelClosed { .. } => break }
+        let dialed = Dialed { page: dial.page, generation: dial.generation, conn: sim.link.connect(dial.url) }
+        match move done.try_send(move dialed) {
+            .Ok(_) => {}
+            .Err(refused) => match move refused {
+                .Full { item } => drop_dial(move item)
+                .Closed { item } => drop_dial(move item)
+            }
+        }
+    }
+}
+
+fn drop_dial(move dialed: Dialed) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Dialed { page: _, generation: _, conn } = move dialed
+    if move conn is .Some(late) { late.abort() }
+}
+
+/// Serves the page on `listener` until `stop` is set. `url` is `sim.bridge.URL` but for tests.
+pub fn serve(listener: std.os.Fd, url: str, move files: Vec<Asset>, stop: std.sync.WaitFlag)
+    needs { badge.app.Surface, sim.glass.Glass, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError } {
+    let wanted: std.sync.Channel<sim.page.Dial> = std.sync.Channel.new(MAX_DIALS)
+    defer wanted.release()
+    let done: std.sync.Channel<Dialed> = std.sync.Channel.new(MAX_DIALS)
+    defer std.sync.Channel.close_drain(move done, { move d => drop_dial(move d) })
+    scope {
+        let dialing = fork { dialer(wanted, done) }
+        defer {
+            wanted.close()
+            dialing.join_ok()
+        }
+        run(listener, url, move files, stop, wanted, done)?
+    }
+}
+
+fn run(listener: std.os.Fd, url: str, move files: Vec<Asset>, stop: std.sync.WaitFlag, wanted: std.sync.Channel<sim.page.Dial>, done: std.sync.Channel<Dialed>)
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError } {
+    let port = std.sys.Net.local_port(listener)?
+    std.sys.Net.set_nonblocking(listener, true)?
+    let raw = listener.borrow().raw_fd()
+    let t = http.SocketTransport { listener: raw }
+    let reactor = http.Reactor.open(http.Config {}, raw, 32)?
+    defer reactor.close_sockets(t)
+    let dates = http.DateCache.new()
+    let start = std.sys.Clock.now() / 1_000_000
+    let front = Front { assets: files, port, next_tab: std.num.max(start, 1) }
+    let clients: Vec<Client> = Vec.new_linear()
+    let ticked: u64 = 0
+    let failed: Option<std.sys.IoError> = .None
+    while !stop.is_set() && failed is .None {
+        try {
+            reactor.wait_capped(std.sys.Clock.now() / 1_000_000, WAIT_MS)?
+            reactor.dispatch_stream_sockets(t, mut front, dates.now())?
+        } catch {
+            std.sys.IoError { path, kind } => { failed = .Some(std.sys.io(kind, path)) }
+        }
+        let now = std.sys.Clock.now() / 1_000_000 - start
+        for joined in front.joined {
+            if clients.len() >= MAX_TABS || holds(clients, joined.tab) {
+                t.close(joined.fd)
+                continue
+            }
+            sim.glass.Glass.choose(joined.tab)
+            clients.push_linear(Client {
+                hub: sim.page.Hub.new(joined.tab, joined.reachable, joined.theme, now, url),
+                fd: joined.fd, rx: joined.early.clone(), tx: std.bytes.Bytes.new(), elements: Map.new(),
+            })
+        }
+        front.joined.clear()
+        let ticking = now - ticked >= FRAME_MS
+        if ticking { ticked = now }
+        for c in mut clients {
+            sim.glass.Glass.choose(c.hub.id)
+            // The finger comes by the socket and the buttons by their own requests: what the finger did
+            // before a press is already there, and must reach the badge first.
+            c.read(t)
+            for action in front.actions {
+                if action.tab == c.hub.id { let _ = act(mut c.hub, action.path, action.body) }
+            }
+            if ticking { c.hub.tick(now) }
+            if c.hub.take_dial() is .Some(dial) { let _ = wanted.try_send(dial) }
+        }
+        front.actions.clear()
+        loop {
+            let got = done.try_recv()
+            match move got {
+                .Ok(dialed) => give(mut clients, move dialed)
+                .Err(_) => break
+            }
+        }
+        for c in mut clients {
+            c.update()
+            c.picture()
+            c.flush(t)
+        }
+        clients = keep_open(move clients, t)
+    }
+    std.Vec.drain_with(move clients, { move c => c.leave(t) })
+    if move failed is .Some(e) { fail e }
+}
+
+fn holds(clients: Vec<Client>, tab: u64) -> bool {
+    for i in 0..clients.len() {
+        if clients[i].hub.id == tab { return true }
+    }
+    false
+}
+
+/// Hands the outcome of a dial to its page, or drops it with a page that left.
+fn give(mut clients: Vec<Client>, move dialed: Dialed)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let Dialed { page, generation, conn } = move dialed
+    for i in 0..clients.len() {
+        if clients[i].hub.id == page {
+            clients[i].hub.dialed(generation, conn)
+            return
+        }
+    }
+    if move conn is .Some(late) { late.abort() }
+}
+
+/// The clients whose socket still holds. The badge of the others goes with them.
+fn keep_open(move clients: Vec<Client>, t: http.SocketTransport) -> Vec<Client>
+    needs { sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let all = clients
+    let gone = false
+    for i in 0..all.len() {
+        if all[i].gone { gone = true }
+    }
+    if !gone { return all }
+    let kept: Vec<Client> = Vec.new_linear()
+    std.Vec.drain_with(move all, { move c => if c.gone { c.leave(t) } else { kept.push_linear(c) } })
+    kept
+}
+
+fn Client.leave(move c: Client, t: http.SocketTransport)
+    needs { sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let Client { hub, fd, rx: _, tx: _, sent_bytes: _, shown: _, version: _, elements: _, gone: _ } = move c
+    t.close(fd)
+    sim.glass.Glass.forget(hub.id)
+    hub.shut_down()
+}

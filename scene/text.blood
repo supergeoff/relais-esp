@@ -1,0 +1,390 @@
+namespace scene
+
+// The layout of a text as Slint 1.19.1 does it (bench/cases/scene/MOTEUR.md, "Texte").
+// The bench compares it with the frames of the original.
+
+@derive(Copy, Eq)
+pub enum Align { Left, Center, Right }
+
+/// How a `Text` of the scene is set.
+@derive(Copy, Eq)
+pub struct TextStyle {
+    pub size: u16
+    pub weight: u16
+    /// The line-height factor in thousandths, 0 for the height of the font.
+    pub line: u16 = 0
+    pub spacing: i32 = 0
+    pub align: Align = Align.Left
+    /// Centered in the height of the item.
+    pub middle: bool = false
+    pub wrap: bool = false
+    pub elide: bool = false
+    /// 0 for no limit.
+    pub lines: u64 = 0
+}
+
+/// A glyph at the screen position of the top left corner of its bitmap.
+@derive(Copy)
+pub struct Placed {
+    pub code: u32
+    pub x: i32
+    pub y: i32
+    pub glyph: Glyph
+}
+
+/// `floor(v + 0.5)`, the rounding of the renderer.
+pub fn round(v: f32) -> i32 {
+    let shifted = v + 0.5
+    let cut = shifted.to_i32()
+    if cut.to_f32() > shifted { cut - 1 } else { cut }
+}
+
+pub fn line_height(face: Face, style: TextStyle) -> i32 {
+    if style.line == 0 { return face.height }
+    let factor = style.line.to_f32() / 1000.0
+    std.num.max(round(face.height.to_f32() * factor), 0)
+}
+
+fn is_blank(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F
+        || c == 0x205F || c == 0x3000
+}
+
+fn is_separator(c: u32) -> bool { c == '\n' || c == 0x2028 || c == 0x2029 }
+
+/// A line may break after it.
+fn is_opportunity(c: u32) -> bool {
+    is_separator(c) || c == 9 || c == 12 || c == 13 || c == 32
+}
+
+fn all_blank(text: str) -> bool {
+    for c: u32 in text.chars() {
+        if !is_blank(c) { return false }
+    }
+    true
+}
+
+/// The characters of a text and their advances.
+struct Chars {
+    codes: Vec<u32>
+    advances: Vec<i32>
+}
+
+fn measure(letters: Letters, data: [u8], style: TextStyle, text: str) -> Chars {
+    let face = letters.face(style.size, style.weight)
+    let chars = Chars { codes: [], advances: [] }
+    for c: u32 in text.chars() {
+        let advance = match letters.glyph(data, face, c) {
+            .Some(g) => g.advance
+            .None => style.size.to_i32()
+        }
+        chars.codes.push(c)
+        chars.advances.push(advance + style.spacing)
+    }
+    chars
+}
+
+@derive(Copy)
+struct Fragment {
+    start: u64
+    end: u64
+    /// End of the text without its trailing blanks.
+    text_end: u64
+    width: i32
+    blanks: i32
+    breaks: bool
+}
+
+@derive(Copy)
+struct Cursor {
+    at: u64 = 0
+    /// Any character may end a fragment: a word wider than the line.
+    anywhere: bool = false
+}
+
+/// The fragment at `cursor`, up to the next place where a line may break.
+fn next_fragment(chars: Chars, mut cursor: Cursor) -> Option<Fragment> {
+    let total = chars.codes.len()
+    if cursor.at >= total { return .None }
+    let start = cursor.at
+    let first = chars.codes[start]
+    let f = Fragment {
+        start, end: start + 1, text_end: start, width: 0, blanks: 0, breaks: false
+    }
+    let stop = total
+    if cursor.anywhere {
+        f.breaks = is_separator(first)
+        stop = 0
+    } else {
+        for i in start..total {
+            if is_opportunity(chars.codes[i]) {
+                stop = i + 1
+                f.breaks = is_separator(chars.codes[i])
+                break
+            }
+        }
+    }
+    if is_blank(first) {
+        f.blanks = chars.advances[start]
+    } else {
+        f.width = chars.advances[start]
+        f.text_end = start + 1
+    }
+    let last_blank = is_blank(first)
+    cursor.at += 1
+    while f.end < stop && cursor.at < total {
+        let c = chars.codes[cursor.at]
+        let advance = chars.advances[cursor.at]
+        cursor.at += 1
+        // A separator is consumed, and belongs to no fragment.
+        if is_separator(c) { break }
+        if is_blank(c) {
+            f.blanks += advance
+        } else {
+            let folded = if last_blank { f.blanks } else { 0 }
+            f.width += folded + advance
+            f.text_end = cursor.at
+            if last_blank { f.blanks = 0 }
+        }
+        last_blank = is_blank(c)
+        f.end = cursor.at
+    }
+    .Some(f)
+}
+
+@derive(Copy)
+struct Line {
+    start: u64 = 0
+    end: u64 = 0
+    text_start: u64 = 0
+    text_end: u64 = 0
+    width: i32 = 0
+    blanks: i32 = 0
+}
+
+fn Line.is_empty(l: Line) -> bool { l.text_start == l.text_end }
+
+fn add(mut l: Line, f: Fragment) {
+    if l.is_empty() {
+        l.text_start = f.start
+        l.text_end = f.text_end
+    } else if f.text_end > f.start {
+        l.text_end = f.text_end
+    }
+    if l.start == l.end {
+        l.start = f.start
+        l.end = f.end
+    } else {
+        l.end = f.end
+    }
+    if f.text_end > f.start {
+        l.width += l.blanks
+        l.blanks = 0
+    }
+    l.width += f.width
+    l.blanks += f.blanks
+}
+
+/// The next line, `None` when the text has none left.
+priv fn next_line(chars: Chars, wrap: Option<i32>, mut cursor: Cursor, mut current: Line, mut ended: bool, mut pending: bool) -> Option<Line> {
+    cursor.anywhere = false
+    loop {
+        let ahead = cursor
+        let .Some(f) = next_fragment(chars, mut ahead) else { return .None }
+        let full = if current.width > 0 { current.width + current.blanks } else { 0 }
+        if wrap is .Some(width) && full + f.width > width {
+            if current.is_empty() {
+                if !cursor.anywhere {
+                    cursor.anywhere = true
+                    continue
+                }
+                cursor = ahead
+                add(mut current, f)
+                ended = f.breaks
+                let line = current
+                current = Line {}
+                return .Some(line)
+            }
+            let line = current
+            current = Line {}
+            if !ahead.anywhere && f.width < width {
+                add(mut current, f)
+                cursor = ahead
+                pending = f.breaks
+            }
+            return .Some(line)
+        }
+        cursor = ahead
+        add(mut current, f)
+        if f.breaks {
+            ended = true
+            let line = current
+            current = Line {}
+            return .Some(line)
+        }
+    }
+}
+
+/// `limit` of 0 means as many lines as the text takes.
+fn break_lines(chars: Chars, wrap: Option<i32>, limit: u64) -> Vec<Line> {
+    let lines: Vec<Line> = []
+    let current = Line {}
+    let cursor = Cursor {}
+    let pending = false
+    let ended = false
+    let total = chars.codes.len()
+    while limit == 0 || lines.len() < limit {
+        let previous_ended = ended
+        ended = false
+        if pending {
+            pending = false
+            ended = true
+            lines.push(current)
+            current = Line {}
+            continue
+        }
+        match next_line(chars, wrap, mut cursor, mut current, mut ended, mut pending) {
+            .Some(line) => lines.push(line)
+            .None => {
+                if current.is_empty() && !lines.is_empty() && !previous_ended { break }
+                let line = current
+                current = Line {}
+                if line.start == line.end {
+                    line = Line { start: total, end: total, text_start: total, text_end: total }
+                }
+                lines.push(line)
+            }
+        }
+    }
+    lines
+}
+
+/// The width of the widest line of a text that does not wrap: its preferred width.
+pub fn text_width(letters: Letters, data: [u8], style: TextStyle, text: str) -> i32 {
+    let chars = measure(letters, data, style, text)
+    let widest: i32 = 0
+    for line in break_lines(chars, .None, 0) {
+        widest = std.num.max(widest, line.width)
+    }
+    widest
+}
+
+/// The preferred height of a text given `width`: its lines, at most `style.lines`.
+pub fn text_height(letters: Letters, data: [u8], style: TextStyle, text: str, width: f32) -> i32 {
+    let chars = measure(letters, data, style, text)
+    let wrap: Option<i32> = if style.wrap { .Some(width.to_i32()) } else { .None }
+    let lines = break_lines(chars, wrap, style.lines)
+    line_height(letters.face(style.size, style.weight), style) * lines.len().to_i32()
+}
+
+/// The lines of a text that wraps at `width`, each without its trailing blanks: laid out one under
+/// the other, they give the same glyphs as the whole.
+pub fn text_lines(letters: Letters, data: [u8], style: TextStyle, text: str, width: f32) -> Vec<str> {
+    let chars = measure(letters, data, style, text)
+    let out: Vec<str> = []
+    for line in break_lines(chars, .Some(width.to_i32()), style.lines) {
+        let written: str = ""
+        for i in line.start..std.num.max(line.text_end, line.start) { written.push_scalar(chars.codes[i]) }
+        out.push(written)
+    }
+    out
+}
+
+/// Appends to `out` the glyphs of `text` in the item at `x`, `y` of `width` by `height`.
+pub fn layout(letters: Letters, data: [u8], style: TextStyle, text: str, x: f32, y: f32, width: f32, height: f32, mut out: Vec<Placed>) {
+    if all_blank(text) { return }
+    let chars = measure(letters, data, style, text)
+    let face = letters.face(style.size, style.weight)
+    let max_width = width.to_i32()
+    let max_height = height.to_i32()
+    let lh = line_height(face, style)
+    // The ellipsis is measured without the letter spacing.
+    let ellipsis: Option<Glyph> = if style.elide { letters.glyph(data, face, '…') } else { .None }
+    let ellipsis_width = match ellipsis {
+        .Some(g) => g.advance
+        .None => 0
+    }
+    let room = max_width - ellipsis_width
+    let limit = style.lines
+    if style.elide {
+        let fitting = std.num.max(max_height / std.num.max(lh, 1), 1).to_u64()
+        limit = if limit == 0 { fitting } else { std.num.min(limit, fitting) }
+    }
+    let wrap: Option<i32> = if style.wrap { .Some(max_width) } else { .None }
+    let lines = break_lines(chars, wrap, limit)
+    let top = if style.middle { max_height / 2 - lh * lines.len().to_i32() / 2 } else { 0 }
+    let total = chars.codes.len()
+    for index in 0..lines.len() {
+        let line = lines[index]
+        let long = style.elide && !style.wrap && line.width > max_width
+        let at_limit = limit != 0 && index + 1 == limit
+        let last = style.elide && line.end < total && (top + lh * 2 > max_height || at_limit)
+        let end = line.end
+        if last {
+            while end > line.start && end - 1 >= line.text_end { end -= 1 }
+        }
+        let shown = std.num.min(line.width, max_width)
+        if long || last {
+            let w: i32 = 0
+            for i in line.start..end {
+                if w + chars.advances[i] > room { break }
+                w += chars.advances[i]
+            }
+            shown = w + ellipsis_width
+        }
+        let left = match style.align {
+            .Left => 0
+            .Center => max_width / 2 - shown / 2
+            .Right => max_width - shown
+        }
+        let baseline = top + (lh - face.height) / 2 + face.ascent
+        let item = LineAt {
+            x, y, height, max_width, max_height, left, baseline
+        }
+        let pen: i32 = 0
+        let left_out = ellipsis
+        for i in line.start..end {
+            if pen > max_width { break }
+            // The ellipsis takes the place of the first glyph that does not fit. As in Slint, a
+            // narrower one that comes later is still written after it.
+            if (long || last) && left + pen + chars.advances[i] > room {
+                if left_out is .Some(g) {
+                    put_glyph(item, 0x2026, g, pen, mut out)
+                    pen += g.advance
+                    left_out = .None
+                }
+                continue
+            }
+            let code = chars.codes[i]
+            if letters.glyph(data, face, code) is .Some(g) { put_glyph(item, code, g, pen, mut out) }
+            pen += chars.advances[i]
+            if last && i + 1 == end {
+                if left_out is .Some(g) { put_glyph(item, 0x2026, g, pen, mut out) }
+            }
+        }
+        top += lh
+    }
+}
+
+/// Where the glyphs of one line go.
+@derive(Copy)
+struct LineAt {
+    x: f32
+    y: f32
+    height: f32
+    max_width: i32
+    max_height: i32
+    left: i32
+    baseline: i32
+}
+
+fn put_glyph(item: LineAt, code: u32, g: Glyph, pen: i32, mut out: Vec<Placed>) {
+    if g.width == 0 || g.height == 0 { return }
+    let x = item.left + pen + g.x
+    let y = item.baseline - g.y - g.height
+    // Visible only inside the item.
+    if x + g.width > 0 && x < item.max_width && y + g.height > 0 && y.to_f32() < item.height {
+        out.push(Placed { code, x: round(item.x + x.to_f32()), y: round(item.y + y.to_f32()), glyph: g })
+    }
+}

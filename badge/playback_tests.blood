@@ -1,0 +1,278 @@
+namespace badge.playback
+
+/// A frame whose block decodes to a sound that tells `seq` apart from silence.
+priv fn frame(stream: u32, seq: u16) -> Vec<u8> {
+    let state = badge.adpcm.Adpcm { predictor: 1000 + (seq.to_i16() % 1000), index: 0 }
+    let silence: [u8; 160] = [0; 160]
+    let bytes = badge.wire.voice_frame(stream, seq, state, silence)
+    let out: Vec<u8> = []
+    for i in 0..169 { out.push(bytes[i]) }
+    out
+}
+
+priv fn push_one(mut p: Playback, stream: u32, seq: u16, at: u64) {
+    let bytes = frame(stream, seq)
+    p.push(bytes.view_of(), at)
+}
+
+/// The frames `from..to` of `stream`.
+priv fn push(mut p: Playback, stream: u32, from: u16, to: u16, at: u64) {
+    for seq in from..to { push_one(mut p, stream, seq, at) }
+}
+
+/// The frame without sound of `stream`.
+priv fn push_stop(mut p: Playback, stream: u32) {
+    let bytes = frame(stream, 10)
+    p.push(bytes[0..badge.wire.HEADER_BYTES], 0)
+}
+
+/// The first sample of the next block: 0 for silence, else 1000 + `seq`.
+priv fn sound(mut p: Playback, at: u64) -> i16 {
+    match p.pull(at) {
+        .Sound(.Some(block)) => {
+            let pcm: [i16; 320] = [0; 320]
+            block.samples(mut pcm)
+            pcm[0]
+        }
+        .Sound(.None) => 0
+        _ => -1
+    }
+}
+
+priv fn over(mut p: Playback, at: u64) -> bool {
+    p.pull(at) is .Over
+}
+
+priv fn waits(mut p: Playback, at: u64) -> bool {
+    p.pull(at) is .Wait
+}
+
+priv fn playing() -> Playback {
+    let p = Playback.new()
+    push(mut p, 1, 0, 10, 0)
+    p
+}
+
+priv fn drain(mut p: Playback) {
+    for _ in 0..10 { let _ = sound(mut p, 0) }
+}
+
+test "playback: nothing is over" {
+    let p = Playback.new()
+    assert over(mut p, 0)
+}
+
+test "playback: it starts with 200 ms in reserve" {
+    let p = Playback.new()
+    push(mut p, 1, 0, 9, 0)
+    assert waits(mut p, 0)
+    push_one(mut p, 1, 9, 10)
+    for seq in 0..10 { assert sound(mut p, 10) == 1000 + seq.to_i16() }
+}
+
+test "playback: a stream that ended short starts after 200 ms of nothing" {
+    let p = Playback.new()
+    push(mut p, 1, 0, 2, 100)
+    assert waits(mut p, 299)
+    assert sound(mut p, 300) == 1000
+    assert sound(mut p, 320) == 1001
+    assert over(mut p, 340)
+}
+
+test "playback: an empty reserve waits then is over" {
+    let p = playing()
+    drain(mut p)
+    assert waits(mut p, 199)
+    assert over(mut p, 200)
+    assert p.counters().underruns == 0
+}
+
+test "playback: a reserve that ran dry before more frames is an underrun" {
+    let p = playing()
+    drain(mut p)
+    assert waits(mut p, 50)
+    assert waits(mut p, 60)
+    push_one(mut p, 1, 10, 70)
+    assert sound(mut p, 70) == 1010
+    assert p.counters().underruns == 1
+}
+
+test "playback: a stream resumed after it was over gathers a reserve again" {
+    let p = playing()
+    drain(mut p)
+    assert over(mut p, 500)
+    push_one(mut p, 1, 10, 600)
+    assert waits(mut p, 600)
+    // The 200 ms that ran dry are heard as a hole.
+    assert p.counters().underruns == 1
+}
+
+test "playback: a lost frame is silence and is counted" {
+    let p = Playback.new()
+    push_one(mut p, 1, 0, 0)
+    push(mut p, 1, 2, 10, 0)
+    assert sound(mut p, 0) == 1000
+    assert sound(mut p, 0) == 0
+    assert sound(mut p, 0) == 1002
+    assert p.counters().lost == 1
+    assert p.counters().received == 9
+}
+
+test "playback: a long hole is a bounded silence" {
+    let p = Playback.new()
+    push_one(mut p, 1, 0, 0)
+    push_one(mut p, 1, 100, 0)
+    assert sound(mut p, 200) == 1000
+    for _ in 0..MAX_GAP { assert sound(mut p, 200) == 0 }
+    assert sound(mut p, 200) == 1100
+    assert p.counters().lost == 99
+}
+
+test "playback: a late or repeated frame is ignored" {
+    let p = Playback.new()
+    for seq in [0u16, 1, 1, 0] { push_one(mut p, 1, seq, 0) }
+    assert sound(mut p, 200) == 1000
+    assert sound(mut p, 200) == 1001
+    assert over(mut p, 200)
+    assert p.counters().received == 4
+    assert p.counters().lost == 0
+}
+
+test "playback: the sequence wraps" {
+    let p = Playback.new()
+    for seq in [65535u16, 0, 1] { push_one(mut p, 1, seq, 0) }
+    for _ in 0..3 { let _ = sound(mut p, 200) }
+    assert over(mut p, 200)
+    assert p.counters().lost == 0
+}
+
+test "playback: a new stream replaces the old one" {
+    let p = playing()
+    let _ = sound(mut p, 0)
+    push(mut p, 2, 500, 510, 0)
+    assert sound(mut p, 0) == 1500
+    assert p.counters().lost == 0
+}
+
+test "playback: a frame without sound stops its stream only" {
+    let p = playing()
+    push_stop(mut p, 2)
+    assert sound(mut p, 0) == 1000
+    push_stop(mut p, 1)
+    assert over(mut p, 0)
+    push(mut p, 1, 10, 30, 0)
+    assert over(mut p, 0)
+    push(mut p, 2, 0, 10, 0)
+    assert sound(mut p, 0) == 1000
+}
+
+test "playback: a stream stopped here stays silent until a new one" {
+    let p = playing()
+    p.stop(0)
+    push(mut p, 1, 10, 30, 0)
+    assert over(mut p, 0)
+    push(mut p, 2, 0, 10, STOP_HOLD_MS)
+    assert sound(mut p, STOP_HOLD_MS) == 1000
+}
+
+test "playback: a stream that was on its way at a local stop stays silent" {
+    let p = Playback.new()
+    p.stop(100)
+    push(mut p, 1, 0, 10, 99 + STOP_HOLD_MS)
+    assert over(mut p, 99 + STOP_HOLD_MS)
+    // For good, unlike the next one.
+    push(mut p, 1, 10, 20, 100 + STOP_HOLD_MS)
+    assert over(mut p, 100 + STOP_HOLD_MS)
+    push(mut p, 2, 0, 10, 100 + STOP_HOLD_MS)
+    assert sound(mut p, 100 + STOP_HOLD_MS) == 1000
+}
+
+test "playback: a stop of the phone holds no other stream" {
+    let p = playing()
+    push_stop(mut p, 1)
+    push(mut p, 2, 0, 10, 0)
+    assert sound(mut p, 0) == 1000
+}
+
+test "playback: a closed reserve takes nothing until the link is gone" {
+    for used in [true, false] {
+        let p = if used { playing() } else { Playback.new() }
+        p.close()
+        push(mut p, 1, 10, 30, 2 * STOP_HOLD_MS)
+        push(mut p, 2, 0, 10, 2 * STOP_HOLD_MS)
+        assert over(mut p, 3 * STOP_HOLD_MS)
+        p.clear()
+        push(mut p, 2, 0, 10, 3 * STOP_HOLD_MS)
+        assert sound(mut p, 3 * STOP_HOLD_MS) == 1000
+    }
+}
+
+test "playback: it tells whether something waits" {
+    let p = Playback.new()
+    assert !p.pending()
+    push_one(mut p, 1, 0, 0)
+    assert p.pending()
+    p.stop(0)
+    assert !p.pending()
+}
+
+test "playback: a replay is heard right after a cut" {
+    let p = playing()
+    p.stop(0)
+    p.release()
+    push(mut p, 1, 10, 30, 1)
+    assert over(mut p, 1)
+    push(mut p, 2, 0, 10, 1)
+    assert sound(mut p, 1) == 1000
+}
+
+test "playback: a cut link leaves nothing and any stream may follow" {
+    let p = playing()
+    p.stop(0)
+    p.clear()
+    assert over(mut p, 1000)
+    push(mut p, 1, 0, 10, 0)
+    assert sound(mut p, 0) == 1000
+}
+
+test "playback: a full reserve drops what arrives" {
+    let p = Playback.new()
+    push(mut p, 1, 0, CAPACITY.to_u16() + 3, 0)
+    assert p.counters().dropped == 3
+    for seq in 0..CAPACITY { assert sound(mut p, 0) == 1000 + seq.to_i16() }
+    push_one(mut p, 1, CAPACITY.to_u16() + 3, 0)
+    assert sound(mut p, 0) == 1000 + CAPACITY.to_i16() + 3
+    assert p.counters().lost == 0
+}
+
+test "playback: a frame of another length is ignored" {
+    let p = Playback.new()
+    let bytes = frame(1, 0)
+    p.push(bytes[0..badge.wire.HEADER_BYTES + 1], 0)
+    p.push(bytes[0..0], 0)
+    assert over(mut p, 1000)
+    assert p.counters().received == 0
+}
+
+test "playback: the counts wrap, whatever the phone sends" {
+    let p = Playback.new()
+    let most: u32 = 4294967295
+    p.counters = Counters { received: most, lost: most, underruns: most, dropped: most }
+    push(mut p, 1, 0, CAPACITY.to_u16() + 1, 0)
+    assert p.counters().received == CAPACITY.to_u32()
+    assert p.counters().dropped == 0
+    p.starved = true
+    push_one(mut p, 1, CAPACITY.to_u16() + 2, 0)
+    assert p.counters().lost == 0
+    assert p.counters().underruns == 0
+}
+
+test "playback: the reserve goes round its places in order" {
+    let p = Playback.new()
+    push(mut p, 1, 0, 100, 0)
+    for seq in 0..90 { assert sound(mut p, 0) == 1000 + seq.to_i16() }
+    push(mut p, 1, 100, 240, 0)
+    assert p.counters().dropped == 0
+    for seq in 90..240 { assert sound(mut p, 0) == 1000 + seq.to_i16() }
+    assert !p.pending()
+}

@@ -1,0 +1,188 @@
+namespace chip.wifi
+
+// La station et son demandeur WPA2 : ce que la tâche applicative utilise pour un réseau, chiffré ou non.
+
+/// Tours de PBKDF2 entre deux cessions du processeur.
+const PSK_STEP: u32 = 256
+
+pub struct Station {
+    /// La dernière clé dérivée, gardée d'une connexion à l'autre.
+    psks: net.wpa.PskCache
+    psk: [u8; 32] = [0u8; 32]
+    /// Le demandeur de l'association en cours, s'il y en a une.
+    wpa: Vec<net.wpa.Supplicant> = []
+}
+
+pub fn station_new() -> Station { Station { psks: net.wpa.PskCache.new() } }
+
+/// Les IE possibles, seize complets et deux courts, chacun précédé des deux octets que la bibliothèque se réserve : le rappel de
+/// connexion choisit sans allouer.
+fn prepare_ies() needs { chip.Chip, chip.Radio } {
+    let table = peek(IE_BUFFER)
+    let akms: [net.wpa.Akm; 2] = [.Psk, .PskSha256]
+    let groups: [net.wpa.Cipher; 2] = [.Ccmp, .Tkip]
+    let protections: [Option<net.wpa.MgmtCipher>; 4] = [.None, .Some(.Cmac), .Some(.Gmac128), .Some(.Gmac256)]
+    for a in 0..2u32 {
+        for g in 0..2u32 {
+            for m in 0..4u32 {
+                let ie = net.wpa.build_rsn_ie(akms[a.to_u64()], groups[g.to_u64()], protections[m.to_u64()])
+                let slot = table + (a * 8 + g * 4 + m) * IE_SLOT
+                copy_in(slot + 2, ie.view_of())
+            }
+        }
+    }
+    for g in 0..2u32 {
+        let ie = net.wpa.build_short_rsn_ie(groups[g.to_u64()])
+        copy_in(table + (IE_SHORT + g) * IE_SLOT + 2, ie.view_of())
+    }
+}
+
+/// Jette le demandeur après avoir effacé ses clés.
+fn Station.forget(mut s: Station) {
+    if s.wpa.is_empty() { return }
+    s.wpa[0].wipe()
+    s.wpa.clear()
+}
+
+/// Quitte le réseau et efface les clés de la session ; l'événement de déconnexion suit.
+pub fn Station.leave(mut s: Station) needs { chip.Radio } fails { RadioError } {
+    s.forget()
+    leave()?
+}
+
+/// Demande l'association ; `Station.next_event` en donne l'issue. Mot de passe vide : réseau ouvert.
+pub fn Station.join(mut s: Station, ssid: [u8], password: [u8]) needs { chip.Chip, chip.Radio } fails { RadioError } {
+    s.forget()
+    if !password.is_empty() {
+        s.psk = loop {
+            match s.psks.advance(ssid, password, PSK_STEP) {
+                .More => chip.kernel.yield_now(),
+                .Ready(key) => break key,
+                .Invalid => fail RadioError { code: PASSWORD_REFUSED, what: "mot de passe refuse" },
+            }
+        }
+        prepare_ies()
+    }
+    // Les rappels d'une association précédente ne concernent pas celle-ci.
+    let item = zeroed(EAPOL_ITEM)
+    while chip.kernel.queue_recv(peek(EAPOL), item, 0) {}
+    chip.kernel.free(item)
+    associate_with(ssid, password)?
+}
+
+fn connect_config(s: Station, body: Vec<u8>) -> net.wpa.Config needs { chip.Chip } {
+    let bssid: [u8; 6] = [body[0], body[1], body[2], body[3], body[4], body[5]]
+    let akm: net.wpa.Akm = if body[6] == 0 { .Psk } else { .PskSha256 }
+    let group: net.wpa.Cipher = if body[7] == 0 { .Ccmp } else { .Tkip }
+    let mgmt: Option<net.wpa.MgmtCipher> = match body[8] {
+        1 => .Some(.Cmac),
+        2 => .Some(.Gmac128),
+        3 => .Some(.Gmac256),
+        _ => .None,
+    }
+    let rsn = body[12].to_u64() | (body[13].to_u64() << 8)
+    let extended = body[14].to_u64() | (body[15].to_u64() << 8)
+    let ap_rsn: Vec<u8> = []
+    for i in 0..rsn { ap_rsn.push(body[16 + i]) }
+    let ap_rsnxe: Vec<u8> = []
+    for i in 0..extended { ap_rsnxe.push(body[16 + rsn + i]) }
+    net.wpa.Config {
+        own: station_mac(), bssid: bssid, psk: s.psk, akm: akm, group: group, mgmt: mgmt,
+        ap_rsn_ie: ap_rsn, ap_rsnxe: ap_rsnxe, rsne_complete: body[9] != 0,
+    }
+}
+
+/// Émet une trame Ethernet, même avant que les clés soient posées.
+fn send_eapol(frame: [u8]) needs { chip.Chip, chip.Radio } {
+    if frame.len() > FRAME_MAX.to_u64() { return }
+    let buffer = peek(TX_BUFFER)
+    copy_in(buffer, frame)
+    // Une trame perdue est redemandée par le point d'accès.
+    let _ = chip.Radio.transmit(STATION, buffer, frame.len().to_u32())
+}
+
+fn set_key(key: net.wpa.Key) needs { chip.Chip, chip.Radio } {
+    let at = zeroed(64)
+    copy_in(at, key.addr)
+    copy_in(at + 8, key.seq)
+    copy_in(at + 16, key.key)
+    let code = chip.Radio.set_key(key.alg, at, key.index, if key.set_tx { 1 } else { 0 }, at + 8, key.seq_len, at + 16, key.key_len, key.flags)
+    for i in 0..64u32 { chip.Radio.store8(at + i, 0) }
+    chip.kernel.free(at)
+    if code != 0 { chip.kernel.say("wifi: cle refusee\n") }
+}
+
+/// `wifi_wpa_igtk_t` : identifiant, numéro de paquet, clé de 32 octets.
+fn set_igtk(igtk: net.wpa.Igtk) needs { chip.Chip, chip.Radio } {
+    let at = zeroed(40)
+    copy_in(at, igtk.key_id)
+    copy_in(at + 2, igtk.ipn)
+    copy_in(at + 8, igtk.key)
+    if chip.Radio.set_igtk(STATION, at) != 0 { chip.kernel.say("wifi: IGTK refusee\n") }
+    for i in 0..40u32 { chip.Radio.store8(at + i, 0) }
+    chip.kernel.free(at)
+}
+
+fn apply(outputs: Vec<net.wpa.Output>) needs { chip.Chip, chip.Radio } {
+    for output in outputs {
+        match output {
+            .Send(frame) => send_eapol(frame.view_of()),
+            .InstallKey(key) => set_key(key),
+            .InstallIgtk(igtk) => set_igtk(igtk),
+            .Authorized => { let _ = chip.Radio.auth_done() },
+            .Deauthenticate(reason) => { let _ = chip.Radio.deauthenticate(reason.to_u32()) },
+            .Disconnect(reason) => { let _ = chip.Radio.issue_disconnect(reason.to_u32()) },
+        }
+    }
+}
+
+fn random_nonce() -> [u8; 32] needs { chip.Chip } {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..8u64 {
+        let word = chip.kernel.random()
+        for j in 0..4u64 { out[i * 4 + j] = ((word >> (j * 8).to_u32()) & 255).to_u8() }
+    }
+    out
+}
+
+/// Donne au demandeur ce que les rappels ont rangé et applique ses sorties.
+pub fn Station.poll(mut s: Station) needs { chip.Chip, chip.Radio } {
+    let queue = peek(EAPOL)
+    if queue == 0 { return }
+    let item = zeroed(EAPOL_ITEM)
+    while chip.kernel.queue_recv(queue, item, 0) {
+        let len = chip.Chip.read(item)
+        let kind = chip.Chip.read(item + 4)
+        let body: Vec<u8> = []
+        copy_out(mut body, item + ITEM_HEADER, len)
+        if kind == WPA_CONNECT {
+            s.forget()
+            s.wpa.push(net.wpa.Supplicant.new(connect_config(s, body)))
+        } else if kind == WPA_GONE {
+            s.forget()
+        } else if !s.wpa.is_empty() {
+            if kind == WPA_FRAME {
+                apply(s.wpa[0].rx_eapol(body.view_of(), random_nonce()))
+            } else if kind == WPA_MIC_FAILURE {
+                apply(s.wpa[0].michael_mic_failure(body[0] != 0, chip.kernel.now_us() / 1000))
+            } else {
+                apply(s.wpa[0].tx_done(body.view_of(), kind == WPA_NOT_SENT))
+            }
+        }
+    }
+    chip.kernel.free(item)
+    if !s.wpa.is_empty() {
+        s.wpa[0].tick(chip.kernel.now_us() / 1000)
+        poke(FOUR_WAY, if s.wpa[0].in_4way_handshake() { 1 } else { 0 })
+    }
+}
+
+/// `next_event` qui fait avancer le 4 temps pendant l'attente.
+pub fn Station.next_event(mut s: Station, timeout_ms: u32) -> Option<Event> needs { chip.Chip, chip.Radio } {
+    let limit = chip.kernel.now_us() + timeout_ms.to_u64() * 1000
+    loop {
+        s.poll()
+        if next_event(5) is .Some(event) { break .Some(event) }
+        if chip.kernel.now_us() >= limit { break .None }
+    }
+}

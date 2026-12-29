@@ -1,0 +1,81 @@
+namespace tool
+
+/// A refusal of the tool, printed as `tool : message`.
+pub struct Error {
+    message: str
+}
+
+pub const HELP: str = """
+    Usage : blood run tool.main -- <commande> [options]
+
+      setup                          télécharge et compile les outils figés
+      firmware [--sim] [--locked] [--features <liste>]
+                                     compile le firmware dans build/ (build/sim/ avec --sim)
+      emulate [options d'esp32sim]   compile puis émule 10 secondes
+      emulate --build                compile et assemble seulement
+      update-test good|broken|full|app-good|app-broken   installe une mise à jour dans l'émulateur depuis un serveur local
+      update-test refusals           refuse les serveurs qui choisissent ce que le badge n'a pas offert
+      release [options]              publie la release GitHub (release --help)
+      check-private [fichier...]     refuse une donnée personnelle (--pre-push pour le hook Git)
+      check-tree                     refuse un fichier hors de la liste du dépôt ou un travail inachevé
+      sync-stack-ui <clone>          recopie Stack UI dans ui/stack-ui/
+      chimes <dossier>               écrit les quatre sons
+    """
+
+/// Runs one command and gives its exit code. The root package builds the same program.
+pub fn command_line() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    run(args) catch {
+        Error { message } => {
+            std.sys.Stdio.eprintln("tool : $message")
+            1
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("tool : $path : ${std.sys.IoKind.message(kind)}")
+            1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("tool : fichier illisible (texte attendu)")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { command_line() }
+}
+
+fn usage(code: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(HELP)
+    code
+}
+
+fn run(args: Vec<str>) -> u8 needs { std.sys.Host } fails { Error, std.sys.IoError, std.Malformed } {
+    if args.is_empty() { return usage(2) }
+    let rest: Vec<str> = []
+    for i in 1..args.len() { rest.push(args[i].clone()) }
+    match args[0] {
+        "-h" | "--help" | "help" => usage(0),
+        "setup" => {
+            if !rest.is_empty() { return usage(2) }
+            setup()?
+            0
+        }
+        "firmware" => {
+            let .Some(options) = firmware_options(rest) else { return usage(2) }
+            firmware(options)?
+            0
+        }
+        "release" => release(rest)?,
+        "check-private" => check_private(rest, "")?,
+        "check-tree" => {
+            if !rest.is_empty() { return usage(2) }
+            check_tree()?
+        }
+        "sync-stack-ui" => sync_stack_ui(rest)?,
+        "chimes" => write_chimes(rest)?,
+        "emulate" => emulate(rest)?,
+        "update-test" => update_test(rest)?,
+        _ => usage(2),
+    }
+}

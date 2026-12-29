@@ -1,0 +1,51 @@
+//! The partition table and the `nvs` records. The store opens before the radios, since the
+//! Bluetooth needs the pairing that it keeps.
+namespace flash.store
+
+/// The records are read and written through `flash.records` on `records`.
+pub struct Store {
+    pub table: flash.partitions.PartitionTable
+    pub records: flash.records.Records
+}
+
+/// Finds the `nvs` partition and checks that the map opens on it. `None` when the partition table
+/// or that partition is unavailable.
+pub fn Store.new(mut log: Vec<str>) -> Option<Store> needs { flash.Flash } {
+    match try flash.partitions.read_partition_table() {
+        .Ok(table) => {
+            let .Some(nvs) = table.find_nvs() else {
+                log.push("ERROR Store: nvs partition not found")
+                return .None
+            }
+            let .Some(records) = flash.records.open(nvs.offset, nvs.len, mut log) else { return .None }
+            .Some(Store { table: move table, records: move records })
+        }
+        .Err(e) => {
+            log.push("ERROR Store: partition table unreadable: ${e.name()}")
+            .None
+        }
+    }
+}
+
+/// The OTA updater; `booted` is the flash offset of the running image.
+pub fn Store.updater(s: Store, booted: Option<u32>) -> flash.ota.OtaUpdater
+    fails { flash.partitions.Error }
+{
+    flash.ota.OtaUpdater.new(s.table, booted)?
+}
+
+/// Subtype of the application partition that runs, or `None` when the flash map does not list the
+/// running image.
+pub fn Store.booted_slot(s: Store, booted: Option<u32>) -> Option<flash.partitions.AppPartitionSubType> {
+    let .Some(entry) = s.table.booted_partition(booted) else { return .None }
+    entry.app()
+}
+
+/// The first `len` bytes of the application partition `slot`, which need not be the running one.
+pub fn Store.read_app_head(s: Store, slot: flash.partitions.AppPartitionSubType, len: u32) -> Vec<u8>
+    needs { flash.Flash }
+    fails { flash.partitions.Error }
+{
+    let .Some(entry) = s.table.find_app(slot) else { fail flash.partitions.Error.Invalid }
+    entry.read(0, len)?
+}

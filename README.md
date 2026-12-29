@@ -1,20 +1,24 @@
 # board-esp
 
-Ce dépôt contient le firmware Rust d'un badge vocal sur la carte Waveshare ESP32-S3-Touch-AMOLED-1.75C. On parle au badge, l'application Android RELAIS (dépôt `application relais`) mène l'appel avec Open WebUI, et le badge affiche la phrase comprise et la réponse sur sa dalle ronde de 466 pixels. L'interface est écrite avec Slint, et les mêmes écrans tournent dans un simulateur web.
+Ce dépôt contient le firmware d'un badge vocal sur la carte Waveshare ESP32-S3-Touch-AMOLED-1.75C, écrit en [Blood](https://github.com/anomalyco/blood). On parle au badge, l'application Android RELAIS (dépôt `application relais`) mène l'appel avec Open WebUI, et le badge affiche la phrase comprise et la réponse sur sa dalle ronde de 466 pixels. L'interface est décrite avec le paquet `ui` de Blood, et les mêmes écrans tournent dans un simulateur web.
 
 ## Structure
 
 | Dossier | Contenu |
 | --- | --- |
-| `src/` (racine) | Firmware : esp-hal, codecs audio, Bluetooth, Wi-Fi, mise à jour, veille |
-| `ui/` | Fichiers `.slint` de l'interface |
-| `model/` | Logique du badge et de ses écrans, sans matériel |
-| `board-web/` | Simulateur : les mêmes écrans compilés en WebAssembly |
+| `badge/` | Logique du badge, sans matériel |
+| `scene/` | Écrans, moteur de dessin, lettres, tactile et défilement |
+| `flash/`, `net/`, `ble/`, `aes/` | Écritures en flash, réseau et mise à jour, hôte Bluetooth, chiffrement AES |
+| `chip/`, `board/` | Démarrage, noyau, pilotes et radio, puis les images qui les assemblent |
+| `sim/` | Simulateur web : téléphone fictif, relais, serveur de la page |
+| `tool/` | Construction du firmware, émulateur, publication, contrôles, sons |
+| `bench/` | Banc d'équivalence avec la version Rust et parcours dans Chromium |
+| `ui/stack-ui/` | Copie des styles et de la police de Stack UI |
 | `bootloader/` | Chargeur de démarrage ESP-IDF et sa compilation |
-| `host-tests/records/` | Tests sur ordinateur des écritures en flash |
-| `scripts/` | Simulateur web, émulateur, publication, bips |
+| `certs/` | Certificats racine épinglés |
+| `scripts/` | Deux lanceurs : la page du simulateur et le contrôle avant envoi |
 | `tools/esp32sim/` | Révision et correctif de l'émulateur esp32sim |
-| `docs/` | `plan.md`, les spécifications de phases et celle du badge |
+| `docs/` | `plan.md`, les spécifications de phases, celles du badge et celle du portage (`docs/blood/`) |
 
 ## Utiliser le badge
 
@@ -46,56 +50,113 @@ L'accueil affiche le nombre de demandes en attente, et elles sont en tête de la
 
 **Veille.** Le badge s'endort après 15 secondes sans activité, ou 2 minutes sur les pages Wi-Fi et mise à jour et tant qu'aucun téléphone n'est associé. Il ne dort pas quand il est branché en USB. PWR, BOOT et le toucher le réveillent, et deux appuis sur PWR ouvrent aussi le micro. En veille profonde, le second appui peut se perdre pendant le démarrage : il faut alors refaire le geste. Associé à un téléphone, il dort en veille légère, écran éteint et Bluetooth ouvert, avec un intervalle de liaison allongé : une alerte rallume l'écran. Après 10 minutes sans liaison, ou sans téléphone associé, il passe en veille profonde. Branché pendant qu'il se repose, il peut mettre jusqu'à une minute à répondre en USB, et un toucher le réveille aussitôt.
 
-## Compiler et flasher
+## Installer
 
-Prérequis : la chaîne Rust Xtensa d'espup avec son environnement chargé (`~/export-esp.sh`), et `espflash` 4.7.0 dans le `PATH`. Depuis la racine du dépôt, carte branchée en USB :
+Le projet est figé sur Blood 0.0.25. Installez Blood avec l'installateur décrit dans [son dépôt](https://github.com/anomalyco/blood), puis la version du projet :
 
 ```
-CARGO_TARGET_DIR=$HOME/.cache/board-esp-mac-build cargo +esp run --release
+blood toolchain install 0.0.25
 ```
 
-La commande compile, puis flashe le firmware avec `bootloader/bootloader.bin` et la table `partitions.csv`, et affiche le journal série. Le [bootloader](bootloader/README.md) ne revérifie pas l'image au réveil du sommeil profond. Il se flashe seulement par USB : une mise à jour à distance ne le remplace pas.
+Sur un clone neuf, récupérez les paquets **avant toute autre commande**, depuis la racine du dépôt :
+
+```
+blood pkg fetch
+```
+
+Puis les outils du firmware :
+
+```
+blood run tool.main -- setup
+```
+
+La commande télécharge le Clang et les binutils Xtensa d'Espressif, `espflash` 4.7.0, les bibliothèques radio fermées et les fichiers de la ROM, à des versions figées dont elle vérifie l'empreinte, puis compile l'émulateur. Tout va dans `~/.cache/board-esp-blood-tools` (ou sous `XDG_CACHE_HOME`). Prérequis : Git, `curl`, `tar`, le réseau, et Cargo pour la seule compilation d'esp32sim, qui est un programme Rust. Les machines prises en charge sont Linux x86-64 ou arm64 et macOS arm64.
+
+## Construire et vérifier
+
+```
+blood check
+blood lint
+blood test
+blood build
+blood build sim.main -o build/sim-server
+blood build bench.main -o build/banc
+blood run tool.main -- firmware
+```
+
+`blood build` produit `board_esp`, le même programme que `blood run tool.main`. La dernière commande écrit dans `build/` l'ELF, l'image d'application `board-esp.bin` et l'image complète de la flash. `blood run tool.main -- check-tree` refuse un fichier qui n'a pas sa place dans le dépôt, et un marqueur de travail inachevé ou de raccourci laissé dans le code.
+
+## Lancer le firmware dans esp32sim
+
+[esp32sim](https://github.com/mikroverk/esp32sim) (licence MIT) émule l'ESP32-S3 et exécute le firmware compilé, contrairement au simulateur web. C'est une dépendance de développement : ce dépôt ne garde que sa révision et notre correctif qui ajoute la carte 1.75C.
+
+```
+blood run tool.main -- emulate --tft-png build/ecran.png
+```
+
+La commande construit le firmware dans `build/sim/`, émule 10 secondes, puis écrit l'image de la dalle dans `build/ecran.png`. Les options sont transmises à l'émulateur, par exemple `--max-seconds 20` ou un fichier de touchers avec `--script`. `emulate --build` s'arrête avant l'émulation. Les ROM de démarrage de la puce sont téléchargées depuis [espressif/esp-rom-elfs](https://github.com/espressif/esp-rom-elfs) (licence Apache-2.0), et elles ne sont pas dans ce dépôt.
+
+Le firmware est alors construit pour l'émulateur, qui n'a pas le Bluetooth. Le son n'est pas émulé, et le réveil de veille n'a pas été essayé.
+
+Une mise à jour complète se répète aussi dans l'émulateur, depuis un serveur local : `good` installe une image qui se valide, `broken` une image dont l'autotest échoue et que le chargeur rejette.
+
+```
+blood run tool.main -- update-test good
+blood run tool.main -- update-test broken
+```
+
+`blood run tool.main -- update-test refusals` place le badge devant des serveurs qui choisissent une suite, un groupe ou une version que le badge n'a pas offerts : il doit refuser chacun aussitôt. Tous les essais `update-test` écoutent sur le port 443 de la machine : il doit être libre, et Linux le réserve d'ordinaire à root.
+
+Pour changer de version de l'émulateur, remplacez la ligne `rev` de `tools/esp32sim/upstream` par le commit voulu, puis relancez `setup`. Il s'arrête avec un message si le correctif ne s'applique plus.
 
 ## Lancer le simulateur web
-
-Prérequis : Rust 1.100.1 avec la cible `wasm32-unknown-unknown`, et `wasm-bindgen-cli` dans la version indiquée par `board-web/Cargo.lock` (le script la rappelle si elle diffère).
 
 ```
 scripts/web.sh
 ```
 
-Le script compile la page puis la sert sur `http://127.0.0.1:8765/`. Les écrans, la navigation et la logique sont ceux du firmware. Le téléphone, le Wi-Fi et les mises à jour sont simulés par la page, et le micro vient de celui du navigateur.
+La commande compile puis sert la page sur `http://127.0.0.1:8765/`, la seule adresse que le relais accepte. Le badge simulé tourne dans ce serveur : les écrans, la navigation et la logique sont ceux du firmware. Le téléphone, le Wi-Fi et les mises à jour sont simulés, et le micro vient de celui du navigateur.
 
 La page est le simulateur du badge, avec un téléphone fictif ou le relais du Mac (dépôt `application relais`). Avec le téléphone fictif, les boutons « Alerte à simuler » font arriver sur le badge une question, une autorisation (courte, longue ou coupée), une réponse finie, trois questions à la suite, ou traitent la demande ailleurs. La liste « Panne à simuler » s'applique aussi aux réponses données à une alerte. Les réseaux sont fictifs : `demo` (ouvert), `Voisin` (protégé, mot de passe `demo1234`) et `Bureau` (non pris en charge).
 
-## Lancer le firmware dans esp32sim
-
-[esp32sim](https://github.com/mikroverk/esp32sim) (licence MIT) émule l'ESP32-S3 et exécute le firmware compilé, contrairement au simulateur web. C'est une dépendance de développement : le script la récupère et la compile dans `~/.cache/board-esp-esp32sim`, et ce dépôt ne garde que sa révision et notre correctif qui ajoute la carte 1.75C.
-
-Prérequis : Git, Rust 1.100.1 pour l'émulateur, la chaîne Rust Xtensa d'espup avec son environnement chargé (`~/export-esp.sh`), et `espflash` 4.7.0 dans le `PATH`. Le premier lancement a besoin du réseau.
+## Banc et parcours dans Chromium
 
 ```
-scripts/esp32sim.sh --tft-png ecran.png
+blood run tool.main -- firmware
+blood run tool.main -- firmware --sim
+blood run tool.main -- firmware --sim --features ota-broken
+blood run bench.main
+blood run bench.walk.main -- <chemin de Chromium>
 ```
 
-La commande émule 10 secondes, ce qui a pris environ 40 secondes sur un Mac, puis écrit l'image de la dalle dans `ecran.png`. Les options suivantes sont transmises à l'émulateur, par exemple `--max-seconds 20` ou un fichier de touchers avec `--script`. L'option `--build` s'arrête avant l'émulation. Les ROM de démarrage de la puce sont téléchargées depuis [espressif/esp-rom-elfs](https://github.com/espressif/esp-rom-elfs) (licence Apache-2.0), et elles ne sont pas dans ce dépôt.
+Le banc rejoue les cas de `bench/cases/`, écrits depuis la version Rust, et compare tout sans tolérance. Un préfixe en choisit une partie, par exemple `blood run bench.main -- sim/`. Les cas `emulator/` rejouent les trois images que construisent les premières commandes ; ceux de `emulator/tls` construisent la leur et écoutent sur le port 443, avec la même exigence. Une image absente ou plus ancienne que les sources fait échouer le cas. Les cas des commandes demandent Linux. Le second programme parcourt la page dans un Chromium sans fenêtre, avec un relais de remplacement ; sans chemin, il cherche Chromium dans le `PATH`.
 
-Le firmware est compilé avec la feature `sim`, qui saute le démarrage du Bluetooth parce qu'il bloque dans l'émulateur. Avec une flash vide, l'écran demande d'ouvrir RELAIS pour associer le téléphone. Le son n'est pas émulé, et le réveil de veille n'a pas été essayé.
+## Flasher la carte
 
-Pour changer de version, remplacez la ligne `rev` de `tools/esp32sim/upstream` par le commit voulu, puis relancez le script. Il s'arrête avec un message si le correctif ne s'applique plus.
-
-## Lancer les tests sur le Mac
-
-La configuration de la racine vise Xtensa. Les tests se lancent donc depuis un dossier extérieur au dépôt, en donnant le chemin des manifestes. Les tests de `model/` demandent la feature `std`, ceux de `board-web/` et de `host-tests/records/` n'en demandent aucune :
+Carte branchée en USB, depuis la racine du dépôt, après `blood run tool.main -- firmware` :
 
 ```
-CARGO_TARGET_DIR=$HOME/.cache/board-esp-host cargo +1.100.1 test --manifest-path <dépôt>/model/Cargo.toml --features std
-CARGO_TARGET_DIR=$HOME/.cache/board-esp-host cargo +1.100.1 test --manifest-path <dépôt>/board-web/Cargo.toml
-CARGO_TARGET_DIR=$HOME/.cache/board-esp-host-records cargo +1.100.1 test --release --manifest-path <dépôt>/host-tests/records/Cargo.toml
+~/.cache/board-esp-blood-tools/espflash/espflash flash --monitor --chip esp32s3 --bootloader bootloader/bootloader.bin --partition-table partitions.csv --erase-parts otadata --target-app-partition ota_0 build/firmware.elf
 ```
 
-Les deux scripts de la page ont leurs tests : `node --test board-web/www/*.test.mjs`.
+La commande flashe le firmware avec le [chargeur de démarrage](bootloader/README.md) et la table `partitions.csv`, puis affiche le journal série. Le chargeur ne revérifie pas l'image au réveil du sommeil profond. Il se flashe seulement par USB : une mise à jour à distance ne le remplace pas.
+
+## Publier une version
+
+La version se lit dans `board/package.blood`. `net/net.blood`, que le badge compare aux versions publiées, et `START` de `sim/board.blood` portent la même : la construction refuse un écart du premier, `blood test` un écart du second. `NEXT`, à côté de `START`, est la version que le simulateur propose : la mineure suivante. Le banc relit les relevés de la 1.2.0 avec la version courante.
+
+```
+blood run tool.main -- release --dry-run
+blood run tool.main -- release
+```
+
+La commande exige un arbre Git propre, un commit poussé, une étiquette libre et une confirmation. Elle refuse aussi une donnée personnelle dans l'historique ou dans l'image, d'après les mots de `~/.config/board-esp/private-words`, une expression régulière étendue par ligne, gardés hors du dépôt. Le même contrôle se branche sur Git, dans `hooks/pre-push` du dossier Git de chaque machine :
+
+```
+#!/bin/sh
+exec "<dossier-du-depot>/scripts/check-private.sh" --pre-push
+```
 
 ## Pour aller plus loin
 
-Le plan et les objectifs sont dans `docs/plan.md`, et chaque phase a sa spécification dans `docs/phases/`. Le badge est décrit dans [sa spécification](docs/superpowers/specs/2026-12-22-badge-vocal-design.md). La publication d'une version passe par `scripts/release.sh`. La démonstration des composants de la carte reste disponible à l'étiquette Git `poc-0.6.1`, et son tour de deux minutes est décrit dans [docs/archive/demo.md](docs/archive/demo.md).
+Le plan et les objectifs sont dans `docs/plan.md`, et chaque phase a sa spécification dans `docs/phases/`. Le badge est décrit dans [sa spécification](docs/superpowers/specs/2026-12-22-badge-vocal-design.md), et le passage de Rust à Blood dans [la spécification du portage](docs/blood/SPEC.md). La version Rust reste à l'étiquette Git `pre-blood`. La démonstration des composants de la carte reste disponible à l'étiquette `poc-0.6.1`, et son tour de deux minutes est décrit dans [docs/archive/demo.md](docs/archive/demo.md).

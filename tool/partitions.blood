@@ -1,0 +1,72 @@
+namespace tool
+
+/// The size of an OTA slot that the published image must fit (SPEC § 4).
+const SLOT_SIZE: u64 = 0x400000
+
+pub struct Partition {
+    name: str
+    offset: u64
+    size: u64
+}
+
+/// A number of partitions.csv: decimal or 0x hexadecimal, with an optional K or M.
+fn table_number(text: str) -> u64 fails { Error } {
+    let t = text.trim()
+    let bad = "partitions.csv : nombre illisible : $t"
+    let scale: u64 = 1
+    let digits = t.clone()
+    if t.ends_with("K") { scale = 1024 }
+    if t.ends_with("M") { scale = 1_048_576 }
+    if scale != 1 { digits = t[..t.len() - 1].clone() }
+    let value: u64 = 0
+    if digits.starts_with("0x") {
+        if digits.len() == 2 { fail Error { message: bad } }
+        for i in 2..digits.len() {
+            let c = digits.byte(i)
+            let d: u8 = if c >= '0' && c <= '9' {
+                c - '0'
+            } else if c >= 'a' && c <= 'f' {
+                c - 'a' + 10
+            } else if c >= 'A' && c <= 'F' {
+                c - 'A' + 10
+            } else {
+                fail Error { message: bad }
+            }
+            value = value * 16 + d.to_u64()
+        }
+    } else {
+        value = std.num.parse_u64(digits) catch { _ => fail Error { message: bad } }
+    }
+    value * scale
+}
+
+/// Reads partitions.csv, refusing overlaps.
+fn partition_table(csv: str) -> Vec<Partition> fails { Error } {
+    let out: Vec<Partition> = []
+    for line in csv.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        let fields = t.split(",")
+        if fields.len() < 5 { fail Error { message: "partitions.csv : ligne incomplète : $t" } }
+        let p = Partition { name: fields[0].trim().clone(), offset: table_number(fields[3])?, size: table_number(fields[4])? }
+        for other in out {
+            if p.offset < other.offset + other.size && other.offset < p.offset + p.size {
+                fail Error { message: "partitions.csv : ${p.name} chevauche ${other.name}" }
+            }
+        }
+        out.push(move p)
+    }
+    out
+}
+
+/// Refuses an image that an update could not write into either slot.
+fn check_image_size(table: [Partition], size: u64) fails { Error } {
+    let slots: u64 = 0
+    for p in table {
+        if p.name != "ota_0" && p.name != "ota_1" { continue }
+        slots += 1
+        if p.size != SLOT_SIZE { fail Error { message: "partitions.csv : ${p.name} ne fait pas 4 Mio" } }
+        if size > p.size { fail Error { message: "l'image ($size octets) ne tient pas dans ${p.name} (${p.size})" } }
+    }
+    if slots != 2 { fail Error { message: "partitions.csv : ota_0 et ota_1 sont exigées" } }
+}

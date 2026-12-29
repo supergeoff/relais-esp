@@ -1,0 +1,297 @@
+//! `net.https.Dialer` over a byte stream, with TLS 1.3 from the `tls` package.
+namespace net.https
+
+/// Before the network time is known, certificate dates are not checked. `tls` cannot skip them: the
+/// same handshake is then replayed, without the network, at instants found by bisection from this
+/// one, until the whole chain is valid. Everything else is checked as usual, so no chain is accepted
+/// that would not be at some date.
+/// It is a date of this version: it only orders the search, which covers every date of a certificate, and a
+/// chain far from it costs one more replay per step.
+const GUESS_UNIX: u64 = 1_798_000_000
+/// Replays before a chain without a common date is refused.
+const GUESS_TRIES: u64 = 16
+/// First step of the search: the lifetime of a short certificate is about 90 days.
+const GUESS_STEP: u64 = 30 * 86_400
+/// The signatures that the original accepts, in the order it offers them.
+const SCHEMES: [tls.SigScheme; 5] = [.RsaPssRsaeSha256, .RsaPssRsaeSha384, .RsaPssRsaeSha512, .EcdsaP256Sha256, .EcdsaP384Sha384]
+/// Bytes read from the stream at a time.
+const WIRE_BYTES: u64 = 4096
+
+/// The state of the current connection.
+pub struct Wire {
+    session: Option<tls.Session> = .None
+    /// Ciphertext that waits for a whole record, and plaintext not yet taken.
+    rx: std.bytes.Bytes
+    plain: std.bytes.Bytes
+}
+
+pub fn Wire.new() -> Wire {
+    Wire { rx: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new() }
+}
+
+/// Ends the state, for a caller that stops using the dialer.
+pub fn retire_wire(move w: Wire) {
+    let Wire { session, .. } = move w
+    match session {
+        .Some(open) => open.abort()
+        .None => {}
+    }
+}
+
+/// One run of the handshake at one instant.
+priv enum Attempt {
+    Done
+    Failed { error: str, certificate: bool }
+    /// A certificate is not valid yet, or no longer, at this instant.
+    Early
+    Late
+    Expired
+}
+
+/// What a handshake exchanged. The same seed and the same bytes give the same answers, so a replay
+/// reads `heard` again and leaves out the first `told` bytes it writes.
+priv struct Exchange {
+    heard: std.bytes.Bytes
+    told: u64 = 0
+    /// Whether a refused date leads to a replay.
+    again: bool
+}
+
+pub layer TlsDialer(wire: view std.sync.Mutex<net.https.Wire>): net.https.Dialer needs { net.Tcp, net.Clock, net.Entropy } {
+    fn resolve(host: str, deadline: u64) -> net.https.Resolved { net.Tcp.resolve(host, deadline) }
+    fn connect(address: u32, deadline: u64) -> net.https.Dialed {
+        wire.with { mut w => {
+            drop_session(mut w)
+            w.rx.clear()
+            w.plain.clear()
+        } }
+        net.Tcp.connect(address, deadline)
+    }
+    fn handshake(host: str, root: net.https.Anchor, now: Option<u64>, deadline: u64) -> net.https.Shake {
+        wire.with { mut w => shake(mut w, host, root, now, deadline) }
+    }
+    fn send(data: [u8], deadline: u64) -> bool {
+        wire.with { mut w => seal_and_send(mut w, data, deadline) }
+    }
+    fn receive(mut into: Vec<u8>, max: u64, deadline: u64) -> net.https.Received {
+        wire.with { mut w => open_some(mut w, mut into, max, deadline) }
+    }
+    fn close() {
+        wire.with { mut w => {
+            let tx = std.bytes.Bytes.with_capacity(64)
+            if std.mem.take(mut w.session) is .Some(session) { session.close_notify(mut tx) }
+            if tx.len() > 0 { let _ = net.Tcp.send(tx.view_of(), deadline_after(net.https.TIMEOUT_MS)) }
+        } }
+        net.Tcp.close()
+    }
+    fn abort() {
+        wire.with { mut w => drop_session(mut w) }
+        net.Tcp.abort()
+    }
+}
+
+priv fn deadline_after(ms: u64) -> u64 needs { net.Clock } { net.Clock.now_ms() + ms }
+
+priv fn drop_session(mut w: Wire) {
+    if std.mem.take(mut w.session) is .Some(session) { session.abort() }
+}
+
+priv fn shake(mut w: Wire, host: str, root: net.https.Anchor, now: Option<u64>, deadline: u64) -> net.https.Shake
+    needs { net.Tcp, net.Entropy }
+{
+    let roots = tls.TrustStore.new()
+    try { roots.insert_der(root.der.view_of())? } catch { tls.CertRejected { .. } => return .Refused { error: "InvalidCertificate", certificate: true } }
+    let name: tls.ServerName = try { tls.ServerName.parse(host)? } catch { tls.BadServerName { .. } => return .Refused { error: "InvalidDnsName", certificate: false } }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..8u64 {
+        let word = net.Entropy.random_u32()
+        for k in 0..4u64 { seed[i * 4 + k] = ((word >> (8 * k).to_u32()) & 0xff).to_u8() }
+    }
+    let client = tls.Client.from_config(tls.ClientConfig { server_name: name, roots, sig_schemes: std.slice.to_vec(SCHEMES) })
+    let result = if now is .Some(at) {
+        let exchange = Exchange { heard: std.bytes.Bytes.new(), again: false }
+        shaken(drive(mut w, client.handshake(seed, instant(at)), mut exchange, deadline))
+    } else {
+        undated(mut w, client, seed, deadline)
+    }
+    client.close()
+    result
+}
+
+priv fn instant(unix: u64) -> std.time.Timestamp { std.time.Timestamp { ns: unix.to_i64() * 1_000_000_000 } }
+
+priv fn shaken(attempt: Attempt) -> net.https.Shake {
+    match attempt {
+        .Done => .Done
+        .Expired => .Expired
+        .Failed { error, certificate } => .Refused { error: error.clone(), certificate }
+        .Early | .Late => .Refused { error: "InvalidCertificate", certificate: true }
+    }
+}
+
+/// The handshake at an instant when the whole chain is valid.
+priv fn undated(mut w: Wire, client: tls.Client, seed: [u8; 32], deadline: u64) -> net.https.Shake needs { net.Tcp } {
+    let exchange = Exchange { heard: std.bytes.Bytes.new(), again: true }
+    // Bounds of the instants still possible, and the step while one side is unknown.
+    let low: u64 = 0
+    let high: u64 = 0xFFFF_FFFF
+    let step = GUESS_STEP
+    let at = GUESS_UNIX
+    for _ in 0..GUESS_TRIES {
+        let attempt = drive(mut w, client.handshake(seed, instant(at)), mut exchange, deadline)
+        if attempt is .Late {
+            high = at
+            at = if low == 0 { at.saturating_sub(step) } else { low + (high - low) / 2 }
+        } else if attempt is .Early {
+            low = at
+            at = if high == 0xFFFF_FFFF { at + step } else { low + (high - low) / 2 }
+        } else {
+            return shaken(attempt)
+        }
+        step = step * 2
+    }
+    .Refused { error: "InvalidCertificate", certificate: true }
+}
+
+priv fn refused(error: str, certificate: bool) -> Attempt { .Failed { error: error.clone(), certificate } }
+
+priv fn drive(mut w: Wire, move hs: tls.TlsHandshake, mut exchange: Exchange, deadline: u64) -> Attempt needs { net.Tcp } {
+    let current = hs
+    let tx = std.bytes.Bytes.with_capacity(WIRE_BYTES)
+    let into: Vec<u8> = Vec.with_capacity<u8>(WIRE_BYTES)
+    let written: u64 = 0
+    w.rx.clear()
+    w.rx.push_bytes(exchange.heard.view_of())
+    loop {
+        let stepped: Result<tls.Progress, tls.Error> = try { current.step(mut w.rx, mut tx)? }
+        let retried = exchange.again && stepped is .Err(error) && is_date(error)
+        // A failed step may hold the alert that tells the server why, unless a replay follows.
+        if tx.len() > 0 && !retried {
+            let old = std.num.min(exchange.told - written, tx.len())
+            let sent = old == tx.len() || net.Tcp.send(tx.view_of()[old..tx.len()], deadline)
+            written += tx.len()
+            exchange.told = std.num.max(exchange.told, written)
+            tx.clear()
+            if !sent {
+                abandon(move stepped)
+                return refused("IoError", false)
+            }
+        }
+        match stepped {
+            .Err(error) => return failed(error)
+            .Ok(progress) => match progress {
+                .Established { session, .. } => {
+                    keep(mut w, move session)
+                    return .Done
+                }
+                .NeedMore { hs: next } => {
+                    match net.Tcp.receive(mut into, WIRE_BYTES, deadline) {
+                        .Data => {
+                            w.rx.push_bytes(into.view_of())
+                            exchange.heard.push_bytes(into.view_of())
+                        }
+                        .Expired => {
+                            let _ = next.abort()
+                            return .Expired
+                        }
+                        _ => {
+                            let _ = next.abort()
+                            return refused("IoError", false)
+                        }
+                    }
+                    current = next
+                }
+            }
+        }
+    }
+}
+
+priv fn is_date(error: tls.Error) -> bool {
+    match error {
+        .Cert { fault, .. } => fault == tls.CertError.NotYetValid || fault == tls.CertError.Expired
+        _ => false
+    }
+}
+
+priv fn abandon(move stepped: Result<tls.Progress, tls.Error>) {
+    match stepped {
+        .Ok(.NeedMore { hs }) => { let _ = hs.abort() }
+        .Ok(.Established { session, .. }) => session.abort()
+        .Err(_) => {}
+    }
+}
+
+/// Keeps `session` as the one of the connection.
+priv fn keep(mut w: Wire, move session: tls.Session) {
+    if std.mem.replace(mut w.session, .Some(move session)) is .Some(old) { old.abort() }
+}
+
+/// The error as the log names it. A certificate error lets the next root run.
+priv fn failed(error: tls.Error) -> Attempt {
+    match error {
+        .Cert { fault, .. } => match fault {
+            .NotYetValid => .Early
+            .Expired => .Late
+            _ => refused("InvalidCertificate", true)
+        }
+        .Protocol { rule, .. } => match rule {
+            .BadCertificateVerify => refused("InvalidSignature", true)
+            .BadSignatureScheme => refused("InvalidSignatureScheme", true)
+            .Decode => refused("DecodeError", true)
+            _ => refused("HandshakeAborted $error", false)
+        }
+        _ => refused("HandshakeAborted $error", false)
+    }
+}
+
+priv fn seal_and_send(mut w: Wire, data: [u8], deadline: u64) -> bool needs { net.Tcp } {
+    let .Some(session) = std.mem.take(mut w.session) else { return false }
+    let open = session
+    let tx = std.bytes.Bytes.with_capacity(data.len() + 256)
+    let sealed = open.seal(data, mut tx) is .Ok(_)
+    keep(mut w, move open)
+    sealed && net.Tcp.send(tx.view_of(), deadline)
+}
+
+priv fn open_some(mut w: Wire, mut into: Vec<u8>, max: u64, deadline: u64) -> net.https.Received needs { net.Tcp } {
+    into.clear()
+    let .Some(session) = std.mem.take(mut w.session) else { return .Failed("ConnectionClosed") }
+    let open = session
+    let got = read_into(mut w, mut open, mut into, max, deadline)
+    keep(mut w, move open)
+    got
+}
+
+priv fn read_into(mut w: Wire, mut session: tls.Session, mut into: Vec<u8>, max: u64, deadline: u64) -> net.https.Received
+    needs { net.Tcp }
+{
+    let tx = std.bytes.Bytes.with_capacity(64)
+    let piece: Vec<u8> = Vec.with_capacity<u8>(WIRE_BYTES)
+    loop {
+        if w.plain.len() > 0 {
+            let n = std.num.min(max, w.plain.len())
+            let view = w.plain.view_of()
+            for i in 0..n { into.push(view[i]) }
+            w.plain.consume(n)
+            return .Data
+        }
+        let opened: Result<tls.Opened, tls.Error> = try { session.open(mut w.rx, mut w.plain, mut tx)? }
+        if tx.len() > 0 {
+            let _ = net.Tcp.send(tx.view_of(), deadline)
+            tx.clear()
+        }
+        match opened {
+            .Err(_) => return .Failed("TlsError")
+            .Ok(.PeerClosed) => return .End
+            .Ok(.NeedMore) => match net.Tcp.receive(mut piece, WIRE_BYTES, deadline) {
+                .Data => w.rx.push_bytes(piece.view_of())
+                // The original reads a closed connection as the end of the response.
+                .End => return .End
+                .Failed(error) => return .Failed(error)
+                .Silent => return .Silent
+                .Expired => return .Expired
+            }
+            .Ok(_) => {}
+        }
+    }
+}

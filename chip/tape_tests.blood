@@ -1,0 +1,49 @@
+namespace chip
+
+// La bande des essais : les doubles du matériel y notent leurs appels, à la suite.
+
+pub service Tape {
+    fn note(line: str)
+    /// Vrai si les lignes à partir de `from`, jointes par "; ", sont exactement `expected`.
+    fn holds(from: u64, expected: str) -> bool
+}
+
+/// Des cases fixes : la longueur dans la première, puis le texte.
+pub layer Tape.Memory: Tape {
+    let cells: Vec<std.cell.Cell<u32>> = blank(8192)
+
+    fn note(line: str) {
+        let at = cells[0].get().to_u64()
+        let bytes = std.bytes.of_str(line)
+        for i in 0..bytes.len() { cells[1 + at + i].set(bytes[i].to_u32()) }
+        cells[1 + at + bytes.len()].set(10)
+        cells[0].set((at + bytes.len() + 1).to_u32())
+    }
+    fn holds(from: u64, expected: str) -> bool {
+        let end = cells[0].get().to_u64()
+        let found: Vec<u8> = []
+        let line: u64 = 0
+        for i in 0..end {
+            let byte = cells[1 + i].get().to_u8()
+            if byte == 10 {
+                line = line + 1
+                if line > from && i + 1 < end {
+                    found.push(59)
+                    found.push(32)
+                }
+            } else if line >= from {
+                found.push(byte)
+            }
+        }
+        let want = std.bytes.of_str(expected)
+        if found.len() != want.len() { return false }
+        for i in 0..want.len() { if found[i] != want[i] { return false } }
+        true
+    }
+}
+
+priv fn blank(count: u64) -> Vec<std.cell.Cell<u32>> {
+    let cells: Vec<std.cell.Cell<u32>> = Vec.with_capacity(count)
+    for _ in 0..count { cells.push(std.cell.Cell.new(0u32)) }
+    cells
+}

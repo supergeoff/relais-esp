@@ -1,0 +1,214 @@
+//! A TLS 1.3 server that plays Cloudflare and GitHub, without a socket: bytes in, bytes out. The
+//! tests drive it in memory, and `tool` puts it behind a port for the emulator.
+namespace net.fake
+
+pub const HOSTS: [str; 4] = ["www.cloudflare.com", "api.github.com", "github.com", "release-assets.githubusercontent.com"]
+pub const DAY: u64 = 86_400
+/// Unix time that the server announces when the caller gives none.
+pub const TRACE_UNIX: u64 = 1_788_000_000
+/// Throwaway keys, which protect nothing.
+const ROOT_KEY: [u8; 32] = [0x11; 32]
+const LEAF_KEY: [u8; 32] = [0x22; 32]
+
+/// What the server gets wrong.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    Nothing
+    /// The API answers in chunks.
+    Chunked
+    /// The connection ends without `close_notify`, at each step.
+    CutAccept
+    CutHello
+    CutRequest
+    CutHead
+    CutBody
+    /// The asset has one byte less than the release says.
+    ShortSize
+    BadSha
+    NoLocation
+}
+
+pub struct Site {
+    tls: tls.TlsServer
+    pub fault: Fault
+    image: Vec<u8>
+    /// Unix time of the answer of Cloudflare.
+    unix: u64
+}
+
+priv fn validity(from: u64, to: u64) -> tls.CertValidity {
+    tls.CertValidity { not_before: instant(from), not_after: instant(to) }
+}
+
+priv fn instant(unix: u64) -> std.time.Timestamp { std.time.Timestamp { ns: unix.to_i64() * 1_000_000_000 } }
+
+/// A root named `name`, valid in DER from `from` to `to`.
+pub fn root(name: str, from: u64, to: u64) -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority { common_name: name.clone(), key: ROOT_KEY, serial: [1; 16], validity: validity(from, to) })?
+}
+
+/// A server whose certificates chain to `root`, one per name of `hosts`. A host outside `hosts`
+/// gets the first one.
+pub fn Site.new(root: [u8], hosts: [str], from: u64, to: u64, move image: Vec<u8>, unix: u64) -> Site
+    fails { tls.CertWriteError, tls.ServerConfigError }
+{
+    let leaves: Vec<Vec<u8>> = []
+    for host in hosts { leaves.push(tls.cert_leaf_p256(host, validity(from, to), root, ROOT_KEY, LEAF_KEY, [2; 16])?) }
+    let identities: Vec<tls.ServerIdentity> = []
+    for i in 0..hosts.len() {
+        let key: tls.ServerKey = try { tls.ServerKey.p256(LEAF_KEY)? } catch {
+            e => {
+                for identity in move identities { identity.wipe() }
+                fail e
+            }
+        }
+        identities.push(tls.ServerIdentity { chain: [leaves[i].clone()], key, names: [hosts[i].clone()] })
+    }
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities, fallback: .Some(0) })?
+    Site { tls: server, fault: .Nothing, image, unix }
+}
+
+pub fn Site.retire(move s: Site) {
+    let Site { tls: server, .. } = move s
+    server.close()
+}
+
+/// One connection.
+pub struct Peer {
+    hs: Option<tls.ServerHandshake> = .None
+    session: Option<tls.Session> = .None
+    rx: std.bytes.Bytes
+    request: std.bytes.Bytes
+    /// The path asked for, once the request is whole.
+    pub path: str = ""
+    /// The server has closed the connection.
+    pub closed: bool = false
+}
+
+pub fn Peer.new(site: Site, seed: [u8; 32]) -> Peer {
+    let cut = site.fault == .CutAccept
+    let hs: Option<tls.ServerHandshake> = if cut { .None } else { .Some(site.tls.handshake(seed)) }
+    Peer { hs, rx: std.bytes.Bytes.new(), request: std.bytes.Bytes.new(), closed: cut }
+}
+
+pub fn Peer.retire(move p: Peer) {
+    let Peer { hs, session, .. } = move p
+    match hs {
+        .Some(open) => { let _ = open.abort() }
+        .None => {}
+    }
+    match session {
+        .Some(open) => open.abort()
+        .None => {}
+    }
+}
+
+priv fn keep(mut p: Peer, move session: tls.Session) {
+    if std.mem.replace(mut p.session, .Some(move session)) is .Some(old) { old.abort() }
+}
+
+/// Takes the bytes of the client, and adds the answer of the server to `out`.
+pub fn Peer.feed(mut p: Peer, site: Site, data: [u8], mut out: std.bytes.Bytes) {
+    if p.closed { return }
+    if site.fault == .CutHello {
+        p.closed = true
+        return
+    }
+    p.rx.push_bytes(data)
+    if std.mem.take(mut p.hs) is .Some(hs) {
+        let stepped: Result<tls.ServerProgress, tls.Error> = try { hs.step(mut p.rx, mut out)? }
+        match move stepped {
+            .Ok(.NeedMore { hs: next }) => {
+                if std.mem.replace(mut p.hs, .Some(move next)) is .Some(old) { let _ = old.abort() }
+                return
+            }
+            .Ok(.Established { session, .. }) => keep(mut p, move session)
+            .Err(_) => {
+                p.closed = true
+                return
+            }
+        }
+    }
+    let .Some(taken) = std.mem.take(mut p.session) else { return }
+    let session = taken
+    let whole = loop {
+        let opened: Result<tls.Opened, tls.Error> = try { session.open(mut p.rx, mut p.request, mut out)? }
+        match opened {
+            .Ok(.Data) | .Ok(.Handled) => {}
+            .Ok(.NeedMore) => break badge.http.head_end(p.request.view_of()).is_some()
+            .Ok(.PeerClosed) | .Err(_) => {
+                p.closed = true
+                break false
+            }
+        }
+    }
+    if !whole {
+        keep(mut p, move session)
+        return
+    }
+    p.closed = true
+    let text = p.request.to_str() ?? ""
+    p.path = text.split(" ").get_cloned(1) ?? ""
+    if site.fault == .CutRequest {
+        session.abort()
+        return
+    }
+    let answer = site.answer(p.path)
+    out.reserve(tls.sealed_len(answer.len()) + 64)
+    let _ = session.seal(answer.view_of(), mut out)
+    // A cut answer ends without close_notify.
+    if site.fault == .CutHead || site.fault == .CutBody { session.abort() } else { session.close_notify(mut out) }
+}
+
+/// The bytes of the answer to `path`.
+pub fn Site.answer(s: Site, path: str) -> std.bytes.Bytes {
+    let size = s.image.len()
+    let out = std.bytes.Bytes.with_capacity(size + 512)
+    if path == "/cdn-cgi/trace" {
+        out.push_str("HTTP/1.1 200 OK\r\n\r\nfl=1\nts=${s.unix}.5\n")
+        if s.fault == .CutHead { out.truncate(10) }
+    } else if path.ends_with("/releases/latest") {
+        let digest = std.crypto.sha256(s.image.view_of())
+        let body: str = "{\"tag_name\": \"v9.9.9\", \"assets\": [{\"name\": \"board-esp.bin\", \"size\": $size, \"digest\": \"sha256:${hex(digest)}\"}]}"
+        if s.fault == .Chunked {
+            out.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            let at: u64 = 0
+            while at < body.len() {
+                let piece = body[at..std.num.min(at + 100, body.len())]
+                out.push_str("${hex([piece.len().to_u8()])}\r\n$piece\r\n")
+                at += 100
+            }
+            out.push_str("0\r\n\r\n")
+        } else {
+            out.push_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+        }
+        if s.fault == .CutHead { out.truncate(10) }
+    } else if path.starts_with("/supergeoff/relais-esp/releases/download/") {
+        out.push_str("HTTP/1.1 302 Found\r\n")
+        if s.fault != .NoLocation { out.push_str("Location: https://release-assets.githubusercontent.com/asset?sig=1#frag\r\n") }
+        out.push_str("Content-Length: 0\r\n\r\n")
+    } else if path == "/asset?sig=1" {
+        let sent = if s.fault == .ShortSize { size - 1 } else { size }
+        out.push_str("HTTP/1.1 200 OK\r\nContent-Length: $sent\r\n\r\n")
+        let last = if s.fault == .CutBody { size / 2 } else { sent }
+        if s.fault == .BadSha {
+            out.push_bytes(s.image.view_of()[0..size - 1])
+            out.push_byte(s.image[size - 1] ^ 1)
+        } else {
+            out.push_bytes(s.image.view_of()[0..last])
+        }
+    } else {
+        out.push_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+    }
+    out
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    for b in bytes {
+        out.push_scalar(digits.byte((b >> 4).to_u64()).to_u32())
+        out.push_scalar(digits.byte((b & 15).to_u64()).to_u32())
+    }
+    out
+}

@@ -1,0 +1,170 @@
+//! The partition table of ESP-IDF, read and checked as `esp-bootloader-esp-idf` 0.7.0 does.
+namespace flash.partitions
+
+priv const TABLE_OFFSET: u32 = 0x8000
+priv const TABLE_MAX_LEN: u32 = 0xc00
+priv const ENTRY_LEN: u64 = 32
+
+/// The errors of the partitions and of `otadata`, under the names of the original.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Invalid,
+    InvalidArgument,
+    InvalidState,
+    InvalidPartition,
+    OutOfBounds,
+    StorageError,
+}
+
+/// The name of the variant, as the original writes it in its log.
+pub fn Error.name(e: Error) -> str {
+    match e {
+        .Invalid => "Invalid"
+        .InvalidArgument => "InvalidArgument"
+        .InvalidState => "InvalidState"
+        .InvalidPartition => "InvalidPartition"
+        .OutOfBounds => "OutOfBounds"
+        .StorageError => "StorageError"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AppPartitionSubType {
+    Factory,
+    /// `ota_0` to `ota_15`.
+    Ota(u8),
+    Test,
+}
+
+@derive(Copy)
+pub struct PartitionEntry {
+    pub raw_type: u8
+    pub raw_subtype: u8
+    pub offset: u32
+    pub len: u32
+}
+
+/// The subtype of an application partition; `None` for data and unknown ones.
+pub fn PartitionEntry.app(e: PartitionEntry) -> Option<AppPartitionSubType> {
+    if e.raw_type != 0 { return .None }
+    if e.raw_subtype == 0 { return .Some(.Factory) }
+    if e.raw_subtype >= 0x10 && e.raw_subtype <= 0x1f { return .Some(.Ota(e.raw_subtype - 0x10)) }
+    if e.raw_subtype == 0x20 { return .Some(.Test) }
+    .None
+}
+
+pub fn PartitionEntry.is_nvs(e: PartitionEntry) -> bool { e.raw_type == 1 && e.raw_subtype == 2 }
+
+pub fn PartitionEntry.is_otadata(e: PartitionEntry) -> bool { e.raw_type == 1 && e.raw_subtype == 0 }
+
+priv fn address(e: PartitionEntry, at: u32, len: u64) -> u32 fails { Error } {
+    if at >= e.len || len > (e.len - at).to_u64() { fail Error.OutOfBounds }
+    e.offset.wrapping_add(at)
+}
+
+/// `at` is relative to the partition, as in the three operations.
+pub fn PartitionEntry.read(e: PartitionEntry, at: u32, len: u32) -> Vec<u8>
+    needs { flash.Flash }
+    fails { Error }
+{
+    let from = address(e, at, len.to_u64())?
+    try { flash.Flash.read(from, len)? } catch { flash.Fault {} => fail Error.StorageError }
+}
+
+pub fn PartitionEntry.write(e: PartitionEntry, at: u32, data: [u8])
+    needs { flash.Flash }
+    fails { Error }
+{
+    let to = address(e, at, data.len())?
+    try { flash.Flash.write(to, data)? } catch { flash.Fault {} => fail Error.StorageError }
+}
+
+/// Erases from `from` to `to`, both on sector boundaries.
+pub fn PartitionEntry.erase(e: PartitionEntry, from: u32, to: u32)
+    needs { flash.Flash }
+    fails { Error }
+{
+    if from > to || to > e.len { fail Error.OutOfBounds }
+    try { flash.Flash.erase(e.offset.wrapping_add(from), e.offset.wrapping_add(to))? } catch {
+        flash.Fault {} => fail Error.StorageError
+    }
+}
+
+pub struct PartitionTable {
+    pub entries: Vec<PartitionEntry>
+}
+
+priv fn le32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn magic(b: [u8], entry: u64) -> u32 {
+    b[entry * ENTRY_LEN].to_u32() | (b[entry * ENTRY_LEN + 1].to_u32() << 8)
+}
+
+/// Checks the MD5 entry over those before it, then keeps the entries up to the first other magic.
+pub fn PartitionTable.parse(binary: [u8]) -> PartitionTable fails { Error } {
+    if binary.len() > TABLE_MAX_LEN.to_u64() || binary.len() % ENTRY_LEN != 0 { fail Error.Invalid }
+    let count = binary.len() / ENTRY_LEN
+    let entries: Vec<PartitionEntry> = []
+    if count == 0 { return PartitionTable { entries } }
+    let md5_at = loop (i: u64 = 0) {
+        if i == count { fail Error.Invalid }
+        if magic(binary, i) == 0xebeb { break i }
+        continue(i + 1)
+    }
+    let digest = std.crypto.md5(binary[0..md5_at * ENTRY_LEN])
+    for i in 0..16u64 {
+        if digest[i] != binary[md5_at * ENTRY_LEN + 16 + i] { fail Error.Invalid }
+    }
+    for i in 0..count {
+        if magic(binary, i) != 0x50aa { break }
+        let at = i * ENTRY_LEN
+        entries.push(PartitionEntry {
+            raw_type: binary[at + 2]
+            raw_subtype: binary[at + 3]
+            offset: le32(binary, at + 4)
+            len: le32(binary, at + 8)
+        })
+    }
+    PartitionTable { entries }
+}
+
+pub fn read_partition_table() -> PartitionTable needs { flash.Flash } fails { Error } {
+    let bytes: Vec<u8> = try { flash.Flash.read(TABLE_OFFSET, TABLE_MAX_LEN)? } catch {
+        flash.Fault {} => fail Error.StorageError
+    }
+    PartitionTable.parse(bytes)?
+}
+
+pub fn PartitionTable.find_nvs(t: PartitionTable) -> Option<PartitionEntry> {
+    for entry in t.entries {
+        if entry.is_nvs() { return .Some(entry) }
+    }
+    .None
+}
+
+pub fn PartitionTable.find_otadata(t: PartitionTable) -> Option<PartitionEntry> {
+    for entry in t.entries {
+        if entry.is_otadata() { return .Some(entry) }
+    }
+    .None
+}
+
+pub fn PartitionTable.find_app(t: PartitionTable, app: AppPartitionSubType) -> Option<PartitionEntry> {
+    for entry in t.entries {
+        if entry.app() is .Some(found) {
+            if found == app { return .Some(entry) }
+        }
+    }
+    .None
+}
+
+/// The partition that starts where the running image does, given by the chip from its MMU.
+pub fn PartitionTable.booted_partition(t: PartitionTable, booted: Option<u32>) -> Option<PartitionEntry> {
+    let .Some(offset) = booted else { return .None }
+    for entry in t.entries {
+        if entry.offset == offset { return .Some(entry) }
+    }
+    .None
+}

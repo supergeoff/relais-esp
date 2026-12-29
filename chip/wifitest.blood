@@ -1,0 +1,228 @@
+namespace chip.wifitest
+
+// Programme d'essai de la radio Wi-Fi : lié seulement quand l'entrée de la construction est
+// `board.wifitest.main`. Il prend la place de l'essai du noyau au démarrage (`chip_selftest`).
+
+/// Réseau ouvert du point d'accès virtuel de l'émulateur.
+const SSID: str = "esp32sim"
+/// Phrase secrète attendue du réseau chiffré d'essai (`--wifi ssid=…,psk=…`).
+const PASSWORD: str = "motdepasse12"
+const WIFI_LOG: u32 = 0
+/// Connexions et déconnexions chiffrées de l'essai de fuite.
+const CYCLES: u32 = 50
+
+fn say_line(text: str) needs { chip.Chip } {
+    chip.kernel.say("wifi: ")
+    chip.kernel.say(text)
+    chip.kernel.say("\n")
+}
+
+fn say_bytes(data: [u8]) needs { chip.Chip } {
+    for i in 0..data.len() { chip.kernel.put(data[i].to_u32()) }
+}
+
+fn say_signed(value: i32) needs { chip.Chip } {
+    if value < 0 { chip.kernel.say("-") }
+    chip.kernel.say_num((if value < 0 { 0 - value } else { value }).to_u32().to_u64())
+}
+
+/// Sécurité comme l'affiche l'original (`publish_scan`).
+fn security(auth: u32) -> str {
+    match auth { 0 => "ouvert", 3 => "WPA2", 4 => "WPA2", 6 => "WPA3", 7 => "WPA2/WPA3", _ => "non pris en charge" }
+}
+
+fn show(ap: chip.wifi.AccessPoint) needs { chip.Chip } {
+    chip.kernel.say("wifi: ap \"")
+    say_bytes(ap.ssid.view_of())
+    chip.kernel.say("\" signal ")
+    say_signed(ap.rssi)
+    chip.kernel.say(" canal ")
+    chip.kernel.say_num(ap.channel.to_u64())
+    chip.kernel.say(" securite ")
+    chip.kernel.say(security(ap.auth))
+    chip.kernel.say("\n")
+}
+
+/// Vrai quand un réseau WPA2 est à portée ; `secured` reçoit son nom.
+fn scan(mut secured: Vec<u8>) -> bool needs { chip.Chip, chip.Radio } fails { chip.wifi.RadioError } {
+    let found = chip.wifi.scan(10000)?
+    chip.kernel.say("wifi: points d'acces ")
+    chip.kernel.say_num(found.len())
+    chip.kernel.say("\n")
+    secured.clear()
+    for ap in found {
+        if ap.auth == 3 && secured.is_empty() {
+            for b in ap.ssid.view_of() { secured.push(b) }
+        }
+        show(ap)
+    }
+    !secured.is_empty()
+}
+
+fn say_value(name: str, value: u64) needs { chip.Chip } {
+    chip.kernel.say("wifi: ")
+    chip.kernel.say(name)
+    chip.kernel.say(" ")
+    chip.kernel.say_num(value)
+    chip.kernel.say("\n")
+}
+
+fn say_address(name: str, address: u32) needs { chip.Chip } {
+    chip.kernel.say("wifi: ")
+    chip.kernel.say(name)
+    for i in 0..4u32 {
+        chip.kernel.say(if i == 0 { " " } else { "." })
+        chip.kernel.say_num(((address >> (24 - i * 8)) & 255).to_u64())
+    }
+    chip.kernel.say("\n")
+}
+
+/// Associe la station et dit l'issue ; vrai si elle est connectée.
+fn associate(mut station: chip.wifi.Station, ssid: [u8], password: str) -> bool needs { chip.Chip, chip.Radio } fails { chip.wifi.RadioError } {
+    let secret = std.bytes.of_str(password)
+    station.join(ssid, secret.view_of())?
+    while station.next_event(30000) is .Some(event) {
+        if event.kind == chip.wifi.EVENT_CONNECTED {
+            say_value("connectee, canal", event.reason.to_u64())
+            return true
+        }
+        if event.kind == chip.wifi.EVENT_DISCONNECTED {
+            say_value("echec d'association, raison", event.reason.to_u64())
+            return false
+        }
+    }
+    say_line("association sans reponse")
+    false
+}
+
+/// Fait tourner la pile IP jusqu'au bail DHCP.
+fn lease(mut station: chip.wifi.Station) needs { chip.Chip, chip.Radio } {
+    provide { chip.wifi.StationLink, chip.wifi.StationClock, chip.wifi.StationEntropy } {
+        let stack = net.ip.Stack.new(net.Link.mac())
+        let limit = net.Clock.now_ms() + 15000
+        while net.Clock.now_ms() < limit {
+            station.poll()
+            net.drive(mut stack)
+            if stack.config() is .Some(got) {
+                say_address("bail DHCP", got.address)
+                say_address("passerelle", got.router)
+                say_address("DNS", got.dns)
+                return
+            }
+            chip.kernel.sleep_ms(10)
+        }
+        say_line("pas de bail DHCP")
+    }
+}
+
+/// Connexions chiffrées répétées : la mémoire radio doit revenir au même point.
+fn cycles(mut station: chip.wifi.Station, ssid: [u8]) needs { chip.Chip, chip.Radio } fails { chip.wifi.RadioError } {
+    let before: u32 = 0
+    let done: u32 = 0
+    for n in 0..CYCLES {
+        let secret = std.bytes.of_str(PASSWORD)
+        station.join(ssid, secret.view_of())?
+        while station.next_event(30000) is .Some(event) {
+            if event.kind == chip.wifi.EVENT_CONNECTED {
+                done += 1
+                break
+            }
+            if event.kind == chip.wifi.EVENT_DISCONNECTED { break }
+        }
+        station.leave()?
+        let _ = chip.wifi.wait_for(chip.wifi.EVENT_DISCONNECTED, 10000)
+        station.poll()
+        // Le premier tour garde ce que la bibliothèque alloue une fois pour toutes.
+        if n == 0 { before = chip.kernel.free_bytes() }
+    }
+    say_value("connexions repetees", done.to_u64())
+    say_value("octets radio perdus", (if before > chip.kernel.free_bytes() { before - chip.kernel.free_bytes() } else { 0 }).to_u64())
+    say_value("trames sans place", chip.wifi.peek(chip.wifi.RX_DROPPED).to_u64())
+}
+
+fn leave(mut station: chip.wifi.Station) needs { chip.Chip, chip.Radio } fails { chip.wifi.RadioError } {
+    station.leave()?
+    while chip.wifi.next_event(10000) is .Some(event) {
+        if event.kind == chip.wifi.EVENT_DISCONNECTED {
+            say_value("deconnectee, raison", event.reason.to_u64())
+            return
+        }
+    }
+    say_line("deconnexion sans reponse")
+}
+
+/// 64 caractères qui ne sont pas de l'hexadécimal : un mot de passe refusé, pas une panne.
+fn refused(mut station: chip.wifi.Station, ssid: [u8]) needs { chip.Chip, chip.Radio } {
+    let bad: [u8; 64] = ['z'; 64]
+    station.join(ssid, bad) catch {
+        chip.wifi.RadioError { code, .. } => {
+            say_line(if code == chip.wifi.PASSWORD_REFUSED { "cle invalide : mot de passe refuse" } else { "cle invalide : autre erreur" })
+            return
+        }
+    }
+    say_line("cle invalide : acceptee")
+}
+
+fn run() needs { chip.Chip, chip.Radio } fails { chip.wifi.RadioError } {
+    chip.wifi.init()?
+    say_line("init")
+    say_value("vecteurs faux", chip.wifi.crypto_vectors().to_u64())
+    chip.wifi.start()?
+    say_line("station demarree")
+    // Comme l'original : veille minimale du modem.
+    chip.wifi.set_power_save(chip.wifi.PS_MIN_MODEM)?
+    let station = chip.wifi.station_new()
+    let open = std.bytes.of_str(SSID)
+    let secured: Vec<u8> = []
+    if scan(mut secured)? {
+        if associate(mut station, secured.view_of(), PASSWORD)? {
+            lease(mut station)
+            leave(mut station)?
+            cycles(mut station, secured.view_of())?
+        }
+        if associate(mut station, secured.view_of(), "mauvais mot de passe")? { leave(mut station)? }
+    }
+    refused(mut station, open.view_of())
+    if associate(mut station, open.view_of(), "")? {
+        lease(mut station)
+        leave(mut station)?
+    }
+    if associate(mut station, open.view_of(), "")? {
+        lease(mut station)
+        leave(mut station)?
+    }
+    let absent = std.bytes.of_str("absent")
+    let _ = associate(mut station, absent.view_of(), "")?
+    chip.wifi.stop()?
+    say_line("arret")
+    chip.wifi.start()?
+    let _ = scan(mut secured)?
+    chip.wifi.deinit()?
+    say_value("tas radio libre apres fermeture", chip.kernel.free_bytes().to_u64())
+    chip.wifi.init()?
+    chip.wifi.start()?
+    say_line("reprise")
+    if associate(mut station, open.view_of(), "")? { lease(mut station) }
+    chip.wifi.deinit()?
+    say_value("tas radio libre apres seconde fermeture", chip.kernel.free_bytes().to_u64())
+}
+
+fn app() needs { chip.Chip, chip.Radio } {
+    chip.wifi.poke(chip.wifi.LOG, WIFI_LOG)
+    run() catch {
+        chip.wifi.RadioError { code, what } => {
+            chip.kernel.say("wifi: ECHEC ")
+            chip.kernel.say(what)
+            chip.kernel.say(" code ")
+            chip.kernel.say_hex(code)
+            chip.kernel.say("\n")
+        }
+    }
+    say_line("fin")
+}
+
+pub fn chip_wifitest(unused: u32) needs { chip.Chip, chip.Radio } {
+    let _ = unused
+    app()
+    while chip.kernel.now_us() != 0 { chip.kernel.sleep_ms(1000) }
+}

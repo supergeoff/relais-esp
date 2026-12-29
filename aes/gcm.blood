@@ -1,0 +1,227 @@
+namespace aes.gcm
+
+// Les quatre fonctions d'AES-GCM que `tool` (tool/swap.blood) met à la place de celles de `std.crypto`
+// dans le firmware : ces dernières découpent leurs vecteurs de 256 bits octet par octet sur cette puce,
+// 6 000 instructions par octet reçu. Ici, des mots de 32 bits. Rien n'alloue. Non audité.
+//
+// GHASH n'a ni table ni branche qui dépende d'un secret, comme `polyval` dans l'original.
+// AES, lui, protège moins que l'original et que `std.crypto`, qui calculent en plans de bits, en temps
+// constant. Il lit une table de 1 Kio, en flash derrière le cache, à des indices qui dépendent de la clé
+// et des données : sa durée en révèle une part à qui mesure la puce de près ou partage son cache. Ces clés
+// ne servent qu'à une connexion TLS, où le badge télécharge un firmware public. Ne pas l'employer pour une
+// clé durable ; passer alors aux plans de bits (`fixslice32` du paquet Rust `aes`).
+
+/// SubBytes et MixColumns d'un octet de la première ligne ; les autres lignes tournent le résultat.
+const ROUND: [u32; 256] = round_table()
+
+@overflow(wrap)
+fn round_table() -> [u32; 256] {
+    let out: [u32; 256] = [0u32; 256]
+    for i in 0..256u64 {
+        let s = aes.SBOX[i].to_u32()
+        let d = aes.double(aes.SBOX[i]).to_u32()
+        out[i] = d | (s << 8) | (s << 16) | ((d ^ s) << 24)
+    }
+    out
+}
+
+@inline
+fn word_le(data: [u8], at: u64) -> u32 requires at <= data.len && data.len - at >= 4 {
+    data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24)
+}
+
+/// Garde les clés de tour telles quelles, à la place des plans de bits de `std.crypto`.
+pub fn keep_keys(expanded: [u8], mut keys: [u8]) requires expanded.len == 240 && keys.len >= 240 {
+    for i in 0..240u64 { keys[i] = expanded[i] }
+}
+
+@inline
+@overflow(wrap)
+fn column(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    ROUND[(a & 0xff).to_u64()] ^ ROUND[((b >> 8) & 0xff).to_u64()].rotate_left(8)
+        ^ ROUND[((c >> 16) & 0xff).to_u64()].rotate_left(16) ^ ROUND[(d >> 24).to_u64()].rotate_left(24)
+}
+
+/// SubBytes seul, pour le dernier tour : l'octet substitué est le deuxième de chaque entrée.
+@inline
+@overflow(wrap)
+fn last_column(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    ((ROUND[(a & 0xff).to_u64()] >> 8) & 0xff) | (ROUND[((b >> 8) & 0xff).to_u64()] & 0xff00)
+        | (ROUND[((c >> 16) & 0xff).to_u64()] & 0xff0000) | ((ROUND[(d >> 24).to_u64()] << 16) & 0xff000000)
+}
+
+/// Chiffre sur place les seize blocs de `batch` avec les clés de `keep_keys`.
+@overflow(wrap)
+pub fn encrypt(keys: [u8], rounds: u64, mut batch: [u8])
+    requires (rounds == 10 || rounds == 14) && keys.len >= 240 && batch.len == 256 {
+    let k: [u32; 60] = [0u32; 60]
+    for i in 0..60u64 { k[i] = word_le(keys, i * 4) }
+    for block in 0..16u64 {
+        let at = block * 16
+        let a = word_le(batch, at) ^ k[0]
+        let b = word_le(batch, at + 4) ^ k[1]
+        let c = word_le(batch, at + 8) ^ k[2]
+        let d = word_le(batch, at + 12) ^ k[3]
+        for round in 1..rounds {
+            let i = round * 4
+            let na = column(a, b, c, d) ^ k[i]
+            let nb = column(b, c, d, a) ^ k[i + 1]
+            let nc = column(c, d, a, b) ^ k[i + 2]
+            d = column(d, a, b, c) ^ k[i + 3]
+            a = na
+            b = nb
+            c = nc
+        }
+        let i = rounds * 4
+        std.bytes.store_u32_le_slice(mut batch, at, last_column(a, b, c, d) ^ k[i])
+        std.bytes.store_u32_le_slice(mut batch, at + 4, last_column(b, c, d, a) ^ k[i + 1])
+        std.bytes.store_u32_le_slice(mut batch, at + 8, last_column(c, d, a, b) ^ k[i + 2])
+        std.bytes.store_u32_le_slice(mut batch, at + 12, last_column(d, a, b, c) ^ k[i + 3])
+    }
+    std.mem.volatile_zero_slice<u32>(mut k)
+}
+
+/// Garde H tel quel, à la place des tables de quartets de `std.crypto`.
+pub fn keep_h(h: [u8], mut table: [u8]) requires h.len >= 16 && table.len >= 16 {
+    for i in 0..16u64 { table[i] = h[i] }
+}
+
+@inline
+@overflow(wrap)
+fn reversed(x: u32) -> u32 {
+    let a = ((x & 0x55555555) << 1) | ((x >> 1) & 0x55555555)
+    let b = ((a & 0x33333333) << 2) | ((a >> 2) & 0x33333333)
+    let c = ((b & 0x0f0f0f0f) << 4) | ((b >> 4) & 0x0f0f0f0f)
+    let d = ((c & 0x00ff00ff) << 8) | ((c >> 8) & 0x00ff00ff)
+    (d << 16) | (d >> 16)
+}
+
+/// Les 32 bits bas du produit sans retenue. Un bit utile sur quatre laisse aux retenues de la
+/// multiplication ordinaire la place de se perdre.
+@inline
+@overflow(wrap)
+fn low_product(x: u32, y: u32) -> u32 {
+    let x0 = x & 0x11111111
+    let x1 = x & 0x22222222
+    let x2 = x & 0x44444444
+    let x3 = x & 0x88888888
+    let y0 = y & 0x11111111
+    let y1 = y & 0x22222222
+    let y2 = y & 0x44444444
+    let y3 = y & 0x88888888
+    let z0 = (x0 * y0) ^ (x1 * y3) ^ (x2 * y2) ^ (x3 * y1)
+    let z1 = (x0 * y1) ^ (x1 * y0) ^ (x2 * y3) ^ (x3 * y2)
+    let z2 = (x0 * y2) ^ (x1 * y1) ^ (x2 * y0) ^ (x3 * y3)
+    let z3 = (x0 * y3) ^ (x1 * y2) ^ (x2 * y1) ^ (x3 * y0)
+    (z0 & 0x11111111) | (z1 & 0x22222222) | (z2 & 0x44444444) | (z3 & 0x88888888)
+}
+
+/// Quatre mots, celui de poids faible d'abord, puis les cinq sommes de Karatsuba.
+@inline
+fn sums(a: [u32; 4]) -> [u32; 9] {
+    let low = a[0] ^ a[2]
+    let high = a[1] ^ a[3]
+    [a[0], a[1], a[0] ^ a[1], a[2], a[3], a[2] ^ a[3], low, high, low ^ high]
+}
+
+/// H et H aux bits retournés, qui donnent les moitiés basse et haute de chaque produit.
+struct Subkey {
+    low: [u32; 9]
+    high: [u32; 9]
+}
+
+@inline
+fn flipped(a: [u32; 4]) -> [u32; 4] { [reversed(a[0]), reversed(a[1]), reversed(a[2]), reversed(a[3])] }
+
+/// Les quatre mots, des bits 0 à 127, de neuf produits de Karatsuba : `c[0..3]` pour la moitié basse,
+/// `c[3..6]` pour la haute, `c[6..9]` pour leur somme. Mot `i` : ce qui commence au bit 32 i.
+@inline
+fn joined(x: [u32; 9], k: [u32; 9]) -> [u32; 7] {
+    let c0 = low_product(x[0], k[0])
+    let c1 = low_product(x[1], k[1])
+    let c2 = low_product(x[2], k[2]) ^ c0 ^ c1
+    let c3 = low_product(x[3], k[3])
+    let c4 = low_product(x[4], k[4])
+    let c5 = low_product(x[5], k[5]) ^ c3 ^ c4
+    let c6 = low_product(x[6], k[6])
+    let c7 = low_product(x[7], k[7])
+    let c8 = low_product(x[8], k[8]) ^ c6 ^ c7
+    let m0 = c6 ^ c0 ^ c3
+    let m1 = c8 ^ c2 ^ c5
+    let m2 = c7 ^ c1 ^ c4
+    [c0, c2, c1 ^ m0, m1, c3 ^ m2, c5, c4]
+}
+
+/// y × H dans GF(2^128), les mots de poids faible d'abord.
+@overflow(wrap)
+fn multiply(y: [u32; 4], k: Subkey) -> [u32; 4] {
+    let l = joined(sums(y), k.low)
+    let h = joined(sums(flipped(y)), k.high)
+    let z: [u32; 8] = [0u32; 8]
+    z[0] = l[0]
+    for i in 1..7u64 { z[i] = l[i] ^ (reversed(h[i - 1]) >> 1) }
+    z[7] = reversed(h[6]) >> 1
+    // L'ordre des bits de GCM décale le produit d'un rang.
+    let p: [u32; 8] = [0u32; 8]
+    p[0] = z[0] << 1
+    for i in 1..8u64 { p[i] = (z[i] << 1) | (z[i - 1] >> 31) }
+    // x^128 = x^7 + x^2 + x + 1.
+    for i in 0..4u64 {
+        let w = p[i]
+        p[i + 4] = p[i + 4] ^ w ^ (w >> 1) ^ (w >> 2) ^ (w >> 7)
+        p[i + 3] = p[i + 3] ^ (w << 31) ^ (w << 30) ^ (w << 25)
+    }
+    [p[4], p[5], p[6], p[7]]
+}
+
+@inline
+@overflow(wrap)
+fn word_be(data: [u8], at: u64) -> u32 requires at <= data.len && data.len - at >= 4 {
+    (data[at].to_u32() << 24) | (data[at + 1].to_u32() << 16) | (data[at + 2].to_u32() << 8) | data[at + 3].to_u32()
+}
+
+/// Les seize octets de `data` à partir de `at`, le mot de poids faible d'abord.
+@inline
+fn words(data: [u8], at: u64) -> [u32; 4] requires at <= data.len && data.len - at >= 16 {
+    [word_be(data, at + 12), word_be(data, at + 8), word_be(data, at + 4), word_be(data, at)]
+}
+
+@inline
+fn step(mut y: [u32; 4], k: Subkey, x: [u32; 4]) {
+    y = multiply([y[0] ^ x[0], y[1] ^ x[1], y[2] ^ x[2], y[3] ^ x[3]], k)
+}
+
+/// Ajoute à `y` les blocs de `data`, le dernier complété par des zéros.
+fn absorb(mut y: [u32; 4], k: Subkey, data: [u8]) {
+    let at: u64 = 0
+    while data.len - at >= 16 {
+        step(mut y, k, words(data, at))
+        at += 16
+    }
+    if at < data.len {
+        let block: [u8; 16] = [0u8; 16]
+        for i in 0..data.len - at { block[i] = data[at + i] }
+        step(mut y, k, words(block, 0))
+    }
+}
+
+/// L'étiquette GCM, GHASH(aad, cipher) ^ E(J0), avec le H de `keep_h`.
+pub fn seal_tag(table: [u8], j0: [u8], aad: [u8], cipher: [u8], mut tag: [u8])
+    requires table.len >= 16 && j0.len == 16 && tag.len == 16 {
+    let h = words(table, 0)
+    let k = Subkey { low: sums(h), high: sums(flipped(h)) }
+    let y: [u32; 4] = [0u32; 4]
+    absorb(mut y, k, aad)
+    absorb(mut y, k, cipher)
+    // Les deux longueurs, en bits.
+    step(mut y, k, [low_word(cipher.len << 3), low_word(cipher.len >> 29), low_word(aad.len << 3), low_word(aad.len >> 29)])
+    let mask = words(j0, 0)
+    for i in 0..4u64 { std.bytes.store_u32_be_slice(mut tag, i * 4, y[3 - i] ^ mask[3 - i]) }
+    std.mem.volatile_zero_slice<u32>(mut y)
+    std.mem.volatile_zero_slice<u32>(mut h)
+    std.mem.volatile_zero_slice<u32>(mut k.low)
+    std.mem.volatile_zero_slice<u32>(mut k.high)
+}
+
+@inline
+fn low_word(x: u64) -> u32 { (x & 0xffffffff).to_u32() }

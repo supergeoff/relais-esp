@@ -1,0 +1,19 @@
+namespace board.selftest
+
+// Entrée `board.selftest.main` du programme d'essai chip/selftest.blood.
+
+@export("chip_fn0") pub fn high(b: u32) needs { chip.Chip } { chip.selftest.high(b) }
+@export("chip_fn1") pub fn tick(b: u32) needs { chip.Chip } { chip.selftest.tick(b) }
+@export("chip_fn2") pub fn software_interrupt(b: u32) needs { chip.Chip } { chip.selftest.software_interrupt(b) }
+@export("chip_selftest") pub fn chip_selftest(unused: u32) needs { chip.Chip } { chip.selftest.chip_selftest(unused) }
+
+pub fn main() -> u8 {
+    provide { chip.Chip } {
+        chip_selftest(0)
+        high(0)
+        tick(0)
+        software_interrupt(0)
+        board.kernel_roots()
+    }
+    0
+}

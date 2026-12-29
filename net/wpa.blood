@@ -1,0 +1,544 @@
+namespace net.wpa
+
+// Demandeur WPA2-PSK (RSN) qui remplace `libwpa_supplicant` tel qu'esp-radio 1.0.0-rc.0 le livre
+// pour l'ESP32-S3 : CCMP entre la station et le point d'accès, CCMP ou TKIP pour le groupe, AKM PSK
+// ou PSK-SHA256, 802.11w si le point d'accès le propose. WPA3 n'est pas porté : dans la bibliothèque
+// d'origine `esp_wpa3.c.obj` et `sae.c.obj` sont vides, les AKM SAE ne sont pas reconnus, et un
+// point d'accès WPA2/WPA3 est joint en WPA2. La logique est pure : chaque entrée rend des sorties.
+//
+// Branchement par `chip-wifi` (`struct wpa_funcs`, esp_wifi_driver.h) :
+// - `wpa_sta_init` : enregistrer le rappel de fin d'émission EAPOL
+//   (`esp_wifi_register_eapol_txdonecb_internal`), qui appelle `tx_done`.
+// - `wpa_sta_connect(bssid)` : PSK par `PskCache.advance` ; la faire avancer depuis la tâche réseau
+//   avant de demander la connexion, pour que ce rappel la trouve prête. `Supplicant.new` avec l'AKM,
+//   le chiffrement de groupe et 802.11w que la bibliothèque annonce
+//   (`esp_wifi_sta_get_prof_authmode_internal`, `..._get_group_cipher_internal`,
+//   `esp_wifi_sta_pmf_enabled`, `..._get_mgmt_group_cipher`), les IE 48 et 244 de
+//   `esp_wifi_sta_get_ie(bssid, ..)`. Donner `assoc_ie()` à `esp_wifi_set_appie_internal(
+//   WIFI_APPIE_RSN, tampon, longueur, 1)`, l'élément posé à `tampon + 2`, puis
+//   `esp_wifi_sta_connect_internal(bssid)`. `rsne_complete` vient de
+//   `esp_wifi_sta_is_ap_notify_completed_rsne_internal`.
+// - `wpa_sta_rx_eapol(src, buf, len)` : `rx_eapol`, avec 32 octets de `esp_fill_random` à chaque appel.
+// - `wpa_sta_in_4way_handshake` : `in_4way_handshake`.
+// - `wpa_sta_disconnected_cb` : `wipe`, puis jeter le `Supplicant` (le `PskCache` reste).
+// - `wpa_michael_mic_failure(unicast)` : `michael_mic_failure` ; puis `tick` avec l'horloge.
+// - `wpa_parse_wpa_ie` : `parse_rsn` pour l'élément RSN.
+// - `wpa_sta_connected_cb`, `wpa_config_done`, `wpa_sta_clear_curr_pmksa`, `wpa_config_reload` : rien,
+//   il n'y a pas de cache PMKSA pour une PSK.
+// - `wpa_crypto_funcs` : `aes.cmac`, `aes.key_unwrap`, `prf_sha1`, `kdf_sha256`, `Pbkdf2`.
+//
+// Sorties : `Send` à `esp_wifi_internal_tx(0, ..)` ; `InstallKey` à `esp_wifi_set_sta_key_internal(alg,
+// addr, index, set_tx, seq, seq_len, key, key_len, flags)` ; `InstallIgtk` à
+// `esp_wifi_set_igtk_internal(0, {keyid, pn, igtk})` ; `Authorized` à `esp_wifi_auth_done_internal` ;
+// `Deauthenticate` à `esp_wifi_deauthenticate_internal` ; `Disconnect` à
+// `esp_wifi_internal_issue_disconnect`. Les appliquer dans l'ordre.
+//
+// TKIP entre la station et le point d'accès, et WPA (v1), ne sont pas portés parce que la bibliothèque
+// ne joint pas ces réseaux : `ieee80211_parse_rsn` les classe WPA-PSK, sous le seuil WPA2-PSK
+// qu'esp-radio pose (`threshold.authmode`), et `scan_profile_check` les écarte du balayage. Un point
+// d'accès TKIP et CCMP est joint en CCMP. `chip-wifi` doit garder ce seuil.
+//
+// `PskStep.Invalid` (64 caractères non hexadécimaux) est à rendre comme un mot de passe refusé.
+//
+// Un mot de passe faux ne se voit pas ici : le point d'accès ignore le message 2 et la bibliothèque
+// rend un code de raison (2, 15, 204…) que `failure_event` traduit en « Mot de passe refusé ».
+
+pub const ETH_P_EAPOL: u16 = 0x888E
+/// Codes de raison 802.11 que le demandeur émet.
+pub const REASON_UNSPECIFIED: u8 = 1
+pub const REASON_MIC_FAILURE: u8 = 14
+pub const REASON_HANDSHAKE_TIMEOUT: u8 = 15
+pub const REASON_IE_DIFFERS: u8 = 17
+/// Messages 1 répondus avant d'abandonner.
+const MAX_MESSAGE_1: u32 = 3
+const COUNTERMEASURES_MS: u64 = 60_000
+
+pub const ALG_TKIP: u32 = 2
+pub const ALG_CCMP: u32 = 3
+pub const FLAG_RX: u32 = 0x04
+pub const FLAG_TX: u32 = 0x08
+pub const FLAG_GROUP: u32 = 0x10
+pub const FLAG_PAIRWISE: u32 = 0x20
+
+@derive(Copy, Eq, Show)
+pub enum Akm {
+    Psk
+    PskSha256
+}
+
+/// Chiffrement de groupe.
+@derive(Copy, Eq, Show)
+pub enum Cipher {
+    Ccmp
+    Tkip
+}
+
+/// Chiffrement des trames de gestion de groupe (BIP).
+@derive(Copy, Eq, Show)
+pub enum MgmtCipher {
+    Cmac
+    Gmac128
+    Gmac256
+}
+
+pub struct Config {
+    pub own: [u8; 6]
+    pub bssid: [u8; 6]
+    pub psk: [u8; 32]
+    pub akm: Akm
+    pub group: Cipher
+    /// Sans valeur : 802.11w n'est pas en service.
+    pub mgmt: Option<MgmtCipher>
+    /// Les éléments de la balise, identifiant et longueur compris ; vides s'ils sont absents.
+    pub ap_rsn_ie: Vec<u8>
+    pub ap_rsnxe: Vec<u8>
+    /// Faux si la balise annonce un compte de suites nul : notre élément s'arrête alors au groupe.
+    pub rsne_complete: bool = true
+}
+
+/// Une clé pour `esp_wifi_set_sta_key_internal`.
+@derive(Eq, Show)
+pub struct Key {
+    pub alg: u32
+    pub addr: [u8; 6]
+    pub index: u32
+    pub set_tx: bool
+    pub seq: [u8; 8]
+    pub seq_len: u32
+    pub key: [u8; 32]
+    pub key_len: u32
+    pub flags: u32
+}
+
+/// `wifi_wpa_igtk_t`, avec la longueur utile de la clé.
+@derive(Copy, Eq, Show)
+pub struct Igtk {
+    pub key_id: [u8; 2]
+    pub ipn: [u8; 6]
+    pub key: [u8; 32]
+    pub len: u32
+}
+
+pub enum Output {
+    /// Trame Ethernet entière.
+    Send(Vec<u8>)
+    InstallKey(Key)
+    InstallIgtk(Igtk)
+    Authorized
+    Deauthenticate(u8)
+    Disconnect(u8)
+}
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Associated
+    FirstHalf
+    LastHalf
+    GroupHandshake
+    Completed
+    MicFailure
+    Countermeasures
+    Disconnected
+}
+
+@derive(Copy)
+struct GroupKey {
+    index: u32
+    key: [u8; 32]
+    len: u32
+    seq: [u8; 8]
+}
+
+pub struct Supplicant {
+    config: Config
+    assoc: Vec<u8>
+    pub state: State = .Associated
+    snonce: [u8; 32] = [0u8; 32]
+    anonce: [u8; 32] = [0u8; 32]
+    renew_snonce: bool = true
+    /// Clés du dernier message 1, pas encore prouvées.
+    tptk: Option<Ptk> = .None
+    ptk: Option<Ptk> = .None
+    /// La clé `ptk` est chez le pilote : jamais réinstallée (KRACK).
+    installed: bool = false
+    key_install: bool = false
+    /// Compteur de rejeu de la dernière trame au MIC juste.
+    replay: Option<u64> = .None
+    request_counter: u64 = 0
+    messages_1: u32 = 0
+    /// Ce que le message 3 laisse à faire une fois le message 4 parti.
+    info_3: u16 = 0
+    pending_group: Option<GroupKey> = .None
+    wait_4: bool = false
+    /// Dernière GTK installée, puis celles que le pilote tient par index.
+    last_gtk: Option<GroupKey> = .None
+    held: [Option<GroupKey>; 4] = [.None, .None, .None, .None]
+    last_igtk: Option<Igtk> = .None
+    mic_errors: u32 = 0
+    countermeasures: bool = false
+    mic_deadline: Option<u64> = .None
+    /// Clés effacées : plus aucune entrée n'a d'effet, une clé nulle ne doit rien authentifier.
+    wiped: bool = false
+}
+
+pub fn Supplicant.new(move config: Config) -> Supplicant {
+    let assoc = if config.rsne_complete {
+        build_rsn_ie(config.akm, config.group, config.mgmt)
+    } else {
+        build_short_rsn_ie(config.group)
+    }
+    Supplicant { config, assoc }
+}
+
+/// Écrase toutes les clés, à la déconnexion. Le `Supplicant` ne sert plus ensuite.
+pub fn Supplicant.wipe(mut s: Supplicant) {
+    s.wiped = true
+    s.state = .Disconnected
+    s.config.psk = [0u8; 32]
+    let pair = Ptk { kck: [0u8; 16], kek: [0u8; 16], tk: [0u8; 16] }
+    s.tptk = .Some(pair)
+    s.ptk = .Some(pair)
+    let group = GroupKey { index: 0, key: [0u8; 32], len: 0, seq: [0u8; 8] }
+    s.pending_group = .Some(group)
+    s.last_gtk = .Some(group)
+    for i in 0..4u64 { s.held[i] = .Some(group) }
+    s.last_igtk = .Some(Igtk { key_id: [0u8; 2], ipn: [0u8; 6], key: [0u8; 32], len: 0 })
+}
+
+/// L'élément RSN de la demande d'association.
+pub fn Supplicant.assoc_ie(s: Supplicant) -> Vec<u8> { copied(s.assoc.view_of()) }
+
+pub fn Supplicant.in_4way_handshake(s: Supplicant) -> bool {
+    s.state == .MicFailure || s.state == .FirstHalf || s.state == .LastHalf
+}
+
+fn send(s: Supplicant, eapol: [u8], mut out: Vec<Output>) {
+    out.push(.Send(net.ip.eth_frame(s.config.bssid, s.config.own, ETH_P_EAPOL, eapol)))
+}
+
+/// Une trame 802.1X reçue. `random` sert au SNonce quand un nouveau est dû.
+pub fn Supplicant.rx_eapol(mut s: Supplicant, data: [u8], random: [u8; 32]) -> Vec<Output> {
+    let out: Vec<Output> = []
+    if s.wiped { return out }
+    let .Some(frame) = parse_key_frame(data) else { return out }
+    if !accepted(s, frame) { return out }
+    let info = frame.info
+    if (info & INFO_MIC) != 0 && !verify_mic(mut s, frame) { return out }
+    if frame.data_len > frame.body.len() - KEY_HEADER { return out }
+    let key_data: Vec<u8> = copied(frame.body.view_of()[KEY_HEADER..KEY_HEADER + frame.data_len])
+    if (info & INFO_ENCRYPTED) != 0 {
+        // Des données chiffrées sans MIC ne sont pas authentifiées.
+        if (info & INFO_MIC) == 0 { return out }
+        let .Some(plain) = decrypt(s, frame, move key_data) else { return out }
+        handle(mut s, frame, plain.view_of(), random, mut out)
+        plain.zeroize()
+    } else {
+        handle(mut s, frame, key_data.view_of(), random, mut out)
+    }
+    out
+}
+
+/// Version du descripteur, compteur anti-rejeu et bits de contrôle.
+fn accepted(s: Supplicant, frame: KeyFrame) -> bool {
+    let version = frame.info & INFO_VERSION
+    if version < 1 || version > 3 { return false }
+    match s.config.akm {
+        .PskSha256 => if version != 3 { return false }
+        .Psk => if version != 2 {
+            let old_group = s.config.group != .Ccmp && (frame.info & INFO_PAIRWISE) == 0
+            if !old_group && version != 3 { return false }
+        }
+    }
+    if s.replay is .Some(last) && frame.replay <= last { return false }
+    (frame.info & (INFO_ACK | INFO_SMK)) != 0 && (frame.info & INFO_REQUEST) == 0
+}
+
+/// En temps constant : la durée ne dit pas combien d'octets d'un MIC forgé sont justes.
+fn mic_matches(kck: [u8; 16], version: u16, data: [u8], mic: [u8; 16]) -> bool {
+    std.crypto.ct_eq(key_mic(kck, version, data), mic)
+}
+
+fn verify_mic(mut s: Supplicant, frame: KeyFrame) -> bool {
+    let data = without_mic(frame.body.view_of())
+    let version = frame.info & INFO_VERSION
+    let found: Option<Ptk> = if s.tptk is .Some(t) && mic_matches(t.kck, version, data.view_of(), frame.mic) {
+        .Some(t)
+    } else {
+        .None
+    }
+    if found is .Some(t) {
+        s.tptk = .None
+        s.ptk = .Some(t)
+        s.installed = false
+    } else {
+        let .Some(p) = s.ptk else { return false }
+        if !mic_matches(p.kck, version, data.view_of(), frame.mic) { return false }
+    }
+    s.replay = .Some(frame.replay)
+    s.request_counter = frame.replay
+    true
+}
+
+fn decrypt(s: Supplicant, frame: KeyFrame, move data: Vec<u8>) -> Option<Vec<u8>> {
+    let .Some(p) = s.ptk else { return .None }
+    if (frame.info & INFO_VERSION) == 1 {
+        let seed: [u8; 32] = [0u8; 32]
+        for i in 0..16u64 {
+            seed[i] = frame.iv[i]
+            seed[i + 16] = p.kek[i]
+        }
+        let plain: Vec<u8> = data
+        rc4_skip(seed, 256, mut plain)
+        return .Some(plain)
+    }
+    aes.key_unwrap(p.kek, data.view_of())
+}
+
+fn handle(mut s: Supplicant, frame: KeyFrame, data: [u8], random: [u8; 32], mut out: Vec<Output>) {
+    let pairwise = (frame.info & INFO_PAIRWISE) != 0
+    let authenticated = (frame.info & INFO_MIC) != 0
+    if !pairwise {
+        if authenticated { group_1(mut s, frame, data, mut out) }
+        return
+    }
+    if (frame.info & INFO_INDEX) != 0 { return }
+    if authenticated {
+        message_3(mut s, frame, data, mut out)
+        return
+    }
+    s.messages_1 += 1
+    if s.messages_1 > MAX_MESSAGE_1 {
+        out.push(.Disconnect(REASON_HANDSHAKE_TIMEOUT))
+        return
+    }
+    message_1(mut s, frame, data, random, mut out)
+}
+
+fn message_1(mut s: Supplicant, frame: KeyFrame, data: [u8], random: [u8; 32], mut out: Vec<Output>) {
+    s.state = .FirstHalf
+    if parse_kde(data).broken {
+        out.push(.Deauthenticate(REASON_UNSPECIFIED))
+        return
+    }
+    if s.renew_snonce {
+        s.snonce = random
+        s.renew_snonce = false
+    }
+    let c = s.config
+    let keys = derive_ptk(c.psk, c.akm, c.own, c.bssid, s.snonce, frame.nonce)
+    s.tptk = .Some(keys)
+    s.ptk = .None
+    s.key_install = true
+    let info: u16 = (frame.info & INFO_VERSION) | INFO_PAIRWISE | INFO_MIC
+    let reply = build_key_frame(info, frame.replay, s.snonce, s.assoc.view_of(), .Some(keys.kck))
+    send(s, reply.view_of(), mut out)
+    s.anonce = frame.nonce
+}
+
+/// Les éléments du message 3 doivent être ceux de la balise.
+fn ies_match(s: Supplicant, kde: Kde, mut out: Vec<Output>) -> bool {
+    let ap_rsn = s.config.ap_rsn_ie.view_of()
+    if kde.rsn_ie.is_none() && !kde.wpa_ie && ap_rsn.len > 0 { return false }
+    if kde.rsn_ie is .Some(ie) && ap_rsn.len > 0 && !same(ie.view_of(), ap_rsn) { return false }
+    let ap_rsnxe = s.config.ap_rsnxe.view_of()
+    let extended: bool = if kde.rsnxe is .Some(x) { same(x.view_of(), ap_rsnxe) } else { ap_rsnxe.len == 0 }
+    if !extended { out.push(.Deauthenticate(REASON_IE_DIFFERS)) }
+    extended
+}
+
+/// La GTK d'un KDE, si sa longueur est celle du chiffrement de groupe.
+fn group_key(s: Supplicant, kde: [u8], rsc: [u8; 8]) -> Option<GroupKey> {
+    let want: u64 = match s.config.group {
+        .Ccmp => 16,
+        .Tkip => 32,
+    }
+    if kde.len != want + 2 { return .None }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..want { key[i] = kde[2 + i] }
+    .Some(GroupKey { index: (kde[0] & 3).to_u32(), key, len: want.to_u32(), seq: rsc })
+}
+
+/// Installe l'IGTK du KDE. `false` pour une longueur fausse.
+fn install_igtk(mut s: Supplicant, kde: Kde, mut out: Vec<Output>) -> bool {
+    let .Some(cipher) = s.config.mgmt else { return true }
+    let .Some(data) = kde.igtk else { return true }
+    let want: u64 = match cipher {
+        .Cmac => 16,
+        .Gmac128 => 16,
+        .Gmac256 => 32,
+    }
+    if data.len() != 8 + want { return false }
+    let ipn: [u8; 6] = [data[2], data[3], data[4], data[5], data[6], data[7]]
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..want { key[i] = data[8 + i] }
+    if s.last_igtk is .Some(old) && old.key == key && old.len == want.to_u32() { return true }
+    let igtk = Igtk { key_id: [data[0], data[1]], ipn, key, len: want.to_u32() }
+    out.push(.InstallIgtk(igtk))
+    s.last_igtk = .Some(igtk)
+    true
+}
+
+fn message_3(mut s: Supplicant, frame: KeyFrame, data: [u8], mut out: Vec<Output>) {
+    s.state = .LastHalf
+    let kde = parse_kde(data)
+    let encrypted = (frame.info & INFO_ENCRYPTED) != 0
+    if kde.broken || !ies_match(s, kde, mut out) || frame.nonce != s.anonce || (kde.gtk.is_some() && !encrypted)
+        || frame.key_length != 16 {
+        out.push(.Deauthenticate(REASON_UNSPECIFIED))
+        return
+    }
+    s.renew_snonce = true
+    s.info_3 = frame.info
+    s.pending_group = .None
+    if kde.gtk is .Some(gtk) {
+        let found = group_key(s, gtk.view_of(), frame.rsc)
+        if found.is_none() {
+            out.push(.Deauthenticate(REASON_UNSPECIFIED))
+            return
+        }
+        s.pending_group = found
+    }
+    if !install_igtk(mut s, kde, mut out) {
+        out.push(.Deauthenticate(REASON_UNSPECIFIED))
+        return
+    }
+    let .Some(p) = s.ptk else { return }
+    s.wait_4 = true
+    let info: u16 = (frame.info & (INFO_SECURE | INFO_VERSION)) | INFO_PAIRWISE | INFO_MIC
+    let reply = build_key_frame(info, frame.replay, [0u8; 32], [], .Some(p.kck))
+    send(s, reply.view_of(), mut out)
+}
+
+fn install_gtk(mut s: Supplicant, g: GroupKey, mut out: Vec<Output>) {
+    if s.last_gtk is .Some(old) && old.len == g.len && old.key == g.key { return }
+    if s.held[g.index.to_u64()] is .Some(held) && held.len == g.len && held.key == g.key { return }
+    let alg: u32 = match s.config.group {
+        .Ccmp => ALG_CCMP,
+        .Tkip => ALG_TKIP,
+    }
+    // Un compte d'erreurs TKIP repart à zéro avec une clé d'index 0.
+    if alg == ALG_TKIP && g.index == 0 { s.mic_errors = 0 }
+    out.push(.InstallKey(Key {
+        alg,
+        addr: s.config.bssid,
+        index: g.index,
+        set_tx: false,
+        seq: g.seq,
+        seq_len: 6,
+        key: g.key,
+        key_len: g.len,
+        flags: FLAG_GROUP | FLAG_RX,
+    }))
+    s.last_gtk = .Some(g)
+    s.held[g.index.to_u64()] = .Some(g)
+}
+
+fn complete(mut s: Supplicant, mut out: Vec<Output>) {
+    s.state = .Completed
+    s.messages_1 = 0
+    out.push(.Authorized)
+}
+
+/// Fin d'émission d'une trame EAPOL (`eapol` sans l'en-tête Ethernet). Les clés d'appairage ne sont
+/// installées qu'après le message 4, qui sans cela partirait chiffré.
+pub fn Supplicant.tx_done(mut s: Supplicant, eapol: [u8], failed: bool) -> Vec<Output> {
+    let out: Vec<Output> = []
+    if s.wiped || eapol.len < KEY_HEADER || eapol[1] != 3 { return out }
+    if s.state == .Countermeasures {
+        out.push(.Deauthenticate(REASON_MIC_FAILURE))
+        return out
+    }
+    if s.state != .FirstHalf && s.state != .LastHalf { return out }
+    let last = net.ip.get16(eapol, 97) == 0 || (net.ip.get16(eapol, 5) & INFO_SECURE) != 0
+    if !last || failed || !s.wait_4 { return out }
+    s.wait_4 = false
+    if s.key_install && (s.info_3 & INFO_INSTALL) != 0 && !s.installed {
+        if s.ptk is .Some(p) {
+            let key: [u8; 32] = [0u8; 32]
+            for i in 0..16u64 { key[i] = p.tk[i] }
+            out.push(.InstallKey(Key {
+                alg: ALG_CCMP,
+                addr: s.config.bssid,
+                index: 0,
+                set_tx: true,
+                seq: [0u8; 8],
+                seq_len: 8,
+                key,
+                key_len: 16,
+                flags: FLAG_PAIRWISE | FLAG_RX | FLAG_TX,
+            }))
+            s.installed = true
+        }
+    }
+    s.state = .GroupHandshake
+    if s.pending_group is .Some(g) {
+        if s.key_install { install_gtk(mut s, g, mut out) }
+        complete(mut s, mut out)
+    }
+    s.key_install = false
+    out
+}
+
+/// Renouvellement de la clé de groupe.
+fn group_1(mut s: Supplicant, frame: KeyFrame, data: [u8], mut out: Vec<Output>) {
+    let kde = parse_kde(data)
+    let encrypted = (frame.info & INFO_ENCRYPTED) != 0
+    let found: Option<GroupKey> = if encrypted && kde.gtk is .Some(gtk) {
+        group_key(s, gtk.view_of(), frame.rsc)
+    } else {
+        .None
+    }
+    s.state = .GroupHandshake
+    let .Some(g) = found else {
+        out.push(.Deauthenticate(REASON_UNSPECIFIED))
+        return
+    }
+    // Une IGTK refusée n'arrête pas l'échange.
+    let _ = install_igtk(mut s, kde, mut out)
+    install_gtk(mut s, g, mut out)
+    let info: u16 = (frame.info & (INFO_INDEX | INFO_VERSION)) | INFO_MIC | INFO_SECURE
+    let kck: [u8; 16] = if s.ptk is .Some(p) { p.kck } else { [0u8; 16] }
+    let reply = build_key_frame(info, frame.replay, [0u8; 32], [], .Some(kck))
+    send(s, reply.view_of(), mut out)
+    complete(mut s, mut out)
+}
+
+/// Demande de clé signalant une erreur de MIC Michael (groupe en TKIP).
+fn key_request(mut s: Supplicant, unicast: bool, mut out: Vec<Output>) {
+    let info: u16 = INFO_REQUEST | INFO_ERROR | (if s.config.akm == .PskSha256 { 3u16 } else { 2u16 })
+    if unicast { info = info | INFO_PAIRWISE }
+    let kck: Option<[u8; 16]> = if s.ptk is .Some(p) { .Some(p.kck) } else { .None }
+    if kck.is_some() { info = info | INFO_SECURE | INFO_MIC }
+    let frame = build_key_frame(info, s.request_counter, [0u8; 32], [], kck)
+    s.request_counter = s.request_counter.wrapping_add(1)
+    send(s, frame.view_of(), mut out)
+}
+
+/// Le second échec en moins d'une minute déclenche les contre-mesures. Comme l'original, un premier
+/// échec n'est jamais oublié : la minute passée ne remet pas le compte à zéro.
+pub fn Supplicant.michael_mic_failure(mut s: Supplicant, unicast: bool, now_ms: u64) -> Vec<Output> {
+    let out: Vec<Output> = []
+    if s.wiped { return out }
+    if s.mic_errors > 0 {
+        s.state = .Countermeasures
+        key_request(mut s, unicast, mut out)
+        s.countermeasures = true
+    } else {
+        s.mic_errors += 1
+        s.state = .MicFailure
+        key_request(mut s, unicast, mut out)
+    }
+    s.mic_deadline = .Some(now_ms + COUNTERMEASURES_MS)
+    out
+}
+
+pub fn Supplicant.tick(mut s: Supplicant, now_ms: u64) {
+    let .Some(due) = s.mic_deadline else { return }
+    if now_ms < due { return }
+    s.mic_deadline = .None
+    if s.countermeasures {
+        s.countermeasures = false
+        s.mic_errors = 0
+    }
+    s.state = .Disconnected
+}

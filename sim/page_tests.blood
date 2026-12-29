@@ -1,0 +1,306 @@
+// The behaviour of badge.js, on the hub: what the tabs are told and what their elements hold.
+namespace sim.page
+
+/// Nothing listens on port 1: the relay is absent.
+const ABSENT: str = "ws://127.0.0.1:1/badge"
+
+struct Page {
+    h: Hub
+    now: u64 = 0
+}
+
+/// Turns of 20 ms for `ms`, dialing as the server does.
+fn Page.run(mut p: Page, ms: u64)
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    for _ in 0..ms / 20 {
+        p.now += 20
+        p.h.tick(p.now)
+        if p.h.take_dial() is .Some(dial) { p.h.dialed(dial.generation, sim.link.connect(dial.url)) }
+    }
+}
+
+fn Page.until(mut p: Page, status: str)
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    for _ in 0..1_000 {
+        if p.h.runtime.status() == status { break }
+        p.run(20)
+    }
+    assert p.h.runtime.status() == status
+    p.run(20)
+}
+
+/// The text, or the attribute `name`, that the page shows for `id`.
+fn held(p: Page, id: str, name: str) -> Option<str> {
+    let shown = p.h.show()
+    for patch in shown {
+        if patch.id == id && patch.name == name { return patch.value.clone() }
+    }
+    .None
+}
+
+fn words_of(p: Page, id: str) -> str {
+    held(p, id, "text") ?? ""
+}
+
+fn hidden(p: Page, id: str) -> bool {
+    held(p, id, "hidden") is .Some(_)
+}
+
+fn told_to(mut p: Page) -> Vec<str> {
+    p.h.take_outbox()
+}
+
+/// The layers of the server, over a scene that the test loads.
+layer Testing = {
+    std.sys.Net.Live,
+    std.sys.Poll.Live,
+    std.sys.Clock.Live,
+    std.sys.Random.Live,
+    std.sys.TlsRoots.Empty,
+    http.LiteralLookup,
+    sim.glass.GlassSurface,
+}
+
+fn letters() -> Vec<u8> needs { std.sys.Fs } {
+    std.sys.Fs.read("scene/lettres.bin") ?? []
+}
+
+/// The page `id`, past its first turns.
+fn open_page(id: u64, reachable: bool) -> Page
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    sim.glass.Glass.choose(id)
+    let p = Page { h: Hub.new(id, reachable, "system", 0, ABSENT) }
+    p.run(100)
+    p
+}
+
+fn close_page(move p: Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let Page { h, now: _ } = move p
+    h.shut_down()
+}
+
+test "the page starts with the values of the badge" {
+    let data = provide { std.sys.SystemFs } { letters() }
+    provide { sim.glass.LiveGlass(data), Testing } {
+        let p = open_page(1, true)
+        assert words_of(p, "live") == "Écran du badge : Accueil"
+        assert words_of(p, "batval") == "82 %"
+        assert words_of(p, "mic") == "Activer le micro"
+        assert words_of(p, "mic-note") == FAKE_NOTE
+        assert held(p, "ear", "aria-checked") == .Some("true")
+        assert held(p, "usb", "aria-checked") == .Some("false")
+        assert held(p, "phone-fake", "aria-pressed") == .Some("true")
+        assert hidden(p, "output") && hidden(p, "relay-notice") && !hidden(p, "failure-field")
+        close_page(move p)
+    }
+}
+
+test "the settings of the page reach the badge" {
+    let data = provide { std.sys.SystemFs } { letters() }
+    provide { sim.glass.LiveGlass(data), Testing } {
+        let p = open_page(1, true)
+        p.h.battery(200)
+        p.h.toggle_usb()
+        p.h.toggle_ear()
+        p.h.speaker(true)
+        p.h.fault(3)
+        assert words_of(p, "batval") == "100 %"
+        assert held(p, "usb", "aria-checked") == .Some("true")
+        assert held(p, "out-speaker", "aria-pressed") == .Some("true")
+        assert !hidden(p, "output")
+        close_page(move p)
+    }
+}
+
+test "the badge advances without any event and the take is heard without a microphone" {
+    let data = provide { std.sys.SystemFs } { letters() }
+    provide { sim.glass.LiveGlass(data), Testing } {
+        let p = open_page(1, true)
+        let version = p.h.image_version
+        p.h.press(false)
+        p.h.press(false)
+        p.until("Écoute")
+        assert p.h.image_version > version
+        let beeps = told_to(mut p)
+        assert beeps.contains("{\"beep\":true}")
+        // The made-up voice moves the image.
+        let heard = p.h.image_version
+        p.run(1_000)
+        assert p.h.image_version > heard
+        p.h.press(false)
+        p.until("Réponse")
+        assert words_of(p, "says") == "Le téléphone dit la réponse."
+        close_page(move p)
+    }
+}
+
+test "the button of the microphone asks for it, and the capture follows the takes" {
+    let data = provide { std.sys.SystemFs } { letters() }
+    provide { sim.glass.LiveGlass(data), Testing } {
+        let p = open_page(1, true)
+        p.h.toggle_mic()
+        assert told_to(mut p).contains("{\"mic\":\"start\",\"relay\":false}")
+        assert words_of(p, "mic") == "Activer le micro"
+        p.h.mic_on(false)
+        assert words_of(p, "mic") == "Couper le micro"
+        assert words_of(p, "mic-note") == "Micro activé."
+        p.h.press(false)
+        p.h.press(false)
+        p.until("Écoute")
+        assert told_to(mut p).contains("{\"gate\":true}")
+        p.h.toggle_mic()
+        assert told_to(mut p).contains("{\"mic\":\"stop\"}")
+        assert words_of(p, "mic") == "Activer le micro"
+        assert words_of(p, "mic-note") == FAKE_NOTE
+        // The take goes on with the made-up voice.
+        p.run(200)
+        assert p.h.runtime.status() == "Écoute"
+        close_page(move p)
+    }
+}
+
+test "the relay chosen while the microphone opens asks for it again" {
+    let data = provide { std.sys.SystemFs } { letters() }
+    provide { sim.glass.LiveGlass(data), Testing } {
+        let p = open_page(1, true)
+        p.h.toggle_mic()
+        p.h.choose_phone(true)
+        let _ = told_to(mut p)
+        p.h.mic_on(false)
+        let told = told_to(mut p)
+        assert told.contains("{\"mic\":\"stop\"}") && told.contains("{\"mic\":\"start\",\"relay\":true}")
+        assert words_of(p, "mic") == "Activer le micro"
+        close_page(move p)
+    }
+}
+
+test "each page has its own badge" {
+    let data = provide { std.sys.SystemFs } { letters() }
+    provide { sim.glass.LiveGlass(data), Testing } {
+        let first = open_page(1, true)
+        first.h.battery(12)
+        first.h.press(false)
+        first.h.press(false)
+        first.until("Écoute")
+        let image = first.h.runtime.image().to_vec()
+        let second = open_page(2, true)
+        assert words_of(second, "batval") == "82 %"
+        assert words_of(second, "live") == "Écran du badge : Accueil"
+        assert second.h.runtime.image() != image.view_of()
+        close_page(move second)
+        sim.glass.Glass.forget(2)
+        sim.glass.Glass.choose(1)
+        first.run(1_000)
+        assert words_of(first, "live") == "Écran du badge : Écoute"
+        close_page(move first)
+    }
+}
+
+test "the page is dressed in its theme" {
+    let data = provide { std.sys.SystemFs } { letters() }
+    provide { sim.glass.LiveGlass(data), Testing } {
+        let p = open_page(1, true)
+        assert held(p, "page", "data-theme") is .None
+        assert held(p, "theme-system", "aria-pressed") == .Some("true")
+        p.h.choose_theme("dark")
+        assert held(p, "page", "data-theme") == .Some("dark")
+        assert held(p, "theme-dark", "aria-pressed") == .Some("true")
+        assert held(p, "theme-system", "aria-pressed") == .Some("false")
+        close_page(move p)
+    }
+    assert render(7, "dark").contains("<html lang=\"fr\" id=\"page\" data-theme=\"dark\">")
+    assert render(7, "system").contains("<html lang=\"fr\" id=\"page\">")
+}
+
+test "a microphone that does not start says why" {
+    let data = provide { std.sys.SystemFs } { letters() }
+    provide { sim.glass.LiveGlass(data), Testing } {
+        let p = open_page(1, true)
+        p.h.mic_failed("NotAllowedError", false)
+        assert words_of(p, "mic-note") == "Le navigateur a refusé le micro. $FAKE_NOTE"
+        p.h.mic_failed("Error", false)
+        assert words_of(p, "mic-note") == "Le micro n'a pas pu démarrer. $FAKE_NOTE"
+        // A failure for the phone left meanwhile is not shown.
+        p.h.mic_failed("NotAllowedError", true)
+        assert words_of(p, "mic-note") == "Le micro n'a pas pu démarrer. $FAKE_NOTE"
+        close_page(move p)
+    }
+}
+
+test "the relay asks for the microphone, and an absent relay gives its command" {
+    let data = provide { std.sys.SystemFs } { letters() }
+    provide { sim.glass.LiveGlass(data), Testing } {
+        let p = open_page(1, true)
+        p.h.choose_phone(true)
+        let asked = told_to(mut p)
+        assert asked.contains("{\"mic\":\"start\",\"relay\":true}")
+        assert words_of(p, "relay-state") == "Connexion au relais…"
+        p.run(100)
+        assert words_of(p, "relay-state") == "Relais non lancé. Tape cette commande dans un terminal :"
+        assert !hidden(p, "relay-command") && hidden(p, "relay-resume")
+        assert hidden(p, "failure-field") && hidden(p, "alerts-field")
+        assert words_of(p, "privacy") == "Avec le relais, ta voix part vers Open WebUI. La page ne l'enregistre pas."
+        assert words_of(p, "mic-note") == RELAY_NOTE
+        p.h.choose_phone(false)
+        assert hidden(p, "relay-notice") && !hidden(p, "failure-field")
+        assert words_of(p, "mic-note") == FAKE_NOTE
+        close_page(move p)
+    }
+}
+
+test "with the relay, PWR without a microphone opens nothing and says why" {
+    let data = provide { std.sys.SystemFs } { letters() }
+    provide { sim.glass.LiveGlass(data), Testing } {
+        let p = open_page(1, true)
+        p.h.choose_phone(true)
+        p.run(100)
+        p.h.press(false)
+        assert words_of(p, "mic-note") == RELAY_NEEDS_MIC
+        assert words_of(p, "live") == ""
+        p.run(120)
+        assert words_of(p, "live") == RELAY_NEEDS_MIC
+        assert p.h.runtime.status() == "Accueil"
+        close_page(move p)
+    }
+}
+
+test "from another address than the relay accepts, no microphone is asked for" {
+    let data = provide { std.sys.SystemFs } { letters() }
+    provide { sim.glass.LiveGlass(data), Testing } {
+        let p = open_page(1, false)
+        p.h.choose_phone(true)
+        p.h.toggle_mic()
+        assert told_to(mut p).is_empty()
+        assert words_of(p, "relay-state").starts_with("Le relais n'accepte que l'adresse http://127.0.0.1:8765/.")
+        assert hidden(p, "mic") && hidden(p, "mic-note") && hidden(p, "privacy")
+        p.h.press(false)
+        p.run(120)
+        assert words_of(p, "live").starts_with("Le relais n'accepte que l'adresse")
+        close_page(move p)
+    }
+}
+
+test "a dial that ends after its link is gone is dropped" {
+    let data = provide { std.sys.SystemFs } { letters() }
+    provide { sim.glass.LiveGlass(data), Testing } {
+        let p = open_page(1, true)
+        p.h.choose_phone(true)
+        p.h.tick(200)
+        let .Some(dial) = p.h.take_dial() else {
+            assert false
+            return
+        }
+        p.h.choose_phone(false)
+        p.h.dialed(dial.generation, .None)
+        assert hidden(p, "relay-notice")
+        close_page(move p)
+    }
+}
+
+test "the level of a block is its RMS, raised and bounded" {
+    assert level([0.0, 0.0]) == 0.0
+    assert level([0.1, -0.1]) == (std.f64.sqrt((0.1f32.to_f64() * 0.1f32.to_f64() * 2.0) / 2.0) * 5.0).to_f32()
+    assert level([0.9, 0.9]) == 1.0
+    assert fake_level(0) == 0.25
+}

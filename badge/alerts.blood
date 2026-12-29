@@ -1,0 +1,677 @@
+//! The alert the badge holds: one shown, one waiting, and how it is answered.
+namespace badge.alerts
+
+/// Touches are ignored this long after what is under the finger changed.
+pub const TOUCH_GUARD_MS: u64 = 500
+/// An alert leaves the screen on this long.
+pub const ALERT_SLEEP_MS: u64 = 30_000
+/// The longest wait for the result of a choice or a decision.
+pub const CHOICE_WAIT_MS: u64 = 10_000
+/// The same for a dictated answer, which the phone transcribes first.
+pub const DICTATED_WAIT_MS: u64 = 60_000
+/// How long the result of an answered request stays.
+pub const RESULT_MS: u64 = 3_000
+
+pub struct Alerts {
+    // A list of one at most: Blood cannot change the inside of an `Option` in place.
+    /// The alert the badge holds.
+    pub shown: Vec<Held> = []
+    /// The one that waits for the shown one to close.
+    pub next: Vec<Held> = []
+    pub waiting: Vec<badge.messages.Waiting> = []
+    pub count: u16 = 0
+    /// The line of the list whose content was asked.
+    pub requested: Option<str> = .None
+}
+
+pub fn Alerts.new() -> Alerts {
+    Alerts {}
+}
+
+pub struct Held {
+    pub alert: badge.messages.Alert
+    /// Whether the content of a permission can be drawn whole.
+    pub drawable: bool
+    /// The first touch opened it.
+    pub opened: bool = false
+    /// Since when this content is on screen; `None` while something else is.
+    pub since: Option<u64> = .None
+    pub rung: bool = false
+    /// The permission was scrolled to its end.
+    pub read: bool = false
+    /// A wait for this content ended without a result, which may still come.
+    pub unanswered: bool = false
+    /// Handled elsewhere while it was being answered.
+    pub gone: bool = false
+    pub note: str = ""
+    /// The label of the choice that was sent.
+    pub chosen: str = ""
+    pub answer: Answer = Answer.Idle
+}
+
+@derive(Copy)
+pub enum Answer {
+    Idle
+    /// The microphone is open; `back` is the exchange under it.
+    Dictating { turn: u32, back: Back }
+    /// The answer has left. `turn` is the one of a dictated answer.
+    Waiting { turn: Option<u32>, until: u64 }
+    Done { until: u64 }
+}
+
+/// The exchange that a dictated take covers for a while.
+@derive(Copy)
+pub struct Back {
+    pub screen: badge.state.Screen
+    pub turn: Option<u32>
+    pub sent: Option<u32>
+}
+
+const NO_PHONE: str = "Téléphone introuvable"
+
+fn outcome_note(outcome: badge.messages.Outcome) -> str {
+    match outcome {
+        .Sent => "Réponse envoyée"
+        .Allowed => "Autorisé"
+        .Refused => "Refusé"
+        .AlreadyHandled => "Déjà traité"
+        .Choose => "Choisis une réponse"
+        .NotUnderstood => "Je n'ai pas compris"
+        .NoNetwork => "Pas de réseau"
+        .SessionExpired => "Reconnecte-toi sur le téléphone"
+        .Failed => "L'envoi a échoué"
+    }
+}
+
+fn failure_note(failure: badge.messages.Failure) -> str {
+    match failure {
+        .PhoneMissing | .LinkLost => NO_PHONE.clone()
+        .NoNetwork => outcome_note(.NoNetwork)
+        .NotUnderstood => outcome_note(.NotUnderstood)
+        .SessionExpired => outcome_note(.SessionExpired)
+        _ => outcome_note(.Failed)
+    }
+}
+
+fn Held.new(move alert: badge.messages.Alert) -> Held {
+    let drawable = true
+    let shown = alert
+    if shown.ask is .Permission { tool, text, cut } {
+        let (tool_shown, tool_whole) = badge.text.exact(tool)
+        let (text_shown, text_whole) = badge.text.exact(text)
+        drawable = tool_whole && text_whole
+        shown.ask = .Permission { tool: tool_shown, text: text_shown, cut }
+    }
+    Held { alert: shown, drawable }
+}
+
+/// The same request with another content: whatever was under the finger has changed.
+fn Held.replace(mut h: Held, move new: Held) {
+    if h.alert.ask == new.alert.ask && h.drawable == new.drawable {
+        h.alert = new.alert
+        return
+    }
+    h.alert = new.alert
+    h.drawable = new.drawable
+    h.since = .None
+    h.read = false
+    h.unanswered = false
+    h.gone = false
+    h.note = ""
+    // A take under way goes on.
+    if !(h.answer is .Dictating { .. }) { h.answer = .Idle }
+}
+
+fn Held.blocks(h: Held) -> bool {
+    !(h.alert.ask is .Message { .. })
+}
+
+/// A permission that is not cut, and can be drawn as it is.
+fn Held.whole(h: Held) -> bool {
+    h.drawable && h.alert.ask is .Permission { cut: false, .. }
+}
+
+/// The question is given back to be answered: its buttons are new on screen.
+fn Held.bring_back(mut h: Held, note: str) {
+    h.answer = .Idle
+    h.note = note.clone()
+    h.since = .None
+}
+
+/// A message never hides a question or a permission.
+fn Held.may_replace(h: Held, old: Vec<Held>) -> bool {
+    h.blocks() || !(old.len() > 0 && old[0].blocks())
+}
+
+/// An exchange, a voice or a page that an alert does not interrupt.
+priv fn badge.state.Badge.alert_blocked(b: badge.state.Badge) -> bool needs { badge.network.Radio } {
+    let paged = match b.browsing {
+        .Some(.Networks) | .Some(.Password) | .Some(.Update) => true
+        _ => false
+    }
+    b.screen == .Listening || b.screen == .Working || b.screen == .Pairing
+        || b.saying || b.speaker_busy || b.installing() || paged
+}
+
+priv fn badge.state.Badge.visible_alert(b: badge.state.Badge) -> Option<view Held> needs { badge.network.Radio } {
+    if b.alerts.shown.len() == 0 || b.alerts.shown[0].since.is_none() || b.alert_blocked() { return .None }
+    b.alerts.shown.get_view(0)
+}
+
+/// The screen of the alert over everything else.
+pub fn badge.state.Badge.alert_screen(b: badge.state.Badge) -> Option<badge.state.Screen> needs { badge.network.Radio } {
+    let .Some(held) = b.visible_alert() else { return .None }
+    let screen: badge.state.Screen = match held.alert.ask {
+        .Question { .. } if held.opened => .Question
+        .Permission { .. } if held.opened => .Permission
+        _ => .Alert
+    }
+    .Some(screen)
+}
+
+/// Puts the held alert on screen as soon as nothing is in the way.
+pub fn badge.state.Badge.present_alert(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    if b.alerts.shown.len() == 0 { std.mem.swap(mut b.alerts.shown, mut b.alerts.next) }
+    let blocked = b.alert_blocked()
+    if b.alerts.shown.len() == 0 { return }
+    if blocked {
+        b.alerts.shown[0].since = .None
+        return
+    }
+    if b.alerts.shown[0].since.is_some() { return }
+    b.alerts.shown[0].since = .Some(now_ms)
+    let rings = !b.alerts.shown[0].rung && b.alerts.shown[0].alert.sound
+    b.alerts.shown[0].rung = true
+    b.wake(now_ms)
+    if rings { b.chime(.Alert) }
+}
+
+/// What the phone says of a request.
+pub fn badge.state.Badge.alert_message(mut b: badge.state.Badge, now_ms: u64, move message: badge.messages.FromPhone) needs { badge.network.Radio } {
+    match move message {
+        .Alert(alert) => b.alert_arrives(now_ms, alert)
+        .AlertGone(id) => b.alert_gone(id)
+        .AlertResult(id, outcome) => b.alert_result(now_ms, id, outcome)
+        _ => {}
+    }
+}
+
+priv fn badge.state.Badge.requested(b: badge.state.Badge, id: str) -> bool {
+    match b.alerts.requested {
+        .Some(asked) => asked == id
+        .None => false
+    }
+}
+
+priv fn badge.state.Badge.alert_arrives(mut b: badge.state.Badge, now_ms: u64, move alert: badge.messages.Alert) needs { badge.network.Radio } {
+    b.send(.AlertReceived(alert.id.clone()))
+    let asked = b.requested(alert.id)
+    if asked { b.alerts.requested = .None }
+    let new = Held.new(alert)
+    if asked {
+        new.rung = true
+        new.opened = true
+        if new.alert.ask is .Message { .. } && !b.alert_blocked() {
+            b.open_chat(new.alert)
+            return
+        }
+    }
+    b.hold_alert(new, asked)
+    b.present_alert(now_ms)
+}
+
+/// One shown and one waiting. An open one is replaced by nothing but what was asked for.
+priv fn badge.state.Badge.hold_alert(mut b: badge.state.Badge, move new: Held, asked: bool) {
+    if b.alerts.shown.len() > 0 && b.alerts.shown[0].alert.id == new.alert.id {
+        b.alerts.shown[0].opened = b.alerts.shown[0].opened || new.opened
+        b.alerts.shown[0].replace(new)
+        return
+    }
+    if b.alerts.next.len() > 0 && b.alerts.next[0].alert.id == new.alert.id { b.alerts.next.clear() }
+    let replaces = if b.alerts.shown.len() == 0 {
+        true
+    } else if b.alerts.shown[0].opened {
+        asked && b.alerts.shown[0].answer is .Idle
+    } else {
+        asked || new.may_replace(b.alerts.shown)
+    }
+    if replaces {
+        b.alerts.shown.clear()
+        b.alerts.shown.push(new)
+    } else if asked || new.may_replace(b.alerts.next) {
+        b.alerts.next.clear()
+        b.alerts.next.push(new)
+    }
+}
+
+priv fn badge.state.Badge.alert_gone(mut b: badge.state.Badge, id: str) {
+    if b.alerts.next.len() > 0 && b.alerts.next[0].alert.id == id { b.alerts.next.clear() }
+    if b.requested(id) { b.alerts.requested = .None }
+    if b.alerts.shown.len() == 0 || b.alerts.shown[0].alert.id != id { return }
+    match b.alerts.shown[0].answer {
+        .Idle => b.alerts.shown.clear()
+        .Done { .. } => {}
+        _ => b.alerts.shown[0].gone = true
+    }
+}
+
+fn listed(items: Vec<badge.messages.Waiting>, id: str) -> bool {
+    for line in items {
+        if line.id == id { return true }
+    }
+    false
+}
+
+/// A list that holds everything that waits drops the alerts it no longer holds.
+pub fn badge.state.Badge.list_waiting(mut b: badge.state.Badge, move items: Vec<badge.messages.Waiting>, count: u16) {
+    if count.to_u64() == items.len() {
+        if b.alerts.next.len() > 0 && !listed(items, b.alerts.next[0].alert.id) { b.alerts.next.clear() }
+        if b.alerts.shown.len() > 0 && !listed(items, b.alerts.shown[0].alert.id) {
+            let id = b.alerts.shown[0].alert.id.clone()
+            b.alert_gone(id)
+        }
+    }
+    b.alerts.waiting = items
+    b.alerts.count = count
+}
+
+priv fn badge.state.Badge.alert_result(mut b: badge.state.Badge, now_ms: u64, id: str, outcome: badge.messages.Outcome) {
+    if b.alerts.shown.len() == 0 { return }
+    let closes = outcome == .Sent || outcome == .Allowed || outcome == .Refused || outcome == .AlreadyHandled
+    // A success that comes after the wait still counts; a late failure says nothing more.
+    let expected = match b.alerts.shown[0].answer {
+        .Waiting { .. } => true
+        .Idle => closes && b.alerts.shown[0].unanswered
+        _ => false
+    }
+    if b.alerts.shown[0].alert.id != id || !expected { return }
+    b.active_ms = now_ms
+    let note = outcome_note(outcome)
+    if closes || b.alerts.shown[0].gone {
+        b.alerts.shown[0].note = note
+        b.alerts.shown[0].answer = .Done { until: now_ms.saturating_add(RESULT_MS) }
+    } else {
+        b.alerts.shown[0].bring_back(note)
+    }
+}
+
+/// Ends the waits that are over.
+pub fn badge.state.Badge.alert_tick(mut b: badge.state.Badge, now_ms: u64) {
+    if b.alerts.shown.len() == 0 { return }
+    match b.alerts.shown[0].answer {
+        .Waiting { until, .. } if now_ms >= until => {
+            // The note has its time on screen before sleep.
+            b.active_ms = now_ms
+            b.give_back(outcome_note(.Failed))
+        }
+        .Done { until } if now_ms >= until => b.alerts.shown.clear()
+        _ => {}
+    }
+}
+
+/// The answer came to nothing: the question comes back, unless it was handled elsewhere.
+priv fn badge.state.Badge.give_back(mut b: badge.state.Badge, note: str) {
+    if b.alerts.shown.len() == 0 { return }
+    if b.alerts.shown[0].answer is .Waiting { .. } { b.alerts.shown[0].unanswered = true }
+    if b.alerts.shown[0].gone {
+        b.alerts.shown.clear()
+    } else {
+        b.alerts.shown[0].bring_back(note)
+    }
+}
+
+pub fn badge.state.Badge.awaits_result(b: badge.state.Badge) -> bool {
+    b.alerts.shown.len() > 0 && b.alerts.shown[0].answer is .Waiting { .. }
+}
+
+/// The badge falls asleep: a request it has shown stays in the list only. One that never
+/// reached the screen, held or waiting, will wake it.
+pub fn badge.state.Badge.drop_shown_alert(mut b: badge.state.Badge) {
+    if b.alerts.shown.len() > 0 && b.alerts.shown[0].rung { b.alerts.shown.clear() }
+}
+
+pub fn badge.state.Badge.forget_alerts(mut b: badge.state.Badge) {
+    let _ = b.cancel_dictation("")
+    b.alerts = Alerts.new()
+}
+
+/// The speaker plays, and has not been stuck for too long, as for sleep.
+pub fn badge.state.Badge.hear_speaker(mut b: badge.state.Badge, now_ms: u64) {
+    b.speaker_busy = match b.playing {
+        .Some(since) => now_ms.saturating_sub(since) < badge.state.PLAYING_LIMIT_MS
+        .None => false
+    }
+}
+
+/// The visible alert, once it has been there long enough for a touch to mean it.
+priv fn badge.state.Badge.touched_alert(b: badge.state.Badge, now_ms: u64) -> Option<view Held> needs { badge.network.Radio } {
+    let .Some(held) = b.visible_alert() else { return .None }
+    let .Some(since) = held.since else { return .None }
+    if now_ms.saturating_sub(since) < TOUCH_GUARD_MS { return .None }
+    .Some(held)
+}
+
+pub fn badge.state.Badge.alert_gesture(mut b: badge.state.Badge, now_ms: u64, gesture: badge.gesture.Gesture) needs { badge.network.Radio } {
+    if gesture is .Tap(_, _) { b.open_alert(now_ms) }
+}
+
+/// The first touch on an alert: it opens and chooses nothing.
+pub fn badge.state.Badge.open_alert(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    b.tick(now_ms)
+    b.active_ms = now_ms
+    if b.screen() != .Alert || b.touched_alert(now_ms).is_none() { return }
+    if b.alerts.shown[0].alert.ask is .Message { .. } {
+        if !b.linked {
+            b.alerts.shown[0].note = NO_PHONE.clone()
+            return
+        }
+        let alert = b.alerts.shown[0].alert.clone()
+        b.open_chat(alert)
+        return
+    }
+    b.alerts.shown[0].opened = true
+    b.alerts.shown[0].since = .Some(now_ms)
+}
+
+/// Makes the chat of a message the current one, and closes its alert.
+priv fn badge.state.Badge.select_chat(mut b: badge.state.Badge, alert: badge.messages.Alert) needs { badge.network.Radio } {
+    let chat: str = match alert.ask {
+        .Message { chat, .. } => chat.clone()
+        _ => return
+    }
+    b.cut_voice()
+    b.close_message(chat)
+    b.drop_line(alert.id)
+    b.start_over(alert.title.clone())
+    b.current = .Some(chat.clone())
+    b.send(.Select(chat.clone()))
+}
+
+priv fn badge.state.Badge.open_chat(mut b: badge.state.Badge, alert: badge.messages.Alert) needs { badge.network.Radio } {
+    b.select_chat(alert)
+    b.send(.AskMessages)
+    b.browse(.Some(.Messages))
+}
+
+fn of_chat(held: Vec<Held>, chat: str) -> bool {
+    if held.len() == 0 { return false }
+    match held[0].alert.ask {
+        .Message { chat: c, .. } => c == chat
+        _ => false
+    }
+}
+
+/// The chat is being read: its alert has nothing left to say.
+pub fn badge.state.Badge.close_message(mut b: badge.state.Badge, chat: str) {
+    if of_chat(b.alerts.shown, chat) {
+        let id = b.alerts.shown[0].alert.id.clone()
+        b.alerts.shown.clear()
+        b.drop_line(id)
+    }
+    if of_chat(b.alerts.next, chat) {
+        let id = b.alerts.next[0].alert.id.clone()
+        b.alerts.next.clear()
+        b.drop_line(id)
+    }
+}
+
+/// The line of a message that was opened leaves the list without waiting for the phone.
+priv fn badge.state.Badge.drop_line(mut b: badge.state.Badge, id: str) {
+    let before = b.alerts.waiting.len()
+    b.alerts.waiting.retain { line => line.id != id || line.kind != .Message }
+    if b.alerts.waiting.len() < before && b.alerts.count > 0 { b.alerts.count -= 1 }
+}
+
+/// A button over an alert: like a touch, ignored just after what it acts on has changed.
+pub fn badge.state.Badge.alert_button(mut b: badge.state.Badge, now_ms: u64, button: badge.state.Button) needs { badge.network.Radio } {
+    if b.touched_alert(now_ms).is_none() { return }
+    match button {
+        .Pwr => b.alert_pwr(now_ms)
+        .Boot => b.ignore_alert(now_ms)
+    }
+}
+
+/// PWR over an alert. It never allows anything.
+priv fn badge.state.Badge.alert_pwr(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    if b.alerts.shown.len() == 0 { return }
+    if !(b.alerts.shown[0].answer is .Idle) || b.alerts.shown[0].alert.ask is .Permission { .. } { return }
+    if !b.linked {
+        b.alerts.shown[0].note = NO_PHONE.clone()
+        return
+    }
+    let question: Option<u8> = match b.alerts.shown[0].alert.ask {
+        .Question { index, .. } => .Some(index)
+        _ => .None
+    }
+    match question {
+        .Some(index) => {
+            b.alerts.shown[0].opened = true
+            b.alerts.shown[0].note = ""
+            let id = b.alerts.shown[0].alert.id.clone()
+            b.dictate(now_ms, id, index)
+        }
+        .None => {
+            let alert = b.alerts.shown[0].alert.clone()
+            b.select_chat(alert)
+            b.open_mic(now_ms)
+        }
+    }
+}
+
+priv fn badge.state.Badge.dictate(mut b: badge.state.Badge, now_ms: u64, id: str, question: u8) needs { badge.network.Radio } {
+    let back = Back { screen: b.screen, turn: b.turn, sent: b.sent }
+    b.sent = .None
+    // The page or the confirmation under the alert would hide the microphone.
+    b.leave_browsing()
+    let turn = b.start_take(now_ms)
+    if b.alerts.shown.len() > 0 { b.alerts.shown[0].answer = .Dictating { turn, back } }
+    b.send(.Dictate { turn, id: id.clone(), question })
+}
+
+/// Gives the screen back to the exchange under a dictated take. The caller then says what
+/// becomes of the answer.
+priv fn badge.state.Badge.end_dictation(mut b: badge.state.Badge) {
+    if b.alerts.shown.len() == 0 { return }
+    let answer = b.alerts.shown[0].answer
+    let .Dictating { back, .. } = answer else { return }
+    b.alerts.shown[0].since = .None
+    b.screen = back.screen
+    b.turn = back.turn
+    b.sent = back.sent
+}
+
+priv fn badge.state.Badge.dictated_turn(b: badge.state.Badge) -> Option<u32> {
+    if b.alerts.shown.len() == 0 { return .None }
+    match b.alerts.shown[0].answer {
+        .Dictating { turn, .. } => .Some(turn)
+        _ => .None
+    }
+}
+
+/// The end of a dictated take: sent if something was said, dropped otherwise. `false` when
+/// the take is not a dictated one.
+pub fn badge.state.Badge.close_dictation(mut b: badge.state.Badge, now_ms: u64, spoken: bool) -> bool needs { badge.network.Radio } {
+    let .Some(turn) = b.dictated_turn() else { return false }
+    if !spoken {
+        let _ = b.cancel_dictation("")
+        b.chime(.Cancelled)
+    } else {
+        b.send(.Send(turn))
+        b.end_dictation()
+        if b.alerts.shown.len() > 0 {
+            b.alerts.shown[0].note = ""
+            b.alerts.shown[0].chosen = ""
+            b.alerts.shown[0].answer = .Waiting { turn: .Some(turn), until: now_ms.saturating_add(DICTATED_WAIT_MS) }
+        }
+        b.chime(.Sent)
+    }
+    b.present_alert(now_ms)
+    true
+}
+
+pub fn badge.state.Badge.cancel_dictation(mut b: badge.state.Badge, note: str) -> bool {
+    let .Some(turn) = b.dictated_turn() else { return false }
+    b.send(.Discard(turn))
+    b.end_dictation()
+    b.give_back(note)
+    true
+}
+
+/// The phone gave up on a dictated take. `false` when `turn` is not one.
+pub fn badge.state.Badge.dictation_failed(mut b: badge.state.Badge, turn: u32, failure: badge.messages.Failure) -> bool {
+    if b.dictated_turn() == .Some(turn) { return b.cancel_dictation(failure_note(failure)) }
+    if b.alerts.shown.len() == 0 { return false }
+    let awaited = match b.alerts.shown[0].answer {
+        .Waiting { turn: t, .. } => t == .Some(turn)
+        _ => false
+    }
+    if awaited { b.give_back(failure_note(failure)) }
+    awaited
+}
+
+/// What the exchange under a dictation learns meanwhile goes to what the take gives back.
+/// `false` when the message is not about that exchange.
+pub fn badge.state.Badge.under_dictation(mut b: badge.state.Badge, now_ms: u64, message: badge.messages.FromPhone) -> bool {
+    if b.alerts.shown.len() == 0 { return false }
+    let answer = b.alerts.shown[0].answer
+    let .Dictating { back, turn } = answer else { return false }
+    let under = back
+    match message {
+        .Understood(t, heard) => {
+            if under.turn != .Some(t) { return false }
+            b.heard = heard.clone()
+        }
+        .Answer { turn: t, text, cut } => {
+            if under.turn != .Some(t) { return false }
+            b.text = text.clone()
+            b.cut = cut
+            under.screen = .Answer
+            b.active_ms = now_ms
+        }
+        .Approval(t) => {
+            if under.turn != .Some(t) { return false }
+            under.screen = .Approval
+            b.active_ms = now_ms
+        }
+        .Failed(t, failure) => {
+            if under.turn != .Some(t) { return false }
+            under.screen = .Failure(failure)
+            under.turn = .None
+            b.call_open = false
+            b.active_ms = now_ms
+        }
+        _ => return false
+    }
+    b.alerts.shown[0].answer = .Dictating { turn, back: under }
+    true
+}
+
+/// An answer under way is lost with the link.
+pub fn badge.state.Badge.alert_link_lost(mut b: badge.state.Badge) {
+    b.alerts.requested = .None
+    if !b.cancel_dictation(NO_PHONE) && b.awaits_result() { b.give_back(NO_PHONE) }
+}
+
+/// Sends a choice or a decision, once, if the phone is there.
+priv fn badge.state.Badge.answer_alert(mut b: badge.state.Badge, now_ms: u64, move message: badge.messages.ToPhone) {
+    if b.alerts.shown.len() == 0 { return }
+    if !b.linked {
+        b.alerts.shown[0].note = NO_PHONE.clone()
+        return
+    }
+    b.alerts.shown[0].note = ""
+    b.alerts.shown[0].answer = .Waiting { turn: .None, until: now_ms.saturating_add(CHOICE_WAIT_MS) }
+    b.send(message)
+}
+
+/// Whether a touch on a button may answer the alert now.
+priv fn badge.state.Badge.answerable(mut b: badge.state.Badge, now_ms: u64) -> bool needs { badge.network.Radio } {
+    b.tick(now_ms)
+    b.active_ms = now_ms
+    match b.touched_alert(now_ms) {
+        .Some(held) => held.opened && held.answer is .Idle
+        .None => false
+    }
+}
+
+/// A choice of the question, ranked from 0.
+pub fn badge.state.Badge.pick_choice(mut b: badge.state.Badge, now_ms: u64, choice: u64) needs { badge.network.Radio } {
+    if !b.answerable(now_ms) || choice > 255 { return }
+    let picked: Option<(u8, str)> = match b.alerts.shown[0].alert.ask {
+        .Question { index, choices, .. } => if choice < choices.len() {
+            .Some((index, choices[choice].label.clone()))
+        } else {
+            .None
+        }
+        _ => .None
+    }
+    let .Some(found) = picked else { return }
+    let id = b.alerts.shown[0].alert.id.clone()
+    b.answer_alert(now_ms, .Choose { id, question: found.0, choice: choice.to_u8() })
+    if b.alerts.shown.len() > 0 { b.alerts.shown[0].chosen = found.1.clone() }
+}
+
+pub fn badge.state.Badge.decide(mut b: badge.state.Badge, now_ms: u64, allow: bool) needs { badge.network.Radio } {
+    let allowed = b.can_allow()
+    if !b.answerable(now_ms) { return }
+    if !(b.alerts.shown[0].alert.ask is .Permission { .. }) || (allow && !allowed) { return }
+    let id = b.alerts.shown[0].alert.id.clone()
+    b.answer_alert(now_ms, .Decide { id, allow })
+}
+
+/// The scene shows the end of the permission. No touch is needed for that.
+pub fn badge.state.Badge.read_to_end(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    b.tick(now_ms)
+    if b.screen() == .Permission && b.alerts.shown.len() > 0 { b.alerts.shown[0].read = true }
+}
+
+/// A permission that is whole, drawable and read to its end.
+pub fn badge.state.Badge.can_allow(b: badge.state.Badge) -> bool needs { badge.network.Radio } {
+    match b.visible_alert() {
+        .Some(held) => held.answer is .Idle && held.whole() && held.read
+        .None => false
+    }
+}
+
+/// BOOT over an alert closes it; the request stays in the list.
+priv fn badge.state.Badge.ignore_alert(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    // The result of an answer in flight is still to be shown; the wait is bounded.
+    if b.awaits_result() { return }
+    b.alerts.shown.clear()
+    // The one behind it is new on screen.
+    b.present_alert(now_ms)
+}
+
+/// A line of the waiting list: asks the phone what it holds.
+pub fn badge.state.Badge.open_waiting(mut b: badge.state.Badge, now_ms: u64, row: u64) needs { badge.network.Radio } {
+    b.tick(now_ms)
+    b.active_ms = now_ms
+    let visible = b.screen()
+    let listing = visible == .Home || visible == .Conversations
+    if row >= b.alerts.waiting.len() || !listing || !b.linked { return }
+    let id = b.alerts.waiting[row].id.clone()
+    b.alerts.requested = .Some(id.clone())
+    b.send(.OpenAlert(id))
+}
+
+/// Whether "Autoriser" may ever be offered for the permission on screen.
+pub fn badge.state.Badge.allowable(b: badge.state.Badge) -> bool needs { badge.network.Radio } {
+    match b.visible_alert() {
+        .Some(held) => held.whole()
+        .None => false
+    }
+}
+
+/// Once the request is answered for good: the label of the choice sent, or "".
+pub fn badge.state.Badge.answered_with(b: badge.state.Badge) -> Option<view str> needs { badge.network.Radio } {
+    let .Some(held) = b.visible_alert() else { return .None }
+    if held.answer is .Done { .. } { .Some(held.chosen) } else { .None }
+}
+
+/// The alert on screen, what became of its answer, and whether it still takes one.
+pub fn badge.state.Badge.alert_view(b: badge.state.Badge) -> (Option<view badge.messages.Alert>, view str, bool) needs { badge.network.Radio } {
+    match b.visible_alert() {
+        .Some(held) => (.Some(held.alert), held.note, held.answer is .Waiting { .. } | .Done { .. })
+        .None => (.None, "", false)
+    }
+}

@@ -1,0 +1,123 @@
+//! The flash chip, and a memory one that loses the power where a test chooses.
+namespace flash
+
+pub const SECTOR: u32 = 4096
+
+/// The chip refused an operation, or stopped in the middle of it.
+@derive(Copy, Show)
+pub struct Fault {}
+
+/// Absolute flash addresses. A read starts on a multiple of 4; a write takes a multiple of 4 bytes
+/// at a multiple of 4 and only clears bits; an erase covers whole sectors.
+pub service Flash {
+    /// The smallest read of the chip's driver, at most 4: the map looks for its page markers in
+    /// that many bytes. The chip of 1.2.0 answers 1; the mock flash that recorded the cases, 4.
+    fn read_size() -> u32;
+    fn read(at: u32, len: u32) -> Vec<u8> fails { flash.Fault };
+    fn write(at: u32, data: [u8]) fails { flash.Fault };
+    fn erase(from: u32, to: u32) fails { flash.Fault };
+}
+
+/// No cut is planned.
+priv const WHOLE: u64 = 0xffff_ffff_ffff_ffff
+
+pub struct Memory {
+    priv cells: Vec<std.cell.Cell<u8>>
+    /// Bytes still written or erased before the power goes, once.
+    priv left: std.cell.Cell<u64>
+    /// Every read fails.
+    priv deaf: std.cell.Cell<bool>
+    /// Every write fails, and every erase.
+    priv no_write: std.cell.Cell<bool>
+    priv no_erase: std.cell.Cell<bool>
+    priv read_size: u32
+}
+
+/// A blank chip.
+pub fn Memory.new(size: u64, read_size: u32) -> Memory {
+    let cells = Vec.with_capacity<std.cell.Cell<u8>>(size)
+    for _ in 0..size { cells.push(std.cell.Cell.new(0xff)) }
+    Memory { cells, left: std.cell.Cell.new(WHOLE), deaf: std.cell.Cell.new(false), no_write: std.cell.Cell.new(false),
+        no_erase: std.cell.Cell.new(false), read_size }
+}
+
+/// Changes bytes directly, without the rules of the chip.
+pub fn Memory.poke(m: Memory, at: u64, bytes: [u8]) {
+    for i in 0..bytes.len() { m.cells[at + i].set(bytes[i]) }
+}
+
+pub fn Memory.bytes(m: Memory) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(m.cells.len())
+    for i in 0..m.cells.len() { out.push(m.cells[i].get()) }
+    out
+}
+
+/// The next byte after `count` written or erased ones fails, and the operation with it.
+pub fn Memory.cut_after(m: Memory, count: u64) {
+    m.left.set(count)
+}
+
+/// Restores the power. True when the planned cut never happened.
+pub fn Memory.restore(m: Memory) -> bool {
+    m.left.replace(WHOLE) != WHOLE
+}
+
+/// Every read fails from now on, or no longer.
+pub fn Memory.set_deaf(m: Memory, deaf: bool) {
+    m.deaf.set(deaf)
+}
+
+/// Every write fails from now on, or no longer.
+pub fn Memory.refuse_writes(m: Memory, refused: bool) {
+    m.no_write.set(refused)
+}
+
+/// Every erase fails from now on, or no longer.
+pub fn Memory.refuse_erases(m: Memory, refused: bool) {
+    m.no_erase.set(refused)
+}
+
+priv fn spend(m: Memory) fails { Fault } {
+    let left = m.left.get()
+    if left == WHOLE { return }
+    if left == 0 {
+        m.left.set(WHOLE)
+        fail Fault {}
+    }
+    m.left.set(left - 1)
+}
+
+priv fn inside(m: Memory, at: u32, len: u64) fails { Fault } {
+    if at % 4 != 0 || at.to_u64() + len > m.cells.len() { fail Fault {} }
+}
+
+pub layer Flash.Memory(chip: view Memory): Flash {
+    fn read_size() -> u32 { chip.read_size }
+
+    fn read(at: u32, len: u32) -> Vec<u8> fails { flash.Fault } {
+        inside(chip, at, len.to_u64())?
+        if chip.deaf.get() { fail Fault {} }
+        let out = Vec.with_capacity<u8>(len.to_u64())
+        for i in 0..len.to_u64() { out.push(chip.cells[at.to_u64() + i].get()) }
+        out
+    }
+
+    fn write(at: u32, data: [u8]) fails { flash.Fault } {
+        inside(chip, at, data.len())?
+        if chip.no_write.get() || data.len() % 4 != 0 { fail Fault {} }
+        for i in 0..data.len() {
+            spend(chip)?
+            let cell = at.to_u64() + i
+            chip.cells[cell].set(chip.cells[cell].get() & data[i])
+        }
+    }
+
+    fn erase(from: u32, to: u32) fails { flash.Fault } {
+        if chip.no_erase.get() || from % SECTOR != 0 || to % SECTOR != 0 || from > to { fail Fault {} }
+        inside(chip, from, (to - from).to_u64())?
+        for i in from.to_u64()..to.to_u64() {
+            spend(chip)?
+            chip.cells[i].set(0xff)
+        }
+    }
+}

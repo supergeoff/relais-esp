@@ -1,0 +1,315 @@
+//! Version and firmware asset of a GitHub release, read from the JSON that
+//! `GET /repos/supergeoff/relais-esp/releases/latest` returns.
+namespace badge.release
+
+/// Name of the firmware file in a release.
+pub const ASSET: str = "board-esp.bin"
+
+/// Deepest nesting of containers that the parser skips inside a member it does not read.
+priv const MAX_DEPTH: u8 = 16
+
+/// Version of the firmware, read from a tag such as `v0.2.1`.
+@derive(Copy, Eq, Ord)
+pub struct Version {
+    pub major: u16
+    pub minor: u16
+    pub patch: u16
+}
+
+/// Writes `0.2.1`, without the `v` of the tag, after what `out` holds.
+pub fn Version.push_to(v: Version, mut out: str) {
+    out.push_u64(v.major.to_u64())
+    out.push(".")
+    out.push_u64(v.minor.to_u64())
+    out.push(".")
+    out.push_u64(v.patch.to_u64())
+}
+
+pub fn Version.text(v: Version) -> str {
+    let out: str = ""
+    v.push_to(mut out)
+    out
+}
+
+/// Accepts `0.2.1` and `v0.2.1`. Each of the three fields must hold decimal digits that fit
+/// in a `u16`. Any suffix, an empty field or a larger number gives `None`.
+pub fn Version.parse(text: [u8]) -> Option<Version> {
+    let from: u64 = if text.len() > 0 && text[0] == 'v' { 1 } else { 0 }
+    let .Some(fields) = badge.digits.version_triplet(text[from..text.len()]) else { return .None }
+    .Some(Version { major: fields.0, minor: fields.1, patch: fields.2 })
+}
+
+/// `Version.parse` of a text, for the version that the firmware holds of itself.
+pub fn parse_const(text: str) -> Option<Version> {
+    Version.parse(std.bytes.of_str(text).view_of())
+}
+
+/// Version, size and SHA-256 digest of the firmware asset of a release.
+@derive(Copy, Eq)
+pub struct Release {
+    pub version: Version
+    pub size: u32
+    pub digest: [u8; 32]
+}
+
+/// Why a release gives no usable firmware.
+@derive(Copy, Eq)
+pub enum ReleaseError {
+    /// The JSON is malformed or truncated.
+    Json
+    /// `tag_name` is missing or is not a version.
+    NoTag
+    /// No entry of `assets` is named `ASSET`, or its size is missing or is not an integer.
+    NoAsset
+    /// The entry has no `sha256:` digest followed by 64 hexadecimal digits.
+    NoDigest
+}
+
+/// Where a raw string lies in the input, between its quotes.
+@derive(Copy)
+priv struct Span {
+    from: u64
+    to: u64
+}
+
+/// Fields of an entry of `assets` that the release needs.
+@derive(Copy)
+priv struct Asset {
+    name: Option<Span> = .None
+    size: Option<u32> = .None
+    digest: Option<Span> = .None
+}
+
+/// Reads the version from the top-level `tag_name`, and the size and digest of the `ASSET`
+/// entry of the top-level `assets` array. Other fields are skipped, so their text never matches.
+pub fn parse_release(json: [u8]) -> Release fails { ReleaseError } {
+    let at: u64 = 0
+    let tag: Option<Span> = .None
+    let asset: Option<Asset> = .None
+    if enter(json, mut at, '{', '}')? {
+        loop {
+            let key = read_key(json, mut at)?
+            if is_text(json, key, "tag_name") {
+                tag = read_string_or_skip(json, mut at)?
+            } else if is_text(json, key, "assets") {
+                asset = read_assets(json, mut at)?
+            } else {
+                skip_value(json, mut at, 0)?
+            }
+            if !next_item(json, mut at, '}')? { break }
+        }
+    }
+    skip_ws(json, mut at)
+    if at != json.len() { fail ReleaseError.Json }
+    let version: Option<Version> = match tag {
+        .Some(t) => Version.parse(json[t.from..t.to])
+        .None => .None
+    }
+    let .Some(version) = version else { fail ReleaseError.NoTag }
+    let .Some(asset) = asset else { fail ReleaseError.NoAsset }
+    let .Some(size) = asset.size else { fail ReleaseError.NoAsset }
+    let .Some(named) = asset.digest else { fail ReleaseError.NoDigest }
+    let .Some(digest) = parse_digest(json[named.from..named.to]) else { fail ReleaseError.NoDigest }
+    Release { version, size, digest }
+}
+
+priv fn is_text(json: [u8], span: Span, text: str) -> bool {
+    if span.to - span.from != text.len() { return false }
+    for i in 0..text.len() {
+        if json[span.from + i] != text.byte(i) { return false }
+    }
+    true
+}
+
+/// The byte at `at`, or 0 past the end, which no rule of the reader accepts.
+priv fn peek(json: [u8], at: u64) -> u8 {
+    if at < json.len() { json[at] } else { 0 }
+}
+
+priv fn skip_ws(json: [u8], mut at: u64) {
+    while peek(json, at) == ' ' || peek(json, at) == '\t' || peek(json, at) == '\n' || peek(json, at) == '\r' {
+        at += 1
+    }
+}
+
+priv fn expect(json: [u8], mut at: u64, byte: u8) fails { ReleaseError } {
+    skip_ws(json, mut at)
+    if at >= json.len() || json[at] != byte { fail ReleaseError.Json }
+    at += 1
+}
+
+/// Opens an object or an array. Gives `false` when it is empty, and then consumes its
+/// closing bracket.
+priv fn enter(json: [u8], mut at: u64, open: u8, close: u8) -> bool fails { ReleaseError } {
+    expect(json, mut at, open)?
+    skip_ws(json, mut at)
+    if peek(json, at) == close {
+        at += 1
+        return false
+    }
+    true
+}
+
+/// Ends a member or an element. A comma means that another one follows, and the closing
+/// bracket means that none does.
+priv fn next_item(json: [u8], mut at: u64, close: u8) -> bool fails { ReleaseError } {
+    skip_ws(json, mut at)
+    let byte = peek(json, at)
+    at += 1
+    if byte == ',' { return true }
+    if byte == close { return false }
+    fail ReleaseError.Json
+}
+
+/// The raw bytes between the quotes. Escapes are skipped, not decoded, so the raw text is compared.
+priv fn read_string(json: [u8], mut at: u64) -> Span fails { ReleaseError } {
+    expect(json, mut at, '"')?
+    let from = at
+    while at < json.len() {
+        let byte = json[at]
+        at += 1
+        if byte == '"' { return Span { from, to: at - 1 } }
+        if byte == '\\' {
+            if at >= json.len() { fail ReleaseError.Json }
+            at += 1
+        }
+    }
+    fail ReleaseError.Json
+}
+
+/// The key of a member and the colon after it.
+priv fn read_key(json: [u8], mut at: u64) -> Span fails { ReleaseError } {
+    let key = read_string(json, mut at)?
+    expect(json, mut at, ':')?
+    key
+}
+
+priv fn is_digit(byte: u8) -> bool {
+    byte >= '0' && byte <= '9'
+}
+
+/// A run of number characters. The digits are not checked here.
+priv fn read_number(json: [u8], mut at: u64) -> Span {
+    let from = at
+    loop {
+        let byte = peek(json, at)
+        if !(is_digit(byte) || byte == '-' || byte == '+' || byte == '.' || byte == 'e' || byte == 'E') { break }
+        at += 1
+    }
+    Span { from, to: at }
+}
+
+/// Accepts `true`, `false` and `null`.
+priv fn read_literal(json: [u8], mut at: u64) fails { ReleaseError } {
+    let from = at
+    while peek(json, at) >= 'a' && peek(json, at) <= 'z' { at += 1 }
+    let word = Span { from, to: at }
+    if !(is_text(json, word, "true") || is_text(json, word, "false") || is_text(json, word, "null")) {
+        fail ReleaseError.Json
+    }
+}
+
+/// Skips one value of any kind. `depth` counts the containers that enclose it, which bounds
+/// the recursion whatever the input holds.
+priv fn skip_value(json: [u8], mut at: u64, depth: u8) fails { ReleaseError } {
+    skip_ws(json, mut at)
+    let byte = peek(json, at)
+    if byte == '"' {
+        let _ = read_string(json, mut at)?
+    } else if byte == '{' || byte == '[' {
+        if depth >= MAX_DEPTH { fail ReleaseError.Json }
+        let close: u8 = if byte == '{' { '}' } else { ']' }
+        if !enter(json, mut at, byte, close)? { return }
+        loop {
+            if byte == '{' { let _ = read_key(json, mut at)? }
+            skip_value(json, mut at, depth + 1)?
+            if !next_item(json, mut at, close)? { break }
+        }
+    } else if byte == '-' || is_digit(byte) {
+        let _ = read_number(json, mut at)
+    } else if byte == 't' || byte == 'f' || byte == 'n' {
+        read_literal(json, mut at)?
+    } else {
+        fail ReleaseError.Json
+    }
+}
+
+/// A string value, or `None` after skipping a value that is not a string.
+priv fn read_string_or_skip(json: [u8], mut at: u64) -> Option<Span> fails { ReleaseError } {
+    skip_ws(json, mut at)
+    if peek(json, at) == '"' { return .Some(read_string(json, mut at)?) }
+    skip_value(json, mut at, 0)?
+    .None
+}
+
+/// An integer that fits in a `u32`. Any other value is skipped and gives `None`.
+priv fn read_u32_or_skip(json: [u8], mut at: u64) -> Option<u32> fails { ReleaseError } {
+    skip_ws(json, mut at)
+    if is_digit(peek(json, at)) {
+        let number = read_number(json, mut at)
+        return badge.digits.number(json[number.from..number.to])
+    }
+    skip_value(json, mut at, 0)?
+    .None
+}
+
+/// Reads the `assets` array and returns its first entry named `ASSET`. Every entry is read
+/// to the end, so a truncated array is always an error.
+priv fn read_assets(json: [u8], mut at: u64) -> Option<Asset> fails { ReleaseError } {
+    let found: Option<Asset> = .None
+    skip_ws(json, mut at)
+    if peek(json, at) != '[' {
+        skip_value(json, mut at, 0)?
+        return .None
+    }
+    if enter(json, mut at, '[', ']')? {
+        loop {
+            let entry = read_asset(json, mut at)?
+            if found.is_none() && entry.name is .Some(name) && is_text(json, name, ASSET) {
+                found = .Some(entry)
+            }
+            if !next_item(json, mut at, ']')? { break }
+        }
+    }
+    found
+}
+
+/// One entry of `assets`. An entry that is not an object has no fields.
+priv fn read_asset(json: [u8], mut at: u64) -> Asset fails { ReleaseError } {
+    let asset = Asset {}
+    skip_ws(json, mut at)
+    if peek(json, at) != '{' {
+        skip_value(json, mut at, 0)?
+    } else if enter(json, mut at, '{', '}')? {
+        loop {
+            let key = read_key(json, mut at)?
+            if is_text(json, key, "name") {
+                asset.name = read_string_or_skip(json, mut at)?
+            } else if is_text(json, key, "size") {
+                asset.size = read_u32_or_skip(json, mut at)?
+            } else if is_text(json, key, "digest") {
+                asset.digest = read_string_or_skip(json, mut at)?
+            } else {
+                skip_value(json, mut at, 0)?
+            }
+            if !next_item(json, mut at, '}')? { break }
+        }
+    }
+    asset
+}
+
+/// Reads `sha256:` followed by 64 hexadecimal digits, in upper or lower case.
+priv fn parse_digest(text: [u8]) -> Option<[u8; 32]> {
+    let prefix = "sha256:"
+    if text.len() != prefix.len() + 64 { return .None }
+    for i in 0..prefix.len() {
+        if text[i] != prefix.byte(i) { return .None }
+    }
+    let digest: [u8; 32] = [0; 32]
+    for i in 0..32u64 {
+        let .Some(high) = badge.digits.hex_digit(text[prefix.len() + 2 * i]) else { return .None }
+        let .Some(low) = badge.digits.hex_digit(text[prefix.len() + 2 * i + 1]) else { return .None }
+        digest[i] = (high << 4) | low
+    }
+    .Some(digest)
+}

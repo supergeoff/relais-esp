@@ -1,0 +1,72 @@
+namespace tool
+
+const RATE: f64 = 16000.0
+/// Level 3 of 4 of the board: louder saturates its own microphone.
+const PEAK: f64 = 4096.0
+/// Each note starts lower by this part of its pitch, and rises in this many seconds.
+const GLIDE: f64 = 0.35
+const GLIDE_TIME: f64 = 0.018
+
+struct Chime {
+    name: str
+    blocks: u64
+    decay: f64
+    fade: f64
+    /// Hertz, start in seconds.
+    notes: Vec<(f64, f64)>
+}
+
+/// A drop of water in a glass, for the badge and the phone.
+fn chimes() -> Vec<Chime> {
+    [
+        Chime { name: "open", blocks: 10, decay: 0.075, fade: 0.05, notes: [(1175.0, 0.0), (1760.0, 0.075)] },
+        Chime { name: "sent", blocks: 30, decay: 0.105, fade: 0.12, notes: [(1175.0, 0.0), (1480.0, 0.085), (1976.0, 0.17)] },
+        Chime { name: "cancelled", blocks: 28, decay: 0.105, fade: 0.12, notes: [(1568.0, 0.0), (1047.0, 0.11)] },
+        Chime { name: "alert", blocks: 40, decay: 0.13, fade: 0.12, notes: [(1319.0, 0.0), (1976.0, 0.22)] },
+    ]
+}
+
+/// Raw PCM, 16 bit little-endian mono at 16 kHz, whole 20 ms blocks.
+fn chime_pcm(chime: Chime) -> Vec<u8> {
+    // Ratio to the note, gain, and decay relative to the note's.
+    let partials: [(f64, f64, f64); 3] = [(1.0, 1.0, 1.0), (1.005, 0.2, 1.0), (2.76, 0.18, 0.35)]
+    let len = chime.blocks * 320
+    let wave: Vec<f64> = Vec.filled<f64>(len, 0.0)
+    for note in chime.notes {
+        let (hertz, start) = note
+        for partial in partials {
+            let (ratio, gain, length) = partial
+            let phase: f64 = 0.0
+            let first = std.f64.floor(start * RATE + 0.5).to_u64()
+            for i in first..len {
+                let t = i.to_f64() / RATE - start
+                phase += (2.0 * std.f64.PI * hertz * ratio * (1.0 - GLIDE * std.f64.exp((0.0 - t) / GLIDE_TIME))) / RATE
+                wave[i] = wave[i] + gain * std.f64.min(1.0, t / 0.002) * std.f64.exp((0.0 - t) / (chime.decay * length)) * std.f64.sin(phase)
+            }
+        }
+    }
+    let top: f64 = 0.0
+    for i in 0..len {
+        wave[i] = wave[i] * std.f64.min(1.0, (len - 1 - i).to_f64() / (chime.fade * RATE))
+        top = std.f64.max(top, std.f64.max(wave[i], 0.0 - wave[i]))
+    }
+    let out = std.bytes.Bytes.with_capacity(len * 2)
+    for v in wave {
+        let sample = std.f64.floor((v / top) * PEAK + 0.5).to_i16()
+        let low: i16 = sample & 255
+        let high: i16 = (sample >> 8) & 255
+        out.push_byte(low.to_u8())
+        out.push_byte(high.to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Writes the four chimes into the folder given.
+fn write_chimes(args: Vec<str>) -> u8 needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Without a folder the script wrote into `undefined/`, and so failed where there is none.
+    let folder = args.get_cloned(0).unwrap_or("undefined")
+    for chime in chimes() {
+        std.sys.Fs.write("$folder/${chime.name}.pcm", chime_pcm(chime))?
+    }
+    0
+}

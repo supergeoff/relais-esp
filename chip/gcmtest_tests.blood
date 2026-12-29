@@ -1,0 +1,6 @@
+namespace chip.gcmtest
+
+test "gcmtest: the digest expected of the chip is the one of std.crypto" {
+    let found = digest(1, MESSAGES)
+    assert found == EXPECTED
+}

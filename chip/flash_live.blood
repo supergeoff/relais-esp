@@ -1,0 +1,27 @@
+namespace chip.net
+
+// La flash de la puce vue par `flash.Flash`, et l'adresse de l'image qui tourne.
+
+/// Première entrée de la table de la MMU : la page de flash que le chargeur a mise en tête des
+/// constantes, au début de la partition démarrée.
+const MMU_TABLE: u32 = 0x600c5000
+
+pub fn booted_offset() -> u32 needs { chip.Chip } { (chip.Chip.read(MMU_TABLE) & 0x3fff) << 16 }
+
+pub layer FlashChip: flash.Flash needs { chip.Chip } {
+    fn read_size() -> u32 { 1 }
+    fn read(at: u32, len: u32) -> Vec<u8> fails { flash.Fault } {
+        let .Some(data) = chip.kernel.flash_read(at, len) else { fail flash.Fault {} }
+        data
+    }
+    fn write(at: u32, data: [u8]) fails { flash.Fault } {
+        if !chip.kernel.flash_write(at, data) { fail flash.Fault {} }
+    }
+    fn erase(from: u32, to: u32) fails { flash.Fault } {
+        let at = from
+        while at < to {
+            if !chip.kernel.flash_erase_sector(at) { fail flash.Fault {} }
+            at += flash.SECTOR
+        }
+    }
+}

@@ -1,0 +1,99 @@
+namespace chip.touch
+
+// Les tests de src/bin/main/board_bus.rs sur la lecture en deux temps, puis ceux du décodage.
+
+priv const FRAME: [u8; 15] = [6, 20, 21, 0, 30, 1, 0xab, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// Note les appels ; échoue à l'étape nommée (1 écriture, 2 lecture).
+priv layer chip.i2c.Bus.Fake(failure: u64): chip.i2c.Bus needs { chip.Tape } {
+    fn write(address: u8, data: [u8]) fails { chip.i2c.I2cError } {
+        let line = "write ${address.to_u64()}"
+        for b in data { line.push(" ${b.to_u64()}") }
+        chip.Tape.note(line)
+        if failure == 1 { fail chip.i2c.I2cError.Nack }
+    }
+    fn read(address: u8, mut into: [u8]) fails { chip.i2c.I2cError } {
+        chip.Tape.note("read ${address.to_u64()} ${into.len()}")
+        if failure == 2 { fail chip.i2c.I2cError.Nack }
+        for i in 0..into.len() { into[i] = FRAME[i] }
+    }
+    fn write_read(address: u8, data: [u8], mut into: [u8]) fails { chip.i2c.I2cError } {
+        chip.Tape.note("write_read ${address.to_u64()} ${data.len()} ${into.len()}")
+    }
+}
+
+priv layer Lines.Fake: Lines needs { chip.Tape } {
+    fn reset(high: bool) { chip.Tape.note("reset ${high}") }
+    fn wait_ms(ms: u32) { chip.Tape.note("wait ${ms.to_u64()}") }
+}
+
+priv fn square() -> ChipInfo {
+    ChipInfo { chip_type: 0x9217, resolution_x: 466, resolution_y: 466, project_id: 0, fw_version: 1, checksum: 0 }
+}
+
+test "touch: the Waveshare report is read in two steps without an ACK write" {
+    provide { chip.Tape.Memory } {
+        let report: [u8; 15] = [0xff; 15]
+        let ok = provide { chip.i2c.Bus.Fake(0), Lines.Fake } {
+            (try read_report(mut report)) is .Ok(_)
+        }
+        assert ok
+        assert chip.Tape.holds(0, "write 90 208 0; wait 2; read 90 10")
+        for i in 0..15u64 { assert report[i] == (if i < 10 { FRAME[i] } else { 0 }) }
+    }
+}
+
+test "touch: a failed step of the split read stops there and cancels the contact" {
+    for (failure, calls) in [(1u64, "write 90 208 0"), (2u64, "write 90 208 0; wait 2; read 90 10")] {
+        provide { chip.Tape.Memory } {
+            let pointer = badge.touch.Pointer.new()
+            let _ = pointer.update([.Some((0, 1, 2)), .None])
+            let (event, error) = provide { chip.i2c.Bus.Fake(failure), Lines.Fake } {
+                poll(mut pointer, square())
+            }
+            assert event == .Some(.Cancel)
+            assert error == .Some(chip.i2c.I2cError.Nack)
+            assert chip.Tape.holds(0, calls)
+        }
+    }
+}
+
+test "touch: init resets then reads the chip in the order of the driver" {
+    provide { chip.Tape.Memory } {
+        let outcome = provide { chip.i2c.Bus.Fake(0), Lines.Fake } {
+            match try init() {
+                .Ok(_) => "ok",
+                .Err(e) => if e == .InvalidCheckCode { "check" } else { "other" },
+            }
+        }
+        // Le bus factice répond des zéros : le code de contrôle est refusé.
+        assert outcome == "check"
+        assert chip.Tape.holds(0, "reset false; wait 10; reset true; wait 100; write 90 209 1; wait 10; write_read 90 2 4; write_read 90 2 4; write_read 90 2 4; write_read 90 2 8")
+    }
+}
+
+test "touch: coordinates are mirrored within the panel, ends included" {
+    assert axis(0, 466, 466) == 466
+    assert axis(465, 466, 466) == 1
+    assert axis(600, 466, 466) == 0
+    // Mise à l'échelle avant le miroir, puis résolution inconnue.
+    assert axis(10, 100, 200) == 180
+    assert axis(300, 0, 240) == 0
+}
+
+test "touch: only a well formed report of a held finger is a contact" {
+    let report: [u8; 15] = [0x06, 0x16, 0x19, 0xdf, 0, 1, 0xab, 0, 0, 0, 0, 0, 0, 0, 0]
+    // Brut (365, 415), comme le rapport lu dans l'émulateur.
+    assert decode(report, square()) == .Some((0, 101, 51))
+    for (at, byte) in [(0u64, 0u8), (0u64, 0xabu8), (6u64, 0u8), (4u64, 0x80u8), (5u64, 0u8), (5u64, 3u8), (0u64, 0x26u8), (0u64, 0x00u8)] {
+        let bad: [u8; 15] = report
+        bad[at] = byte
+        assert decode(bad, square()) == .None
+    }
+}
+
+test "touch: an event survives its queue word" {
+    for event in [badge.touch.Event.Press(465, 0), badge.touch.Event.Move(12, 465), badge.touch.Event.Release(1, 2), badge.touch.Event.Cancel] {
+        assert decode_event(encode(event)) == event
+    }
+}

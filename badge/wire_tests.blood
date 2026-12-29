@@ -1,0 +1,325 @@
+namespace badge.wire
+
+priv fn unhex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len() / 2)
+    let bytes: [u8] = text
+    for i in 0..text.len() / 2 {
+        let high = badge.digits.hex_digit(bytes[2 * i]) ?? 0
+        let low = badge.digits.hex_digit(bytes[2 * i + 1]) ?? 0
+        out.push(high * 16 + low)
+    }
+    out
+}
+
+priv fn add_all(mut r: Reassembly, parts: Vec<Vec<u8>>) -> Vec<str> {
+    let read: Vec<str> = []
+    for part in parts {
+        if r.add(part.view_of()) is .Some(message) { read.push(message) }
+    }
+    read
+}
+
+priv fn read_all(parts: Vec<Vec<u8>>) -> Vec<str> {
+    let r = Reassembly.new()
+    add_all(mut r, parts)
+}
+
+test "wire: matches the shared vectors" {
+    let r = Reassembly.new()
+    let short: Vec<str> = [SHORT_FRAGMENT1.clone()]
+    let long: Vec<str> = [LONG_FRAGMENT1.clone(), LONG_FRAGMENT2.clone(), LONG_FRAGMENT3.clone()]
+    for (hex, fragments_hex) in [(SHORT_MESSAGE, short), (LONG_MESSAGE, long)] {
+        let bytes = unhex(hex)
+        let message = std.text.from_utf8_lossy(bytes.view_of())
+        let expected: Vec<Vec<u8>> = [unhex(one) for one in fragments_hex]
+        assert fragments(message, 247) == expected
+        assert add_all(mut r, expected) == [message]
+    }
+    assert LONG_MESSAGE.len() == 1200
+    let data: [u8; 160] = [0; 160]
+    for i in 0..160 { data[i] = i.to_u8() }
+    let state = badge.adpcm.Adpcm { predictor: -1234, index: 42 }
+    let frame = voice_frame(7, 258, state, data)
+    let shared = unhex(VOICE_FRAME)
+    assert shared.len() == 169
+    for i in 0..169 { assert frame[i] == shared[i] }
+}
+
+test "wire: accents survive the cut" {
+    let message = "a"
+    for _ in 0..30 { message.push("é€") }
+    let cut = fragments(message, 8)
+    // At least one fragment starts in the middle of a character.
+    let middle = false
+    for f in cut {
+        if (f[1] & 0xc0) == 0x80 { middle = true }
+        assert f.len() <= 5
+    }
+    assert middle
+    assert read_all(cut) == [message]
+}
+
+test "wire: a link without room still cuts by one byte" {
+    for mtu in [0u64, 4] {
+        assert read_all(fragments("ab", mtu)) == ["ab"]
+    }
+}
+
+test "wire: a lost fragment drops only its message" {
+    let first = fragments("abcdefghijkl", 8)
+    for lost in 0..first.len() {
+        let received = first.clone()
+        let _ = received.remove(lost)?
+        for f in fragments("mnopqrstuvwx", 8) { received.push(f.clone()) }
+        assert read_all(received) == ["mnopqrstuvwx"]
+    }
+}
+
+test "wire: a broken fragment drops only the message under way" {
+    let good = fragments("abcdefgh", 8)
+    let r = Reassembly.new()
+    let empty: Vec<u8> = []
+    let alone: Vec<u8> = [0x01]
+    for broken in [empty, alone] {
+        assert r.add(good[0].view_of()) == .None
+        assert r.add(broken.view_of()) == .None
+        assert r.add(good[1].view_of()) == .None
+    }
+    // Invalid UTF-8.
+    let invalid: Vec<u8> = [0xc0, 0xff]
+    assert r.add(invalid.view_of()) == .None
+    assert add_all(mut r, good) == ["abcdefgh"]
+}
+
+test "wire: a message over 32 KiB is dropped" {
+    let r = Reassembly.new()
+    let largest = "a".repeat(MAX_MESSAGE)
+    // More than 64 fragments: their number wraps.
+    for part in fragments(largest, 247) {
+        let read = r.add(part.view_of())
+        assert r.capacity() <= MAX_MESSAGE
+        if read is .Some(message) { assert message == largest }
+    }
+    assert read_all(fragments(largest, 247)) == [largest]
+    let over = "a".repeat(MAX_MESSAGE + 1)
+    assert add_all(mut r, fragments(over, 247)).len() == 0
+    assert r.capacity() == 0
+    assert add_all(mut r, fragments("b", 247)) == ["b"]
+}
+
+test "wire: the battery is written and the settings are read" {
+    assert encode(.Battery(82)) == r#"{"percent":82,"type":"battery"}"#
+    for beep in [false, true] {
+        let text = "{\"type\":\"settings\",\"beep\":$beep}"
+        assert decode(text) == .Some(.Settings { beep })
+    }
+    for bad in [r#"{"type":"settings"}"#, r#"{"type":"settings","beep":1}"#, "{"] {
+        assert decode(bad) == .None
+    }
+}
+
+test "wire: the hellos are written and read" {
+    assert encode_hello("a1") == r#"{"session":"a1","type":"hello","version":1}"#
+    assert decode_hello(r#"{"type":"hello","version":2}"#) == .Some(2)
+    for other in [r#"{"type":"link","version":1}"#, r#"{"type":"hello"}"#, "{"] {
+        assert decode_hello(other) == .None
+    }
+}
+
+test "wire: every message for the phone is written" {
+    assert encode(.Start(1)) == r#"{"turn":1,"type":"start"}"#
+    assert encode(.Send(2)) == r#"{"turn":2,"type":"send"}"#
+    assert encode(.Discard(3)) == r#"{"turn":3,"type":"discard"}"#
+    assert encode(.Mute(4)) == r#"{"turn":4,"type":"mute"}"#
+    assert encode(.Replay) == r#"{"type":"replay"}"#
+    assert encode(.Select("c1")) == r#"{"id":"c1","type":"select"}"#
+    assert encode(.NewConversation) == r#"{"type":"new_conversation"}"#
+    assert encode(.AskMessages) == r#"{"type":"ask_messages"}"#
+    assert encode(.ForgetPhone) == r#"{"type":"forget_phone"}"#
+}
+
+test "wire: every message of the phone is read" {
+    assert decode(r#"{"type":"link","on":true}"#) == .Some(.Link(true))
+    assert decode(r#"{"type":"phone","name":"Poco","can_replay":true}"#)
+        == .Some(.Phone { name: "Poco", can_replay: true })
+    assert decode(r#"{"type":"current","id":null,"title":"New"}"#)
+        == .Some(.Current { id: .None, title: "New" })
+    assert decode(r#"{"type":"current","id":"c1","title":"Tea"}"#)
+        == .Some(.Current { id: .Some("c1"), title: "Tea" })
+    assert decode(r#"{"type":"understood","turn":1,"text":"hi"}"#) == .Some(.Understood(1, "hi"))
+    assert decode(r#"{"type":"answer","turn":2,"text":"yes","cut":true}"#)
+        == .Some(.Answer { turn: 2, text: "yes", cut: true })
+    assert decode(r#"{"type":"speaking","turn":3,"on":false}"#) == .Some(.Speaking(3, false))
+    assert decode(r#"{"type":"approval","turn":4}"#) == .Some(.Approval(4))
+    assert decode(r#"{"type":"call_closed","turn":5}"#) == .Some(.CallClosed(5))
+    assert decode(r#"{"type":"pairing_code","code":123456}"#) == .Some(.PairingCode(.Some(123_456)))
+    assert decode(r#"{"type":"pairing_code","code":null}"#) == .Some(.PairingCode(.None))
+}
+
+test "wire: every failure is read" {
+    let expected: [(str, badge.messages.Failure); 7] = [
+        ("phone_missing", .PhoneMissing),
+        ("no_network", .NoNetwork),
+        ("link_lost", .LinkLost),
+        ("voice_unavailable", .VoiceUnavailable),
+        ("not_understood", .NotUnderstood),
+        ("model_failed", .ModelFailed),
+        ("session_expired", .SessionExpired),
+    ]
+    for i in 0..7 {
+        let json = "{\"type\":\"failed\",\"turn\":6,\"failure\":\"${expected[i].0}\"}"
+        assert decode(json) == .Some(.Failed(6, expected[i].1))
+    }
+}
+
+/// `count` copies of `one`, joined by commas.
+priv fn listed(one: str, count: u64) -> str {
+    let out = one.clone()
+    for _ in 1..count {
+        out.push(",")
+        out.push(one)
+    }
+    out
+}
+
+test "wire: the lists are read and bounded" {
+    let conversations = listed(r#"{"id":"c1","title":"Tea","when":"today"}"#, LISTED + 1)
+    let one = badge.messages.Conversation { id: "c1", title: "Tea", when: "today" }
+    let wanted: Vec<badge.messages.Conversation> = [one.clone() for _ in 0..LISTED]
+    assert decode("{\"type\":\"conversations\",\"items\":[$conversations]}")
+        == .Some(.Conversations(wanted))
+    let messages = listed(r#"{"mine":true,"text":"hi"}"#, SHOWN_MESSAGES + 1)
+    let said = badge.messages.Message { mine: true, text: "hi" }
+    let shown: Vec<badge.messages.Message> = [said.clone() for _ in 0..SHOWN_MESSAGES]
+    assert decode("{\"type\":\"messages\",\"items\":[$messages]}") == .Some(.Messages(shown))
+}
+
+priv fn alert(id: str, title: str, sound: bool, move ask: badge.messages.Ask) -> Option<badge.messages.FromPhone> {
+    .Some(.Alert(badge.messages.Alert { id: id.clone(), title: title.clone(), sound, ask }))
+}
+
+priv fn line(id: str, kind: badge.messages.Kind, title: str, said: str) -> badge.messages.Waiting {
+    badge.messages.Waiting { id: id.clone(), kind, title: title.clone(), text: said.clone() }
+}
+
+priv fn result(id: str, how: badge.messages.Outcome) -> Option<badge.messages.FromPhone> {
+    .Some(.AlertResult(id.clone(), how))
+}
+
+priv fn choice_of(label: str, detail: str) -> badge.messages.Choice {
+    badge.messages.Choice { label: label.clone(), detail: detail.clone() }
+}
+
+/// The same members, in any order.
+priv fn same_object(a: str, b: str) -> bool {
+    let left: Option<std.json.Value> = try std.json.Value.parse(a)
+    let right: Option<std.json.Value> = try std.json.Value.parse(b)
+    let .Some(x) = left else { return false }
+    let .Some(y) = right else { return false }
+    let .Object { keys, values } = x else { return false }
+    if y.len() != keys.len() { return false }
+    for i in 0..keys.len() {
+        let .Some(found) = y.get_view(keys.get(i)) else { return false }
+        if found != values.get(i) { return false }
+    }
+    true
+}
+
+test "wire: every alert message round trips" {
+    let question: badge.messages.Ask = .Question {
+        index: 0, count: 2, text: "Quel jour ?",
+        choices: [choice_of("Lundi", "Départ à 8 h"), choice_of("Mardi", "")],
+        other: true,
+    }
+    let permission: badge.messages.Ask = .Permission {
+        tool: "run_command", text: "command : echo **essai**\ndelay : 5", cut: false,
+    }
+    let message: badge.messages.Ask = .Message { chat: "c-3", text: "Voici la recette." }
+    let lines: Vec<badge.messages.Waiting> = [
+        line("a1", .Question, "Voyage à Lyon", "Quel jour ?"),
+        line("a2", .Permission, "Serveur", "run_command"),
+        line("a3", .Message, "Recette", "Voici la recette."),
+    ]
+    let expected: Vec<Option<badge.messages.FromPhone>> = [
+        alert("a1", "Voyage à Lyon", true, question),
+        alert("a2", "Serveur", false, permission),
+        alert("a3", "Recette", true, message),
+        .Some(.AlertGone("a1")),
+        .Some(.Waiting { items: lines, count: 12 }),
+        .Some(.Waiting { items: [], count: 0 }),
+        result("a1", .Sent),
+        result("a2", .Allowed),
+        result("a2", .Refused),
+        result("a2", .AlreadyHandled),
+        result("a1", .Choose),
+        result("a1", .NotUnderstood),
+        result("a1", .NoNetwork),
+        result("a1", .SessionExpired),
+        result("a1", .Failed),
+    ]
+    assert expected.len() == 15
+    for i in 0..15 { assert decode(TO_BADGE[i]) == expected[i] }
+
+    let sent: Vec<badge.messages.ToPhone> = [
+        .AlertReceived("a1"),
+        .OpenAlert("a1"),
+        .Choose { id: "a1", question: 1, choice: 2 },
+        .Decide { id: "a2", allow: true },
+        .Decide { id: "a2", allow: false },
+        .Dictate { turn: 7, id: "a1", question: 0 },
+        .Awake(true),
+        .Awake(false),
+    ]
+    assert sent.len() == 8
+    for i in 0..8 { assert same_object(encode(sent[i]), TO_PHONE[i]) }
+}
+
+test "wire: an alert beyond its limits is ignored" {
+    for (count, read) in [(CHOICES, true), (CHOICES + 1, false)] {
+        let choices = listed(r#"{"label":"l","detail":""}"#, count)
+        let json = "{\"type\":\"alert\",\"id\":\"a\",\"title\":\"t\",\"sound\":true,\"ask\":{\"kind\":\"question\",\"index\":0,\"count\":1,\"text\":\"?\",\"choices\":[$choices],\"other\":false}}"
+        assert decode(json).is_some() == read
+    }
+    for (count, read) in [(LISTED, true), (LISTED + 1, false)] {
+        let items = listed(r#"{"id":"a","kind":"message","title":"t","text":"x"}"#, count)
+        assert decode("{\"type\":\"waiting\",\"items\":[$items],\"count\":30}").is_some() == read
+    }
+}
+
+test "wire: an alert with an unknown or missing part is ignored" {
+    for bad in [
+        r#"{"type":"alert","id":"a","title":"t","sound":true,"ask":{"kind":"other","chat":"c","text":"x"}}"#,
+        r#"{"type":"alert","title":"t","sound":true,"ask":{"kind":"message","chat":"c","text":"x"}}"#,
+        r#"{"type":"waiting","items":[{"id":"a","kind":"other","title":"t","text":"x"}],"count":1}"#,
+        r#"{"type":"alert_result","id":"a","outcome":"other"}"#,
+    ] {
+        assert decode(bad) == .None
+    }
+}
+
+test "wire: a malformed message is not read" {
+    for bad in [
+        r#"{"type":"unknown"}"#,
+        r#"{"turn":1}"#,
+        r#"{"type":"approval","turn":-1}"#,
+        r#"{"type":"approval","turn":4294967296}"#,
+        r#"{"type":"failed","turn":1,"failure":"other"}"#,
+        r#"{"type":"pairing_code","code":"123456"}"#,
+        r#"{"type":"messages","items":[{"mine":true}]}"#,
+        r#"{"type":"conversations","items":null}"#,
+    ] {
+        assert decode(bad) == .None
+    }
+}
+
+test "wire: what the original's reader refused is refused" {
+    assert decode(r#"{"type":"link","on":true,"x":"\ud800"}"#) == .None
+    assert decode(r#"{"type":"link","on":true,"x":"\udc00"}"#) == .None
+    assert decode(r#"{"type":"link","on":true,"x":"\ud83d\ude00 \\ud800"}"#) == .Some(.Link(true))
+    assert decode(r#"{"type":"link","on":true,"x":1e400}"#) == .None
+    for (depth, read) in [(126u64, true), (127, false)] {
+        let nested = "[".repeat(depth)
+        nested.push("]".repeat(depth))
+        assert decode("{\"type\":\"link\",\"on\":true,\"x\":$nested}").is_some() == read
+    }
+}

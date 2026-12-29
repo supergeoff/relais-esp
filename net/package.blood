@@ -1,0 +1,12 @@
+Package {
+    name: "net"
+    version: "1.3.0"
+    caps: [.Fs, .Net]
+    test_caps: [.Fs, .Net]
+    deps: [
+        Dep { name: "aes" }
+        Dep { name: "badge" }
+        Dep { name: "flash" }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

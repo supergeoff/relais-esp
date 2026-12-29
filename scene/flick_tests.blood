@@ -1,0 +1,196 @@
+namespace scene
+
+// Positions recorded from the original in bench/cases/scene/tactile.jsonl, which the scene
+// cases replay once their screens are there.
+
+/// Three rows of 100 px at the top of a content taller than its area by `most`.
+fn tall(most: f32) -> Screen {
+    let screen = Screen {
+        background: 0
+        scroll: .Some(Scroll { x: 0.0, y: 0.0, w: 466.0, h: 466.0, content: 466.0 + most, items: [] })
+    }
+    for i in 0i32..3 {
+        screen.areas.push(Touchable { x: 0.0, y: i.to_f32() * 100.0, w: 400.0, h: 100.0, action: .Report(.Chosen(i)), scrolled: true })
+    }
+    screen
+}
+
+/// Press at `from`, a move every 16 ms, then a release at `lift`.
+fn swipe(mut f: Flick, from: f32, moves: [f32], lift: u64, screen: Screen, mut content: f32) {
+    f.press(1000, 450.0, from, screen, mut content)
+    let now: u64 = 1000
+    for y in moves {
+        now += 16
+        f.advance(now, screen, mut content)
+        f.moved(now, 450.0, y, screen, mut content)
+    }
+    f.advance(lift, screen, mut content)
+    let calls: Vec<Action> = []
+    f.release(lift, 450.0, moves[moves.len() - 1], screen, mut content, mut calls)
+    assert calls.is_empty()
+}
+
+test "a fling follows Android's spline and stops at the end of the content" {
+    let f = Flick.new()
+    let screen = tall(302.0)
+    let content: f32 = 0.0
+    swipe(mut f, 350.0, [334.0, 317.0, 300.0, 284.0, 267.0, 250.0], 1096, screen, mut content)
+    assert content == -100.0
+    assert f.next_deadline(1096) == .Some(1112)
+    // No time, no move.
+    f.advance(1096, screen, mut content)
+    assert content == -100.0
+    let expected: [(u64, f64); 4] = [(1112, -116.28614807128906), (1146, -149.39315795898438), (1396, -277.5242004394531), (1896, -302.0)]
+    for (at, want) in expected {
+        f.advance(at, screen, mut content)
+        assert content.to_f64() == want
+    }
+    assert f.next_deadline(1896) == .None
+}
+
+test "a press during a fling freezes it, but setting the scroll does not" {
+    let f = Flick.new()
+    let screen = tall(5000.0)
+    let content: f32 = 0.0
+    swipe(mut f, 420.0, [366.0, 312.0, 258.0, 204.0, 150.0], 1080, screen, mut content)
+    assert content == -270.0
+    for at in [1096u64, 1130, 1180, 1196] { f.advance(at, screen, mut content) }
+    assert content.to_f64() == -649.3366088867188
+    f.press(1196, 450.0, 200.0, screen, mut content)
+    f.advance(1292, screen, mut content)
+    assert content.to_f64() == -649.3366088867188
+    // The press itself takes the fling to its time.
+    let h = Flick.new()
+    content = 0.0
+    swipe(mut h, 420.0, [366.0, 312.0, 258.0, 204.0, 150.0], 1080, screen, mut content)
+    h.press(1196, 450.0, 200.0, screen, mut content)
+    // In one step, the increments round a little differently.
+    assert content.to_f64() == -649.336669921875
+    let g = Flick.new()
+    content = 0.0
+    swipe(mut g, 420.0, [366.0, 312.0, 258.0, 204.0, 150.0], 1080, screen, mut content)
+    content = 0.0
+    // The fling goes on from there.
+    for at in [1096u64, 1130, 1180, 1196] { g.advance(at, screen, mut content) }
+    assert content.to_f64() == -379.3366394042969
+}
+
+test "a finger that rests more than 40 ms throws nothing, a cancelled drag does" {
+    let f = Flick.new()
+    let screen = tall(5000.0)
+    let content: f32 = 0.0
+    swipe(mut f, 400.0, [367.0, 334.0, 300.0, 267.0, 234.0, 200.0], 1137, screen, mut content)
+    assert content == -200.0
+    assert f.next_deadline(1137) == .None
+    // The badge gives a release that must click nothing as a cancel.
+    f.press(2000, 450.0, 400.0, screen, mut content)
+    f.moved(2016, 450.0, 350.0, screen, mut content)
+    f.cancel(2020, screen, mut content)
+    assert f.next_deadline(2020) == .Some(2036)
+}
+
+test "a press is held back 100 ms, and clicks when released before" {
+    let f = Flick.new()
+    let screen = tall(50.0)
+    let content: f32 = 0.0
+    let calls: Vec<Action> = []
+    f.press(1000, 100.0, 150.0, screen, mut content)
+    assert f.next_deadline(1000) == .Some(1100)
+    f.advance(1099, screen, mut content)
+    assert f.grabbed == .None
+    f.advance(1100, screen, mut content)
+    assert f.grabbed == .Some(.Report(.Chosen(1)))
+    f.release(1200, 100.0, 150.0, screen, mut content, mut calls)
+    f.press(2000, 100.0, 250.0, screen, mut content)
+    f.release(2050, 100.0, 250.0, screen, mut content, mut calls)
+    // Another area than the one pressed.
+    f.press(2100, 100.0, 102.0, screen, mut content)
+    f.release(2150, 100.0, 98.0, screen, mut content, mut calls)
+    assert calls == [Action.Report(.Chosen(1)), Action.Report(.Chosen(2))]
+    let still = tall(0.0)
+    f.press(3000, 100.0, 50.0, still, mut content)
+    assert f.grabbed == .Some(.Report(.Chosen(0)))
+    assert f.next_deadline(3000) == .None
+}
+
+test "a drag takes the press back, past 8 px and before 500 ms over an area" {
+    let f = Flick.new()
+    let screen = tall(100.0)
+    let content: f32 = 0.0
+    f.press(1000, 233.0, 300.0, screen, mut content)
+    f.advance(1100, screen, mut content)
+    f.moved(1200, 233.0, 292.0, screen, mut content)
+    assert content == 0.0
+    f.moved(1201, 233.0, 291.0, screen, mut content)
+    assert content == -9.0
+    assert f.grabbed == .None
+    let calls: Vec<Action> = []
+    f.release(1600, 233.0, 291.0, screen, mut content, mut calls)
+    f.press(2000, 233.0, 250.0, screen, mut content)
+    f.advance(2100, screen, mut content)
+    f.moved(2501, 233.0, 200.0, screen, mut content)
+    assert content == -9.0
+    f.release(2600, 233.0, 200.0, screen, mut content, mut calls)
+    // No limit where nothing can be pressed.
+    f.press(3000, 450.0, 250.0, screen, mut content)
+    f.advance(3100, screen, mut content)
+    f.moved(3700, 450.0, 200.0, screen, mut content)
+    assert content == -59.0
+}
+
+test "an area that left the screen is not clicked" {
+    let f = Flick.new()
+    let calls: Vec<Action> = []
+    let content: f32 = 0.0
+    f.press(1000, 100.0, 50.0, tall(0.0), mut content)
+    let other = Screen { background: 0 }
+    other.areas.push(Touchable { x: 0.0, y: 0.0, w: 466.0, h: 466.0, action: .Report(.Decided(true)), scrolled: false })
+    f.forget_missing(other)
+    f.release(1050, 100.0, 50.0, other, mut content, mut calls)
+    assert calls.is_empty()
+}
+
+test "the content comes back when it gets shorter" {
+    let f = Flick.new()
+    let content: f32 = -300.0
+    f.settle(tall(120.0), mut content)
+    assert content == -120.0
+    f.settle(Screen { background: 0 }, mut content)
+    assert content == 0.0
+}
+
+/// Content of 1000 px in an area whose top is at `y`.
+fn lowered_area(y: f32) -> Screen {
+    let area = Scroll { x: 0.0, y, w: 466.0, h: 466.0 - y, content: 1000.0, items: [] }
+    Screen { background: 0, scroll: .Some(area) }
+}
+
+test "the content follows its area when it moves under the finger" {
+    let f = Flick.new()
+    let content: f32 = -100.0
+    f.press(1000, 200.0, 300.0, lowered_area(0.0), mut content)
+    f.moved(1010, 200.0, 280.0, lowered_area(0.0), mut content)
+    assert content == -120.0
+    f.moved(1020, 200.0, 280.0, lowered_area(77.0), mut content)
+    assert content == -197.0
+}
+
+test "a finger that starts to scroll from outside the area lets go at once" {
+    let f = Flick.new()
+    let content: f32 = 0.0
+    f.press(1000, 200.0, 84.0, lowered_area(77.0), mut content)
+    f.moved(1150, 200.0, 75.0, lowered_area(77.0), mut content)
+    assert content == -9.0
+    f.moved(1190, 200.0, 40.0, lowered_area(77.0), mut content)
+    assert content == -9.0
+}
+
+test "a fling reaches the end as if the area kept its height" {
+    let f = Flick.new()
+    let content: f32 = 0.0
+    swipe(mut f, 420.0, [366.0, 312.0, 258.0, 204.0, 150.0], 1080, lowered_area(0.0), mut content)
+    f.advance(4000, lowered_area(77.0), mut content)
+    assert content == -534.0
+    f.settle(lowered_area(77.0), mut content)
+    assert content == -534.0
+}

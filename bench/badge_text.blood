@@ -1,0 +1,436 @@
+/// Reader of `bench/cases/badge-text`.
+namespace bench.badge_text
+
+pub fn run(subject: str, c: bench.case.Case) -> Option<str> {
+    match subject {
+        "text" => bench.case.diff(c.output, texts(c.input))
+        "digits" => bench.case.diff(c.output, digits(c.input))
+        "clock" => bench.case.diff(c.output, clock(c.input))
+        "messages" => bench.case.diff(c.output, bench.badge_leaves.one("text",
+            bench.badge_leaves.text(badge.wire.encode(to_phone_of(bench.case.member(c.input, "message"))))))
+        "ble_logic" => bench.case.diff(c.output, ble(c.input))
+        "wire" => if c.steps.len() > 0 {
+            reassembly(c)
+        } else {
+            bench.case.diff(c.output, wire(c.input))
+        }
+        _ => .Some("sujet inconnu : $subject")
+    }
+}
+
+priv fn texts(input: std.json.Value) -> std.json.Value {
+    if bench.badge_leaves.str_of(input, "op") == "charset" {
+        return bench.badge_leaves.one("charset", bench.badge_leaves.text(badge.text.CHARSET))
+    }
+    let text = bench.badge_leaves.str_of(input, "text")
+    let exact = badge.text.exact(text)
+    let out = std.json.object()
+    out.push("printable", bench.badge_leaves.text(badge.text.printable(text)))
+    out.push("exact", bench.badge_leaves.text(exact.0))
+    out.push("exact_whole", bench.badge_leaves.flag(exact.1))
+    out.push("title", bench.badge_leaves.text(badge.text.title(text)))
+    out.finish()
+}
+
+priv fn digits(input: std.json.Value) -> std.json.Value {
+    let op = bench.badge_leaves.str_of(input, "op")
+    let text = bench.badge_leaves.str_of(input, "text")
+    let value: std.json.Value = match op {
+        "number" => match badge.digits.number(text) {
+            .Some(n) => bench.badge_leaves.num(n.to_u64())
+            .None => .Null
+        }
+        "version_triplet" => match badge.digits.version_triplet(text) {
+            .Some(v) => bench.badge_leaves.list([bench.badge_leaves.num(v.0.to_u64()), bench.badge_leaves.num(v.1.to_u64()),
+                bench.badge_leaves.num(v.2.to_u64())])
+            .None => .Null
+        }
+        "hex_digit" => match badge.digits.hex_digit(bench.badge_leaves.u64_of(input, "byte").to_u8()) {
+            .Some(n) => bench.badge_leaves.num(n.to_u64())
+            .None => .Null
+        }
+        _ => bench.badge_leaves.text("op inconnue : $op")
+    }
+    bench.badge_leaves.one("value", value)
+}
+
+priv fn clock(input: std.json.Value) -> std.json.Value {
+    let body = bench.badge_leaves.str_of(input, "body")
+    let ts: std.json.Value = match badge.clock.trace_ts(body) {
+        .Some(s) => bench.badge_leaves.text("$s")
+        .None => .Null
+    }
+    bench.badge_leaves.one("ts", ts)
+}
+
+priv fn ble(input: std.json.Value) -> std.json.Value {
+    let op = bench.badge_leaves.str_of(input, "op")
+    match op {
+        "static_address" => {
+            let bytes = bench.badge_leaves.bytes_of(input, "mac")
+            if bytes.len() != 6 { return bench.badge_leaves.text("mac illisible") }
+            let mac: [u8; 6] = [bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]]
+            let address = badge.ble_logic.static_address(mac)
+            bench.badge_leaves.one("address", bench.badge_leaves.text(bench.case.hex(address)))
+        }
+        "may_pair" => bench.badge_leaves.one("may", bench.badge_leaves.flag(badge.ble_logic.may_pair(
+            bench.badge_leaves.bool_of(input, "bonded"), bench.badge_leaves.bool_of(input, "known_peer"))))
+        "link_overdue" => bench.badge_leaves.one("overdue", bench.badge_leaves.flag(badge.ble_logic.link_overdue(
+            bench.badge_leaves.u64_of(input, "age_ms"), bench.badge_leaves.bool_of(input, "ready"),
+            bench.badge_leaves.bool_of(input, "code_shown"))))
+        _ => bench.badge_leaves.text("op inconnue : $op")
+    }
+}
+
+priv fn wire(input: std.json.Value) -> std.json.Value {
+    let op = bench.badge_leaves.str_of(input, "op")
+    match op {
+        "decode" => {
+            let text = bench.badge_leaves.str_of(input, "text")
+            let message: std.json.Value = match badge.wire.decode(text) {
+                .Some(m) => from_phone(m)
+                .None => .Null
+            }
+            let hello: std.json.Value = match badge.wire.decode_hello(text) {
+                .Some(v) => bench.badge_leaves.num(v.to_u64())
+                .None => .Null
+            }
+            let out = std.json.object()
+            out.push("message", message)
+            out.push("hello", hello)
+            out.finish()
+        }
+        "encode_hello" => {
+            let out = std.json.object()
+            out.push("text", bench.badge_leaves.text(badge.wire.encode_hello(bench.badge_leaves.str_of(input, "session"))))
+            out.push("version", bench.badge_leaves.num(badge.wire.VERSION.to_u64()))
+            out.finish()
+        }
+        "fragments" => {
+            let cut = badge.wire.fragments(bench.badge_leaves.str_of(input, "message"), bench.badge_leaves.u64_of(input, "mtu"))
+            let written: Vec<std.json.Value> = [bench.badge_leaves.text(bench.case.hex(f.view_of())) for f in cut]
+            bench.badge_leaves.one("fragments", bench.badge_leaves.list(written))
+        }
+        "voice_frame" => {
+            let bytes = bench.badge_leaves.bytes_of(input, "data")
+            if bytes.len() != 160 { return bench.badge_leaves.text("bloc illisible") }
+            let data: [u8; 160] = [0; 160]
+            for i in 0..160 { data[i] = bytes[i] }
+            let state = badge.adpcm.Adpcm {
+                predictor: (bench.case.member(input, "predictor").as_i64() ?? 0).to_i16(),
+                index: bench.badge_leaves.u64_of(input, "index").to_u8(),
+            }
+            let frame = badge.wire.voice_frame(bench.badge_leaves.u64_of(input, "turn").to_u32(),
+                bench.badge_leaves.u64_of(input, "seq").to_u16(), state, data)
+            bench.badge_leaves.one("frame", bench.badge_leaves.text(bench.case.hex(frame)))
+        }
+        "speaker_frame" => {
+            let bytes = bench.badge_leaves.bytes_of(input, "frame")
+            let frame: std.json.Value = match badge.wire.speaker_frame(bytes.view_of()) {
+                .Some(f) => speaker_frame(f)
+                .None => .Null
+            }
+            bench.badge_leaves.one("frame", frame)
+        }
+        _ => bench.badge_leaves.text("op inconnue : $op")
+    }
+}
+
+priv fn speaker_frame(f: badge.wire.SpeakerFrame) -> std.json.Value {
+    let sound: std.json.Value = match f.sound {
+        .Some(pair) => {
+            let s = std.json.object()
+            s.push("predictor", bench.badge_leaves.int(pair.0.predictor.to_i64()))
+            s.push("index", bench.badge_leaves.num(pair.0.index.to_u64()))
+            s.push("data", bench.badge_leaves.text(bench.case.hex(pair.1)))
+            s.finish()
+        }
+        .None => .Null
+    }
+    let out = std.json.object()
+    out.push("stream", bench.badge_leaves.num(f.stream.to_u64()))
+    out.push("seq", bench.badge_leaves.num(f.seq.to_u64()))
+    out.push("sound", sound)
+    out.finish()
+}
+
+priv fn reassembly(c: bench.case.Case) -> Option<str> {
+    let r = badge.wire.Reassembly.new()
+    for i in 0..c.steps.len() {
+        let step = c.steps[i]
+        let kind = bench.badge_leaves.str_of(step.action, "t")
+        let fragment: Vec<u8> = []
+        match kind {
+            "Add" => { fragment = bench.badge_leaves.bytes_of(step.action, "fragment") }
+            "AddFill" => {
+                fragment.push(bench.badge_leaves.u64_of(step.action, "header").to_u8())
+                let byte = bench.badge_leaves.u64_of(step.action, "byte").to_u8()
+                for _ in 0..bench.badge_leaves.u64_of(step.action, "count") { fragment.push(byte) }
+            }
+            _ => { return .Some("action inconnue : $kind") }
+        }
+        let message: std.json.Value = match r.add(fragment.view_of()) {
+            .Some(m) => if m.len() > 200 {
+                let digest = std.json.object()
+                digest.push("len", bench.badge_leaves.num(m.len()))
+                digest.push("fnv", bench.badge_leaves.num(bench.case.fnv1a(m).to_u64()))
+                digest.finish()
+            } else {
+                bench.badge_leaves.text(m)
+            }
+            .None => .Null
+        }
+        if bench.case.step_diff(i, step, bench.badge_leaves.one("message", message)) is .Some(d) {
+            return .Some(d)
+        }
+    }
+    .None
+}
+
+/// A message of the badge, from its case. An unknown one is written as `Select` with its name, so
+/// that the comparison fails.
+pub fn to_phone_of(v: std.json.Value) -> badge.messages.ToPhone {
+    let kind = bench.badge_leaves.str_of(v, "t")
+    let id = bench.badge_leaves.str_of(v, "id")
+    let turn = bench.badge_leaves.u64_of(v, "turn").to_u32()
+    let question = bench.badge_leaves.u64_of(v, "question").to_u8()
+    match kind {
+        "Start" => .Start(turn)
+        "Send" => .Send(turn)
+        "Discard" => .Discard(turn)
+        "Mute" => .Mute(turn)
+        "Replay" => .Replay
+        "Select" => .Select(id)
+        "NewConversation" => .NewConversation
+        "AskMessages" => .AskMessages
+        "ForgetPhone" => .ForgetPhone
+        "Battery" => .Battery(bench.badge_leaves.u64_of(v, "percent").to_u8())
+        "AlertReceived" => .AlertReceived(id)
+        "OpenAlert" => .OpenAlert(id)
+        "Choose" => .Choose { id, question, choice: bench.badge_leaves.u64_of(v, "choice").to_u8() }
+        "Decide" => .Decide { id, allow: bench.badge_leaves.bool_of(v, "allow") }
+        "Dictate" => .Dictate { turn, id, question }
+        "Awake" => .Awake(bench.badge_leaves.bool_of(v, "on"))
+        _ => .Select("message inconnu : $kind")
+    }
+}
+
+/// A failure by its Rust name, as the cases write it.
+pub fn failure_name(f: badge.messages.Failure) -> str {
+    match f {
+        .PhoneMissing => "PhoneMissing"
+        .NoNetwork => "NoNetwork"
+        .LinkLost => "LinkLost"
+        .VoiceUnavailable => "VoiceUnavailable"
+        .NotUnderstood => "NotUnderstood"
+        .ModelFailed => "ModelFailed"
+        .SessionExpired => "SessionExpired"
+        .BadgeOutdated => "BadgeOutdated"
+        .PhoneOutdated => "PhoneOutdated"
+    }
+}
+
+priv fn kind_name(k: badge.messages.Kind) -> str {
+    match k {
+        .Question => "Question"
+        .Permission => "Permission"
+        .Message => "Message"
+    }
+}
+
+priv fn outcome_name(o: badge.messages.Outcome) -> str {
+    match o {
+        .Sent => "Sent"
+        .Allowed => "Allowed"
+        .Refused => "Refused"
+        .AlreadyHandled => "AlreadyHandled"
+        .Choose => "Choose"
+        .NotUnderstood => "NotUnderstood"
+        .NoNetwork => "NoNetwork"
+        .SessionExpired => "SessionExpired"
+        .Failed => "Failed"
+    }
+}
+
+/// An object whose first member is the variant, `"t"`.
+priv fn tagged(t: str) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    out.push("t", bench.badge_leaves.text(t))
+    out
+}
+
+priv fn ask(a: badge.messages.Ask) -> std.json.Value {
+    match a {
+        .Question { index, count, text, choices, other } => {
+            let written: Vec<std.json.Value> = []
+            for c in choices {
+                let one = std.json.object()
+                one.push("label", bench.badge_leaves.text(c.label))
+                one.push("detail", bench.badge_leaves.text(c.detail))
+                written.push(one.finish())
+            }
+            let out = tagged("Question")
+            out.push("index", bench.badge_leaves.num(index.to_u64()))
+            out.push("count", bench.badge_leaves.num(count.to_u64()))
+            out.push("text", bench.badge_leaves.text(text))
+            out.push("choices", bench.badge_leaves.list(written))
+            out.push("other", bench.badge_leaves.flag(other))
+            out.finish()
+        }
+        .Permission { tool, text, cut } => {
+            let out = tagged("Permission")
+            out.push("tool", bench.badge_leaves.text(tool))
+            out.push("text", bench.badge_leaves.text(text))
+            out.push("cut", bench.badge_leaves.flag(cut))
+            out.finish()
+        }
+        .Message { chat, text } => {
+            let out = tagged("Message")
+            out.push("chat", bench.badge_leaves.text(chat))
+            out.push("text", bench.badge_leaves.text(text))
+            out.finish()
+        }
+    }
+}
+
+/// A message of the phone, as the cases write it.
+pub fn from_phone(m: badge.messages.FromPhone) -> std.json.Value {
+    match m {
+        .Link(on) => {
+            let out = tagged("Link")
+            out.push("on", bench.badge_leaves.flag(on))
+            out.finish()
+        }
+        .Phone { name, can_replay } => {
+            let out = tagged("Phone")
+            out.push("name", bench.badge_leaves.text(name))
+            out.push("can_replay", bench.badge_leaves.flag(can_replay))
+            out.finish()
+        }
+        .Current { id, title } => {
+            let out = tagged("Current")
+            let written: std.json.Value = match id {
+                .Some(i) => bench.badge_leaves.text(i)
+                .None => .Null
+            }
+            out.push("id", written)
+            out.push("title", bench.badge_leaves.text(title))
+            out.finish()
+        }
+        .Conversations(items) => {
+            let written: Vec<std.json.Value> = []
+            for c in items {
+                let one = std.json.object()
+                one.push("id", bench.badge_leaves.text(c.id))
+                one.push("title", bench.badge_leaves.text(c.title))
+                one.push("when", bench.badge_leaves.text(c.when))
+                written.push(one.finish())
+            }
+            let out = tagged("Conversations")
+            out.push("items", bench.badge_leaves.list(written))
+            out.finish()
+        }
+        .Messages(items) => {
+            let written: Vec<std.json.Value> = []
+            for said in items {
+                let one = std.json.object()
+                one.push("mine", bench.badge_leaves.flag(said.mine))
+                one.push("text", bench.badge_leaves.text(said.text))
+                written.push(one.finish())
+            }
+            let out = tagged("Messages")
+            out.push("items", bench.badge_leaves.list(written))
+            out.finish()
+        }
+        .Understood(turn, text) => {
+            let out = tagged("Understood")
+            out.push("turn", bench.badge_leaves.num(turn.to_u64()))
+            out.push("text", bench.badge_leaves.text(text))
+            out.finish()
+        }
+        .Answer { turn, text, cut } => {
+            let out = tagged("Answer")
+            out.push("turn", bench.badge_leaves.num(turn.to_u64()))
+            out.push("text", bench.badge_leaves.text(text))
+            out.push("cut", bench.badge_leaves.flag(cut))
+            out.finish()
+        }
+        .Speaking(turn, on) => {
+            let out = tagged("Speaking")
+            out.push("turn", bench.badge_leaves.num(turn.to_u64()))
+            out.push("on", bench.badge_leaves.flag(on))
+            out.finish()
+        }
+        .Approval(turn) => {
+            let out = tagged("Approval")
+            out.push("turn", bench.badge_leaves.num(turn.to_u64()))
+            out.finish()
+        }
+        .Failed(turn, f) => {
+            let out = tagged("Failed")
+            out.push("turn", bench.badge_leaves.num(turn.to_u64()))
+            out.push("failure", bench.badge_leaves.text(failure_name(f)))
+            out.finish()
+        }
+        .CallClosed(turn) => {
+            let out = tagged("CallClosed")
+            out.push("turn", bench.badge_leaves.num(turn.to_u64()))
+            out.finish()
+        }
+        .PairingCode(code) => {
+            let out = tagged("PairingCode")
+            let written: std.json.Value = match code {
+                .Some(n) => bench.badge_leaves.num(n.to_u64())
+                .None => .Null
+            }
+            out.push("code", written)
+            out.finish()
+        }
+        .Settings { beep } => {
+            let out = tagged("Settings")
+            out.push("beep", bench.badge_leaves.flag(beep))
+            out.finish()
+        }
+        .Alert(a) => {
+            let alert = std.json.object()
+            alert.push("id", bench.badge_leaves.text(a.id))
+            alert.push("title", bench.badge_leaves.text(a.title))
+            alert.push("sound", bench.badge_leaves.flag(a.sound))
+            alert.push("ask", ask(a.ask))
+            let out = tagged("Alert")
+            out.push("alert", alert.finish())
+            out.finish()
+        }
+        .AlertGone(id) => {
+            let out = tagged("AlertGone")
+            out.push("id", bench.badge_leaves.text(id))
+            out.finish()
+        }
+        .Waiting { items, count } => {
+            let written: Vec<std.json.Value> = []
+            for w in items {
+                let one = std.json.object()
+                one.push("id", bench.badge_leaves.text(w.id))
+                one.push("kind", bench.badge_leaves.text(kind_name(w.kind)))
+                one.push("title", bench.badge_leaves.text(w.title))
+                one.push("text", bench.badge_leaves.text(w.text))
+                written.push(one.finish())
+            }
+            let out = tagged("Waiting")
+            out.push("items", bench.badge_leaves.list(written))
+            out.push("count", bench.badge_leaves.num(count.to_u64()))
+            out.finish()
+        }
+        .AlertResult(id, how) => {
+            let out = tagged("AlertResult")
+            out.push("id", bench.badge_leaves.text(id))
+            out.push("outcome", bench.badge_leaves.text(outcome_name(how)))
+            out.finish()
+        }
+        .Incompatible(f) => {
+            let out = tagged("Incompatible")
+            out.push("failure", bench.badge_leaves.text(failure_name(f)))
+            out.finish()
+        }
+    }
+}

@@ -1,0 +1,37 @@
+namespace chip.wifi
+
+test "RSN WPA2-PSK CCMP" {
+    let ie: [u8; 22] = [48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0, 0]
+    let .Some(found) = parse_ie(ie) else { assert false
+        return }
+    assert found.proto == 2
+    assert found.pairwise == 4
+    assert found.group == 4
+    assert found.key_mgmt == 2
+}
+
+test "WPA et WPA2 mêlés annoncent TKIP et CCMP" {
+    let ie: [u8; 26] = [48, 24, 1, 0, 0x00, 0x0f, 0xac, 2, 2, 0, 0x00, 0x0f, 0xac, 4, 0x00, 0x0f, 0xac, 2, 1, 0, 0x00, 0x0f, 0xac, 2, 0, 0]
+    let .Some(found) = parse_ie(ie) else { assert false
+        return }
+    assert found.pairwise == 5
+    assert found.group == 3
+}
+
+test "l'ancien élément WPA en TKIP" {
+    let ie: [u8; 24] = [221, 22, 0x00, 0x50, 0xf2, 1, 1, 0, 0x00, 0x50, 0xf2, 2, 1, 0, 0x00, 0x50, 0xf2, 2, 1, 0, 0x00, 0x50, 0xf2, 2]
+    let .Some(found) = parse_ie(ie) else { assert false
+        return }
+    assert found.proto == 1
+    assert found.pairwise == 3
+    assert found.key_mgmt == 2
+}
+
+test "un élément tronqué ou étranger est refusé" {
+    let short: [u8; 4] = [48, 20, 1, 0]
+    assert parse_ie(short).is_none()
+    let other: [u8; 6] = [221, 4, 0x00, 0x50, 0xf2, 2]
+    assert parse_ie(other).is_none()
+    let many: [u8; 12] = [48, 10, 1, 0, 0x00, 0x0f, 0xac, 4, 9, 0, 0, 0]
+    assert parse_ie(many).is_none()
+}

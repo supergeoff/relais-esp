@@ -1,0 +1,237 @@
+//! Generic HTTPS client over TLS 1.3: one `GET` per call. The response head goes to the sink first,
+//! then the body in pieces until the server closes. Each pinned root gets its own connection, and
+//! only a certificate error lets the next root run.
+namespace net.https
+
+/// Connect timeout, and the longest silence tolerated on the socket.
+pub const TIMEOUT_MS: u64 = 10_000
+/// No overall deadline.
+pub const FOREVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+pub const PORT: u16 = 443
+/// Longest response head that `get` collects before it gives up.
+const HEAD_BYTES: u64 = 8192
+/// Size of each read of the body.
+const BODY_READ_BYTES: u64 = 4096
+/// Longest request path. The signed URL of a release asset is about 1 KiB.
+const PATH_BYTES: u64 = 2048
+
+/// Why a request failed. `Expired` is the deadline of the whole request, which the caller chose.
+@derive(Copy, Eq, Show)
+pub enum HttpsError {
+    Dns
+    Connect
+    Tls
+    Http
+    Sink
+    Expired
+}
+
+/// A pinned root: its name for the logs and the DER bytes of its certificate.
+pub struct Anchor {
+    pub name: str
+    pub der: Vec<u8>
+}
+
+pub fn Anchor.new(name: str, der: [u8]) -> Anchor {
+    Anchor { name: name.clone(), der: std.slice.to_vec(der) }
+}
+
+/// The roots that a host is checked against, and the index of the one tried first: the last one
+/// that worked, since each try is a full handshake.
+pub struct Roots {
+    pub anchors: Vec<Anchor>
+    pub first: u64
+}
+
+@derive(Copy)
+pub enum Resolved {
+    Address(u32)
+    Empty
+    Failed
+    Expired
+}
+
+@derive(Copy, Eq)
+pub enum Dialed {
+    Open
+    Failed
+    TimedOut
+    Expired
+}
+
+pub enum Shake {
+    Done
+    /// The error as the log names it, and whether another root can cure it.
+    Refused { error: str, certificate: bool }
+    Expired
+}
+
+pub enum Received {
+    Data
+    End
+    Failed(str)
+    Silent
+    Expired
+}
+
+/// The network of one connection at a time. Every wait ends at `deadline`, in the milliseconds of
+/// `net.Clock`, and after `TIMEOUT_MS` of silence.
+pub service Dialer {
+    fn resolve(host: str, deadline: u64) -> net.https.Resolved
+    fn connect(address: u32, deadline: u64) -> net.https.Dialed
+    fn handshake(host: str, root: net.https.Anchor, now: Option<u64>, deadline: u64) -> net.https.Shake
+    fn send(data: [u8], deadline: u64) -> bool
+    /// Replaces `into` with at most `max` bytes of the stream.
+    fn receive(mut into: Vec<u8>, max: u64, deadline: u64) -> net.https.Received
+    /// Ends the connection cleanly, or resets it.
+    fn close()
+    fn abort()
+}
+
+/// A part of the response, given to the sink.
+@derive(Copy)
+pub enum Part {
+    Head
+    Body
+}
+
+/// Builds the request bytes. A path that holds a byte outside printable ASCII, or that is longer
+/// than `PATH_BYTES`, is refused before anything leaves the device.
+pub fn request(host: str, path: [u8], accept: str) -> Vec<u8> needs { net.Log } fails { HttpsError } {
+    let plain = path.len() <= PATH_BYTES
+    for b in path { if b < 0x21 || b >= 0x7F { plain = false } }
+    if !plain {
+        net.Log.warn("HTTPS: request path refused")
+        fail HttpsError.Http
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(path.len() + 256)
+    add(mut out, "GET ")
+    for b in path { out.push(b) }
+    add(mut out, " HTTP/1.1\r\nHost: ")
+    add(mut out, host)
+    add(mut out, "\r\nUser-Agent: board-esp/")
+    add(mut out, net.VERSION)
+    add(mut out, "\r\nAccept: ")
+    add(mut out, accept)
+    add(mut out, "\r\nConnection: close\r\n\r\n")
+    out
+}
+
+priv fn add(mut out: Vec<u8>, text: str) {
+    for i in 0..text.len() { out.push(text.byte(i)) }
+}
+
+/// Sends `GET path` to `host` and gives the response to `sink`, which returns `false` to stop the
+/// transfer. The anchors of `roots` are tried from the first one; the one that verifies carries the
+/// request and is tried first from then on. `now` is the Unix time for the certificate dates.
+pub fn get(host: str, path: [u8], accept: str, mut roots: Roots, now: Option<u64>, deadline: u64, sink: (Part, [u8]) -> bool)
+    needs { Dialer, net.Clock, net.Log }
+    fails { HttpsError }
+{
+    let bytes = request(host, path, accept)?
+    let count = roots.anchors.len()
+    let start = roots.first
+    for step in 0..count {
+        let index = (start + step) % count
+        let anchor = roots.anchors[index].clone()
+        dial(host, deadline)?
+        let began = net.Clock.now_ms()
+        match Dialer.handshake(host, anchor, now, deadline) {
+            .Done => {}
+            .Expired => fail HttpsError.Expired
+            .Refused { error, certificate } => {
+                net.Log.warn("HTTPS: handshake with ${anchor.name} failed: $error")
+                if !certificate { fail HttpsError.Tls }
+                net.Log.warn("HTTPS: ${anchor.name} rejected the certificate")
+                continue
+            }
+        }
+        net.Log.info("HTTPS: handshake with ${anchor.name} took ${net.Clock.now_ms() - began} ms")
+        if !Dialer.send(bytes.view_of(), deadline) {
+            net.Log.warn("HTTPS: request failed: IoError")
+            fail HttpsError.Tls
+        }
+        try { receive(deadline, sink)? } catch {
+            e => {
+                // A response that stops must not leave the connection open on the server side.
+                Dialer.abort()
+                fail e
+            }
+        }
+        Dialer.close()
+        roots.first = index
+        return
+    }
+    net.Log.error("HTTPS: no pinned root verified the certificate")
+    fail HttpsError.Tls
+}
+
+priv fn dial(host: str, deadline: u64) needs { Dialer, net.Log } fails { HttpsError } {
+    let address: u32 = match Dialer.resolve(host, deadline) {
+        .Address(a) => a
+        .Empty => {
+            net.Log.error("HTTPS: DNS lookup returned no address")
+            fail HttpsError.Dns
+        }
+        .Failed => {
+            net.Log.error("HTTPS: DNS lookup failed: NetError")
+            fail HttpsError.Dns
+        }
+        .Expired => fail HttpsError.Expired
+    }
+    match Dialer.connect(address, deadline) {
+        .Open => {}
+        .Failed => {
+            net.Log.warn("HTTPS: TCP connect failed: NetError")
+            fail HttpsError.Connect
+        }
+        .TimedOut => {
+            net.Log.warn("HTTPS: TCP connect timed out")
+            fail HttpsError.Connect
+        }
+        .Expired => fail HttpsError.Expired
+    }
+}
+
+/// One read of the stream; 0 once the peer has closed it.
+priv fn read_some(mut into: Vec<u8>, max: u64, deadline: u64) -> u64 needs { Dialer, net.Log } fails { HttpsError } {
+    match Dialer.receive(mut into, max, deadline) {
+        .Data => into.len()
+        .End => 0
+        .Failed(error) => {
+            net.Log.warn("HTTPS: read failed: $error")
+            fail HttpsError.Tls
+        }
+        .Silent => {
+            net.Log.warn("HTTPS: no data for ${TIMEOUT_MS / 1000} s")
+            fail HttpsError.Connect
+        }
+        .Expired => fail HttpsError.Expired
+    }
+}
+
+/// The head is collected up to `HEAD_BYTES` and given to the sink in one call. What follows it, and
+/// every later read, is the body.
+priv fn receive(deadline: u64, sink: (Part, [u8]) -> bool) needs { Dialer, net.Log } fails { HttpsError } {
+    let head: Vec<u8> = Vec.with_capacity<u8>(HEAD_BYTES)
+    let piece: Vec<u8> = Vec.with_capacity<u8>(BODY_READ_BYTES)
+    let end: u64 = loop {
+        if read_some(mut piece, HEAD_BYTES - head.len(), deadline)? == 0 {
+            net.Log.warn("HTTPS: the peer closed inside the response head")
+            fail HttpsError.Http
+        }
+        for b in piece.view_of() { head.push(b) }
+        if badge.http.head_end(head.view_of()) is .Some(end) { break end }
+        if head.len() == HEAD_BYTES {
+            net.Log.warn("HTTPS: response head longer than $HEAD_BYTES bytes")
+            fail HttpsError.Http
+        }
+    }
+    if !sink(Part.Head, head.view_of()[0..end]) { fail HttpsError.Sink }
+    if head.len() > end {
+        if !sink(Part.Body, head.view_of()[end..head.len()]) { fail HttpsError.Sink }
+    }
+    while read_some(mut piece, BODY_READ_BYTES, deadline)? != 0 {
+        if !sink(Part.Body, piece.view_of()) { fail HttpsError.Sink }
+    }
+}

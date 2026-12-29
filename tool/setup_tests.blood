@@ -1,0 +1,48 @@
+namespace tool
+
+test "tool: a step is redone when its stamp or its product is missing or old" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tool")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cache = dir.path().clone()
+        let product = "$cache/clang"
+        assert stale(cache, Step { name: "clang", stamp: "v1", path: product.clone() })?
+        mark(cache, "clang", "v1")?
+        assert stale(cache, Step { name: "clang", stamp: "v1", path: product.clone() })?
+        std.sys.write_text(product, "x")?
+        mark(cache, "clang", "v1")?
+        assert !stale(cache, Step { name: "clang", stamp: "v1", path: product.clone() })?
+        assert stale(cache, Step { name: "clang", stamp: "v2", path: product.clone() })?
+        // The old stamp is gone: an interrupted update is not taken for v1.
+        assert !installed(cache, Step { name: "clang", stamp: "v1", path: product.clone() })?
+    }
+}
+
+test "tool: a build without the frozen tools is refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tool")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let accepted: Option<()> = try check_tools(dir.path())
+        assert accepted.is_none()
+    }
+}
+
+test "tool: the revision of the emulator is read from upstream" {
+    assert upstream_value("url=https://a\nrev=abc\n", "rev")? == "abc"
+    assert (try upstream_value("url=https://a", "rev")).is_err()
+}
+
+test "tool: the end of the emulator gives the code of a shell" {
+    assert exit_code(.Code(2)) == 2
+    assert exit_code(.Signal(11)) == 139
+}
+
+test "tool: an image for the emulator never replaces the published one" {
+    let options = FirmwareOptions { sim: false, locked: false, broken: false }
+    assert product_dir("/r", options, "board.main") == "/r/build"
+    options.sim = true
+    assert product_dir("/r", options, "board.main") == "/r/build/sim"
+    assert product_dir("/r", options, "board.apptrial.main") == "/r/build/sim/board.apptrial.main"
+    options.broken = true
+    assert product_dir("/r", options, "board.main") == "/r/build/sim/ota-broken"
+}

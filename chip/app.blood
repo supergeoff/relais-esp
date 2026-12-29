@@ -1,0 +1,848 @@
+namespace chip.app
+
+// La tâche de l'application (src/bin/main.rs et l'enchaînement de src/bin/main/*.rs) : l'ordre du
+// démarrage, la boucle de l'écran, la veille. Elle partage le tas Blood, verrouillé par `lock_heap`
+// (tool/ir.blood), avec la tâche réseau, qu'elle préempte ; rien d'autre ne passe par une valeur
+// commune, seulement par des octets et les files du noyau.
+
+const SIDE: u64 = 466
+/// Essais du réglage du tactile et autres attentes : dans les pilotes.
+const FOREVER_MS: u64 = 0xffffffffffffffff
+/// Tour de boucle au plus, badge éveillé.
+const TURN_MS: u32 = 1
+/// La ligne des temps est écrite à ce moment, faute d'un premier bloc parti.
+const REPORT_AFTER_MS: u64 = 10000
+/// La ligne est réécrite ce temps après l'arrivée de l'USB, quand un ordinateur peut écouter.
+const USB_SETTLE_MS: u64 = 5000
+/// Rythme auquel l'USB est regardé.
+const USB_LOOK_MS: u64 = 500
+
+fn say(text: str) needs { chip.Chip } {
+    chip.kernel.say(text)
+    chip.kernel.say("\n")
+}
+
+/// Les lignes que les modules laissent à écrire.
+fn say_lines(mut lines: Vec<str>) needs { chip.Chip } {
+    for line in lines { say(line) }
+    lines.clear()
+}
+
+fn now_ms() -> u64 needs { chip.Chip } { chip.kernel.now_us() / 1000 }
+
+priv fn hex8(value: u32, mut into: str) {
+    let digits = "0123456789abcdef"
+    for i in 0..8u32 {
+        let at = ((value >> (28 - i * 4)) & 15).to_u64()
+        let digit: view str = digits[at..at + 1]
+        into.push(digit)
+    }
+}
+
+/// Une conversation avec le téléphone, tirée au hasard à chaque démarrage.
+fn new_session() -> badge.session.Session needs { chip.Chip } {
+    let id: str = ""
+    hex8(chip.kernel.random(), mut id)
+    hex8(chip.kernel.random(), mut id)
+    badge.session.Session.new(id)
+}
+
+/// Le plus petit tas interne vu et les temps du démarrage (times.rs).
+@derive(Copy)
+struct Times {
+    wake: u8
+    frame: u64 = 0
+    advertising: u64 = 0
+    connection: u64 = 0
+    block: u64 = 0
+    heap_min: u32 = 0xffffffff
+    written: bool = false
+    usb: bool = false
+    look: u64 = 0
+    /// Quand réécrire la ligne après l'arrivée de l'USB.
+    again: Option<u64> = .None
+}
+
+fn say_time(name: str, at: u64) needs { chip.Chip } {
+    chip.kernel.say(name)
+    if at == 0 { chip.kernel.say("-1") } else { chip.kernel.say_num(at) }
+}
+
+/// Octets jamais touchés de la pile principale, laissée à zéro au démarrage.
+fn stack_left() -> u64 needs { chip.Chip } {
+    let bottom = chip.Chip.area(2)
+    loop (i: u32 = 4) {
+        if chip.Chip.read(bottom + i) != 0 { break i.to_u64() }
+        continue(i + 4)
+    }
+}
+
+fn say_memory(heap_min: u32) needs { chip.Chip } {
+    chip.kernel.say(" heap_min=")
+    chip.kernel.say_num(heap_min.to_u64())
+    chip.kernel.say(" stack_left=")
+    chip.kernel.say_num(stack_left())
+    chip.kernel.say("\n")
+}
+
+fn Times.sample_heap(mut t: Times) needs { chip.Chip } {
+    t.heap_min = std.num.min(t.heap_min, chip.kernel.free_bytes())
+}
+
+/// Une ligne, des nombres seulement : -1 pour un moment pas atteint.
+fn Times.write(mut t: Times, audio: Option<u32>) needs { chip.Chip } {
+    let (beep, mic) = match audio {
+        .Some(state) => chip.audio.marks(state),
+        .None => (0u64, 0u64),
+    }
+    chip.kernel.say("Times: wake=")
+    chip.kernel.say_num(t.wake.to_u64())
+    say_time(" beep=", beep)
+    say_time(" mic=", mic)
+    say_time(" frame=", t.frame)
+    say_time(" adv=", t.advertising)
+    say_time(" link=", t.connection)
+    say_time(" block=", t.block)
+    t.sample_heap()
+    say_memory(t.heap_min)
+}
+
+/// La ligne des temps : au premier bloc parti ou 10 s après le démarrage, puis après chaque arrivée de
+/// l'USB. Un USB déjà là compte comme une arrivée.
+fn Times.report(mut t: Times, usb: bool, audio: Option<u32>, now: u64) needs { chip.Chip } {
+    if !t.written {
+        if t.block == 0 && now < REPORT_AFTER_MS { return }
+        t.written = true
+        t.write(audio)
+    }
+    if t.again is .Some(at) {
+        if now < at { return }
+        t.again = .None
+        t.write(audio)
+        t.look = now + USB_LOOK_MS
+    }
+    if now < t.look { return }
+    t.look = now + USB_LOOK_MS
+    if usb && !t.usb { t.again = .Some(now + USB_SETTLE_MS) }
+    t.usb = usb
+}
+
+/// La flash des réglages : `None` sans table des partitions ni `nvs`.
+struct Kept {
+    records: Option<flash.store.Store>
+    log: Vec<str> = []
+}
+
+fn Kept.open() -> Kept needs { chip.Chip, flash.Flash } {
+    let log: Vec<str> = []
+    let records = flash.store.Store.new(mut log)
+    let kept = Kept { records, log }
+    say_lines(mut kept.log)
+    kept
+}
+
+fn Kept.load(mut k: Kept) -> badge.memory.Memory needs { chip.Chip, flash.Flash } {
+    if std.mem.take(mut k.records) is .Some(found) {
+        let store: flash.store.Store = found
+        let memory = flash.records.load_memory(mut store.records)
+        say_lines(mut store.records.log)
+        k.records = .Some(move store)
+        return memory
+    }
+    badge.memory.Memory.default()
+}
+
+fn Kept.save(mut k: Kept, memory: badge.memory.Memory) needs { chip.Chip, flash.Flash } {
+    if std.mem.take(mut k.records) is .Some(found) {
+        let store: flash.store.Store = found
+        let _ = flash.records.save_memory(mut store.records, memory)
+        say_lines(mut store.records.log)
+        k.records = .Some(move store)
+    }
+}
+
+fn Kept.erase_phone(mut k: Kept) needs { chip.Chip, flash.Flash } {
+    if std.mem.take(mut k.records) is .Some(found) {
+        let store: flash.store.Store = found
+        let _ = flash.records.erase_phone(mut store.records)
+        say_lines(mut store.records.log)
+        k.records = .Some(move store)
+    }
+}
+
+/// Ce que l'application lit des boutons et du tactile sans rien leur prendre.
+service Inputs {
+    fn pressed(buttons: u32) -> bool
+    fn touched(touch: u32) -> bool
+    fn touch_ready(touch: u32) -> bool
+}
+
+layer Inputs.Live: Inputs needs { chip.Chip } {
+    fn pressed(buttons: u32) -> bool { chip.buttons.pending(buttons) }
+    fn touched(touch: u32) -> bool { chip.touch.pending(touch) }
+    fn touch_ready(touch: u32) -> bool { chip.touch.ready(touch) }
+}
+
+/// Le bit du tactile pour l'autotest : `touch` est sa tâche, `None` si elle n'a pas démarré.
+fn touch_level(touch: Option<u32>) -> u8 needs { Inputs } {
+    if touch is .Some(block) && Inputs.touch_ready(block) { net.exchange.TOUCH_READY } else { 0 }
+}
+
+/// La tâche de contrôle vue de l'application : sa case, la boîte de l'écran et ce qui est envoyé.
+struct Network {
+    block: u32
+    sent: net.exchange.Sent = net.exchange.Sent {}
+    ready: u8 = 0
+    begun: bool = false
+    touch: Option<u32>
+}
+
+/// Démarre la tâche de contrôle, une fois : comme dans l'original, elle lit la mise à jour en cours et
+/// son verdict après la première image, quand l'écran rend la main.
+fn Network.begin(mut n: Network) needs { chip.Chip } {
+    if n.begun { return }
+    n.begun = true
+    if n.block != 0 && !chip.nettask.begin(n.block) { n.block = 0 }
+}
+
+fn Network.turn(mut n: Network, mailbox: view std.sync.Mutex<net.control.Mailbox>) needs { chip.Chip } {
+    // Une puce tactile muette ne passe pas l'autotest, même si sa tâche tourne.
+    n.ready |= provide { Inputs.Live } { touch_level(n.touch) }
+    chip.nettask.exchange(n.block, mailbox, mut n.sent, n.ready)
+}
+
+/// Demande à la tâche de contrôle d'écrire ce qui attend et l'attend, 15 s au plus. Sans elle,
+/// rien à faire.
+fn Network.prepare_sleep(mut n: Network, mailbox: view std.sync.Mutex<net.control.Mailbox>) needs { chip.Chip } {
+    if n.block == 0 || !(mailbox.with { mut m => m.running }) { return }
+    mailbox.with { mut m => m.sleep = true }
+    let since = now_ms()
+    loop {
+        n.turn(mailbox)
+        if (mailbox.with { mut m => m.saves_over(since, now_ms()) }) is .Some(written) {
+            if !written { say("Sleep: the saves did not finish in 15 s") }
+            break
+        }
+        chip.kernel.sleep_ms(10)
+    }
+}
+
+/// La liaison : la conversation, l'hôte Bluetooth et la voix. `radio` est faux dans l'image de
+/// l'émulateur, où l'hôte ne tourne pas.
+struct Link {
+    peripheral: ble.Peripheral
+    host: ble.Host
+    radio: bool
+    ipc: u32
+    audio: Option<u32>
+}
+
+/// Un passage de la liaison : la voix de la session, les paquets, les trames de la réponse.
+fn Link.turn(mut l: Link, mut times: Times) needs { chip.Chip, chip.Radio, chip.btdm.Controller, ble.Hci } {
+    if chip.applink.take(l.ipc, mut l.peripheral.session) && times.block == 0 { times.block = now_ms() }
+    let arrived = false
+    if l.radio {
+        l.peripheral.turn(mut l.host, now_ms())
+        if times.advertising == 0 && l.host.on_air() { times.advertising = now_ms() }
+        arrived = l.peripheral.voice_signal()
+    }
+    chip.applink.fill(l.ipc, mut l.peripheral, arrived, l.audio, now_ms())
+    say_lines(mut l.peripheral.log)
+}
+
+/// Attente de la première lecture de la jauge avant la radio : quelques millisecondes suffisent.
+const FIRST_SAMPLE_MS: u64 = 50
+/// Délai laissé au contrôleur pour lancer la première annonce.
+const ANNOUNCE_MS: u64 = 200
+
+/// Lance l'annonce avant l'initialisation de la dalle, qui dure plus d'une seconde : le téléphone voit
+/// le badge dès son démarrage ou son réveil, comme avec la tâche Bluetooth de l'original.
+fn Link.announce(mut l: Link, mut times: Times) needs { chip.Chip, chip.Radio, chip.btdm.Controller, ble.Hci } {
+    let until = now_ms() + ANNOUNCE_MS
+    while l.radio && !l.host.on_air() && now_ms() < until {
+        l.turn(mut times)
+        chip.kernel.app_wait(1)
+    }
+}
+
+/// Quand la liaison veut être revue sans que rien n'arrive.
+fn Link.deadline(l: Link, now: u64) -> Option<u64> {
+    if !l.radio { return .None }
+    l.peripheral.deadline(l.host, now)
+}
+
+/// Un appui, un contact ou le téléphone attend la boucle de l'écran. L'attente de l'application ne le
+/// dit pas toujours : une attente plus courte a pu prendre son signal.
+fn input_waits(board: Board, notice: bool) -> bool needs { Inputs } {
+    if board.buttons is .Some(buttons) && Inputs.pressed(buttons) { return true }
+    if board.touch is .Some(touch) && Inputs.touched(touch) { return true }
+    notice
+}
+
+fn Link.input_waits(l: Link, board: Board) -> bool needs { chip.Chip } {
+    provide { Inputs.Live } { input_waits(board, l.peripheral.has_notice()) }
+}
+
+/// Attend que ce qui a été dit soit parti vers le téléphone, 2 s au plus (`ble::flush`), sauf si une
+/// entrée arrive.
+fn Link.flush(mut l: Link, board: Board, mut times: Times) needs { chip.Chip, chip.Radio, chip.btdm.Controller, ble.Hci } {
+    if !l.peripheral.linked() { return }
+    let drain = ble.Drain.new(now_ms())
+    loop {
+        l.turn(mut times)
+        if drain.over(l.peripheral.session, now_ms()) || l.input_waits(board) { break }
+        chip.kernel.app_wait(10)
+    }
+}
+
+/// Attend la fin de la liaison qu'on laisse tomber, 2,2 s au plus.
+fn Link.drop_wait(mut l: Link, mut times: Times) needs { chip.Chip, chip.Radio, chip.btdm.Controller, ble.Hci } {
+    loop {
+        l.turn(mut times)
+        if !l.peripheral.closing(now_ms()) { break }
+        chip.kernel.app_wait(10)
+    }
+}
+
+/// Envoie au téléphone ce qui reste, coupe la liaison et l'annonce, pour la veille.
+fn Link.close(mut l: Link, mut times: Times) needs { chip.Chip, chip.Radio, chip.btdm.Controller, ble.Hci } {
+    l.peripheral.close(now_ms())
+    l.drop_wait(mut times)
+}
+
+/// Comme `close`, puis oublie l'association : le téléphone suivant peut s'associer.
+fn Link.forget(mut l: Link, mut times: Times) needs { chip.Chip, chip.Radio, chip.btdm.Controller, ble.Hci } {
+    l.peripheral.forget(now_ms())
+    l.drop_wait(mut times)
+}
+
+/// Donne au badge ce que la liaison a entendu (`hear`). Vrai après une association.
+fn hear(mut app: badge.app.BadgeApp, mut memory: badge.memory.Memory, mut l: Link, power: Option<u32>, now: u64) -> bool
+    needs { chip.Chip, badge.network.Radio }
+{
+    let bonded = false
+    while l.peripheral.next_notice() is .Some(notice) {
+        match move notice {
+            .Code(code) => app.phone(now, .PairingCode(code)),
+            .Bonded(bond) => {
+                memory.bond = .Some(bond.encode())
+                bonded = true
+                app.bonded(now)
+            }
+            .Text(number, text) => {
+                if badge.session.parse(text) is .Some(incoming) {
+                    let charge: Option<u8> = match sample(power) {
+                        .Some(reading) => reading.percent,
+                        .None => .None,
+                    }
+                    let messages = l.peripheral.session.accept_from(number, move incoming)
+                    // Une nouvelle liaison ne connaît pas encore la charge.
+                    if charge is .Some(percent) { l.peripheral.session.battery(percent) }
+                    for message in move messages { app.phone(now, move message) }
+                }
+            }
+            .Closed(lost) => {
+                for message in move badge.session.closing(lost) { app.phone(now, move message) }
+            }
+        }
+    }
+    bonded
+}
+
+fn sample(power: Option<u32>) -> Option<chip.power.Reading> needs { chip.Chip } {
+    let .Some(state) = power else { return .None }
+    chip.power.sample(state)
+}
+
+/// Une mise à jour, un essai, une association ou la première lecture de la jauge retiennent la veille.
+fn blocked(power: Option<u32>, mailbox: view std.sync.Mutex<net.control.Mailbox>) -> bool needs { chip.Chip } {
+    let idle = mailbox.with { mut m => badge.rules.activity(m.update, m.work, m.awaiting_verdict) }
+    let .Some(state) = power else {
+        return badge.power_logic.awaits_gauge(false, now_ms()) || badge.power_logic.blocker(idle).is_some()
+    }
+    chip.power.blocked(state, idle)
+}
+
+/// L'image de l'écran, gardée d'un tour à l'autre.
+struct Display {
+    screen: chip.screen.Screen
+    frame: Vec<u16>
+}
+
+/// Dessine ce que la scène a changé, ou tout (`full`), et l'envoie. Rend vrai s'il y avait à
+/// dessiner.
+fn Display.draw(mut d: Display, host: view std.sync.Mutex<scene.Host>, data: [u8], mut state: badge.screen.State, full: bool, now: u64) -> bool
+    needs { chip.Chip, chip.screen.Panel } fails { chip.screen.ScreenError }
+{
+    let areas: Vec<scene.Area> = []
+    std.sync.Mutex.with(host) { mut h =>
+        h.scene.show(mut state, data, now)
+        if full {
+            areas.push(scene.Area { x: 0, y: 0, w: 466, h: 466 })
+        } else {
+            for area in h.scene.dirty { areas.push(area) }
+        }
+        for area in areas {
+            let at = area.y.to_u64() * SIDE + area.x.to_u64()
+            let end = d.frame.len()
+            h.scene.draw(data, area, mut d.frame.items.slice_mut(at, end), SIDE)
+        }
+    }
+    if areas.is_empty() { return false }
+    // Comme l'original, toute l'image part, même si une seule zone a été redessinée.
+    let pixels = d.frame.view_of()
+    d.screen.write_area(0, 0, 466, 466, pixels)?
+    d.screen.wait()?
+    true
+}
+
+fn say_screen(error: chip.screen.ScreenError, what: str) needs { chip.Chip } {
+    chip.kernel.say("CO5300: ")
+    chip.kernel.say(what)
+    chip.kernel.say(" failed: ")
+    say(error.name())
+}
+
+fn Display.off(mut d: Display) needs { chip.Chip, chip.screen.Panel } {
+    if (try d.screen.display_off()) is .Err(e) { say_screen(e, "display off") }
+    if (try d.screen.sleep_in()) is .Err(e) { say_screen(e, "sleep in") }
+}
+
+/// Réveille la dalle, encore éteinte, pour qu'une image puisse lui être envoyée.
+fn Display.wake(mut d: Display) needs { chip.Chip, chip.screen.Panel } {
+    if (try d.screen.sleep_out()) is .Err(e) { say_screen(e, "sleep out") }
+}
+
+fn Display.on(mut d: Display) needs { chip.Chip, chip.screen.Panel } {
+    if (try d.screen.display_on()) is .Err(e) { say_screen(e, "display on") }
+}
+
+/// Les pilotes ouverts au démarrage.
+@derive(Copy)
+struct Board {
+    buttons: Option<u32>
+    touch: Option<u32>
+    power: Option<u32>
+    audio: Option<u32>
+}
+
+/// L'état de la veille et les files qu'elle surveille, `None` s'il manque un des trois pilotes.
+fn Board.sleepers(b: Board) -> Option<(u32, chip.power.Queues)> {
+    let .Some(state) = b.power else { return .None }
+    let .Some(buttons) = b.buttons else { return .None }
+    let .Some(touch) = b.touch else { return .None }
+    .Some((state, chip.power.Queues { buttons, touch }))
+}
+
+fn silence(board: Board) needs { chip.Chip, chip.audio.Link } {
+    if board.audio is .Some(audio) { chip.audio.silence(audio) }
+}
+
+fn codecs(board: Board, rest: bool) needs { chip.Chip } {
+    if board.power is .Some(state) { chip.power.codecs(state, rest) }
+}
+
+/// Une veille légère : dalle éteinte, codecs au repos, liaison lente, verrou d'éveil rendu.
+fn enter_rest(board: Board, mut d: Display, mut l: Link, mut times: Times)
+    needs { chip.Chip, chip.Radio, chip.btdm.Controller, ble.Hci, chip.screen.Panel, chip.audio.Link }
+{
+    silence(board)
+    d.off()
+    codecs(board, true)
+    l.flush(board, mut times)
+    l.peripheral.set_rest(true)
+    if board.power is .Some(state) { chip.power.set_resting(state, true) }
+    chip.kernel.awake_release()
+}
+
+/// La fin du repos, sauf pour la dalle. La radio est priée d'aller vite sans l'attendre.
+fn resume(board: Board, mut l: Link) needs { chip.Chip } {
+    chip.kernel.awake_acquire()
+    l.peripheral.set_rest(false)
+    if board.power is .Some(state) { chip.power.set_resting(state, false) }
+    codecs(board, false)
+}
+
+/// Attend un appui, un contact, le téléphone, une lecture de la jauge ou une échéance.
+fn rest_wait(board: Board, l: Link, shown: Option<chip.power.Reading>, deadline: Option<u64>) needs { chip.Chip } {
+    let reading = sample(board.power)
+    let news = l.input_waits(board) || (reading.is_some() && reading != shown)
+    let now = now_ms()
+    if rest_ms(news, deadline, l.deadline(now), now) is .Some(ms) { chip.kernel.app_wait(ms) }
+}
+
+/// Combien de temps le repos attend, `None` s'il a déjà de quoi faire (`news`).
+fn rest_ms(news: bool, deadline: Option<u64>, link: Option<u64>, now: u64) -> Option<u32> {
+    if news { return .None }
+    let at = std.num.min(deadline ?? (now + chip.power.IDLE_MS), link ?? FOREVER_MS)
+    .Some(std.num.min(at.saturating_sub(now), chip.power.IDLE_MS).to_u32())
+}
+
+/// Arrête le Bluetooth avant la veille profonde, sous le chien de garde. Le verrou d'éveil est tenu
+/// pour de bon à partir d'ici.
+fn leave_for_deep_sleep(board: Board, mut l: Link, resting: bool, mut times: Times)
+    needs { chip.Chip, chip.Radio, chip.btdm.Controller, ble.Hci }
+{
+    if board.power is .Some(state) { chip.power.guard_sleep(state, chip.power.STOP_LIMIT_MS) }
+    if resting { chip.kernel.awake_acquire() }
+    let farewell = ble.Farewell.new(resting, now_ms())
+    loop {
+        l.turn(mut times)
+        if farewell.over(mut l.peripheral, now_ms()) { break }
+        chip.kernel.app_wait(10)
+    }
+    if board.power is .Some(state) { chip.power.unguard(state) }
+}
+
+/// Coupe la dalle et l'endort, puis la veille profonde. Ne revient pas si la veille est là.
+fn go_to_sleep(board: Board, mut d: Display, mut l: Link, mut net_side: Network,
+    mailbox: view std.sync.Mutex<net.control.Mailbox>, mut times: Times)
+    needs { chip.Chip, chip.Radio, chip.btdm.Controller, ble.Hci, chip.screen.Panel, chip.audio.Link }
+{
+    if board.power is .Some(state) { chip.power.guard_sleep(state, chip.power.SLEEP_LIMIT_MS) }
+    times.sample_heap()
+    chip.kernel.say("Sleep:")
+    say_memory(times.heap_min)
+    net_side.prepare_sleep(mailbox)
+    silence(board)
+    // Le téléphone apprend tout de suite que le badge est parti, et attend son prochain réveil.
+    l.close(mut times)
+    d.off()
+    if board.sleepers() is .Some((state, queues)) { chip.power.enter(state, queues) }
+    // Pas de mémoire au démarrage pour un de ces pilotes : repartir plutôt que rester allumé, écran noir.
+    chip.kernel.panic("Sleep: a driver is missing")
+}
+
+fn button_of(key: badge.button.Key) -> badge.state.Button {
+    match key { .Boot => .Boot, .Pwr => .Pwr }
+}
+
+/// La boucle de l'écran : les entrées vont au badge, ses effets à la session et à la flash. Ne rend
+/// la main que pour dormir ; vrai quand la flash garde une association.
+fn run_badge(board: Board, mut d: Display, host: view std.sync.Mutex<scene.Host>, data: [u8], mut l: Link,
+    mut kept: Kept, mut memory: badge.memory.Memory, woke: Option<badge.button.Key>, mut net_side: Network,
+    mailbox: view std.sync.Mutex<net.control.Mailbox>, mut times: Times)
+    needs { chip.Chip, chip.Radio, chip.btdm.Controller, ble.Hci, chip.screen.Panel, chip.audio.Link,
+        flash.Flash, badge.network.Radio, badge.app.Surface }
+{
+    let app = badge.app.BadgeApp.new(now_ms(), memory)
+    if woke is .Some(.Pwr) { app.woken_by_pwr() }
+    let power_shown: Option<chip.power.Reading> = .None
+    let first_frame = true
+    // Ce que la flash ne tient pas encore : il attend la fin d'une prise ou d'un appel.
+    let unsaved = false
+    let link = badge.rest.LinkClock.new()
+    // Au repos la radio est lente et les codecs parqués ; dans le noir la dalle est éteinte.
+    let resting = false
+    let dark = false
+    // Le bip d'alerte qui attend que la dalle s'allume.
+    let ring = false
+    loop {
+        let now = now_ms()
+        net_side.turn(mailbox)
+        l.turn(mut times)
+        let reading = sample(board.power)
+        if reading is .Some(r) && power_shown != reading {
+            power_shown = reading
+            app.power(now, r.percent, r.usb)
+            if r.percent is .Some(percent) { l.peripheral.session.battery(percent) }
+        }
+        // Une association est dite au badge avant le bonjour qui la suit.
+        if hear(mut app, mut memory, mut l, board.power, now) { unsaved = true }
+        if board.touch is .Some(touch) {
+            while chip.touch.next(touch, 0) is .Some(event) { app.touch(now, event) }
+        }
+        if board.audio is .Some(audio) {
+            // Avant les boutons, qui ne coupent le haut-parleur que tant qu'il parle.
+            app.playing(now, chip.audio.speaking(audio))
+            // Avant les boutons : ce qui a été dit juste avant PWR compte pour sa prise.
+            if chip.audio.take_level(audio) is .Some(level) { app.level(now, level) }
+            if chip.audio.take_fault(audio) is .Some(turn) { app.phone(now, .Failed(turn, .VoiceUnavailable)) }
+        }
+        if board.buttons is .Some(buttons) {
+            while chip.buttons.next(buttons, 0) is .Some((key, pressed_ms)) {
+                app.press(now, pressed_ms, button_of(key))
+            }
+        }
+        // Les codecs reviennent avant les effets, qui peuvent jouer ou écouter.
+        if resting && !app.asleep() {
+            resume(board, mut l)
+            resting = false
+        }
+        // Avant les effets, qui peuvent ouvrir le micro : la flash n'est pas écrite pendant une prise.
+        mailbox.with { mut m => m.quiet = app.quiet() }
+        net_side.turn(mailbox)
+        // Le bip demandé avant la prise qui suit.
+        let beep = false
+        while app.step(now) is .Some(effect) {
+            match move effect {
+                .Phone(message) => {
+                    let start: Option<u32> = .None
+                    let forgetting = false
+                    match message {
+                        // Les derniers blocs de la voix partent avant.
+                        .Send(turn) => if board.audio is .Some(audio) {
+                            chip.audio.close(audio, turn)
+                            let _ = chip.applink.take(l.ipc, mut l.peripheral.session)
+                        }
+                        .Discard(turn) => if board.audio is .Some(audio) { chip.audio.discard(audio, turn) }
+                        .Replay => l.peripheral.playback.release()
+                        .Start(turn) => { start = .Some(turn) }
+                        .Dictate { turn, .. } => { start = .Some(turn) }
+                        .ForgetPhone => { forgetting = true }
+                        _ => {}
+                    }
+                    l.peripheral.session.push(move message)
+                    // La session prend la voix de la prise à partir d'ici.
+                    if start is .Some(turn) && board.audio is .Some(audio) {
+                        chip.audio.open(audio, turn, std.mem.replace(mut beep, false))
+                    }
+                    if forgetting {
+                        // Le téléphone est prévenu d'abord, s'il est là.
+                        l.forget(mut times)
+                        memory.bond = .None
+                        memory.notes = badge.memory.Notes { phone_name: "", beep: memory.notes.beep, titles: [] }
+                        unsaved = false
+                        if net_side.block != 0 { mailbox.with { mut m => m.erase_phone() } } else { kept.erase_phone() }
+                    }
+                }
+                .Chime(chime) => match chime {
+                    .Open => { beep = true }
+                    // La prise est fermée, et ce qui la finit est parti vers la session.
+                    .Alert if dark => { ring = true }
+                    _ => if board.audio is .Some(audio) { chip.audio.chime(audio, chime) }
+                }
+                .Hush => if board.audio is .Some(audio) { chip.audio.hush(audio) }
+            }
+        }
+        // Après les effets, dont les bips ont commencé.
+        if board.audio is .Some(audio) { app.sounding(now, chip.audio.playing(audio)) }
+        if app.take_notes() is .Some(notes) {
+            memory.notes = notes
+            unsaved = true
+        }
+        if unsaved && app.quiet() {
+            if net_side.block != 0 { mailbox.with { mut m => m.keep(memory.clone()) } } else { kept.save(memory) }
+            unsaved = false
+        }
+        // Une dalle au repos est laissée tranquille ; réveillée, elle reçoit toute l'image avant de
+        // s'allumer.
+        if !resting {
+            let full = dark || first_frame
+            if dark { d.wake() }
+            match try d.draw(host, data, mut app.screen, full, now) {
+                .Ok(drawn) => if drawn && first_frame {
+                    first_frame = false
+                    net_side.ready |= net.exchange.SCREEN_READY
+                    say("CO5300: first Slint frame sent (466x466)")
+                    times.frame = now_ms()
+                }
+                .Err(e) => say_screen(e, "frame transfer")
+            }
+            app.drawn()
+            if std.mem.replace(mut dark, false) {
+                d.on()
+                if std.mem.replace(mut ring, false) && board.audio is .Some(audio) {
+                    chip.audio.chime(audio, .Alert)
+                }
+            }
+        }
+        // Même une liaison partie depuis relance le compte.
+        if l.peripheral.came_up() {
+            let _ = link.observe(true, now)
+            if times.connection == 0 { times.connection = now }
+        }
+        let unlinked_ms = link.observe(l.peripheral.linked(), now)
+        times.sample_heap()
+        times.report(reading is .Some(r) && r.usb, board.audio, now)
+        net_side.turn(mailbox)
+        if app.asleep() && !blocked(board.power, mailbox) {
+            if unsaved {
+                if net_side.block != 0 { mailbox.with { mut m => m.keep(memory.clone()) } } else { kept.save(memory) }
+                unsaved = false
+            }
+            let bonded = memory.bond.is_some()
+            if badge.rest.mode(bonded, unlinked_ms) == .Deep {
+                if bonded { leave_for_deep_sleep(board, mut l, resting, mut times) }
+                return
+            }
+            if !resting {
+                enter_rest(board, mut d, mut l, mut times)
+                resting = true
+                dark = true
+            }
+            net_side.turn(mailbox)
+            let due = link.deadline_ms()
+            if times.again is .Some(at) { due = .Some(std.num.min(due ?? at, at)) }
+            rest_wait(board, l, power_shown, due)
+            continue
+        }
+        net_side.begin()
+        chip.kernel.app_wait(TURN_MS)
+    }
+}
+
+/// Le son : le programme lui donne les quatre bips, puis la tâche ne rend jamais la main.
+pub fn sounds(state: u32, alert: [u8], cancelled: [u8], open: [u8], sent: [u8]) needs { chip.Chip } {
+    provide { chip.sleep.Soc.Live, chip.applink.Link.Ipc(chip.kernel.app_slot()) } {
+        chip.audio.serve(state, chip.audio.Sounds { alert, cancelled, open, sent })
+    }
+}
+
+/// La ligne que l'original écrit chaque seconde quand rien ne s'affiche.
+fn say_alive(psram: u32) needs { chip.Chip } {
+    chip.kernel.say("Waveshare Rust: PSRAM=")
+    chip.kernel.say_num(psram.to_u64())
+    chip.kernel.say(" bytes\n")
+}
+
+/// La vie du badge sans PSRAM utilisable : amplificateur coupé et boutons suivis, rien d'autre. Ni ce code ni la
+/// tâche des boutons ne touchent au tas de Blood, qui serait en PSRAM. Ne rend pas la main.
+pub fn without_memory(psram: u32) needs { chip.Chip } {
+    provide { chip.sleep.Soc.Live } {
+        chip.i2s.amp_init()
+        let _ = chip.power.start_up()
+    }
+    if chip.gpio.open() is .Some(table) { let _ = chip.buttons.start(table) }
+    chip.kernel.say("CO5300: unusable PSRAM framebuffer and Slint heap (")
+    chip.kernel.say_num(psram.to_u64())
+    chip.kernel.say(" bytes)\n")
+    while now_ms() != FOREVER_MS {
+        say_alive(psram)
+        chip.kernel.sleep_ms(1000)
+    }
+}
+
+/// Le démarrage et la vie du badge, avec les données de la flash. Ne rend pas la main.
+pub fn run(letters: [u8]) needs { chip.Chip, chip.Radio, chip.btdm.Controller } {
+    // L'amplificateur reste coupé jusqu'aux bips, avant toute autre broche.
+    provide { chip.sleep.Soc.Live } { chip.i2s.amp_init() }
+    let wake = provide { chip.sleep.Soc.Live } { chip.power.start_up() }
+    // La scène tôt, pendant que la pile principale est vide.
+    let made = scene.Scene.new(letters)
+    chip.kernel.app_wake_open()
+    let Some(ipc) = chip.applink.open() else {
+        chip.kernel.panic("Audio: no memory for the link")
+        return
+    }
+    chip.kernel.set_app_slot(ipc)
+    let gpio = chip.gpio.open()
+    // Les boutons dès maintenant : un appui pendant le démarrage attend l'écran.
+    let buttons: Option<u32> = if gpio is .Some(table) { chip.buttons.start(table) } else { .None }
+    let bus = chip.i2c.open()
+    let power: Option<u32> = if bus is .Some(i2c) {
+        chip.power.open(i2c)
+    } else {
+        chip.kernel.awake_acquire()
+        .None
+    }
+    let _ = chip.power.start_light_sleep()
+    let Some(shown) = made else {
+        say("CO5300: unusable letters")
+        return
+    }
+    let host = std.sync.Mutex.new(scene.Host.new(move shown))
+    provide { chip.net.FlashChip } {
+        let kept = Kept.open()
+        let memory = kept.load()
+        let session = new_session()
+        let touch: Option<u32> = .None
+        if bus is .Some(i2c) {
+            provide { chip.i2c.Bus.Live(i2c), chip.audio.Setup.Live } { chip.audio.init_codecs() }
+            if power is .Some(state) {
+                let _ = chip.power.start_gauge(state)
+                let _ = chip.power.start_bus_task(state)
+            }
+            if gpio is .Some(table) { touch = chip.touch.start(i2c, table) }
+        } else {
+            say("I2C1 unavailable: no audio, gauge nor touch")
+        }
+        let audio = chip.audio.start()
+        provide { chip.btdm.Vhci } {
+            // L'émulateur `--sim` n'a pas de radio.
+            let radio = chip.Chip.sim() == 0
+            let host_ble = ble.Host.new(address())
+            if radio {
+                // L'ouverture du contrôleur occupe le processeur plus longtemps qu'une lecture I2C n'attend.
+                let until = now_ms() + FIRST_SAMPLE_MS
+                while power is .Some(state) && chip.power.sample(state).is_none() && now_ms() < until {
+                    chip.kernel.sleep_ms(1)
+                }
+                chip.btdm.start()
+                host_ble.start()
+            }
+            let bond: Option<flash.bond.Bond> = match memory.bond {
+                .Some(bytes) => .Some(flash.bond.Bond.decode(bytes)),
+                .None => .None,
+            }
+            let link = Link {
+                peripheral: ble.Peripheral.new(move session, bond)
+                host: move host_ble
+                radio
+                ipc
+                audio
+            }
+            chip.kernel.say("Heap: ")
+            chip.kernel.say_num(chip.kernel.free_bytes().to_u64())
+            chip.kernel.say(" bytes of internal heap free\n")
+            let board = Board { buttons, touch, power, audio }
+            // La tâche de contrôle, à côté de l'écran, démarre après la première image, et le Wi-Fi plus tard.
+            let network = Network { block: if kept.records.is_some() { chip.nettask.open() } else { 0 },
+                touch }
+            let mailbox: std.sync.Mutex<net.control.Mailbox> = std.sync.Mutex.new(net.control.Mailbox {})
+            let times = Times { wake: wake.cause }
+            link.announce(mut times)
+            start_screen(board, host, letters, mut link, mut kept, mut memory, wake.key, mut network, mailbox, mut times)
+            // Sans dalle, la liaison, le réseau et l'autotest de la mise à jour continuent.
+            network.begin()
+            let told: u64 = 0
+            while now_ms() != FOREVER_MS {
+                let now = now_ms()
+                network.turn(mailbox)
+                link.turn(mut times)
+                times.report(sample(power) is .Some(r) && r.usb, audio, now)
+                if now >= told {
+                    say_alive(chip.kernel.psram_bytes())
+                    told = now + 1000
+                }
+                chip.kernel.app_wait(10)
+            }
+            let _ = std.sync.Mutex.into_inner(move mailbox)
+            let _ = std.sync.Mutex.into_inner(move host)
+        }
+    }
+}
+
+/// L'adresse aléatoire statique tirée de l'adresse Bluetooth de la puce.
+fn address() -> [u8; 6] needs { chip.Chip, chip.Radio } {
+    let mac = chip.wifi.interface_mac(2)
+    let bytes: [u8; 6] = [0; 6]
+    for i in 0..6u32 { bytes[i.to_u64()] = ((mac >> (40 - i * 8).to_u64()) & 255).to_u8() }
+    badge.ble_logic.static_address(bytes)
+}
+
+fn start_screen(board: Board, host: view std.sync.Mutex<scene.Host>, data: view [u8], mut l: Link, mut kept: Kept,
+    mut memory: badge.memory.Memory, woke: Option<badge.button.Key>, mut net_side: Network,
+    mailbox: view std.sync.Mutex<net.control.Mailbox>, mut times: Times)
+    needs { chip.Chip, chip.Radio, chip.btdm.Controller, ble.Hci, flash.Flash }
+{
+    let Some(block) = chip.screen.open() else {
+        say("CO5300: unusable driver")
+        return
+    }
+    provide { chip.screen.Panel.Qspi(block), chip.applink.Link.Ipc(l.ipc), net.control.MailboxRadio(mailbox),
+        scene.SceneSurface(host, data) }
+    {
+        let screen = chip.screen.Screen.new()
+        if (try screen.init()) is .Err(e) {
+            say_screen(e, "panel initialization")
+            return
+        }
+        // L'essai du retour arrière : cette image échoue avant son autotest, et le chargeur choisit la
+        // précédente au redémarrage.
+        if chip.Chip.broken() != 0 { chip.kernel.panic("ota-broken: this build fails before its self-test") }
+        let d = Display { screen, frame: Vec.filled(SIDE * SIDE, 0u16) }
+        run_badge(board, mut d, host, data, mut l, mut kept, mut memory, woke, mut net_side, mailbox, mut times)
+        go_to_sleep(board, mut d, mut l, mut net_side, mailbox, mut times)
+    }
+}

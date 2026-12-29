@@ -1,0 +1,681 @@
+// bench/cases/sim: the fictitious phone and its alerts, the relay phone, the loop of the badge
+// page, the simulated board and the link to the relay.
+namespace bench.sim
+
+
+pub fn run(subject: str, c: bench.case.Case) -> Option<str> needs { std.sys.Fs } {
+    match subject {
+        "phone" | "alerts" => phone(c)
+        "relay" => relay(c)
+        "board" => board(c)
+        "runtime" => runtime(c)
+        "badge-relay" => if c.id.starts_with("trame-") { frame(c) } else { bridge(c) }
+        _ => .Some("fichier de cas inconnu : $subject")
+    }
+}
+
+fn at(value: std.json.Value, index: u64) -> std.json.Value {
+    bench.case.member_at(value, index)
+}
+
+fn has(value: std.json.Value, key: str) -> bool {
+    value.get_view(key).is_some()
+}
+
+fn flag_at(value: std.json.Value, index: u64) -> bool {
+    at(value, index).as_bool() ?? false
+}
+
+fn num_at(value: std.json.Value, index: u64) -> u64 {
+    at(value, index).as_u64() ?? 0
+}
+
+fn str_at(value: std.json.Value, index: u64) -> str {
+    let found = at(value, index)
+    let said: str = ""
+    if found.as_str() is .Some(s) { said = s.clone() }
+    said
+}
+
+fn maybe(value: Option<str>) -> std.json.Value {
+    match value {
+        .Some(s) => .Str(s.clone())
+        .None => .Null
+    }
+}
+
+// ---- Messages in the wire format ----------------------------------------------------------
+
+/// A message of the badge, as the cases write it.
+fn to_phone(value: std.json.Value) -> Option<badge.messages.ToPhone> {
+    let turn = bench.badge_leaves.u64_of(value, "turn").to_u32()
+    let id = bench.badge_leaves.str_of(value, "id")
+    let question = bench.badge_leaves.u64_of(value, "question").to_u8()
+    .Some(match bench.badge_leaves.str_of(value, "type") {
+        "start" => .Start(turn)
+        "send" => .Send(turn)
+        "discard" => .Discard(turn)
+        "mute" => .Mute(turn)
+        "replay" => .Replay
+        "select" => .Select(id)
+        "new_conversation" => .NewConversation
+        "ask_messages" => .AskMessages
+        "forget_phone" => .ForgetPhone
+        "battery" => .Battery(bench.badge_leaves.u64_of(value, "percent").to_u8())
+        "alert_received" => .AlertReceived(id)
+        "open_alert" => .OpenAlert(id)
+        "choose" => .Choose { id, question, choice: bench.badge_leaves.u64_of(value, "choice").to_u8() }
+        "decide" => .Decide { id, allow: bench.badge_leaves.bool_of(value, "allow") }
+        "dictate" => .Dictate { turn, id, question }
+        "awake" => .Awake(bench.badge_leaves.bool_of(value, "on"))
+        _ => return .None
+    })
+}
+
+fn object(kind: str) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    out.push("type", bench.badge_leaves.text(kind))
+    out
+}
+
+/// A message for the badge as the relay writes it.
+fn from_phone(message: badge.messages.FromPhone) -> std.json.Value {
+    match message {
+        .Link(on) => {
+            let o = object("link")
+            o.push("on", bench.badge_leaves.flag(on))
+            o.finish()
+        }
+        .Phone { name, can_replay } => {
+            let o = object("phone")
+            o.push("name", bench.badge_leaves.text(name))
+            o.push("can_replay", bench.badge_leaves.flag(can_replay))
+            o.finish()
+        }
+        .Current { id, title } => {
+            let o = object("current")
+            o.push("id", maybe(id))
+            o.push("title", bench.badge_leaves.text(title))
+            o.finish()
+        }
+        .Conversations(items) => {
+            let written: Vec<std.json.Value> = []
+            for c in items {
+                let line = std.json.object()
+                line.push("id", bench.badge_leaves.text(c.id))
+                line.push("title", bench.badge_leaves.text(c.title))
+                line.push("when", bench.badge_leaves.text(c.when))
+                written.push(line.finish())
+            }
+            let o = object("conversations")
+            o.push("items", bench.badge_leaves.list(written))
+            o.finish()
+        }
+        .Messages(items) => {
+            let written: Vec<std.json.Value> = []
+            for m in items {
+                let line = std.json.object()
+                line.push("mine", bench.badge_leaves.flag(m.mine))
+                line.push("text", bench.badge_leaves.text(m.text))
+                written.push(line.finish())
+            }
+            let o = object("messages")
+            o.push("items", bench.badge_leaves.list(written))
+            o.finish()
+        }
+        .Understood(turn, said) => {
+            let o = object("understood")
+            o.push("turn", bench.badge_leaves.num(turn.to_u64()))
+            o.push("text", bench.badge_leaves.text(said))
+            o.finish()
+        }
+        .Answer { turn, text: said, cut } => {
+            let o = object("answer")
+            o.push("turn", bench.badge_leaves.num(turn.to_u64()))
+            o.push("text", bench.badge_leaves.text(said))
+            o.push("cut", bench.badge_leaves.flag(cut))
+            o.finish()
+        }
+        .Speaking(turn, on) => {
+            let o = object("speaking")
+            o.push("turn", bench.badge_leaves.num(turn.to_u64()))
+            o.push("on", bench.badge_leaves.flag(on))
+            o.finish()
+        }
+        .Approval(turn) => {
+            let o = object("approval")
+            o.push("turn", bench.badge_leaves.num(turn.to_u64()))
+            o.finish()
+        }
+        .Failed(turn, failure) => {
+            let o = object("failed")
+            o.push("turn", bench.badge_leaves.num(turn.to_u64()))
+            o.push("failure", bench.badge_leaves.text(failure_name(failure)))
+            o.finish()
+        }
+        .CallClosed(turn) => {
+            let o = object("call_closed")
+            o.push("turn", bench.badge_leaves.num(turn.to_u64()))
+            o.finish()
+        }
+        .PairingCode(code) => {
+            let o = object("pairing_code")
+            o.push("code", match code {
+                .Some(n) => bench.badge_leaves.num(n.to_u64())
+                .None => .Null
+            })
+            o.finish()
+        }
+        .Settings { beep } => {
+            let o = object("settings")
+            o.push("beep", bench.badge_leaves.flag(beep))
+            o.finish()
+        }
+        .Alert(alert) => {
+            let o = object("alert")
+            o.push("id", bench.badge_leaves.text(alert.id))
+            o.push("title", bench.badge_leaves.text(alert.title))
+            o.push("sound", bench.badge_leaves.flag(alert.sound))
+            o.push("ask", ask(alert.ask))
+            o.finish()
+        }
+        .AlertGone(id) => {
+            let o = object("alert_gone")
+            o.push("id", bench.badge_leaves.text(id))
+            o.finish()
+        }
+        .Waiting { items, count } => {
+            let written: Vec<std.json.Value> = []
+            for w in items {
+                let line = std.json.object()
+                line.push("id", bench.badge_leaves.text(w.id))
+                line.push("kind", bench.badge_leaves.text(kind_name(w.kind)))
+                line.push("title", bench.badge_leaves.text(w.title))
+                line.push("text", bench.badge_leaves.text(w.text))
+                written.push(line.finish())
+            }
+            let o = object("waiting")
+            o.push("count", bench.badge_leaves.num(count.to_u64()))
+            o.push("items", bench.badge_leaves.list(written))
+            o.finish()
+        }
+        .AlertResult(id, outcome) => {
+            let o = object("alert_result")
+            o.push("id", bench.badge_leaves.text(id))
+            o.push("outcome", bench.badge_leaves.text(outcome_name(outcome)))
+            o.finish()
+        }
+        // No phone of the page sends it.
+        .Incompatible(_) => object("incompatible").finish()
+    }
+}
+
+fn ask(asked: badge.messages.Ask) -> std.json.Value {
+    let o = std.json.object()
+    match asked {
+        .Question { index, count, text: said, choices, other } => {
+            let written: Vec<std.json.Value> = []
+            for c in choices {
+                let line = std.json.object()
+                line.push("label", bench.badge_leaves.text(c.label))
+                line.push("detail", bench.badge_leaves.text(c.detail))
+                written.push(line.finish())
+            }
+            o.push("kind", bench.badge_leaves.text("question"))
+            o.push("index", bench.badge_leaves.num(index.to_u64()))
+            o.push("count", bench.badge_leaves.num(count.to_u64()))
+            o.push("text", bench.badge_leaves.text(said))
+            o.push("other", bench.badge_leaves.flag(other))
+            o.push("choices", bench.badge_leaves.list(written))
+        }
+        .Permission { tool, text: said, cut } => {
+            o.push("kind", bench.badge_leaves.text("permission"))
+            o.push("tool", bench.badge_leaves.text(tool))
+            o.push("text", bench.badge_leaves.text(said))
+            o.push("cut", bench.badge_leaves.flag(cut))
+        }
+        .Message { chat, text: said } => {
+            o.push("kind", bench.badge_leaves.text("message"))
+            o.push("chat", bench.badge_leaves.text(chat))
+            o.push("text", bench.badge_leaves.text(said))
+        }
+    }
+    o.finish()
+}
+
+fn failure_name(f: badge.messages.Failure) -> str {
+    match f {
+        .PhoneMissing => "phone_missing"
+        .NoNetwork => "no_network"
+        .LinkLost => "link_lost"
+        .VoiceUnavailable => "voice_unavailable"
+        .NotUnderstood => "not_understood"
+        .ModelFailed => "model_failed"
+        .SessionExpired => "session_expired"
+        .BadgeOutdated => "badge_outdated"
+        .PhoneOutdated => "phone_outdated"
+    }
+}
+
+fn kind_name(k: badge.messages.Kind) -> str {
+    match k {
+        .Question => "question"
+        .Permission => "permission"
+        .Message => "message"
+    }
+}
+
+fn outcome_name(o: badge.messages.Outcome) -> str {
+    match o {
+        .Sent => "sent"
+        .Allowed => "allowed"
+        .Refused => "refused"
+        .AlreadyHandled => "already_handled"
+        .Choose => "choose"
+        .NotUnderstood => "not_understood"
+        .NoNetwork => "no_network"
+        .SessionExpired => "session_expired"
+        .Failed => "failed"
+    }
+}
+
+// ---- The two phones -----------------------------------------------------------------------
+
+/// Each step happens at its time, after the phone was polled every 100 ms up to it.
+fn phone(c: bench.case.Case) -> Option<str> {
+    let fake = sim.phone.FakePhone.new(0)
+    let now: u64 = 0
+    for i in 0..c.steps.len() {
+        let step = c.steps[i].clone()
+        let heard: Vec<std.json.Value> = []
+        while now <= step.at {
+            while fake.poll(now) is .Some(message) {
+                heard.push(bench.badge_leaves.list([bench.badge_leaves.num(now), from_phone(message)]))
+            }
+            now += 100
+        }
+        let done = step.action.clone()
+        if has(done, "send") {
+            let .Some(message) = to_phone(bench.case.member(done, "send")) else { return .Some("message inconnu") }
+            fake.send(step.at, message)
+        } else if has(done, "alert") {
+            fake.alert(step.at, bench.badge_leaves.u64_of(done, "alert").to_u8())
+        } else if has(done, "fault") {
+            fake.fault(step.at, bench.badge_leaves.u64_of(done, "fault").to_u8())
+        } else if has(done, "output") {
+            let chosen = bench.case.member(done, "output")
+            fake.output(step.at, flag_at(chosen, 0), flag_at(chosen, 1))
+        }
+        let got = std.json.object()
+        got.push("heard", bench.badge_leaves.list(heard))
+        got.push("voice", bench.badge_leaves.text(fake.voice()))
+        if bench.case.step_diff(i, step, got.finish()) is .Some(d) { return .Some(d) }
+    }
+    .None
+}
+
+fn relay(c: bench.case.Case) -> Option<str> {
+    let phone = sim.relay.RelayPhone.new()
+    for i in 0..c.steps.len() {
+        let step = c.steps[i].clone()
+        let done = step.action.clone()
+        let accepted: std.json.Value = .Null
+        if has(done, "link") {
+            phone.link(bench.badge_leaves.bool_of(done, "link"))
+        } else if has(done, "receive") {
+            accepted = bench.badge_leaves.flag(phone.receive(bench.badge_leaves.str_of(done, "receive")))
+        } else if has(done, "send") {
+            let .Some(message) = to_phone(bench.case.member(done, "send")) else { return .Some("message inconnu") }
+            phone.send(0, message)
+        } else if has(done, "output") {
+            let chosen = bench.case.member(done, "output")
+            phone.output(flag_at(chosen, 0), flag_at(chosen, 1))
+        } else {
+            return .Some("action inconnue")
+        }
+        let heard: Vec<std.json.Value> = []
+        while phone.poll(0) is .Some(message) { heard.push(from_phone(message)) }
+        let taken: Vec<std.json.Value> = []
+        while phone.take() is .Some(said) { taken.push(bench.badge_leaves.text(said)) }
+        let got = std.json.object()
+        got.push("accepted", accepted)
+        got.push("heard", bench.badge_leaves.list(heard))
+        got.push("taken", bench.badge_leaves.list(taken))
+        got.push("turn", bench.badge_leaves.num(phone.turn().to_u64()))
+        if bench.case.step_diff(i, step, got.finish()) is .Some(d) { return .Some(d) }
+    }
+    .None
+}
+
+// ---- The simulated board ------------------------------------------------------------------
+
+fn board(c: bench.case.Case) -> Option<str> {
+    let board = sim.board.SimBoard.new(recorded(), 0)
+    let now: u64 = 0
+    for i in 0..c.steps.len() {
+        let step = c.steps[i].clone()
+        let done = step.action.clone()
+        let accepted: std.json.Value = .Null
+        if has(done, "advance") {
+            now = bench.badge_leaves.u64_of(done, "advance")
+            board.advance(now)
+        } else if has(done, "scenario") {
+            let scenario: sim.board.Scenario = match bench.badge_leaves.str_of(done, "scenario") {
+                "UpToDate" => .UpToDate
+                "NewVersion" => .NewVersion
+                "DownloadFails" => .DownloadFails
+                "RolledBack" => .RolledBack
+                _ => return .Some("scénario inconnu")
+            }
+            board.set_scenario(scenario)
+        } else if has(done, "connect") {
+            let typed = bench.case.member(done, "connect")
+            let ssid = str_at(typed, 0)
+            let password = str_at(typed, 1)
+            let auth: badge.networks.Auth = match str_at(typed, 2) {
+                "Open" => .Open
+                "Wpa2" => .Wpa2
+                "Wpa3" => .Wpa3
+                _ => return .Some("sécurité inconnue")
+            }
+            let .Some(credentials) = badge.credentials.Credentials.new(std.bytes.of_str(ssid).view_of(), std.bytes.of_str(password).view_of()) else {
+                return .Some("identifiants refusés")
+            }
+            accepted = bench.badge_leaves.flag(request(board, .Connect(credentials, auth)))
+        } else if has(done, "request") {
+            let command: badge.network.Command = match bench.badge_leaves.str_of(done, "request") {
+                "Scan" => .Scan
+                "Rejoin" => .Rejoin
+                "Forget" => .Forget
+                "CheckUpdate" => .CheckUpdate
+                "Install" => .Install
+                _ => return .Some("commande inconnue")
+            }
+            accepted = bench.badge_leaves.flag(request(board, command))
+        } else if has(done, "cancel") {
+            provide { sim.board.SimRadio(board) } { badge.network.Radio.cancel() }
+        } else if has(done, "restart") {
+            board = sim.board.SimBoard.new(board.saved(), now)
+        } else {
+            return .Some("action inconnue")
+        }
+        let got = board_view(board, accepted)
+        if bench.case.step_diff(i, step, got) is .Some(d) { return .Some(d) }
+    }
+    .None
+}
+
+fn request(board: sim.board.SimBoard, move command: badge.network.Command) -> bool {
+    provide { sim.board.SimRadio(board) } { badge.network.Radio.request(command) }
+}
+
+fn board_view(board: sim.board.SimBoard, accepted: std.json.Value) -> std.json.Value {
+    provide { sim.board.SimRadio(board) } {
+        let found: [badge.networks.Network; 8] = [badge.networks.Network.empty(); 8]
+        let scan: std.json.Value = .Null
+        if badge.network.Radio.take_scan(mut found) is .Some(count) {
+            let lines: Vec<std.json.Value> = []
+            for i in 0..count {
+                lines.push(bench.badge_leaves.list([bench.badge_leaves.text(name_of(found[i])), bench.badge_leaves.int(found[i].rssi.to_i64()), bench.badge_leaves.text(auth_name(found[i].auth))]))
+            }
+            scan = bench.badge_leaves.list(lines)
+        }
+        let saved = board.saved()
+        let kept = std.json.object()
+        kept.push("network", match saved.network {
+            .Some(network) => bench.badge_leaves.text(name_of(network))
+            .None => .Null
+        })
+        kept.push("version", bench.badge_leaves.text(saved.version.text()))
+        kept.push("slot", bench.badge_leaves.num(saved.slot.to_u64()))
+        kept.push("rolled_back", bench.badge_leaves.flag(saved.rolled_back))
+        kept.push("rejected", version(saved.rejected))
+        let booted = badge.network.Radio.boot_info()
+        let boot = std.json.object()
+        boot.push("version", bench.badge_leaves.text(booted.version.text()))
+        boot.push("slot", bench.badge_leaves.num(booted.slot.to_u64()))
+        boot.push("rolled_back", bench.badge_leaves.flag(booted.rolled_back))
+        let got = std.json.object()
+        got.push("accepted", accepted)
+        got.push("status", bench.badge_leaves.text(status_name(badge.network.Radio.status())))
+        got.push("scan", scan)
+        got.push("saved", kept.finish())
+        got.push("update", bench.badge_leaves.text(update_name(badge.network.Radio.update())))
+        got.push("available", version(badge.network.Radio.available()))
+        got.push("boot", boot.finish())
+        got.push("restart_due", bench.badge_leaves.flag(board.restart_due()))
+        got.finish()
+    }
+}
+
+fn name_of(network: badge.networks.Network) -> str {
+    let bytes = network.ssid()
+    let name = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes { name.push_byte(b) }
+    name.to_str() ?? ""
+}
+
+fn version(value: Option<badge.release.Version>) -> std.json.Value {
+    match value {
+        .Some(v) => bench.badge_leaves.text(v.text())
+        .None => .Null
+    }
+}
+
+fn auth_name(auth: badge.networks.Auth) -> str {
+    match auth {
+        .Open => "Open"
+        .Wpa2 => "Wpa2"
+        .Wpa2Wpa3 => "Wpa2Wpa3"
+        .Wpa3 => "Wpa3"
+        .Unsupported => "Unsupported"
+    }
+}
+
+fn status_name(status: badge.net_state.Status) -> str {
+    match status {
+        .Unconfigured => "Unconfigured"
+        .Connecting => "Connecting"
+        .Fetching => "Fetching"
+        .Ready => "Ready"
+        .Failed(failure) => match failure {
+            .Radio => "Failed(Radio)"
+            .Auth => "Failed(Auth)"
+            .Dhcp => "Failed(Dhcp)"
+            .Time => "Failed(Time)"
+        }
+    }
+}
+
+fn update_name(status: badge.network.UpdateStatus) -> str {
+    match status {
+        .Idle => "Idle"
+        .Checking => "Checking"
+        .UpToDate => "UpToDate"
+        .Available(v) => "Available(${debug_version(v)})"
+        .Downloading(percent) => "Downloading($percent)"
+        .Verifying => "Verifying"
+        .Restarting => "Restarting"
+        .Failed(failure) => "Failed(${if failure == .Network { "Network" } else { "?" }})"
+        .Rejected(v) => "Rejected(${debug_version(v)})"
+    }
+}
+
+fn debug_version(v: badge.release.Version) -> str {
+    "Version { major: ${v.major}, minor: ${v.minor}, patch: ${v.patch} }"
+}
+
+// ---- The loop of the page -----------------------------------------------------------------
+
+fn runtime(c: bench.case.Case) -> Option<str> needs { std.sys.Fs } {
+    let .Some(letters) = bench.scene.letters_file() else { return .Some("scene/lettres.bin illisible") }
+    provide { sim.glass.LiveGlass(letters), sim.glass.GlassSurface } { page(c) }
+}
+
+fn page(c: bench.case.Case) -> Option<str> needs { badge.app.Surface, sim.glass.Glass } {
+    let r = sim.runtime.Runtime.of(0, recorded())
+    let now: u64 = 0
+    let image: str = ""
+    for i in 0..c.steps.len() {
+        let step = c.steps[i].clone()
+        let done = step.action.clone()
+        let images: u64 = 0
+        if has(done, "run") {
+            let end = now + bench.badge_leaves.u64_of(done, "run")
+            while now < end {
+                now += 50
+                if r.frame(now) {
+                    images += 1
+                    image = bench.scene.hex64(bench.scene.digest(r.image()))
+                }
+            }
+        } else if has(done, "pointer") {
+            let event = bench.case.member(done, "pointer")
+            r.pointer(num_at(event, 0).to_u8(), decimal(at(event, 1)), decimal(at(event, 2)))
+        } else if has(done, "press") {
+            r.press(bench.badge_leaves.bool_of(done, "press"))
+        } else if has(done, "level") {
+            r.level(decimal(bench.case.member(done, "level")))
+        } else if has(done, "power") {
+            let set = bench.case.member(done, "power")
+            r.power(num_at(set, 0).to_u8(), flag_at(set, 1))
+        } else if has(done, "fault") {
+            r.fault(bench.badge_leaves.u64_of(done, "fault").to_u8())
+        } else if has(done, "alert") {
+            r.alert(bench.badge_leaves.u64_of(done, "alert").to_u8())
+        } else if has(done, "output") {
+            let chosen = bench.case.member(done, "output")
+            r.output(flag_at(chosen, 0), flag_at(chosen, 1))
+        } else if has(done, "use_phone") {
+            r.use_phone(bench.badge_leaves.bool_of(done, "use_phone"))
+        } else if has(done, "relay_link") {
+            r.relay_link(bench.badge_leaves.bool_of(done, "relay_link"))
+        } else if has(done, "relay_receive") {
+            let taken = r.relay_receive(bench.badge_leaves.str_of(done, "relay_receive"))
+            if taken != bench.badge_leaves.bool_of(done, "accepted") {
+                return .Some("étape $i : relay_receive rend $taken")
+            }
+        } else {
+            return .Some("action inconnue")
+        }
+        let taken: Vec<std.json.Value> = []
+        while r.relay_take() is .Some(said) { taken.push(bench.badge_leaves.text(said)) }
+        let got = std.json.object()
+        got.push("status", bench.badge_leaves.text(r.status()))
+        got.push("voice", bench.badge_leaves.text(r.voice()))
+        got.push("beep", bench.badge_leaves.flag(r.take_beep()))
+        got.push("turn", bench.badge_leaves.num(r.relay_turn().to_u64()))
+        got.push("taken", bench.badge_leaves.list(taken))
+        got.push("images", bench.badge_leaves.num(images))
+        got.push("image", bench.badge_leaves.text(image))
+        if bench.case.step_diff(i, step, got.finish()) is .Some(d) { return .Some(d) }
+    }
+    .None
+}
+
+fn decimal(value: std.json.Value) -> f32 {
+    (value.as_f64() ?? 0.0).to_f32()
+}
+
+// ---- The link to the relay ----------------------------------------------------------------
+
+fn frame(c: bench.case.Case) -> Option<str> {
+    let written = bench.case.member(c.input, "samples")
+    let samples: Vec<f32> = []
+    for i in 0..written.len() { samples.push(decimal(at(written, i))) }
+    let bytes = sim.bridge.voice_frame(bench.badge_leaves.u64_of(c.input, "turn").to_u32(), samples.view_of())
+    let got = std.json.object()
+    got.push("frame", bench.badge_leaves.text(bench.case.hex(bytes.view_of())))
+    bench.case.diff(c.output, got.finish())
+}
+
+/// The fake board and socket of the recorder: what the bridge asks, in order.
+struct Fake {
+    queue: std.VecDeque<str>
+    linked: bool = false
+    crashed: bool = false
+    log: Vec<std.json.Value> = []
+}
+
+fn Fake.apply(mut f: Fake, acts: Vec<sim.bridge.Act>) {
+    for act in acts {
+        match act {
+            .Socket(url) => f.log.push(bench.badge_leaves.list([bench.badge_leaves.text("socket"), bench.badge_leaves.text(url)]))
+            .Text(said) => f.log.push(bench.badge_leaves.list([bench.badge_leaves.text("text"), bench.badge_leaves.text(said)]))
+            .Voice(bytes) => {
+                let turn = bytes[0].to_u64() | (bytes[1].to_u64() << 8) | (bytes[2].to_u64() << 16) | (bytes[3].to_u64() << 24)
+                let head: view [u8] = bytes[4..6]
+                f.log.push(bench.badge_leaves.list([bench.badge_leaves.text("voice"), bench.badge_leaves.num(turn), bench.badge_leaves.num((bytes.len() - 4) / 2), bench.badge_leaves.text(bench.case.hex(head))]))
+            }
+            .Link(open) => {
+                // A badge that crashed hears nothing more.
+                if f.crashed { continue }
+                f.linked = open
+                f.log.push(bench.badge_leaves.list([bench.badge_leaves.text("link"), bench.badge_leaves.flag(open)]))
+            }
+            .Receive(said) => f.log.push(bench.badge_leaves.list([bench.badge_leaves.text("receive"), bench.badge_leaves.text(said)]))
+            .State(state) => f.log.push(bench.badge_leaves.list([bench.badge_leaves.text("state"), bench.badge_leaves.text(state)]))
+            .Timer(ms) => f.log.push(bench.badge_leaves.list([bench.badge_leaves.text("timer"), bench.badge_leaves.num(ms)]))
+            .Close => f.log.push(bench.badge_leaves.list([bench.badge_leaves.text("close")]))
+        }
+    }
+}
+
+fn Fake.pump(mut f: Fake, mut bridge: sim.bridge.Bridge) {
+    let takes: Vec<str> = []
+    if bridge.is_open() && f.linked {
+        while f.queue.pop_front() is .Some(said) { takes.push(said) }
+    }
+    let acts: Vec<sim.bridge.Act> = []
+    bridge.pump(takes, mut acts)
+    f.apply(acts)
+}
+
+fn bridge(c: bench.case.Case) -> Option<str> {
+    let bridge = sim.bridge.Bridge.new(bench.badge_leaves.str_of(c.input, "session"))
+    let f = Fake { queue: std.VecDeque.new() }
+    for i in 0..c.steps.len() {
+        let step = c.steps[i].clone()
+        let done = step.action.clone()
+        let kind = str_at(done, 0)
+        let turn = num_at(done, 1).to_u32()
+        let acts: Vec<sim.bridge.Act> = []
+        let pumps = kind == "open" || kind == "end" || kind == "timer" || kind == "pump"
+        f.log = []
+        match kind {
+            "start" => bridge.start(mut acts)
+            "stop" => bridge.stop(mut acts)
+            "pump" => {}
+            "begin" => bridge.begin(turn)
+            "end" => bridge.end(turn)
+            "closing" => bridge.closing(turn, 0, mut acts)
+            "voice" => {
+                let samples: Vec<f32> = []
+                for _ in 0..num_at(done, 2) { samples.push(decimal(at(done, 3))) }
+                bridge.voice(turn, samples.view_of(), mut acts)
+            }
+            "badge" => f.queue.push_back(str_at(done, 1))
+            "badge-first" => f.queue.push_front(str_at(done, 1))
+            "open" => bridge.opened(mut acts)
+            "message" => bridge.message(str_at(done, 1), mut acts)
+            "binary" => {}
+            "closed" => bridge.closed(num_at(done, 1).to_u16(), 0, mut acts)
+            "timer" => bridge.fire_next(mut acts)
+            "crash" => { f.crashed = true }
+            _ => return .Some("action inconnue : $kind")
+        }
+        f.apply(acts)
+        if pumps { f.pump(mut bridge) }
+        let got = bench.badge_leaves.list(f.log)
+        if bench.case.step_diff(i, step, got) is .Some(d) { return .Some(d) }
+    }
+    .None
+}
+
+/// The versions of the records: 1.2.0, and 1.3.0 for the next one.
+fn recorded() -> sim.board.Saved {
+    sim.board.Saved {
+        version: badge.release.Version { major: 1, minor: 2, patch: 0 },
+        next: badge.release.Version { major: 1, minor: 3, patch: 0 },
+    }
+}

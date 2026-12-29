@@ -1,0 +1,851 @@
+namespace scene
+
+// The screens of ui/badge.slint (tag pre-blood), element by element. One unit of the approved mockup is 1.6 px.
+// A screen is a column of blocks, placed by the rules of Slint's layouts, or fixed elements.
+
+// Stack UI's dark theme, checked against ui/stack-ui/tokens.json.
+const BACKGROUND: u32 = 0x0b0b0bff
+/// The sleeping AMOLED screen.
+const BLACK: u32 = 0x000000ff
+const FOREGROUND: u32 = 0xecececff
+const CARD: u32 = 0x151515ff
+const MUTED: u32 = 0x1c1c1cff
+const MUTED_FOREGROUND: u32 = 0xa3a3a3ff
+const BORDER: u32 = 0xffffff1f
+const ACCENT: u32 = 0x2f2f2fff
+const WARNING: u32 = 0xf5b83dff
+const WARNING_SURFACE: u32 = 0xf5b83d29
+const DESTRUCTIVE: u32 = 0xff7b72ff
+const DESTRUCTIVE_SURFACE: u32 = 0xff7b7229
+const BUTTON_SECONDARY: u32 = 0x242424ff
+const BUTTON_DANGER: u32 = 0xff7b7229
+const BUTTON_DANGER_TEXT: u32 = 0xff7b72ff
+
+const RADIUS_SM: f32 = 10.0
+const RADIUS_MD: f32 = 16.0
+const RADIUS_LG: f32 = 19.0
+const RADIUS_XL: f32 = 26.0
+
+const TITLE_PAGE: TextStyle = TextStyle { size: 51, weight: 700, spacing: -1, line: 918, align: .Center }
+const TITLE_SECTION: TextStyle = TextStyle { size: 29, weight: 700, line: 1057, align: .Center, wrap: true }
+const TITLE_MODAL: TextStyle = TextStyle { size: 35, weight: 700, line: 1048, align: .Center, wrap: true }
+const TITLE_ITEM: TextStyle = TextStyle { size: 26, weight: 700, line: 1065, align: .Center, wrap: true }
+const BODY: TextStyle = TextStyle { size: 24, weight: 400, line: 1286, align: .Center, wrap: true }
+const BODY_SM: TextStyle = TextStyle { size: 22, weight: 400, line: 1231, wrap: true }
+const CAPTION: TextStyle = TextStyle { size: 21, weight: 500, line: 1200, align: .Center, wrap: true }
+const PILL_TEXT: TextStyle = TextStyle { size: 19, weight: 600, middle: true }
+const BUTTON_TEXT: TextStyle = TextStyle { size: 24, weight: 600 }
+const KEY_TEXT: TextStyle = TextStyle { size: 19, weight: 600 }
+
+const PILL_HEIGHT: f32 = 42.0
+const BUTTON_HEIGHT: f32 = 77.0
+/// Between the elements of the column in the middle of the disc (`Center`).
+const SPACING: f32 = 19.0
+const COLUMN_X: f32 = 57.0
+const COLUMN_W: f32 = 352.0
+/// The column of a list that scrolls over the whole disc.
+const LIST_X: f32 = 61.0
+const LIST_W: f32 = 344.0
+
+/// What a touch area does.
+@derive(Eq)
+pub enum Action {
+    Report(badge.screen.Call),
+    /// Shows another layer of the keyboard, a state of the scene alone.
+    Layer(u8),
+    /// An area that takes the finger and does nothing.
+    Nothing
+}
+
+/// What the layout of a screen reads besides the state.
+pub struct Context {
+    pub letters: Letters
+    pub data: view [u8]
+    /// The keyboard layer: 0 letters, 1 capitals, 2 digits, 3 other symbols.
+    pub keys: u8
+    /// The area under the finger.
+    pub pressed: view Option<Action>
+}
+
+/// A badge of Stack UI.
+struct Pill {
+    text: str
+    ink: u32 = 0xa3a3a3ff
+    surface: u32 = 0x1c1c1cff
+    dot: bool = false
+    hollow: bool = false
+}
+
+struct Button {
+    text: str
+    ink: u32 = 0xecececff
+    surface: u32 = 0x242424ff
+    action: Action
+}
+
+/// A row of a group: a title on one line and, under it, a detail.
+struct Entry {
+    title: str
+    sub: str
+    selected: bool = false
+    /// A title that is a choice to read whole.
+    wraps: bool = false
+    inactive: bool = false
+    action: Action
+}
+
+/// One element of a column.
+enum Block {
+    Text(str, TextStyle, u32),
+    Pill(Pill),
+    /// A button as wide as its column.
+    Wide(Button),
+    /// Buttons side by side, as wide as their texts, centered.
+    Buttons(Vec<Button>),
+    Group(Vec<Entry>),
+    Bubble(bool, str),
+    Progress(i32),
+    Gap(f32)
+}
+
+fn words(text: str, style: TextStyle, color: u32) -> Block { .Text(text.clone(), style, color) }
+
+fn caption(text: str) -> Block { words(text, CAPTION, MUTED_FOREGROUND) }
+
+fn warning(text: str) -> Block { words(text, CAPTION, WARNING) }
+
+/// Where a centered layout starts in `room`: at its edge when its elements do not fit.
+fn centering(room: f32, size: f32) -> f32 { std.f32.max((room - size) / 2.0, 0.0) }
+
+fn pill_width(c: Context, pill: Pill) -> f32 {
+    let text = text_width(c.letters, c.data, PILL_TEXT, pill.text).to_f32()
+    let dot = if pill.dot { 21.0 } else { 0.0 }
+    32.0 + dot + text
+}
+
+/// A radius is at most half of either side.
+fn round_panel(x: f32, y: f32, w: f32, h: f32, radius: f32, fill: u32) -> Panel {
+    let r = std.f32.min(radius, std.f32.min(w, h) / 2.0)
+    Panel { x, y, w, h, radius: [r, r, r, r], fill }
+}
+
+fn draw_pill(c: Context, pill: Pill, x: f32, y: f32, mut screen: Screen) {
+    let width = pill_width(c, pill)
+    screen.panel(round_panel(x, y, width, PILL_HEIGHT, PILL_HEIGHT / 2.0, pill.surface))
+    let at = x + 16.0
+    if pill.dot {
+        let spot = round_panel(at, y + (PILL_HEIGHT - 11.0) / 2.0, 11.0, 11.0, 5.5, if pill.hollow { 0 } else { pill.ink })
+        screen.panel(Panel { border: if pill.hollow { 2.0 } else { 0.0 }, line: pill.ink, ..spot })
+        at += 21.0
+    }
+    screen.label(at, y, x + width - 16.0 - at, PILL_HEIGHT, pill.text, PILL_TEXT, pill.ink)
+}
+
+/// Pills side by side, centered on the screen.
+fn pill_row(c: Context, pills: [Pill], y: f32, mut screen: Screen) {
+    let total: f32 = -10.0
+    for pill in pills { total += pill_width(c, pill) + 10.0 }
+    let x = centering(SIZE.to_f32(), total)
+    for pill in pills {
+        draw_pill(c, pill, x, y, mut screen)
+        x += pill_width(c, pill) + 10.0
+    }
+}
+
+fn touchable(x: f32, y: f32, w: f32, h: f32, action: Action, mut screen: Screen) {
+    screen.areas.push(Touchable { x, y, w, h, action: action.clone() })
+}
+
+/// A `Text` that nothing places: Slint centers it in its parent, at its preferred size.
+fn centered(c: Context, x: f32, y: f32, w: f32, h: f32, text: str, style: TextStyle, ink: u32, mut screen: Screen) {
+    let width = text_width(c.letters, c.data, style, text).to_f32()
+    let height = line_height(c.letters.face(style.size, style.weight), style).to_f32()
+    screen.label(x + (w - width) / 2.0, y + (h - height) / 2.0, width, height, text, style, ink)
+}
+
+fn draw_button(c: Context, b: Button, x: f32, y: f32, w: f32, h: f32, mut screen: Screen) {
+    screen.panel(round_panel(x, y, w, h, RADIUS_MD, b.surface))
+    centered(c, x, y, w, h, b.text, BUTTON_TEXT, b.ink, mut screen)
+    touchable(x, y, w, h, b.action, mut screen)
+}
+
+fn button_width(c: Context, b: Button) -> f32 {
+    text_width(c.letters, c.data, BUTTON_TEXT, b.text).to_f32() + 58.0
+}
+
+fn measure_text(c: Context, text: str, style: TextStyle, width: f32) -> f32 {
+    text_height(c.letters, c.data, style, text, width).to_f32()
+}
+
+fn row_title(line: Entry) -> TextStyle {
+    TextStyle { size: 24, weight: 500, line: 1107, elide: true, wrap: line.wraps }
+}
+
+const ROW_SUB: TextStyle = TextStyle { size: 21, weight: 400, line: 1160, wrap: true }
+
+/// The text width of a row: the group's border and the row's padding off a list.
+const ROW_TEXT_W: f32 = 292.0
+
+/// What a row holds, and its heights.
+@derive(Copy)
+struct RowSize {
+    h: f32
+    title: f32
+    /// 0 without a detail.
+    sub: f32
+}
+
+fn row_size(c: Context, line: Entry) -> RowSize {
+    let title = measure_text(c, line.title, row_title(line), ROW_TEXT_W)
+    let sub = if line.sub.is_empty() { 0.0 } else { measure_text(c, line.sub, ROW_SUB, ROW_TEXT_W) }
+    let detail = if line.sub.is_empty() { 0.0 } else { 3.0 + sub }
+    RowSize { h: std.f32.max(90.0, 38.0 + title + detail), title, sub }
+}
+
+fn group(c: Context, lines: Vec<Entry>, x: f32, y: f32, w: f32, mut screen: Screen) -> f32 {
+    let sizes: Vec<RowSize> = []
+    let height: f32 = 2.0
+    for line in lines {
+        sizes.push(row_size(c, line))
+        height += sizes[sizes.len() - 1].h
+    }
+    screen.panel(Panel { border: 1.0, line: BORDER, ..round_panel(x, y, w, height, RADIUS_XL, CARD) })
+    let top = y + 1.0
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let size = sizes[i]
+        let upper = if i == 0 { RADIUS_XL } else { 0.0 }
+        let lower = if i + 1 == lines.len() { RADIUS_XL } else { 0.0 }
+        if line.selected {
+            screen.panel(Panel { x: x + 1.0, y: top, w: w - 2.0, h: size.h, radius: [upper, upper, lower, lower], fill: ACCENT })
+        }
+        let detail = if line.sub.is_empty() { 0.0 } else { 3.0 + size.sub }
+        let at = top + (size.h - size.title - detail) / 2.0
+        let ink = if line.inactive { MUTED_FOREGROUND } else { FOREGROUND }
+        screen.label(x + 26.0, at, w - 52.0, size.title, line.title, row_title(line), ink)
+        if !line.sub.is_empty() {
+            let _ = write(c, line.sub, ROW_SUB, MUTED_FOREGROUND, x + 26.0, at + size.title + 3.0, w - 52.0, mut screen)
+        }
+        if i > 0 { screen.panel(Panel { x: x + 1.0, y: top, w: w - 2.0, h: 1.0, fill: BORDER }) }
+        touchable(x + 1.0, top, w - 2.0, size.h, line.action, mut screen)
+        top += size.h
+    }
+    height
+}
+
+const WHO: TextStyle = TextStyle { size: 19, weight: 600, line: 1045 }
+
+/// Writes a text from `y` and gives its height. One that wraps is written line by line, so that
+/// scrolling only draws the lines it shows.
+fn write(c: Context, text: str, style: TextStyle, color: u32, x: f32, y: f32, width: f32, mut screen: Screen) -> f32 {
+    if !style.wrap || style.elide {
+        let height = measure_text(c, text, style, width)
+        screen.label(x, y, width, height, text, style, color)
+        return height
+    }
+    let step = line_height(c.letters.face(style.size, style.weight), style).to_f32()
+    let at = y
+    for line in text_lines(c.letters, c.data, style, text, width) {
+        if !line.is_empty() { screen.label(x, at, width, step, line, TextStyle { wrap: false, ..style }, color) }
+        at += step
+    }
+    at - y
+}
+
+/// One message: the user's words are in a bubble that hugs them.
+fn bubble(c: Context, mine: bool, text: str, x: f32, y: f32, width: f32, mut screen: Screen) -> f32 {
+    let pad_x: f32 = if mine { 19.0 } else { 0.0 }
+    let pad_y: f32 = if mine { 13.0 } else { 0.0 }
+    let w = if mine {
+        let one_line = TextStyle { size: 22, weight: 400 }
+        std.f32.min(282.0, text_width(c.letters, c.data, one_line, text).to_f32() + 2.0 * pad_x)
+    } else {
+        LIST_W
+    }
+    let inner = w - 2.0 * pad_x
+    let who_height = line_height(c.letters.face(WHO.size, WHO.weight), WHO).to_f32()
+    let said_height = measure_text(c, text, BODY_SM, inner)
+    let height = 2.0 * pad_y + who_height + said_height
+    let left = if mine { x + width - w } else { x }
+    if mine { screen.panel(round_panel(left, y, w, height, RADIUS_LG, MUTED)) }
+    let who = if mine { TextStyle { align: .Right, ..WHO } } else { WHO }
+    screen.label(left + pad_x, y + pad_y, inner, who_height, if mine { "Toi" } else { "Assistant" }, who, MUTED_FOREGROUND)
+    screen.label(left + pad_x, y + pad_y + who_height, inner, said_height, text, BODY_SM, FOREGROUND)
+    height
+}
+
+/// Places one block and gives its height.
+fn place_block(c: Context, block: Block, x: f32, y: f32, width: f32, mut screen: Screen) -> f32 {
+    match block {
+        .Text(text, style, color) => write(c, text, style, color, x, y, width, mut screen)
+        .Pill(pill) => {
+            draw_pill(c, pill, x + centering(width, pill_width(c, pill)), y, mut screen)
+            PILL_HEIGHT
+        }
+        .Wide(b) => {
+            draw_button(c, b, x, y, width, BUTTON_HEIGHT, mut screen)
+            BUTTON_HEIGHT
+        }
+        .Buttons(buttons) => {
+            let total: f32 = -16.0
+            for b in buttons { total += button_width(c, b) + 16.0 }
+            let at = x + centering(width, total)
+            for b in buttons {
+                let w = button_width(c, b)
+                draw_button(c, b, at, y, w, BUTTON_HEIGHT, mut screen)
+                at += w + 16.0
+            }
+            BUTTON_HEIGHT
+        }
+        .Group(lines) => group(c, lines, x, y, width, mut screen)
+        .Bubble(mine, text) => bubble(c, mine, text, x, y, width, mut screen)
+        .Progress(percent) => {
+            let left = x + (width - 260.0) / 2.0
+            screen.panel(round_panel(left, y, 260.0, 14.0, 7.0, MUTED))
+            let done = std.f32.max(14.0, 260.0 * percent.to_f32() / 100.0)
+            screen.panel(round_panel(left, y, done, 14.0, 7.0, FOREGROUND))
+            14.0
+        }
+        .Gap(height) => height
+    }
+}
+
+/// Places blocks one under the other and gives the height of the whole.
+fn column(c: Context, blocks: Vec<Block>, x: f32, y: f32, width: f32, spacing: f32, mut screen: Screen) -> f32 {
+    let at = y
+    for block in blocks { at += place_block(c, block, x, at, width, mut screen) + spacing }
+    if blocks.is_empty() { 0.0 } else { at - spacing - y }
+}
+
+/// A column centered over `height` from `y`. It is measured by placing it, then lowered.
+fn centered_column(c: Context, blocks: Vec<Block>, x: f32, y: f32, width: f32, height: f32, spacing: f32, mut screen: Screen) {
+    let under = std.mem.take(mut screen.under)
+    let first_area = screen.areas.len()
+    let lower = centering(height, column(c, blocks, x, y, width, spacing, mut screen))
+    for item in std.mem.replace(mut screen.under, under) { screen.under.push(lowered(item, lower)) }
+    for i in first_area..screen.areas.len() { screen.areas[i].y += lower }
+}
+
+/// A column in the middle of the disc, over `height` from the top.
+fn center(c: Context, blocks: Vec<Block>, height: f32, spacing: f32, mut screen: Screen) {
+    centered_column(c, blocks, COLUMN_X, 0.0, COLUMN_W, height, spacing, mut screen)
+}
+
+fn middle(c: Context, blocks: Vec<Block>, mut screen: Screen) {
+    center(c, blocks, SIZE.to_f32(), SPACING, mut screen)
+}
+
+/// The advice at the bottom of the disc.
+fn hint(y: f32, text: str, mut screen: Screen) {
+    screen.label(89.0, y, 288.0, SIZE.to_f32() - y, text, CAPTION, MUTED_FOREGROUND)
+}
+
+fn home(c: Context, state: badge.screen.State, mut screen: Screen) {
+    let status = Pill {
+        text: if state.offline { "Hors ligne" } else { "Téléphone" }
+        dot: true
+        hollow: state.offline
+    }
+    let row: Vec<Pill> = [status]
+    if !state.battery.is_empty() { row.push(Pill { text: state.battery.clone() }) }
+    pill_row(c, row.view_of(), 54.0, mut screen)
+
+    let title = TextStyle { elide: true, lines: 3, ..TITLE_MODAL }
+    let blocks: Vec<Block> = [words(state.heading, title, FOREGROUND)]
+    if !state.awaited.is_empty() {
+        blocks.push(.Pill(Pill { text: state.awaited.clone(), ink: WARNING, surface: WARNING_SURFACE, dot: true }))
+    }
+    middle(c, blocks, mut screen)
+    if !state.awaited.is_empty() {
+        touchable(80.0, 150.0, 306.0, 180.0, .Report(.OpenWaiting), mut screen)
+    }
+    hint(355.0, if state.cancelled { "Phrase annulée" } else { "Appuie deux fois sur PWR\npour parler" }, mut screen)
+}
+
+fn listening(c: Context, state: badge.screen.State, mut screen: Screen) {
+    screen.panel(Panel { border: 6.0, line: FOREGROUND, ..round_panel(8.0, 8.0, 450.0, 450.0, 225.0, 0) })
+    let title_height = line_height(c.letters.face(51, 700), TITLE_PAGE).to_f32()
+    let elapsed_height = measure_text(c, state.elapsed, TITLE_ITEM, COLUMN_W)
+    let y = centering(SIZE.to_f32(), title_height + SPACING + 90.0 + SPACING + elapsed_height)
+    screen.label(COLUMN_X, y, COLUMN_W, title_height, "Je t'écoute", TITLE_PAGE, FOREGROUND)
+    let row = y + title_height + SPACING
+    // Eleven bars of 13 px, 10 px apart.
+    let left = COLUMN_X + (COLUMN_W - 243.0) / 2.0
+    for i in 0i32..11 {
+        // Taller in the middle than on the sides.
+        let away = std.num.max(i - 5, 5 - i).to_f32()
+        let height = 13.0 + 77.0 * state.level * (1.0 - away / 8.0)
+        screen.panel(round_panel(left + i.to_f32() * 23.0, row + (90.0 - height) / 2.0, 13.0, height, 6.5, FOREGROUND))
+    }
+    screen.label(COLUMN_X, row + 90.0 + SPACING, COLUMN_W, elapsed_height, state.elapsed, TITLE_ITEM, FOREGROUND)
+    hint(365.0, "PWR pour envoyer\nBOOT pour annuler", mut screen)
+}
+
+fn working(c: Context, state: badge.screen.State, mut screen: Screen) {
+    let blocks: Vec<Block> = []
+    if state.question.is_empty() {
+        blocks.push(words("Je transcris ta question", TITLE_SECTION, FOREGROUND))
+    } else {
+        blocks.push(words(state.question, TextStyle { elide: true, lines: 5, ..BODY }, FOREGROUND))
+        blocks.push(.Pill(Pill { text: "En cours" }))
+    }
+    if state.muted { blocks.push(.Pill(Pill { text: "Sans la voix" })) }
+    middle(c, blocks, mut screen)
+}
+
+/// The fixed parts of the answer; the text itself scrolls.
+fn answer_frame(c: Context, state: badge.screen.State, mut screen: Screen) {
+    let question = TextStyle { wrap: false, elide: true, ..CAPTION }
+    screen.label(105.0, 54.0, 256.0, 30.0, state.question, question, MUTED_FOREGROUND)
+    let advice = if state.speaking {
+        "PWR deux fois pour enchaîner\nBOOT pour couper la voix"
+    } else if state.discreet {
+        "Appui long pour écouter\nPWR deux fois pour enchaîner"
+    } else {
+        "PWR deux fois pour enchaîner"
+    }
+    hint(if state.speaking || state.discreet { 336.0 } else { 365.0 }, advice, mut screen)
+}
+
+fn failure(c: Context, state: badge.screen.State, mut screen: Screen) {
+    let fault = state.fault
+    let session = fault == .SessionExpired
+    let outdated = fault == .BadgeOutdated || fault == .PhoneOutdated
+    // Something to do on one side, rather than a breakdown.
+    let todo = session || outdated
+    // PWR does not simply speak again.
+    let retries = todo || fault == .VoiceUnavailable || fault == .NotUnderstood
+    let title: str = match fault {
+        .PhoneMissing => "Téléphone introuvable"
+        .NoNetwork => "Pas de réseau"
+        .LinkLost => "Liaison Bluetooth coupée"
+        .VoiceUnavailable => "Service vocal indisponible"
+        .NotUnderstood => "Je n'ai pas compris"
+        .ModelFailed => "Échec"
+        .BadgeOutdated => "Mets à jour le badge"
+        .PhoneOutdated => "Mets à jour RELAIS"
+        .SessionExpired => "Reconnecte-toi sur le téléphone"
+    }
+    let detail: str = match fault {
+        .PhoneMissing => "Ta phrase est abandonnée et ne sera pas renvoyée."
+        .NoNetwork => "Ta phrase ne sera pas envoyée plus tard."
+        .LinkLost => "Ce qui est déjà enregistré reste dans la conversation."
+        .VoiceUnavailable => "Appuie deux fois sur PWR pour réessayer."
+        .NotUnderstood => "Appuie deux fois sur PWR pour recommencer."
+        .ModelFailed => "La réponse du modèle n'a pas abouti."
+        .BadgeOutdated => "RELAIS est plus récent que lui."
+        .PhoneOutdated => "L'application est plus ancienne que le badge."
+        .SessionExpired => "Ta session a expiré."
+    }
+    let pill = Pill {
+        text: if todo { "À faire" } else { "Panne" }
+        ink: if todo { WARNING } else { DESTRUCTIVE }
+        surface: if todo { WARNING_SURFACE } else { DESTRUCTIVE_SURFACE }
+        dot: true
+    }
+    let blocks: Vec<Block> = [.Pill(pill), words(title, TITLE_MODAL, FOREGROUND), caption(detail)]
+    middle(c, blocks, mut screen)
+    if !retries { hint(355.0, "PWR deux fois pour parler", mut screen) }
+}
+
+fn approval(c: Context, mut screen: Screen) {
+    let blocks: Vec<Block> = [
+        .Pill(Pill { text: "En attente", ink: WARNING, surface: WARNING_SURFACE, dot: true })
+        words("À valider dans Open WebUI", TITLE_MODAL, FOREGROUND)
+        caption("Ouvre la notification du téléphone.")
+    ]
+    middle(c, blocks, mut screen)
+}
+
+fn pairing(c: Context, state: badge.screen.State, mut screen: Screen) {
+    let blocks: Vec<Block> = []
+    // Without a code, no phone is associated yet.
+    if state.code.is_empty() {
+        blocks.push(words("Ouvre RELAIS et touche Associer", TITLE_MODAL, FOREGROUND))
+    } else {
+        blocks.push(caption("Code d'association"))
+        blocks.push(words(state.code, TITLE_PAGE, FOREGROUND))
+        blocks.push(words("Saisis ce code sur ton téléphone.", TextStyle { align: .Center, ..BODY_SM }, FOREGROUND))
+    }
+    middle(c, blocks, mut screen)
+}
+
+fn plain(text: str, move action: Action) -> Button {
+    Button { text: text.clone(), action }
+}
+
+fn danger(text: str, move action: Action) -> Button {
+    Button { text: text.clone(), ink: BUTTON_DANGER_TEXT, surface: BUTTON_DANGER, action }
+}
+
+fn alone(move button: Button) -> Block {
+    let row: Vec<Button> = [button]
+    .Buttons(row)
+}
+
+fn confirm(c: Context, mut screen: Screen) {
+    let blocks: Vec<Block> = [
+        words("Oublier le téléphone ?", TITLE_ITEM, FOREGROUND)
+        caption("Il faudra l'associer à nouveau.")
+        alone(danger("Oublier", .Report(.Forgetting(true))))
+        alone(plain("Annuler", .Report(.Forgetting(false))))
+    ]
+    middle(c, blocks, mut screen)
+}
+
+fn request_pill(request: badge.screen.Request) -> Block {
+    let text: str = match request {
+        .Question => "Question"
+        .Permission => "À autoriser"
+        .Message => "Nouveau message"
+    }
+    let message = request == .Message
+    .Pill(Pill {
+        text
+        ink: if message { FOREGROUND } else { WARNING }
+        surface: if message { MUTED } else { WARNING_SURFACE }
+        dot: true
+    })
+}
+
+/// A request before the touch that opens it.
+fn alerted(c: Context, state: badge.screen.State, mut screen: Screen) {
+    let title = TextStyle { elide: true, lines: 2, ..TITLE_MODAL }
+    // A preview; a permission is only ever shown whole, once opened.
+    let preview: str = if state.request == .Permission { "Un outil demande ton accord." } else { state.request_text.clone() }
+    let blocks: Vec<Block> = [
+        request_pill(state.request)
+        words(state.request_title, title, FOREGROUND)
+        words(preview, TextStyle { elide: true, lines: 3, ..CAPTION }, MUTED_FOREGROUND)
+    ]
+    if !state.request_note.is_empty() { blocks.push(warning(state.request_note)) }
+    center(c, blocks, 406.0, SPACING, mut screen)
+    let advice: str = match state.request {
+        .Question => "Toucher pour voir les choix\nPWR deux fois pour répondre"
+        .Message => "Toucher pour lire\nPWR deux fois pour répondre"
+        .Permission => "Toucher pour voir"
+    }
+    hint(364.0, advice, mut screen)
+}
+
+fn decision(state: badge.screen.State) -> Block {
+    let row: Vec<Button> = [Button {
+        text: "Refuser"
+        ink: if state.locked { MUTED_FOREGROUND } else { FOREGROUND }
+        surface: if state.locked { MUTED } else { BUTTON_SECONDARY }
+        action: .Report(.Decided(false))
+    }]
+    if state.allowable {
+        row.push(Button {
+            text: "Autoriser"
+            ink: if state.can_allow { BACKGROUND } else { MUTED_FOREGROUND }
+            surface: if state.can_allow { FOREGROUND } else { MUTED }
+            action: if state.can_allow { .Report(.Decided(true)) } else { .Nothing }
+        })
+    }
+    .Buttons(row)
+}
+
+const TOO_LONG: str = "Trop long pour le badge, valide dans Open WebUI"
+
+/// Whether the request read on the permission screen fits without scrolling (`permission-fits`).
+fn permission_fits(letters: Letters, data: [u8], state: badge.screen.State) -> bool {
+    let title = text_height(letters, data, TITLE_ITEM, state.request_title, LIST_W)
+    let text = text_height(letters, data, CAPTION, state.request_text, LIST_W)
+    title + 16 + text <= 120
+}
+
+/// A permission on one screen. A text that does not fit is read by touching it.
+fn permission(c: Context, state: badge.screen.State, fits: bool, mut screen: Screen) {
+    let _ = place_block(c, request_pill(.Permission), 0.0, 80.0, SIZE.to_f32(), mut screen)
+    // One that does not fit ends on a whole line, under a title of one line.
+    let height: f32 = if fits { 120.0 } else { 110.0 }
+    let preview: Vec<Block> = [words(state.request_title, TITLE_ITEM, FOREGROUND), caption(state.request_text)]
+    let under = std.mem.take(mut screen.under)
+    if fits {
+        centered_column(c, preview, LIST_X, 134.0, LIST_W, height, 16.0, mut screen)
+    } else {
+        let _ = column(c, preview, LIST_X, 134.0, LIST_W, 16.0, mut screen)
+    }
+    let items = std.mem.replace(mut screen.under, under)
+    // A clip that never scrolls.
+    screen.scroll = .Some(Scroll { x: LIST_X, y: 134.0, w: LIST_W, h: height, content: height, items })
+    if !fits { touchable(LIST_X, 134.0, LIST_W, height, .Report(.ReadAll), mut screen) }
+    let _ = place_block(c, decision(state), 0.0, 263.0, SIZE.to_f32(), mut screen)
+    if !state.request_note.is_empty() {
+        screen.label(89.0, 355.0, 288.0, SIZE.to_f32() - 355.0, state.request_note, CAPTION, WARNING)
+    } else if !fits {
+        hint(355.0, "Toucher le texte pour tout lire", mut screen)
+    } else if !state.allowable {
+        screen.label(89.0, 355.0, 288.0, SIZE.to_f32() - 355.0, TOO_LONG, CAPTION, WARNING)
+    }
+}
+
+/// What became of the answer: it takes the whole screen.
+fn done(c: Context, state: badge.screen.State, mut screen: Screen) {
+    let blocks: Vec<Block> = [words(state.done_title, TITLE_MODAL, FOREGROUND)]
+    if !state.done_text.is_empty() {
+        blocks.push(words(state.done_text, TextStyle { elide: true, lines: 4, ..CAPTION }, MUTED_FOREGROUND))
+    }
+    middle(c, blocks, mut screen)
+}
+
+fn key(c: Context, x: f32, y: f32, w: f32, label: str, move action: Action, mut screen: Screen) {
+    let held = match c.pressed {
+        .Some(under) => under == action
+        .None => false
+    }
+    screen.panel(round_panel(x, y, w, 40.0, RADIUS_SM, if held { ACCENT } else { BUTTON_SECONDARY }))
+    centered(c, x, y, w, 40.0, label, KEY_TEXT, FOREGROUND, mut screen)
+    touchable(x, y, w, 40.0, action, mut screen)
+}
+
+/// Keys of one character, 33 px apart from `x`.
+fn keys(c: Context, x: f32, y: f32, labels: str, mut screen: Screen) {
+    let at = x
+    for scalar: u32 in labels.chars() {
+        let label: str = ""
+        label.push_scalar(scalar)
+        key(c, at, y, 30.0, label, .Report(.Key(label.clone())), mut screen)
+        at += 33.0
+    }
+}
+
+fn space(c: Context, x: f32, mut screen: Screen) {
+    key(c, x, 300.0, 180.0, "espace", .Report(.Key(" ")), mut screen)
+}
+
+fn keyboard(c: Context, mut screen: Screen) {
+    if c.keys < 2 {
+        let capitals = c.keys == 1
+        keys(c, 70.0, 168.0, if capitals { "AZERTYUIOP" } else { "azertyuiop" }, mut screen)
+        keys(c, 70.0, 212.0, if capitals { "QSDFGHJKLM" } else { "qsdfghjklm" }, mut screen)
+        key(c, 76.0, 256.0, 48.0, "Maj", .Layer(if capitals { 0 } else { 1 }), mut screen)
+        keys(c, 127.0, 256.0, if capitals { "WXCVBN" } else { "wxcvbn" }, mut screen)
+        key(c, 325.0, 256.0, 64.0, "Effacer", .Report(.Erase), mut screen)
+        key(c, 95.0, 300.0, 60.0, "123", .Layer(2), mut screen)
+        space(c, 158.0, mut screen)
+        key(c, 341.0, 300.0, 30.0, "'", .Report(.Key("'")), mut screen)
+        return
+    }
+    if c.keys == 2 {
+        keys(c, 70.0, 168.0, "1234567890", mut screen)
+        keys(c, 70.0, 212.0, "@#&_-+()/*", mut screen)
+        keys(c, 70.0, 256.0, "!?:;,.%=~", mut screen)
+        key(c, 367.0, 256.0, 42.0, "#+=", .Layer(3), mut screen)
+    } else {
+        keys(c, 70.0, 168.0, "$\"^[]{}<>\\", mut screen)
+        keys(c, 70.0, 212.0, "|`", mut screen)
+        key(c, 367.0, 212.0, 42.0, "123", .Layer(2), mut screen)
+    }
+    key(c, 78.0, 300.0, 60.0, "ABC", .Layer(0), mut screen)
+    space(c, 141.0, mut screen)
+    key(c, 324.0, 300.0, 64.0, "Effacer", .Report(.Erase), mut screen)
+}
+
+fn password(c: Context, state: badge.screen.State, mut screen: Screen) {
+    let name = TextStyle { wrap: false, elide: true, ..TITLE_ITEM }
+    screen.label(108.0, 44.0, 250.0, 32.0, state.network_name, name, FOREGROUND)
+    screen.panel(Panel { border: 1.0, line: BORDER, ..round_panel(68.0, 86.0, 204.0, 44.0, RADIUS_SM, CARD) })
+    let field = TextStyle { size: 21, weight: 500, elide: true }
+    let typed: str = if state.password.is_empty() { "Mot de passe" } else { state.password.clone() }
+    let ink = if state.password.is_empty() { MUTED_FOREGROUND } else { FOREGROUND }
+    let height = line_height(c.letters.face(21, 500), field).to_f32()
+    screen.label(80.0, 86.0 + (44.0 - height) / 2.0, 180.0, height, typed, field, ink)
+    let shown = plain(if state.password_shown { "Masquer" } else { "Afficher" }, .Report(.ToggleShown))
+    draw_button(c, shown, 280.0, 86.0, 118.0, 44.0, mut screen)
+    let note = TextStyle { wrap: false, elide: true, ..CAPTION }
+    let tone = if state.password_failed { DESTRUCTIVE } else { MUTED_FOREGROUND }
+    screen.label(68.0, 134.0, 330.0, 25.0, state.password_note, note, tone)
+    keyboard(c, mut screen)
+    draw_button(c, plain("Annuler", .Report(.Cancel)), 78.0, 350.0, 150.0, 48.0, mut screen)
+    let connect = Button {
+        text: "Connecter"
+        ink: if state.can_connect { BACKGROUND } else { MUTED_FOREGROUND }
+        surface: if state.can_connect { FOREGROUND } else { MUTED }
+        action: .Report(.Connect)
+    }
+    draw_button(c, connect, 238.0, 350.0, 150.0, 48.0, mut screen)
+}
+
+fn update(c: Context, state: badge.screen.State, mut screen: Screen) {
+    let version = state.version
+    let blocks: Vec<Block> = [caption("Mise à jour\n$version")]
+    let tone = if state.failed { DESTRUCTIVE } else { FOREGROUND }
+    blocks.push(words(state.headline, TITLE_MODAL, tone))
+    if state.percent >= 0 { blocks.push(.Progress(state.percent)) }
+    if !state.detail.is_empty() {
+        let tone = if state.failed { DESTRUCTIVE } else { MUTED_FOREGROUND }
+        blocks.push(words(state.detail, CAPTION, tone))
+    }
+    if state.action >= 2 {
+        blocks.push(alone(Button {
+            text: if state.action == 3 { "Réessayer" } else { "Installer" }
+            ink: BACKGROUND
+            surface: FOREGROUND
+            action: .Report(.Install)
+        }))
+    }
+    if state.action == 1 { blocks.push(alone(plain("Rechercher", .Report(.CheckUpdate)))) }
+    if state.offers_networks { blocks.push(alone(plain("Réseaux", .Report(.OpenNetworks)))) }
+    center(c, blocks, SIZE.to_f32(), 14.0, mut screen)
+}
+
+/// The rows of a list; the touch of one calls `call` with its number.
+fn entries(rows: Vec<badge.screen.Row>, call: (i32) -> badge.screen.Call) -> Vec<Entry> {
+    let lines: Vec<Entry> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let action: Action = .Report(call(i.to_i32()))
+        lines.push(Entry { title: row.title.clone(), sub: row.sub.clone(), selected: row.selected, action })
+    }
+    lines
+}
+
+fn conversations(state: badge.screen.State) -> Vec<Block> {
+    let blocks: Vec<Block> = []
+    if state.offline {
+        blocks.push(.Pill(Pill { text: "Hors ligne", ink: WARNING, surface: WARNING_SURFACE }))
+    } else {
+        blocks.push(caption("Conversations"))
+    }
+    if !state.waiting.is_empty() {
+        let lines = entries(state.waiting) { i => .WaitingChosen(i) }
+        for line in mut lines { line.selected = false }
+        blocks.push(.Group(lines))
+    }
+    blocks.push(.Group(entries(state.conversations) { i => .Chosen(i) }))
+    blocks
+}
+
+fn question(state: badge.screen.State) -> Vec<Block> {
+    let blocks: Vec<Block> = []
+    if !state.request_note.is_empty() { blocks.push(warning(state.request_note)) }
+    blocks.push(words(state.request_title, TextStyle { wrap: false, elide: true, ..CAPTION }, MUTED_FOREGROUND))
+    if !state.progress.is_empty() { blocks.push(caption(state.progress)) }
+    blocks.push(words(state.request_text, BODY, FOREGROUND))
+    let lines = entries(state.choices) { i => .PickedChoice(i) }
+    for line in mut lines {
+        line.selected = false
+        line.wraps = true
+        line.inactive = state.locked
+    }
+    blocks.push(.Group(lines))
+    blocks.push(caption("PWR deux fois pour\nrépondre à la voix"))
+    blocks
+}
+
+/// The whole text of a permission, then the buttons.
+fn reading(state: badge.screen.State) -> Vec<Block> {
+    let blocks: Vec<Block> = []
+    if !state.request_note.is_empty() { blocks.push(warning(state.request_note)) }
+    blocks.push(request_pill(.Permission))
+    blocks.push(words(state.request_title, TITLE_ITEM, FOREGROUND))
+    // On the left, so that the indented lines keep their shape.
+    blocks.push(words(state.request_text, TextStyle { align: .Left, ..CAPTION }, MUTED_FOREGROUND))
+    if !state.allowable { blocks.push(warning(TOO_LONG)) }
+    blocks.push(decision(state))
+    blocks
+}
+
+fn messages(state: badge.screen.State) -> Vec<Block> {
+    let blocks: Vec<Block> = [caption("Derniers messages")]
+    for said in state.messages { blocks.push(.Bubble(said.mine, said.text.clone())) }
+    blocks
+}
+
+fn settings(state: badge.screen.State) -> Vec<Block> {
+    let lines: Vec<Entry> = [
+        Entry { title: "Batterie", sub: state.battery.clone(), action: .Nothing }
+        Entry { title: "Téléphone associé", sub: state.phone.clone(), action: .Nothing }
+        Entry { title: "Wi-Fi", sub: state.wifi_row.clone(), action: .Report(.OpenWifi) }
+        Entry { title: "Mise à jour", sub: state.update_row.clone(), action: .Report(.OpenUpdate) }
+    ]
+    [caption("Réglages"), .Group(lines), .Wide(danger("Oublier le téléphone", .Report(.Forget)))]
+}
+
+fn networks(state: badge.screen.State) -> Vec<Block> {
+    let blocks: Vec<Block> = [caption("Wi-Fi")]
+    if !state.network_note.is_empty() { blocks.push(.Pill(Pill { text: state.network_note.clone() })) }
+    if !state.networks.is_empty() { blocks.push(.Group(entries(state.networks) { i => .Picked(i) })) }
+    if state.network_note != "Recherche…" { blocks.push(.Wide(plain("Actualiser", .Report(.Rescan)))) }
+    if state.can_forget { blocks.push(.Wide(danger("Oublier le réseau", .Report(.ForgetNetwork)))) }
+    blocks
+}
+
+fn answer_text(state: badge.screen.State) -> Vec<Block> {
+    let left = TextStyle { align: .Left, ..BODY }
+    let blocks: Vec<Block> = [words(state.answer, left, FOREGROUND)]
+    if state.cut {
+        // One empty line, as between two paragraphs.
+        blocks.push(.Gap(36.0))
+        blocks.push(words("Suite dans Open WebUI", TextStyle { align: .Left, ..CAPTION }, MUTED_FOREGROUND))
+    }
+    blocks
+}
+
+/// The one scrolled area of the screens that have one.
+fn scrolled(c: Context, state: badge.screen.State, mut screen: Screen) {
+    let pending = state.done_title.is_empty()
+    // Where the area is, the column inside it and the margins of that column.
+    let answering = state.page == .Answer
+    let top: f32 = if state.notice.is_empty() { 0.0 } else { 77.0 }
+    let ready: f32 = if state.notice.is_empty() { 64.0 } else { 6.0 }
+    let (blocks, above, below): (Vec<Block>, f32, f32) = match state.page {
+        .Answer => (answer_text(state), 0.0, 0.0)
+        .Conversations => (conversations(state), ready, 122.0)
+        .Messages => (messages(state), ready, 122.0)
+        .Settings if !state.confirm => (settings(state), ready, 122.0)
+        .Networks => (networks(state), ready, 122.0)
+        // The last line of the mockup stops lower than those of the other lists.
+        .Question if pending => (question(state), 64.0, 92.0)
+        .Permission if pending && state.reading => (reading(state), 64.0, 122.0)
+        _ => return
+    }
+    let (x, y, w, h): (f32, f32, f32, f32) = if answering {
+        // Whole lines: seven of them, or six above a two-line advice.
+        (64.0, 96.0, 332.0, if state.speaking || state.discreet { 216.0 } else { 252.0 })
+    } else {
+        (0.0, top, SIZE.to_f32(), SIZE.to_f32() - top)
+    }
+    let (column_x, column_w, spacing): (f32, f32, f32) = if answering { (x, w, 0.0) } else { (LIST_X, LIST_W, 16.0) }
+    let under = std.mem.take(mut screen.under)
+    let from = screen.areas.len()
+    let content = above + column(c, blocks, column_x, y + above, column_w, spacing, mut screen) + below
+    for i in from..screen.areas.len() { screen.areas[i].scrolled = true }
+    let items = std.mem.replace(mut screen.under, under)
+    screen.scroll = .Some(Scroll { x, y, w, h, content, items })
+}
+
+/// The screen that shows `state`.
+pub fn screen(c: Context, state: badge.screen.State) -> Screen {
+    let background = if state.page == .Asleep { BLACK } else { BACKGROUND }
+    let screen = Screen { background, bezel: background }
+    let pending = state.done_title.is_empty()
+    match state.page {
+        .Home => home(c, state, mut screen)
+        .Listening => listening(c, state, mut screen)
+        .Working => working(c, state, mut screen)
+        .Answer => answer_frame(c, state, mut screen)
+        .Failure => failure(c, state, mut screen)
+        .Approval => approval(c, mut screen)
+        .Alert => alerted(c, state, mut screen)
+        .Question | .Permission if !pending => done(c, state, mut screen)
+        .Permission if !state.reading => permission(c, state, permission_fits(c.letters, c.data, state), mut screen)
+        .Pairing => pairing(c, state, mut screen)
+        .Settings if state.confirm => confirm(c, mut screen)
+        .Password => password(c, state, mut screen)
+        .Update => update(c, state, mut screen)
+        _ => {}
+    }
+    if screen.scroll.is_none() { scrolled(c, state, mut screen) }
+    if !state.notice.is_empty() {
+        let pill = Pill { text: state.notice.clone() }
+        let x = centering(SIZE.to_f32(), pill_width(c, pill))
+        // Over the scrolled area.
+        let under = std.mem.take(mut screen.under)
+        draw_pill(c, pill, x, 29.0, mut screen)
+        screen.over = std.mem.replace(mut screen.under, under)
+    }
+    screen
+}

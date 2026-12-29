@@ -1,0 +1,123 @@
+//! What the badge keeps in flash, and how it is written there.
+namespace badge.memory
+
+/// The largest record.
+pub const MAX_BYTES: u64 = 2048
+/// Titles kept for the list shown without the phone.
+pub const TITLES: u64 = 10
+priv const TITLE_CHARS: u64 = 60
+/// Bounds a text whatever its characters, so that ten titles always fit in the record.
+priv const TITLE_BYTES: u64 = 180
+priv const FORMAT: u8 = 1
+priv const BONDED: u8 = 1
+priv const BEEP: u8 = 2
+
+/// What the badge learns from the phone and shows without it. No conversation identifier.
+@derive(Eq)
+pub struct Notes {
+    pub phone_name: str
+    pub beep: bool
+    pub titles: Vec<str>
+}
+
+pub fn Notes.default() -> Notes {
+    Notes { phone_name: "", beep: true, titles: [] }
+}
+
+@derive(Eq)
+pub struct Memory {
+    /// The pairing with the phone, opaque here.
+    pub bond: Option<[u8; 40]>
+    pub notes: Notes
+}
+
+pub fn Memory.default() -> Memory {
+    Memory { bond: .None, notes: Notes.default() }
+}
+
+/// The beginning of a text that the record keeps, whole characters only.
+pub fn cut(text: str) -> str {
+    let end: u64 = 0
+    let count: u64 = 0
+    for c: u32 in text.chars() {
+        let width: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        if count >= TITLE_CHARS || end + width > TITLE_BYTES { break }
+        end += width
+        count += 1
+    }
+    let kept: view str = text[0..end]
+    kept.clone()
+}
+
+priv fn put(mut out: Vec<u8>, text: str) {
+    let kept = cut(text)
+    // `cut` keeps the length within a byte.
+    out.push(kept.len().to_u8())
+    for b in std.bytes.of_str(kept) { out.push(b) }
+}
+
+priv fn take(bytes: [u8], mut at: u64, length: u64) -> Option<Vec<u8>> {
+    if length > bytes.len() - at { return .None }
+    let taken = Vec.with_capacity<u8>(length)
+    for i in at..at + length { taken.push(bytes[i]) }
+    at += length
+    .Some(taken)
+}
+
+priv fn byte(bytes: [u8], mut at: u64) -> Option<u8> {
+    let .Some(one) = take(bytes, mut at, 1) else { return .None }
+    .Some(one[0])
+}
+
+priv fn text(bytes: [u8], mut at: u64) -> Option<str> {
+    let .Some(length) = byte(bytes, mut at) else { return .None }
+    let .Some(raw) = take(bytes, mut at, length.to_u64()) else { return .None }
+    let read: Option<str> = try std.text.from_utf8_slice(raw)
+    read
+}
+
+/// The checksum of the rest, then the format, the flags, the bond and the texts.
+pub fn Memory.encode(m: Memory) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(MAX_BYTES)
+    for _ in 0..4 { out.push(0) }
+    out.push(FORMAT)
+    let bonded: u8 = if m.bond.is_some() { BONDED } else { 0 }
+    out.push(bonded | (if m.notes.beep { BEEP } else { 0 }))
+    if m.bond is .Some(bond) {
+        for b in bond { out.push(b) }
+    }
+    put(mut out, m.notes.phone_name)
+    let count = std.num.min(m.notes.titles.len(), TITLES)
+    out.push(count.to_u8())
+    for i in 0..count { put(mut out, m.notes.titles[i]) }
+    let sum = badge.persist_logic.checksum(out[4..])
+    for i in 0..4u64 { out[i] = (sum >> (8 * i).to_u32()).to_u8() }
+    out
+}
+
+/// `None` for a record that is cut, altered or of another format.
+pub fn Memory.decode(bytes: [u8]) -> Option<Memory> {
+    if bytes.len() < 4 { return .None }
+    let sum: u32 = bytes[0].to_u32() | (bytes[1].to_u32() << 8) | (bytes[2].to_u32() << 16)
+        | (bytes[3].to_u32() << 24)
+    if sum != badge.persist_logic.checksum(bytes[4..]) { return .None }
+    let at: u64 = 4
+    let .Some(format) = byte(bytes, mut at) else { return .None }
+    if format != FORMAT { return .None }
+    let .Some(flags) = byte(bytes, mut at) else { return .None }
+    let bond: Option<[u8; 40]> = .None
+    if flags & BONDED != 0 {
+        let .Some(raw) = take(bytes, mut at, 40) else { return .None }
+        let kept: [u8; 40] = [0; 40]
+        for i in 0..40u64 { kept[i] = raw[i] }
+        bond = .Some(kept)
+    }
+    let .Some(phone_name) = text(bytes, mut at) else { return .None }
+    let .Some(count) = byte(bytes, mut at) else { return .None }
+    let titles: Vec<str> = []
+    for _ in 0..count {
+        let .Some(title) = text(bytes, mut at) else { return .None }
+        titles.push(title)
+    }
+    .Some(Memory { bond, notes: Notes { phone_name, beep: flags & BEEP != 0, titles } })
+}

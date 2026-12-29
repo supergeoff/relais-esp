@@ -1,0 +1,268 @@
+namespace tool
+
+const RELEASE_HELP: str = """
+    # Publie la release GitHub v<version> de board-esp (version lue dans board/package.blood).
+    #
+    # Usage : blood run tool.main -- release [--features <liste>] [--notes <texte>] [--dry-run] [--yes]
+    #
+    #   --features   variantes du firmware à compiler (ex. ota-broken)
+    #   --notes      texte de la release (par défaut : « Version <version> »), suivi des features
+    #   --dry-run    compile et produit board-esp.bin, puis s'arrête avant gh
+    #   --yes        publie sans poser la question : l'accord a été donné ailleurs (dans le chat)
+    #
+    # Le script exige un arbre Git propre et un commit déjà poussé. Il ne crée jamais la
+    # release sans une confirmation : la réponse « oui » tapée au clavier, ou --yes.
+
+    """
+
+struct ReleaseOptions {
+    features: str
+    notes: str
+    dry_run: bool
+    yes: bool
+}
+
+/// What the command line asks: a release, or an end with its code.
+enum Asked {
+    Release(ReleaseOptions),
+    Stop(u8),
+}
+
+fn release_options(args: Vec<str>) -> Asked needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let options = ReleaseOptions { features: "", notes: "", dry_run: false, yes: false }
+    let at: u64 = 0
+    while at < args.len() {
+        match args[at] {
+            "--features" | "--notes" => {
+                let features = args[at] == "--features"
+                let value = args.get_cloned(at + 1).unwrap_or("")
+                if value.is_empty() {
+                    let wanted = if features { "--features demande une liste" } else { "--notes demande un texte" }
+                    say_err("release.sh : $wanted")
+                    return .Stop(1)
+                }
+                if features { options.features = value } else { options.notes = value }
+                at += 2
+                continue
+            }
+            "--dry-run" => { options.dry_run = true }
+            "--yes" => { options.yes = true }
+            "-h" | "--help" => {
+                print(RELEASE_HELP)?
+                return .Stop(0)
+            }
+            _ => {
+                say_err("release.sh : option inconnue : ${args[at]}")
+                return .Stop(2)
+            }
+        }
+        at += 1
+    }
+    .Release(options)
+}
+
+fn print(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?
+}
+
+fn tell(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { print("release.sh : $text\n")? }
+
+/// Runs `cmd` and answers its output; its errors go to this terminal.
+fn answer_of(move cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    cmd.stderr = .Inherit
+    std.sys.Process.run_status(cmd)?
+}
+
+/// Runs a child on this terminal and answers its exit code.
+fn passed_on(move cmd: std.sys.Command) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    exit_code(std.sys.Process.run_status(cmd)?.status)
+}
+
+/// The refusals that precede the build: a dirty tree, private data, or a tag already taken.
+fn refused_to_build(root: str, tag: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    // The local folders that are not followed do not count.
+    let status = answer_of(command("git", ["status", "--porcelain", "--", ".", ":(exclude).superpowers"], root))?
+    if !succeeded(status.status) { return exit_code(status.status) }
+    if !status.stdout.is_empty() {
+        say_err("release.sh : l'arbre Git contient des modifications non committées :")
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(status.stdout).view_of())?
+        return 1
+    }
+    // The repository is public: no private data in the history to publish.
+    let private = check_private([], root)?
+    if private != 0 { return private }
+    let local = answer_of(command("git", ["rev-parse", "-q", "--verify", "refs/tags/$tag"], root))?
+    if succeeded(local.status) {
+        say_err("release.sh : l'étiquette $tag existe déjà en local.")
+        return 1
+    }
+    // `gh release create` reuses a tag that is already on GitHub and then ignores `--target`: a tag
+    // pushed without a release is refused too. 2: absent; 0: present; anything else: an error.
+    let remote = answer_of(command("git", ["ls-remote", "--exit-code", "--tags", "origin", "refs/tags/$tag"], root))?
+    match exit_code(remote.status) {
+        2 => 0,
+        0 => {
+            say_err("release.sh : l'étiquette $tag existe déjà sur GitHub.")
+            1
+        }
+        code => {
+            say_err("release.sh : impossible de lire les étiquettes de GitHub (code $code).")
+            1
+        }
+    }
+}
+
+/// The size of ota_0 as partitions.csv writes it, empty without one.
+fn ota0_text(csv: str) -> str {
+    for line in csv.lines() {
+        let fields = line.split(",")
+        if fields.len() >= 5 && fields[0] == "ota_0" { return fields[4].replace(" ", "") }
+    }
+    ""
+}
+
+/// Bytes as MiB with two decimals, ties to even as awk rounds them.
+fn mebibytes(size: u64) -> str {
+    let unit: u64 = 1_048_576
+    let hundredths = size * 100 / unit
+    let rest = size * 100 % unit
+    if rest * 2 > unit || (rest * 2 == unit && hundredths % 2 == 1) { hundredths += 1 }
+    let tenths = hundredths % 100 / 10
+    "${hundredths / 100}.$tenths${hundredths % 10}"
+}
+
+/// The line typed at the keyboard, without its outer blanks; `None` without a terminal.
+fn typed_line() -> Option<str> needs { std.sys.Fs } {
+    let line: Option<str> = try read_tty()
+    line
+}
+
+fn read_tty() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open("/dev/tty", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(256)
+    loop {
+        chunk.clear()
+        if std.sys.Fs.read_some(fd, mut chunk)? == 0 { fail std.Malformed { at: line.len() } }
+        for b in chunk.view_of() {
+            if b == '\n' { return line.to_str()?.trim().clone() }
+            line.push_byte(b)
+        }
+    }
+}
+
+/// Publishes the GitHub release of the version of board/package.blood.
+fn release(args: Vec<str>) -> u8 needs { std.sys.Host } fails { Error, std.sys.IoError, std.Malformed } {
+    let options = match release_options(args)? {
+        .Release(options) => options,
+        .Stop(code) => { return code }
+    }
+    let root = repo_root()?
+    let manifest = std.sys.Fs.read_text("$root/board/package.blood")?
+    let .Some(version) = (try package_version(manifest)).ok() else {
+        say_err("release.sh : version introuvable dans board/package.blood.")
+        return 1
+    }
+    let tag = "v$version"
+    let features = if options.features.is_empty() { "aucune" } else { options.features.clone() }
+    let title = if options.notes.is_empty() { "Version $version" } else { options.notes.clone() }
+    let notes = "$title\n\nFeatures : $features"
+
+    let refused = refused_to_build(root, tag)?
+    if refused != 0 { return refused }
+    let commit = capture(command("git", ["rev-parse", "HEAD"], root))?
+    // Stale remote references would make the check below lie.
+    let fetched = answer_of(command("git", ["fetch", "--quiet", "origin"], root))?
+    if !succeeded(fetched.status) {
+        say_err("release.sh : impossible de mettre à jour les références distantes (git fetch origin).")
+        return 1
+    }
+    let pushed = !capture(command("git", ["for-each-ref", "--contains", commit.clone(), "--format=%(refname)", "refs/remotes/"], root))?.is_empty()
+
+    let cache = cache_dir()?
+    check_tools(cache)?
+    tell("compilation de $tag (features : $features)")?
+    // The build is a child, so that its own messages and exit code are what the caller sees.
+    let blood = std.sys.Env.var_non_empty("BLOOD") ?? "blood"
+    let build = command(blood, ["run", "tool.main", "--", "firmware", "--locked"], root)
+    if !options.features.is_empty() {
+        std.sys.arg(mut build, "--features")
+        std.sys.arg(mut build, options.features)
+    }
+    let built = passed_on(move build)?
+    if built != 0 { return built }
+    let variant = FirmwareOptions {
+        sim: has_feature(options.features, "sim"), locked: true, broken: has_feature(options.features, "ota-broken"),
+    }
+    let elf = "${product_dir(root, variant, "board.main")}/firmware.elf"
+    if !std.sys.Fs.exists(elf)? {
+        say_err("release.sh : ELF introuvable : $elf")
+        return 1
+    }
+
+    // The application image alone, which the board writes into an OTA partition: with --merge it
+    // would be a copy of the whole flash.
+    let base = match std.sys.Env.var_non_empty("CARGO_TARGET_DIR") {
+        .Some(dir) => dir,
+        .None => "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/board-esp-mac-build",
+    }
+    std.sys.Fs.make_dir_all("$base/release-assets")?
+    let out = "$base/release-assets/board-esp.bin"
+    let espflash = "$cache/espflash/espflash"
+    tell(capture(command(espflash, ["--version"], root))?)?
+    let saved = passed_on(espflash_command(espflash, ["save-image", "--chip", "esp32s3", elf.clone(), out.clone()], root))?
+    if saved != 0 { return saved }
+
+    let private = check_private([out.clone()], root)?
+    if private != 0 { return private }
+
+    let size = std.sys.Fs.stat(out)?.len
+    let sha = sha256_file(out)?
+    // The image must fit ota_0; both slots have the same size.
+    let ota0 = ota0_text(std.sys.Fs.read_text("$root/partitions.csv")?)
+    let slot = if ota0.is_empty() { 0 } else { table_number(ota0)? }
+    if ota0.is_empty() || size > slot {
+        let shown = if ota0.is_empty() { "introuvable" } else { ota0.clone() }
+        say_err("release.sh : l'image ($size octets) ne tient pas dans ota_0 ($shown).")
+        return 1
+    }
+    tell(out)?
+    tell("taille $size octets (${mebibytes(size)} Mio), ota_0 = $slot octets")?
+    tell("SHA-256 $sha")?
+
+    if options.dry_run {
+        if !pushed { tell("avertissement, le commit $commit n'est poussé sur aucune branche distante (la publication le refusera).")? }
+        tell("--dry-run, arrêt avant la publication.")?
+        return 0
+    }
+    if !pushed {
+        say_err("release.sh : le commit $commit n'est poussé sur aucune branche distante.")
+        return 1
+    }
+    // An explicit confirmation before anything is published.
+    if std.sys.which("gh", .BinaryOnly).is_none() {
+        say_err("release.sh : gh est introuvable, impossible de publier.")
+        return 1
+    }
+    if options.yes {
+        tell("--yes, publication de $tag au commit $commit.")?
+    } else {
+        print("Publier $tag sur GitHub au commit $commit ? Tapez oui pour continuer : ")?
+        let .Some(answer) = typed_line() else {
+            print("\n")?
+            say_err("release.sh : pas de terminal pour confirmer.")
+            return 1
+        }
+        if answer != "oui" {
+            tell("publication annulée.")?
+            return 1
+        }
+    }
+    let published = passed_on(command("gh", ["release", "create", tag.clone(), out.clone(), "--target", commit.clone(), "--title", tag.clone(), "--notes", notes.clone()], root))?
+    if published != 0 { return published }
+    tell("release $tag publiée.")?
+    0
+}

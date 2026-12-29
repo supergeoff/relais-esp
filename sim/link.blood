@@ -1,0 +1,288 @@
+//! The socket of `sim.bridge`: a WebSocket client to the relay of the Mac.
+//!
+//! The server calls `turn` in its loop, and `begin`, `voice`, `end` and `closing` as the page's
+//! microphone says. The runtime must hold the relay: `runtime.use_phone(true)` before `start`,
+//! and `stop`, which consumes the link, before the badge is replaced.
+//!
+//! Dialing blocks for up to `CONNECT_MS`: a caller with a loop to keep going calls `defer_dial`,
+//! dials with `connect` in another task, and hands the result to `dialed`.
+namespace sim.link
+
+const CONNECT_MS: u64 = 1_000
+const SEND_MS: u64 = 1_000
+/// How long a relay that says nothing more may hold the loop when its socket closes.
+const CLOSE_MS: u64 = 100
+/// How long one look for a message waits.
+const POLL_MS: u64 = 1
+/// Texts read in one turn, so that a talkative relay cannot hold the loop.
+const READS: u64 = 64
+/// The close code of a socket lost without a close frame.
+const LOST: u16 = 1006
+
+pub struct Link {
+    bridge: sim.bridge.Bridge
+    url: str
+    socket: Option<http.WsConn> = .None
+    state: str = ""
+    deferred: bool = false
+    /// A deferred dial that nobody has taken yet.
+    wanted: bool = false
+}
+
+/// A link for one badge. `url` is `sim.bridge.URL` but for tests.
+pub fn Link.new(url: str) -> Link needs { std.sys.Random } {
+    Link { bridge: sim.bridge.Bridge.new(session()), url: url.clone() }
+}
+
+/// A random UUID, version 4.
+fn session() -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = []
+    // Without entropy the session is all zeros, which the relay accepts as any other.
+    try { raw = std.sys.Random.bytes(16)? } catch { std.os.Errno { .. } => { raw.clear() } }
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(36)
+    for i in 0..16 {
+        let byte: u8 = if i < raw.len() { raw[i] } else { 0 }
+        if i == 6 { byte = (byte & 0x0f) | 0x40 }
+        if i == 8 { byte = (byte & 0x3f) | 0x80 }
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push_byte('-') }
+        out.push_byte(digits.byte((byte >> 4).to_u64()))
+        out.push_byte(digits.byte((byte & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+/// "connecting", "open", "down", "version", "replaced", or empty before `start`.
+pub fn Link.state(l: Link) -> str {
+    l.state.clone()
+}
+
+pub fn Link.start(mut l: Link, mut runtime: sim.runtime.Runtime)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let acts: Vec<sim.bridge.Act> = []
+    l.bridge.start(mut acts)
+    l.run(mut runtime, acts, 0)
+}
+
+/// Closes the link and tells the badge. A new badge takes a new link.
+pub fn Link.stop(move l: Link, mut runtime: sim.runtime.Runtime)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let link = l
+    let acts: Vec<sim.bridge.Act> = []
+    link.bridge.stop(mut acts)
+    link.run(mut runtime, acts, 0)
+    link.discard()
+}
+
+/// Drops the link without a word to the badge.
+pub fn Link.discard(move l: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Link { bridge: _, url: _, socket, state: _, deferred: _, wanted: _ } = move l
+    match move socket {
+        .Some(left) => left.abort()
+        .None => {}
+    }
+}
+
+/// One turn: reads the relay, fires what is due, and sends what the badge says.
+pub fn Link.turn(mut l: Link, mut runtime: sim.runtime.Runtime, now_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    for _ in 0..READS {
+        let acts: Vec<sim.bridge.Act> = []
+        let more = l.read(now_ms, mut acts)
+        l.run(mut runtime, acts, now_ms)
+        if !more { break }
+    }
+    let acts: Vec<sim.bridge.Act> = []
+    l.bridge.due(now_ms, mut acts)
+    l.run(mut runtime, acts, now_ms)
+}
+
+pub fn Link.begin(mut l: Link, turn: u32) {
+    l.bridge.begin(turn)
+}
+
+pub fn Link.voice(mut l: Link, mut runtime: sim.runtime.Runtime, turn: u32, samples: [f32], now_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let acts: Vec<sim.bridge.Act> = []
+    l.bridge.voice(turn, samples, mut acts)
+    if !acts.is_empty() { l.run(mut runtime, acts, now_ms) }
+}
+
+/// The last block of the take arrived: its `send` leaves at the next turn.
+pub fn Link.end(mut l: Link, turn: u32) {
+    l.bridge.end(turn)
+}
+
+pub fn Link.closing(mut l: Link, turn: u32, now_ms: u64) {
+    let acts: Vec<sim.bridge.Act> = []
+    l.bridge.closing(turn, now_ms, mut acts)
+}
+
+/// Takes one event of the socket. Tells whether there may be another.
+fn Link.read(mut l: Link, now_ms: u64, mut acts: Vec<sim.bridge.Act>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let .Some(socket) = std.mem.replace(mut l.socket, .None) else { return false }
+    let conn = socket
+    let deadline = http.read_deadline(std.sys.Clock.now(), POLL_MS)
+    let lost: Option<u16> = .None
+    let more = false
+    try {
+        match conn.next_event(deadline)? {
+            .Some(event) => match event {
+                .Message(message) => {
+                    more = true
+                    // Binary messages are not for the badge.
+                    if message is .Text(text) { l.bridge.message(text, mut acts) }
+                }
+                .Closed(closed) => { lost = .Some(close_code(closed)) }
+                _ => { more = true }
+            }
+            .None => { lost = .Some(LOST) }
+        }
+    } catch {
+        http.WsConnError.Transport(cause) => {
+            if !(cause is .Timeout { .. }) { lost = .Some(LOST) }
+        }
+        http.WsConnError.Protocol(_) => { lost = .Some(LOST) }
+    }
+    match lost {
+        .Some(code) => {
+            conn.close(http.WsClose.normal(), CLOSE_MS)
+            l.bridge.closed(code, now_ms, mut acts)
+            false
+        }
+        .None => {
+            l.keep(conn)
+            more
+        }
+    }
+}
+
+fn close_code(closed: http.WsClosed) -> u16 {
+    match closed {
+        .Clean(close) => match close {
+            .Status { code, .. } => code
+            .NoStatus => 1005
+        }
+        .Abnormal => LOST
+    }
+}
+
+/// Does what the bridge asks, then hands it what the badge says, until neither has more.
+fn Link.run(mut l: Link, mut runtime: sim.runtime.Runtime, move first: Vec<sim.bridge.Act>, now_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let acts = first
+    loop {
+        let next: Vec<sim.bridge.Act> = []
+        for act in acts {
+            match act {
+                .Socket(_) => l.dial(now_ms, mut next)
+                .Text(text) => l.send(.Some(text.clone()), [], now_ms, mut next)
+                .Voice(frame) => l.send(.None, frame.view_of(), now_ms, mut next)
+                .Link(open) => runtime.relay_link(open)
+                .Receive(text) => { let _ = runtime.relay_receive(text) }
+                .State(state) => { l.state = state.clone() }
+                // The bridge keeps its alarms, fired by `turn`.
+                .Timer(_) => {}
+                .Close => l.hang_up()
+            }
+        }
+        if next.is_empty() && l.bridge.is_open() {
+            let takes: Vec<str> = []
+            while runtime.relay_take() is .Some(text) { takes.push(text) }
+            l.bridge.pump(takes, mut next)
+        }
+        if next.is_empty() { return }
+        acts = next
+    }
+}
+
+fn Link.dial(mut l: Link, now_ms: u64, mut acts: Vec<sim.bridge.Act>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    l.hang_up()
+    if l.deferred {
+        l.wanted = true
+        return
+    }
+    l.take_socket(connect(l.url), now_ms, mut acts)
+}
+
+fn Link.take_socket(mut l: Link, move conn: Option<http.WsConn>, now_ms: u64, mut acts: Vec<sim.bridge.Act>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move conn {
+        .Some(open) => {
+            l.keep(open)
+            l.bridge.opened(mut acts)
+        }
+        .None => l.bridge.closed(LOST, now_ms, mut acts)
+    }
+}
+
+/// Opens a socket to the relay, which blocks for up to `CONNECT_MS`.
+pub fn connect(url: str) -> Option<http.WsConn>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: CONNECT_MS }
+    let opened = try http.WsConn.connect(url, [("Origin", sim.bridge.PAGE_ORIGIN)], .None, config)
+    match move opened {
+        .Ok(conn) => .Some(conn)
+        .Err(_) => .None
+    }
+}
+
+/// From now on the link only asks to dial: see `take_dial` and `dialed`.
+pub fn Link.defer_dial(mut l: Link) {
+    l.deferred = true
+}
+
+/// The address to dial, once for each dial the link wants.
+pub fn Link.take_dial(mut l: Link) -> Option<str> {
+    if !l.wanted { return .None }
+    l.wanted = false
+    .Some(l.url.clone())
+}
+
+/// The outcome of a dial taken from `take_dial`.
+pub fn Link.dialed(mut l: Link, mut runtime: sim.runtime.Runtime, move conn: Option<http.WsConn>, now_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let acts: Vec<sim.bridge.Act> = []
+    l.take_socket(conn, now_ms, mut acts)
+    l.run(mut runtime, acts, now_ms)
+}
+
+fn Link.send(mut l: Link, text: Option<str>, frame: [u8], now_ms: u64, mut acts: Vec<sim.bridge.Act>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    // A socket lost earlier in the same batch: what followed is lost with it.
+    let .Some(socket) = std.mem.replace(mut l.socket, .None) else { return }
+    let conn = socket
+    let deadline = http.read_deadline(std.sys.Clock.now(), SEND_MS)
+    let failed = false
+    try {
+        match text {
+            .Some(said) => conn.send_text(said, deadline)?
+            .None => conn.send_binary(frame, deadline)?
+        }
+    } catch {
+        http.WsConnError.Transport(_) => { failed = true }
+        http.WsConnError.Protocol(_) => { failed = true }
+    }
+    if failed {
+        conn.abort()
+        l.bridge.closed(LOST, now_ms, mut acts)
+    } else {
+        l.keep(conn)
+    }
+}
+
+fn Link.hang_up(mut l: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if std.mem.replace(mut l.socket, .None) is .Some(conn) {
+        conn.close(http.WsClose.normal(), CLOSE_MS)
+    }
+}
+
+fn Link.keep(mut l: Link, move conn: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let old = std.mem.replace(mut l.socket, .Some(conn))
+    match move old {
+        .Some(left) => left.abort()
+        .None => {}
+    }
+}

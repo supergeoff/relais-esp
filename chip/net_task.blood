@@ -1,0 +1,197 @@
+namespace chip.nettask
+
+// La tâche de contrôle du réseau dans le badge, et le passage des ordres et des comptes rendus entre
+// elle et la tâche de l'application (`net.exchange`). L'application préempte la tâche de contrôle : un
+// mutex garde la case, le temps de recopier des octets et jamais pendant un travail sur la boîte.
+
+/// Case : octets d'ordres en attente, octets du compte rendu en attente, sémaphore de réveil, mutex.
+const ORDERS_LEN: u32 = 0
+const REPORT_LEN: u32 = 4
+const WAKE: u32 = 8
+const GUARD: u32 = 12
+const ORDERS: u32 = 16
+const REPORT: u32 = 2320
+const BLOCK_BYTES: u32 = 2832
+/// Sans page réseau ni rien à écrire, la tâche dort jusqu'au prochain ordre : un réveil toutes les
+/// 10 ms empêcherait la veille légère.
+const IDLE_MS: u32 = 60000
+/// Sous l'écran, qui reste fluide pendant une poignée de main TLS ou un téléchargement.
+const PRIORITY: u32 = 1
+
+/// Ce que l'essai de la mise à jour dans l'émulateur change à la tâche de contrôle. Le badge n'y met
+/// rien (`Trial.Off`) ; l'essai est dans chip/apptrial.blood, que `board.main` ne lie pas.
+pub service Trial {
+    /// Les racines de confiance de l'essai.
+    fn trust(mut c: net.control.Control)
+    /// Une fois, avant de servir.
+    fn begin(mailbox: view std.sync.Mutex<net.control.Mailbox>)
+    /// À chaque attente.
+    fn turn(mailbox: view std.sync.Mutex<net.control.Mailbox>)
+}
+
+pub layer Trial.Off: Trial {
+    fn trust(mut c: net.control.Control) {}
+    fn begin(mailbox: view std.sync.Mutex<net.control.Mailbox>) {}
+    fn turn(mailbox: view std.sync.Mutex<net.control.Mailbox>) {}
+}
+
+fn put(at: u32, bytes: [u8]) needs { chip.Chip } {
+    let len = bytes.len().to_u32()
+    for word in 0..(len + 3) / 4 {
+        let value: u32 = 0
+        for i in 0..4u32 {
+            let from = (word * 4 + i).to_u64()
+            if from < bytes.len() { value |= bytes[from].to_u32() << (8 * i) }
+        }
+        chip.Chip.write(at + word * 4, value)
+    }
+}
+
+fn get(at: u32, len: u32) -> Vec<u8> needs { chip.Chip } {
+    let out: Vec<u8> = []
+    for i in 0..len { out.push(((chip.Chip.read(at + (i & 0xfffffffc)) >> (8 * (i & 3))) & 255).to_u8()) }
+    out
+}
+
+fn hold(block: u32) needs { chip.Chip } {
+    let _ = chip.kernel.mutex_lock(chip.Chip.read(block + GUARD), chip.kernel.NO_TIMEOUT)
+}
+
+fn let_go(block: u32) needs { chip.Chip } { let _ = chip.kernel.mutex_unlock(chip.Chip.read(block + GUARD)) }
+
+/// Dépose `bytes` en `at` et leur nombre en `count`.
+fn post(block: u32, count: u32, at: u32, bytes: [u8]) needs { chip.Chip } {
+    hold(block)
+    put(block + at, bytes)
+    chip.Chip.write(block + count, bytes.len().to_u32())
+    let_go(block)
+}
+
+/// Prend ce qui attend en `at`, et rien quand `count` est nul.
+fn collect(block: u32, count: u32, at: u32) -> Vec<u8> needs { chip.Chip } {
+    if chip.Chip.read(block + count) == 0 { return [] }
+    hold(block)
+    let bytes = get(block + at, chip.Chip.read(block + count))
+    chip.Chip.write(block + count, 0)
+    let_go(block)
+    bytes
+}
+
+/// La case partagée, 0 si la mémoire manque. Les ordres y attendent la tâche, que `begin` démarre.
+pub fn open() -> u32 needs { chip.Chip } {
+    let block = chip.kernel.calloc_outer(BLOCK_BYTES)
+    if block == 0 { return 0 }
+    let wake = chip.kernel.sem_new(1, 0)
+    let guard = chip.kernel.mutex_new(false)
+    if wake == 0 || guard == 0 { return 0 }
+    chip.Chip.write(block + WAKE, wake)
+    chip.Chip.write(block + GUARD, guard)
+    block
+}
+
+/// Démarre la tâche sur la case d'`open` ; faux si elle manque de mémoire.
+pub fn begin(block: u32) -> bool needs { chip.Chip } {
+    chip.kernel.task_spawn_outer(chip.Chip.entry(20), block, PRIORITY) != 0
+}
+
+/// Côté application : lit le compte rendu arrivé, puis envoie ce que sa boîte a de neuf.
+pub fn exchange(block: u32, mailbox: view std.sync.Mutex<net.control.Mailbox>, mut sent: net.exchange.Sent, ready: u8)
+    needs { chip.Chip }
+{
+    if block == 0 { return }
+    let news = collect(block, REPORT_LEN, REPORT)
+    if !news.is_empty() { mailbox.with { mut m => net.exchange.learn(mut m, mut sent, news.view_of()) } }
+    // Des ordres pas encore lus : les suivants restent dans la boîte.
+    if chip.Chip.read(block + ORDERS_LEN) != 0 { return }
+    let ordered: Option<Vec<u8>> = mailbox.with { mut m => net.exchange.orders(mut m, mut sent, ready) }
+    if ordered is .Some(bytes) && bytes.len() <= net.exchange.ORDERS_BYTES {
+        post(block, ORDERS_LEN, ORDERS, bytes.view_of())
+        let _ = chip.kernel.sem_give(chip.Chip.read(block + WAKE))
+    }
+}
+
+/// Côté tâche de contrôle : les ordres arrivés, puis un compte rendu frais.
+fn turn(block: u32, mailbox: view std.sync.Mutex<net.control.Mailbox>, heard: view std.sync.Mutex<net.exchange.Heard>)
+    needs { chip.Chip }
+{
+    heard.with { mut h =>
+        let asked = collect(block, ORDERS_LEN, ORDERS)
+        if !asked.is_empty() { mailbox.with { mut m => net.exchange.obey(mut m, mut h, asked.view_of()) } }
+        let report: Vec<u8> = mailbox.with { mut m => net.exchange.report(mut m, mut h) }
+        if report.len() <= net.exchange.REPORT_BYTES {
+            post(block, REPORT_LEN, REPORT, report.view_of())
+        }
+    }
+}
+
+fn pause(block: u32, mailbox: view std.sync.Mutex<net.control.Mailbox>, heard: view std.sync.Mutex<net.exchange.Heard>, ms: u32)
+    needs { chip.Chip }
+{
+    turn(block, mailbox, heard)
+    let idle = mailbox.with { mut m =>
+        !m.wanted && !m.wish && m.command.is_none() && !m.busy && !m.due && !m.sleep && !m.awaiting_verdict
+    }
+    if idle { let _ = chip.kernel.sem_take(chip.Chip.read(block + WAKE), IDLE_MS) } else { chip.kernel.sleep_ms(ms) }
+    turn(block, mailbox, heard)
+}
+
+layer Board(block: u32, mailbox: view std.sync.Mutex<net.control.Mailbox>, heard: view std.sync.Mutex<net.exchange.Heard>):
+    net.control.Device needs { chip.Chip, Trial }
+{
+    fn screen_ready() -> bool { heard.with { mut h => h.ready & net.exchange.SCREEN_READY != 0 } }
+    fn touch_ready() -> bool { heard.with { mut h => h.ready & net.exchange.TOUCH_READY != 0 } }
+    fn sleep_ms(ms: u32) {
+        Trial.turn(mailbox)
+        pause(block, mailbox, heard, ms)
+    }
+}
+
+layer Waits(block: u32, mailbox: view std.sync.Mutex<net.control.Mailbox>, heard: view std.sync.Mutex<net.exchange.Heard>):
+    net.ip.Wait needs { chip.Chip }
+{
+    fn sleep_ms(ms: u32) {
+        turn(block, mailbox, heard)
+        chip.kernel.sleep_ms(ms)
+    }
+    fn stopped() -> bool { mailbox.with { mut m => m.sleep } }
+}
+
+/// La tâche réseau, sur sa pile en PSRAM. Elle ne rend la main qu'après la demande de veille.
+pub fn serve(block: u32) needs { chip.Chip, chip.Radio, Trial, net.ip.Hosts } {
+    let booted = chip.net.booted_offset()
+    let opened: Option<flash.store.Store> = provide { chip.net.FlashChip } {
+        let log: Vec<str> = []
+        flash.store.Store.new(mut log)
+    }
+    let .Some(store) = opened else { return }
+    let mailbox: std.sync.Mutex<net.control.Mailbox> = std.sync.Mutex.new(net.control.Mailbox {})
+    let heard: std.sync.Mutex<net.exchange.Heard> = std.sync.Mutex.new(net.exchange.Heard {})
+    let stream: std.sync.Mutex<net.ip.Stream> = std.sync.Mutex.new(net.ip.Stream.new(net.ip.Stack.new(chip.wifi.station_mac())))
+    let wire: std.sync.Mutex<net.https.Wire> = std.sync.Mutex.new(net.https.Wire.new())
+    let wifi: std.sync.Mutex<chip.net.Wifi> = std.sync.Mutex.new(chip.net.Wifi { station: chip.wifi.station_new() })
+    provide { chip.net.FlashChip, chip.net.Console } {
+        let flash.store.Store { records, .. } = move store
+        let c = net.control.Control.new(move records)
+        Trial.trust(mut c)
+        provide {
+            chip.wifi.StationLink, chip.wifi.StationClock, chip.wifi.StationEntropy, Waits(block, mailbox, heard),
+        } {
+            provide {
+                net.ip.StackTcp(stream), net.ota.FlashSlots(booted), chip.net.BoardOta(mailbox),
+                Board(block, mailbox, heard),
+            } {
+                provide { net.https.TlsDialer(wire), chip.net.WifiStation(wifi, stream) } {
+                    c.boot(mailbox)
+                    Trial.begin(mailbox)
+                    c.serve(mailbox)
+                }
+            }
+        }
+    }
+    turn(block, mailbox, heard)
+    let _ = mailbox.into_inner()
+    let _ = heard.into_inner()
+    let _ = stream.into_inner()
+    let _ = wifi.into_inner()
+    net.https.retire_wire(wire.into_inner())
+}

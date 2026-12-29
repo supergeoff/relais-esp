@@ -1,0 +1,121 @@
+namespace scene
+
+fn letters() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("scene/lettres.bin")? }
+
+test "another file is not taken for the letters" {
+    assert Scene.new([1u8, 2, 3]).is_none()
+}
+
+test "only what changed is redrawn" {
+    provide { std.sys.Host } {
+        let data = letters()?
+        let .Some(made) = Scene.new(data.view_of()) else { assert false
+            return }
+        let state = badge.screen.State { page: .Listening, elapsed: "0:04", level: 0.5 }
+        made.step(mut state, data.view_of(), .None, 1000)
+        assert made.dirty.len() == 1
+        assert made.dirty[0] == SCREEN
+        made.step(mut state, data.view_of(), .None, 1016)
+        assert made.dirty.is_empty()
+        state.level = 0.9
+        made.step(mut state, data.view_of(), .None, 1032)
+        assert !made.dirty.is_empty()
+        for area in made.dirty {
+            // The bars: nowhere near the title or the advice.
+            assert area.y >= 190 && area.y + area.h <= 300
+        }
+        assert made.next_deadline(1032) == .None
+    }
+}
+
+test "a touch on the waiting requests opens them, not one that leaves the area" {
+    provide { std.sys.Host } {
+        let data = letters()?
+        let .Some(made) = Scene.new(data.view_of()) else { assert false
+            return }
+        let state = badge.screen.State { awaited: "1 en attente" }
+        made.step(mut state, data.view_of(), .None, 1000)
+        made.step(mut state, data.view_of(), .Some(.Press { x: 233.0, y: 240.0 }), 1016)
+        made.step(mut state, data.view_of(), .Some(.Release { x: 233.0, y: 240.0 }), 1032)
+        assert made.calls.len() == 1
+        assert made.calls[0] is .OpenWaiting
+        made.step(mut state, data.view_of(), .Some(.Press { x: 233.0, y: 240.0 }), 1048)
+        made.step(mut state, data.view_of(), .Some(.Release { x: 20.0, y: 240.0 }), 1064)
+        assert made.calls.is_empty()
+    }
+}
+
+fn listed(title: str) -> badge.screen.State {
+    let row = badge.screen.Row { title: title.clone(), sub: "", selected: false }
+    badge.screen.State { page: .Conversations, conversations: [row.clone(), row.clone(), row.clone(), row.clone(), row.clone(), row.clone(), row] }
+}
+
+test "a press on a list that scrolls asks for a frame, though no pixel changes" {
+    provide { std.sys.Host } {
+        let data = letters()?
+        let .Some(made) = Scene.new(data.view_of()) else { assert false
+            return }
+        let state = listed("Semis")
+        made.step(mut state, data.view_of(), .None, 1000)
+        made.step(mut state, data.view_of(), .Some(.Press { x: 233.0, y: 240.0 }), 1016)
+        assert made.dirty.len() == 1
+        assert made.dirty[0] == UNCHANGED
+        made.step(mut state, data.view_of(), .None, 1032)
+        assert made.dirty.is_empty()
+        // A page that does not scroll asks for nothing.
+        let home = badge.screen.State {}
+        made.step(mut home, data.view_of(), .None, 1048)
+        made.step(mut home, data.view_of(), .Some(.Press { x: 233.0, y: 240.0 }), 1064)
+        assert made.dirty.is_empty()
+    }
+}
+
+test "a row whose list changes under the finger is not chosen" {
+    provide { std.sys.Host } {
+        let data = letters()?
+        for changed in [false, true] {
+            let .Some(made) = Scene.new(data.view_of()) else { assert false
+                return }
+            let state = listed("Semis")
+            made.step(mut state, data.view_of(), .None, 1000)
+            made.step(mut state, data.view_of(), .Some(.Press { x: 233.0, y: 240.0 }), 1016)
+            made.step(mut state, data.view_of(), .None, 1200)
+            if changed { state = listed("Tomates") }
+            made.step(mut state, data.view_of(), .None, 1216)
+            made.step(mut state, data.view_of(), .Some(.Release { x: 233.0, y: 240.0 }), 1232)
+            assert made.calls.is_empty() == changed
+        }
+    }
+}
+
+// No screen of this module scrolls: the layer under the clip is checked here.
+test "the scrolled layer keeps positions above its area, cut by it" {
+    provide { std.sys.Host } {
+        let data = letters()?
+        let .Some(letters) = Letters.parse(data.view_of()) else { assert false
+            return }
+        let items: Vec<Item> = [Item.Panel(Panel { x: 67.0, y: 66.25, w: 100.0, h: 50.0, fill: 0xfa6403ff })]
+        let shown = Screen {
+            background: 0x0b0b0bff
+            scroll: .Some(Scroll { x: 64.0, y: 96.0, w: 332.0, h: 200.0, content: 900.0, items })
+        }
+        assert shown.scroll_max() == 700.0
+        let surface = ui.web.Surface.open<Msg>(466.0, 466.0, true)
+        let _ = surface.step_with(mut shown, 1_000_000, 0, 0, 0, 0, view, ignore)
+        let picture = Picture.new()
+        let placed: Vec<Placed> = []
+        let drawn = Drawn {
+            quads: surface.shell.core.fb.quads.view_of()
+            runs: surface.runs.view_of()
+            clips: surface.shell.core.fb.clips.view_of()
+            text: []
+        }
+        compose(Palette.new(), letters, data.view_of(), shown, drawn, mut placed, mut picture)
+        assert picture.ops.len() == 1
+        let .Rect(b) = picture.ops[0] else { assert false
+            return }
+        assert b.x == 67.0 && b.y == 66.25 && b.w == 100.0 && b.h == 50.0
+        assert b.color == Rgba { r: 250, g: 100, b: 3, a: 255 }
+        assert b.clip == Area { x: 64, y: 96, w: 332, h: 200 }
+    }
+}

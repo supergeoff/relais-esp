@@ -1,0 +1,86 @@
+//! `net.ota.Slots` over the partition table and `otadata`, through `flash.Flash`.
+namespace net.ota
+
+/// `booted` is the flash offset of the running image. The table is read again at each call.
+pub layer FlashSlots(booted: u32): net.ota.Slots needs { flash.Flash } {
+    fn open() fails { net.ota.SlotFault } { let _ = updater(booted)? }
+    fn booted() -> Option<flash.partitions.AppPartitionSubType> fails { net.ota.SlotFault } {
+        let table = table()?
+        let .Some(entry) = table.booted_partition(.Some(booted)) else { return .None }
+        entry.app()
+    }
+    fn selected() -> flash.partitions.AppPartitionSubType fails { net.ota.SlotFault } {
+        let u = updater(booted)?
+        try { u.selected_partition()? } catch { e => fail fault(e) }
+    }
+    fn state() -> badge.ota_logic.SlotState fails { net.ota.SlotFault } {
+        let u = updater(booted)?
+        let state: flash.ota.OtaImageState = try { u.current_ota_state()? } catch { e => fail fault(e) }
+        match state {
+            .New => .New
+            .PendingVerify => .PendingVerify
+            .Valid => .Valid
+            .Invalid => .Invalid
+            .Aborted => .Aborted
+            .Undefined => .Undefined
+        }
+    }
+    fn set_state(state: badge.ota_logic.SlotState) fails { net.ota.SlotFault } {
+        let written: flash.ota.OtaImageState = match state {
+            .New => .New
+            .PendingVerify => .PendingVerify
+            .Valid => .Valid
+            .Invalid => .Invalid
+            .Aborted => .Aborted
+            .Undefined | .Blank => .Undefined
+        }
+        let u = updater(booted)?
+        try { u.set_current_ota_state(written)? } catch { e => fail fault(e) }
+    }
+    fn next() -> (flash.partitions.AppPartitionSubType, u32) fails { net.ota.SlotFault } {
+        let found = next_entry(booted)?
+        (found.1, found.0.len)
+    }
+    fn erase(from: u32, to: u32) fails { net.ota.SlotFault } {
+        let found = next_entry(booted)?
+        try { found.0.erase(from, to)? } catch { e => fail fault(e) }
+    }
+    fn write(at: u32, data: [u8]) fails { net.ota.SlotFault } {
+        let found = next_entry(booted)?
+        try { found.0.write(at, data)? } catch { e => fail fault(e) }
+    }
+    fn activate_next() fails { net.ota.SlotFault } {
+        let u = updater(booted)?
+        try { u.activate_next_partition()? } catch { e => fail fault(e) }
+    }
+    fn select(slot: flash.partitions.AppPartitionSubType) fails { net.ota.SlotFault } {
+        let u = updater(booted)?
+        try { u.ota_data().set_current_app_partition(slot)? } catch { e => fail fault(e) }
+    }
+    fn read_head(slot: flash.partitions.AppPartitionSubType, len: u32) -> Vec<u8> fails { net.ota.SlotFault } {
+        let table = table()?
+        let .Some(entry) = table.find_app(slot) else { fail fault(flash.partitions.Error.Invalid) }
+        try { entry.read(0, len)? } catch { e => fail fault(e) }
+    }
+}
+
+priv fn fault(e: flash.partitions.Error) -> net.ota.SlotFault {
+    net.ota.SlotFault { name: e.name() }
+}
+
+priv fn table() -> flash.partitions.PartitionTable needs { flash.Flash } fails { net.ota.SlotFault } {
+    try { flash.partitions.read_partition_table()? } catch { e => fail fault(e) }
+}
+
+priv fn updater(booted: u32) -> flash.ota.OtaUpdater needs { flash.Flash } fails { net.ota.SlotFault } {
+    let table = table()?
+    try { flash.ota.OtaUpdater.new(table, .Some(booted))? } catch { e => fail fault(e) }
+}
+
+priv fn next_entry(booted: u32) -> (flash.partitions.PartitionEntry, flash.partitions.AppPartitionSubType)
+    needs { flash.Flash }
+    fails { net.ota.SlotFault }
+{
+    let u = updater(booted)?
+    try { u.next_partition()? } catch { e => fail fault(e) }
+}

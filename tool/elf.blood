@@ -1,0 +1,59 @@
+namespace tool
+
+/// A section of a 32-bit little-endian ELF.
+struct Section {
+    name: str
+    kind: u64
+    flags: u64
+    size: u64
+}
+
+const SHT_NOBITS: u64 = 8
+const SHF_ALLOC: u64 = 2
+
+/// The sections that the image does not carry. The start clears `.bss`, the RTC memory is kept from
+/// one restart to the next on purpose, and the two gaps are never read.
+const LEFT_OUT: [str; 4] = [".bss", ".dram_gap", ".text_gap", ".rtc_fast.persistent"]
+
+/// What only the update rehearsal holds: its modules, its access point, its trust root.
+const REHEARSAL_MARKS: [str; 6] = ["apptrial", "updatetest", "esp32sim", "motdepasse12", "test root", "racine d'essai"]
+
+fn elf_sections(elf: [u8]) -> Vec<Section> fails { Error } {
+    let broken = "ELF du firmware illisible"
+    if elf.len() < 52 || le32(elf, 0) != 0x464c457f || elf[4] != 1 { fail Error { message: broken } }
+    let table = le32(elf, 32)
+    let entry = le16(elf, 46)
+    let count = le16(elf, 48)
+    if entry < 40 || table + count * entry > elf.len() || le16(elf, 50) >= count { fail Error { message: broken } }
+    let names = le32(elf, table + le16(elf, 50) * entry + 16)
+    let out: Vec<Section> = []
+    for i in 0..count {
+        let at = table + i * entry
+        let from = names + le32(elf, at)
+        if from > elf.len() { fail Error { message: broken } }
+        let end = std.bytes.find_byte(elf, from, elf.len(), 0)
+        let name = std.bytes.to_str(elf[from..end]) ?? ""
+        out.push(Section { name, kind: le32(elf, at + 4), flags: le32(elf, at + 8), size: le32(elf, at + 20) })
+    }
+    out
+}
+
+/// Refuses memory that neither the image nor the start fills: it would hold what the previous
+/// program left there after a restart, and anything after a power-on.
+fn check_filled(elf: [u8]) fails { Error } {
+    for section in elf_sections(elf)? {
+        if section.kind != SHT_NOBITS || section.flags & SHF_ALLOC == 0 || section.size == 0 { continue }
+        let known = false
+        for name in LEFT_OUT { known = known || name == section.name }
+        if !known { fail Error { message: "${section.name} : une mémoire que ni l'image ni le démarrage ne remplissent" } }
+    }
+}
+
+/// Refuses a badge that carries anything of the update rehearsal.
+fn check_no_rehearsal(elf: [u8]) fails { Error } {
+    for mark in REHEARSAL_MARKS {
+        if std.bytes.find(elf, 0, elf.len(), std.bytes.of_str(mark).view_of()) < elf.len() {
+            fail Error { message: "le firmware du badge contient « $mark », réservé à l'essai de la mise à jour" }
+        }
+    }
+}

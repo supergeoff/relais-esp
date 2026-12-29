@@ -1,0 +1,555 @@
+namespace net.ip
+
+/// Sockets of the badge: it opens one at a time, this leaves room for the closing ones.
+pub const TCP_SOCKETS: u64 = 3
+const NEIGHBORS: u64 = 8
+const NEIGHBOR_LIFETIME_MS: u64 = 60_000
+const ARP_SILENT_MS: u64 = 1_000
+/// Frames that replies may queue before the next `poll`; more are dropped.
+const QUEUE: u64 = 16
+const PORT_MIN: u16 = 1025
+
+@derive(Copy, Eq, Show)
+pub struct Unreachable {}
+
+/// No free socket or query slot.
+@derive(Copy, Eq, Show)
+pub struct Busy {}
+
+@derive(Copy, Eq, Show)
+pub struct BadName {}
+
+/// The identifier names no socket, or a released one.
+@derive(Copy, Eq, Show)
+pub struct NoSocket {}
+
+@derive(Copy)
+struct Neighbor {
+    ip: u32
+    mac: [u8; 6]
+    expires_at: u64
+}
+
+/// A driven IPv4 host: no thread, no wait. The caller gives frames and the time, and sends what
+/// `poll` returns.
+pub struct Stack {
+    pub mac: [u8; 6]
+    priv up: bool = false
+    priv dhcp: Dhcp
+    priv address: u32 = 0
+    priv prefix: u32 = 0
+    priv router: u32 = 0
+    priv dns: u32 = 0
+    priv neighbors: Vec<Neighbor> = []
+    priv arp_after: u64 = 0
+    priv queries: Vec<Query> = []
+    priv sockets: Vec<Tcb> = []
+    priv out: Vec<Vec<u8>> = []
+    priv next_id: u32 = 1
+    priv port: u16 = 0
+    priv ident: u16 = 0
+}
+
+/// A stack with its link down; `set_link` starts the DHCP client.
+pub fn Stack.new(mac: [u8; 6]) -> Stack {
+    let s: Stack = Stack { mac, dhcp: Dhcp.new() }
+    for _ in 0..DNS_QUERIES { s.queries.push(Query {}) }
+    for _ in 0..TCP_SOCKETS { s.sockets.push(Tcb {}) }
+    s
+}
+
+pub fn Stack.set_link(mut s: Stack, up: bool, now: u64) {
+    if up == s.up { return }
+    s.up = up
+    s.dhcp.reset()
+    s.neighbors.clear()
+    s.arp_after = now
+    apply_lease(mut s)
+    if !up { s.out.clear() }
+}
+
+/// The lease in use, or `.None` before DHCP and after its loss.
+pub fn Stack.config(s: Stack) -> Option<Lease> {
+    if s.address == 0 { return .None }
+    .Some(Lease { address: s.address, prefix: s.prefix, router: s.router, dns: s.dns })
+}
+
+fn apply_lease(mut s: Stack) {
+    if !s.dhcp.changed && s.up { return }
+    s.dhcp.changed = false
+    let held: bool = s.up && s.dhcp.state == .Renewing
+    let address: u32 = if held { s.dhcp.lease.address } else { 0 }
+    s.prefix = if held { s.dhcp.lease.prefix } else { 0 }
+    s.router = if held { s.dhcp.lease.router } else { 0 }
+    s.dns = if held { s.dhcp.lease.dns } else { 0 }
+    if address != s.address {
+        s.address = address
+        s.neighbors.clear()
+        for i in 0..s.sockets.len() {
+            if s.sockets[i].used && s.sockets[i].state != .Closed && s.sockets[i].local_ip != address {
+                // No reset: the source address it would need is gone.
+                s.sockets[i].abort(.NoAddress)
+                s.sockets[i].send_rst = false
+            }
+        }
+    }
+}
+
+fn subnet_mask(prefix: u32) -> u32 {
+    if prefix == 0 { 0 } else { IP_BROADCAST << (32 - prefix) }
+}
+
+fn is_broadcast(s: Stack, ip: u32) -> bool {
+    if ip == IP_BROADCAST { return true }
+    s.address != 0 && s.prefix < 31 && ip == (s.address | (subnet_mask(s.prefix) ^ IP_BROADCAST))
+}
+
+/// The host that receives a packet for `dst`: itself on the subnet, the router otherwise.
+fn next_hop(s: Stack, dst: u32) -> Option<u32> {
+    if s.address == 0 { return .None }
+    if (dst & subnet_mask(s.prefix)) == (s.address & subnet_mask(s.prefix)) { return .Some(dst) }
+    if s.router == 0 { return .None }
+    .Some(s.router)
+}
+
+fn lookup(s: Stack, ip: u32, now: u64) -> Option<[u8; 6]> {
+    for n in s.neighbors {
+        if n.ip == ip && n.expires_at > now { return .Some(n.mac) }
+    }
+    .None
+}
+
+fn learn(mut s: Stack, ip: u32, mac: [u8; 6], now: u64) {
+    let entry: Neighbor = Neighbor { ip, mac, expires_at: now + NEIGHBOR_LIFETIME_MS }
+    for i in 0..s.neighbors.len() {
+        if s.neighbors[i].ip == ip {
+            s.neighbors[i] = entry
+            return
+        }
+    }
+    if s.neighbors.len() < NEIGHBORS {
+        s.neighbors.push(entry)
+        return
+    }
+    let oldest: u64 = 0
+    for i in 1..s.neighbors.len() {
+        if s.neighbors[i].expires_at < s.neighbors[oldest].expires_at { oldest = i }
+    }
+    s.neighbors[oldest] = entry
+}
+
+fn queue(mut s: Stack, move frame: Vec<u8>) {
+    if s.out.len() < QUEUE { s.out.push(move frame) }
+}
+
+/// The hardware address for `dst`, or an ARP request (one per second) and `.None`.
+fn resolve_mac(mut s: Stack, dst: u32, now: u64) -> Option<[u8; 6]> {
+    if is_broadcast(s, dst) {
+        let all: [u8; 6] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+        return .Some(all)
+    }
+    let .Some(hop) = next_hop(s, dst) else { return .None }
+    if lookup(s, hop, now) is .Some(mac) { return .Some(mac) }
+    if now >= s.arp_after {
+        s.arp_after = now + ARP_SILENT_MS
+        let all: [u8; 6] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+        let none: [u8; 6] = [0, 0, 0, 0, 0, 0]
+        let arp: Vec<u8> = arp_packet(1, s.mac, s.address, none, hop)
+        s.out.push(eth_frame(all, s.mac, TYPE_ARP, arp))
+    }
+    .None
+}
+
+fn ip_frame(mut s: Stack, to: [u8; 6], src: u32, dst: u32, proto: u8, payload: [u8]) -> Vec<u8> {
+    s.ident = s.ident.wrapping_add(1)
+    let packet: Vec<u8> = ip_packet(src, dst, proto, s.ident, payload)
+    eth_frame(to, s.mac, TYPE_IPV4, packet)
+}
+
+fn tcp_bytes(src: u32, dst: u32, src_port: u16, dst_port: u16, g: Segment) -> Vec<u8> {
+    let t: Vec<u8> = Vec.with_capacity<u8>(TCP_HEADER + 12 + g.data.len())
+    put16(mut t, src_port)
+    put16(mut t, dst_port)
+    put32(mut t, g.seq)
+    put32(mut t, g.ack)
+    let options: u8 = (if g.mss != 0 { 1 } else { 0 }) + (if g.sack_ok { 1 } else { 0 }) + (if g.sack.is_some() { 3 } else { 0 })
+    put8(mut t, (5 + options) << 4)
+    put8(mut t, g.flags)
+    put16(mut t, g.window)
+    put32(mut t, 0)
+    if g.mss != 0 {
+        put8(mut t, 2)
+        put8(mut t, 4)
+        put16(mut t, g.mss)
+    }
+    // Two no-operations align each SACK option on 32 bits.
+    if g.sack_ok { put32(mut t, 0x0101_0402) }
+    if g.sack is .Some(block) {
+        put32(mut t, 0x0101_050A)
+        put32(mut t, block.left)
+        put32(mut t, block.right)
+    }
+    put(mut t, g.data)
+    let c: u16 = transport_checksum(src, dst, PROTO_TCP, t)
+    t[16] = (c >> 8).to_u8()
+    t[17] = c.to_u8()
+    t
+}
+
+/// Parses a checked TCP segment, `.None` when truncated or with a bad checksum.
+fn tcp_parse(src: u32, dst: u32, t: [u8]) -> Option<Segment> {
+    if t.len() < TCP_HEADER || transport_checksum(src, dst, PROTO_TCP, t) != 0 { return .None }
+    let head: u64 = (t[12] >> 4).to_u64() * 4
+    if head < TCP_HEADER || head > t.len() { return .None }
+    let mss: u16 = 0
+    let sack_ok: bool = false
+    let sack: Option<Sack> = .None
+    let at: u64 = TCP_HEADER
+    while at < head {
+        let kind: u8 = t[at]
+        if kind == 0 { break }
+        if kind == 1 {
+            at += 1
+            continue
+        }
+        if at + 2 > head { return .None }
+        let n: u64 = t[at + 1].to_u64()
+        if n < 2 || at + n > head { return .None }
+        if kind == 2 && n == 4 { mss = get16(t, at + 2) }
+        if kind == 4 && n == 2 { sack_ok = true }
+        if kind == 5 && n >= 10 { sack = .Some(Sack { left: get32(t, at + 2), right: get32(t, at + 6) }) }
+        at += n
+    }
+    let data: Vec<u8> = []
+    put(mut data, t[head..t.len()])
+    .Some(Segment { seq: get32(t, 4), ack: get32(t, 8), flags: t[13] & 0x3F, window: get16(t, 14), mss, sack_ok, sack, data })
+}
+
+/// One received Ethernet frame. Anything malformed or not for this host is dropped.
+pub fn Stack.receive(mut s: Stack, frame: [u8], now: u64) {
+    if !s.up || frame.len() < ETH_HEADER || frame.len() > ETH_HEADER + MTU { return }
+    let dst: [u8; 6] = get_mac(frame, 0)
+    let ours: bool = dst[0] == s.mac[0] && dst[1] == s.mac[1] && dst[2] == s.mac[2]
+        && dst[3] == s.mac[3] && dst[4] == s.mac[4] && dst[5] == s.mac[5]
+    if !ours && (dst[0] & 1) == 0 { return }
+    let kind: u16 = get16(frame, 12)
+    if kind == TYPE_ARP {
+        arp_input(mut s, frame[ETH_HEADER..frame.len()], now)
+    } else if kind == TYPE_IPV4 {
+        ip_input(mut s, get_mac(frame, 6), frame[ETH_HEADER..frame.len()], now)
+    }
+}
+
+fn arp_input(mut s: Stack, a: [u8], now: u64) {
+    if a.len() < 28 || get16(a, 0) != 1 || get16(a, 2) != TYPE_IPV4 || a[4] != 6 || a[5] != 4 { return }
+    let op: u16 = get16(a, 6)
+    let mac: [u8; 6] = get_mac(a, 8)
+    let ip: u32 = get32(a, 14)
+    if (op != 1 && op != 2) || s.address == 0 || get32(a, 24) != s.address || !is_unicast(ip) || (mac[0] & 1) != 0 {
+        return
+    }
+    // An address of another network would only push a real neighbor out of the cache.
+    if (ip & subnet_mask(s.prefix)) != (s.address & subnet_mask(s.prefix)) { return }
+    learn(mut s, ip, mac, now)
+    if op == 1 {
+        let reply: Vec<u8> = arp_packet(2, s.mac, s.address, mac, ip)
+        let frame: Vec<u8> = eth_frame(mac, s.mac, TYPE_ARP, reply)
+        queue(mut s, move frame)
+    }
+}
+
+fn ip_input(mut s: Stack, from: [u8; 6], p: [u8], now: u64) {
+    if p.len() < IP_HEADER || (p[0] >> 4) != 4 { return }
+    let head: u64 = (p[0] & 0x0F).to_u64() * 4
+    if head < IP_HEADER || head > p.len() { return }
+    let total: u64 = get16(p, 2).to_u64()
+    if total < head || total > p.len() || checksum(p[0..head]) != 0 { return }
+    // Fragments are not reassembled: every exchange of the badge fits in one frame.
+    if (get16(p, 6) & 0x3FFF) != 0 { return }
+    let src: u32 = get32(p, 12)
+    let dst: u32 = get32(p, 16)
+    if src == IP_BROADCAST || (src >> 28) == 0xE { return }
+    let body: [u8] = p[head..total]
+    let proto: u8 = p[9]
+    let mine: bool = s.address != 0 && dst == s.address
+    if mine && lookup(s, src, now) is .Some(mac) {
+        // Traffic from a known neighbor keeps its entry alive, not one that moved to another card.
+        if get32(mac, 0) == get32(from, 0) && get16(mac, 4) == get16(from, 4) { learn(mut s, src, mac, now) }
+    }
+    if proto == PROTO_UDP {
+        udp_input(mut s, src, dst, body, now)
+    } else if proto == PROTO_TCP && mine && src != 0 {
+        tcp_input(mut s, from, src, body, now)
+    }
+}
+
+fn udp_input(mut s: Stack, src: u32, dst: u32, u: [u8], now: u64) {
+    if u.len() < UDP_HEADER { return }
+    let len: u64 = get16(u, 4).to_u64()
+    if len < UDP_HEADER || len > u.len() { return }
+    if get16(u, 6) != 0 && transport_checksum(src, dst, PROTO_UDP, u[0..len]) != 0 { return }
+    let src_port: u16 = get16(u, 0)
+    let dst_port: u16 = get16(u, 2)
+    let data: [u8] = u[UDP_HEADER..len]
+    if src_port == DHCP_SERVER_PORT && dst_port == DHCP_CLIENT_PORT {
+        // Accepted for any destination: the offer names an address not yet configured.
+        s.dhcp.input(data, src, now, s.mac)
+        apply_lease(mut s)
+    } else if src_port == DNS_PORT && s.address != 0 && dst == s.address && src == s.dns {
+        for i in 0..s.queries.len() {
+            if s.queries[i].used && s.queries[i].port == dst_port { s.queries[i].input(data) }
+        }
+    }
+}
+
+fn tcp_input(mut s: Stack, from: [u8; 6], src: u32, t: [u8], now: u64) {
+    let .Some(g) = tcp_parse(src, s.address, t) else { return }
+    let src_port: u16 = get16(t, 0)
+    let dst_port: u16 = get16(t, 2)
+    let reset: Option<Segment> = .None
+    let found: bool = false
+    for i in 0..s.sockets.len() {
+        if s.sockets[i].used && s.sockets[i].state != .Closed && s.sockets[i].local_port == dst_port
+            && s.sockets[i].remote_port == src_port && s.sockets[i].remote_ip == src {
+            found = true
+            reset = s.sockets[i].input(g, now)
+            break
+        }
+    }
+    if !found && (g.flags & RST) == 0 {
+        let syn_fin: u64 = (if (g.flags & SYN) != 0 { 1 } else { 0 }) + (if (g.flags & FIN) != 0 { 1 } else { 0 })
+        let seq: u32 = if (g.flags & ACK) != 0 { g.ack } else { 0 }
+        let ack: u32 = if (g.flags & ACK) != 0 { 0 } else { seq_add(g.seq, g.data.len() + syn_fin) }
+        let flags: u8 = if (g.flags & ACK) != 0 { RST } else { RST | ACK }
+        reset = .Some(Segment { seq, ack, flags, window: 0, mss: 0, data: [] })
+    }
+    if reset is .Some(r) {
+        let bytes: Vec<u8> = tcp_bytes(s.address, src, dst_port, src_port, r)
+        let frame: Vec<u8> = ip_frame(mut s, from, s.address, src, PROTO_TCP, bytes)
+        queue(mut s, move frame)
+    }
+}
+
+fn send_udp(mut s: Stack, to: [u8; 6], src: u32, dst: u32, src_port: u16, dst_port: u16, data: [u8]) {
+    let u: Vec<u8> = udp_segment(src, dst, src_port, dst_port, data)
+    let frame: Vec<u8> = ip_frame(mut s, to, src, dst, PROTO_UDP, u)
+    s.out.push(move frame)
+}
+
+fn poll_dhcp(mut s: Stack, now: u64) needs { net.Entropy } {
+    if now < s.dhcp.deadline() { return }
+    // A renewal is unicast: wait for the address of the server before the client counts it as sent.
+    if s.dhcp.state == .Renewing && !s.dhcp.rebinding && now >= s.dhcp.renew_at && now < s.dhcp.rebind_at
+        && now < s.dhcp.expires_at && resolve_mac(mut s, s.dhcp.server_ip, now).is_none() {
+        return
+    }
+    let out: Option<DhcpOut> = s.dhcp.poll(now, s.mac, net.Entropy.random_u32())
+    apply_lease(mut s)
+    if out is .Some(m) {
+        if resolve_mac(mut s, m.dst, now) is .Some(to) {
+            send_udp(mut s, to, m.src, m.dst, DHCP_CLIENT_PORT, DHCP_SERVER_PORT, m.data)
+        }
+    }
+}
+
+fn poll_dns(mut s: Stack, now: u64) {
+    for i in 0..s.queries.len() {
+        if !s.queries[i].used || s.queries[i].status != .Pending { continue }
+        if s.address == 0 || s.dns == 0 {
+            s.queries[i].status = .Failed
+            continue
+        }
+        let to: Option<[u8; 6]> = resolve_mac(mut s, s.dns, now)
+        if to is .Some(mac) {
+            if s.queries[i].poll(now) is .Some(m) {
+                send_udp(mut s, mac, s.address, s.dns, s.queries[i].port, DNS_PORT, m)
+            }
+        } else if s.queries[i].started && s.queries[i].timeout_at < now {
+            s.queries[i].status = .Failed
+        } else if !s.queries[i].started {
+            // The ten seconds count from the first attempt, reachable server or not.
+            s.queries[i].started = true
+            s.queries[i].timeout_at = now + 10_000
+            s.queries[i].retransmit_at = now
+            s.queries[i].delay = 1_000
+        }
+    }
+}
+
+fn poll_tcp(mut s: Stack, now: u64) {
+    for i in 0..s.sockets.len() {
+        if !s.sockets[i].used { continue }
+        s.sockets[i].expire(now)
+        if s.sockets[i].state == .Closed && !s.sockets[i].send_rst { continue }
+        let dst: u32 = s.sockets[i].remote_ip
+        let .Some(to) = resolve_mac(mut s, dst, now) else { continue }
+        let segments: Vec<Segment> = []
+        s.sockets[i].poll(now, mut segments)
+        let src: u32 = s.sockets[i].local_ip
+        let src_port: u16 = s.sockets[i].local_port
+        let dst_port: u16 = s.sockets[i].remote_port
+        for g in move segments {
+            let bytes: Vec<u8> = tcp_bytes(src, dst, src_port, dst_port, g)
+            let frame: Vec<u8> = ip_frame(mut s, to, src, dst, PROTO_TCP, bytes)
+            s.out.push(move frame)
+        }
+    }
+}
+
+/// Runs the timers and returns the frames to send, replies of `receive` included.
+pub fn Stack.poll(mut s: Stack, now: u64) -> Vec<Vec<u8>> needs { net.Entropy } {
+    if s.up {
+        poll_dhcp(mut s, now)
+        poll_dns(mut s, now)
+        poll_tcp(mut s, now)
+    }
+    let out: Vec<Vec<u8>> = std.mem.take(mut s.out)
+    out
+}
+
+fn sooner(a: Option<u64>, t: u64) -> Option<u64> {
+    if a is .Some(x) && x <= t { return a }
+    .Some(t)
+}
+
+/// The next time `poll` has something to do without a new frame or call.
+pub fn Stack.next_deadline(s: Stack, now: u64) -> Option<u64> {
+    if s.out.len() > 0 { return .Some(now) }
+    if !s.up { return .None }
+    let dhcp: u64 = s.dhcp.deadline()
+    let unicast: bool = s.dhcp.state == .Renewing && !s.dhcp.rebinding
+    let due: Option<u64> = .Some(if unicast { waiting(s, s.dhcp.server_ip, dhcp, now) } else { dhcp })
+    for q in s.queries {
+        if q.used && q.status == .Pending { due = sooner(due, waiting(s, s.dns, q.deadline(now), now)) }
+    }
+    for k in s.sockets {
+        if !k.used { continue }
+        if k.deadline(now) is .Some(t) { due = sooner(due, waiting(s, k.remote_ip, t, now)) }
+    }
+    // Times already past mean "now".
+    if due is .Some(t) && t < now { return .Some(now) }
+    due
+}
+
+/// A due timer whose peer has no known hardware address waits for the next ARP request.
+fn waiting(s: Stack, dst: u32, due: u64, now: u64) -> u64 {
+    if due > now || is_broadcast(s, dst) { return due }
+    // Without a route only a new lease helps: look again later instead of spinning.
+    let .Some(hop) = next_hop(s, dst) else { return if s.address == 0 { due } else { now + ARP_SILENT_MS } }
+    if lookup(s, hop, now).is_some() || s.arp_after <= now { return due }
+    s.arp_after
+}
+
+fn next_port(mut s: Stack) -> u16 needs { net.Entropy } {
+    if s.port == 0 {
+        s.port = (net.Entropy.random_u32() % (65_535 - PORT_MIN.to_u32())).to_u16() + PORT_MIN
+    } else {
+        s.port = if s.port == 65_535 { PORT_MIN } else { s.port + 1 }
+    }
+    s.port
+}
+
+/// Starts the lookup of the IPv4 address of `host`; read it with `resolved`.
+pub fn Stack.resolve(mut s: Stack, host: str) -> u32 needs { net.Entropy } fails { BadName, Busy, Unreachable } {
+    let .Some(name) = encode_name(host) else { fail BadName {} }
+    if s.address == 0 || s.dns == 0 { fail Unreachable {} }
+    for i in 0..s.queries.len() {
+        if s.queries[i].used { continue }
+        let id: u32 = s.next_id
+        s.next_id = s.next_id.wrapping_add(1)
+        let random: u32 = net.Entropy.random_u32()
+        let port: u16 = (net.Entropy.random_u32() % 64_511).to_u16() + 1025
+        s.queries[i] = Query { used: true, id, name: move name, txid: random.to_u16(), port }
+        return id
+    }
+    fail Busy {}
+}
+
+/// State of a lookup. A final state frees the query, so it is read once.
+pub fn Stack.resolved(mut s: Stack, id: u32) -> DnsStatus {
+    for i in 0..s.queries.len() {
+        if s.queries[i].used && s.queries[i].id == id {
+            let status: DnsStatus = s.queries[i].status
+            if status != .Pending { s.queries[i].used = false }
+            return status
+        }
+    }
+    .Failed
+}
+
+pub fn Stack.cancel_resolve(mut s: Stack, id: u32) {
+    for i in 0..s.queries.len() {
+        if s.queries[i].id == id { s.queries[i].used = false }
+    }
+}
+
+/// Starts a connection. Follow it with `state`; `set_timeout` bounds the silence of the peer.
+pub fn Stack.open(mut s: Stack, address: u32, port: u16) -> u32 needs { net.Entropy } fails { Busy, Unreachable } {
+    if !is_unicast(address) || port == 0 || next_hop(s, address).is_none() { fail Unreachable {} }
+    for i in 0..s.sockets.len() {
+        if s.sockets[i].used { continue }
+        let id: u32 = s.next_id
+        s.next_id = s.next_id.wrapping_add(1)
+        let local: u16 = next_port(mut s)
+        let k: Tcb = Tcb { used: true, id, local_ip: s.address, local_port: local, remote_ip: address, remote_port: port }
+        k.connect(net.Entropy.random_u32())
+        s.sockets[i] = move k
+        return id
+    }
+    fail Busy {}
+}
+
+fn slot(s: Stack, id: u32) -> u64 fails { NoSocket } {
+    for i in 0..s.sockets.len() {
+        if s.sockets[i].used && s.sockets[i].id == id { return i }
+    }
+    fail NoSocket {}
+}
+
+pub fn Stack.state(s: Stack, id: u32) -> TcpState fails { NoSocket } { s.sockets[slot(s, id)?].state }
+
+/// Why the socket closed, `.Open` while it has not.
+pub fn Stack.ended(s: Stack, id: u32) -> TcpEnd fails { NoSocket } { s.sockets[slot(s, id)?].end }
+
+/// Takes what fits in the send buffer; 0 when it is full or the socket cannot send.
+pub fn Stack.write(mut s: Stack, id: u32, data: [u8]) -> u64 fails { NoSocket } {
+    let i: u64 = slot(s, id)?
+    s.sockets[i].write(data)
+}
+
+/// Appends at most `max` received bytes to `into`.
+pub fn Stack.read(mut s: Stack, id: u32, mut into: Vec<u8>, max: u64) -> u64 fails { NoSocket } {
+    let i: u64 = slot(s, id)?
+    s.sockets[i].read(mut into, max)
+}
+
+pub fn Stack.at_eof(s: Stack, id: u32) -> bool fails { NoSocket } { s.sockets[slot(s, id)?].at_eof() }
+
+/// Bytes written and not yet acknowledged.
+pub fn Stack.unsent(s: Stack, id: u32) -> u64 fails { NoSocket } { s.sockets[slot(s, id)?].tx.len() }
+
+/// Silence of the peer that aborts the connection, `.None` for no limit.
+pub fn Stack.set_timeout(mut s: Stack, id: u32, limit_ms: Option<u64>) fails { NoSocket } {
+    let i: u64 = slot(s, id)?
+    s.sockets[i].timeout = limit_ms
+}
+
+/// Sends what is queued, then FIN.
+pub fn Stack.close(mut s: Stack, id: u32) fails { NoSocket } {
+    let i: u64 = slot(s, id)?
+    s.sockets[i].close()
+}
+
+/// Drops the connection with a reset at the next `poll`.
+pub fn Stack.abort(mut s: Stack, id: u32) fails { NoSocket } {
+    let i: u64 = slot(s, id)?
+    s.sockets[i].abort(.Done)
+}
+
+/// Frees the socket at once, like the drop of the original's socket. Bytes, FIN or reset not yet
+/// given by `poll` are lost.
+pub fn Stack.release(mut s: Stack, id: u32) {
+    for i in 0..s.sockets.len() {
+        if s.sockets[i].used && s.sockets[i].id == id { s.sockets[i] = Tcb {} }
+    }
+}

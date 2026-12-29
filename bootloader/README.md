@@ -1,6 +1,6 @@
 # Bootloader ESP-IDF de board-esp
 
-Le dossier contient le second étage de démarrage, `bootloader.bin`, compilé depuis ESP-IDF avec le retour arrière et le réveil rapide activés. Le module OTA de `esp-bootloader-esp-idf` ne peut annuler une mise à jour après un plantage qu'avec ce bootloader. Les bootloaders fournis par espflash ne contiennent pas cette option.
+Le dossier contient le second étage de démarrage, `bootloader.bin`, compilé depuis ESP-IDF avec le retour arrière et le réveil rapide activés. La mise à jour à distance ne peut annuler une mise à jour après un plantage qu'avec ce bootloader. Les bootloaders fournis par espflash ne contiennent pas cette option.
 
 ## Version d'ESP-IDF
 
@@ -47,7 +47,7 @@ La taille de flash du bootloader reste à la valeur par défaut d'ESP-IDF (2 Mo 
 
 Sans la quatrième option, le bootloader calcule l'empreinte de toute l'image à chaque réveil, ce qui prend environ 0,8 s. La touche qui réveille le badge ouvre le micro, et cette attente coupait le début de la phrase. La décision est donc de sauter ce contrôle au seul réveil du sommeil profond. Tous les autres démarrages (mise sous tension, redémarrage logiciel, flash par USB, plantage) vérifient l'image comme avant.
 
-Le bootloader note l'adresse de l'image qu'il lance, protégée par un CRC, dans les 16 derniers octets de la mémoire RTC rapide, à `0x600FFFF0`. L'option réserve ces octets (`CONFIG_BOOTLOADER_RESERVE_RTC_MEM`). Le firmware laisse cette mémoire alimentée pendant le sommeil (`keep_rtc_fast_memory`), et le script `rtc_retain.x` arrête la compilation si ses données atteignent ces octets. Si le CRC est faux, le bootloader reprend le démarrage normal.
+Le bootloader note l'adresse de l'image qu'il lance, protégée par un CRC, dans les 16 derniers octets de la mémoire RTC rapide, à `0x600FFFF0`. L'option réserve ces octets (`CONFIG_BOOTLOADER_RESERVE_RTC_MEM`). Le firmware laisse cette mémoire alimentée pendant le sommeil, et le script de liaison `chip/app.ld` arrête la construction si ses données atteignent ces octets. Si le CRC est faux, le bootloader reprend le démarrage normal.
 
 La console série du bootloader affiche `Fast booting app from partition at offset 0x…` au réveil rapide, et `Fast booting is not successful` quand il revient au démarrage normal. L'USB se reconnecte au réveil, si bien qu'un ordinateur manque en général ces lignes. Le temps `beep` de la ligne `Times` du firmware est alors l'indice le plus simple.
 

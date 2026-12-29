@@ -1,0 +1,58 @@
+namespace tool
+
+/// Where the downloaded tools live.
+fn cache_dir() -> str needs { std.sys.Env } fails { Error } {
+    let base = match std.sys.Env.var_non_empty("XDG_CACHE_HOME") {
+        .Some(dir) => dir,
+        .None => {
+            let .Some(home) = std.sys.Env.var_non_empty("HOME") else { fail Error { message: "HOME n'est pas défini" } }
+            "$home/.cache"
+        }
+    }
+    "$base/board-esp-blood-tools"
+}
+
+/// The environment of a child: this one, with `name=value` set.
+fn env_with(name: str, value: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if pair.0 != name { out.push("${pair.0}=${pair.1}") }
+    }
+    out.push("$name=$value")
+    out
+}
+
+fn command(program: str, args: [str], cwd: str) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd) }
+    cmd
+}
+
+/// Runs a child that writes to this terminal and refuses a non-zero end.
+fn exec(move cmd: std.sys.Command) needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let name = cmd.program.clone()
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let out = std.sys.Process.run_status(cmd)?
+    if !succeeded(out.status) { fail Error { message: "échec de $name" } }
+}
+
+/// Runs a child and answers what it printed.
+fn capture(move cmd: std.sys.Command) -> str needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let name = cmd.program.clone()
+    let out = std.sys.Process.run_status(cmd)?
+    if !succeeded(out.status) { fail Error { message: "échec de $name : ${out.stderr.trim()}" } }
+    out.stdout.trim().clone()
+}
+
+fn succeeded(status: std.sys.Exit) -> bool {
+    match status {
+        .Code(code) => code == 0,
+        _ => false,
+    }
+}
+
+fn repo_root() -> str needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    capture(command("git", ["rev-parse", "--show-toplevel"], ""))?
+}

@@ -1,0 +1,27 @@
+namespace tool
+
+/// `body` after a function that ends, with the constants 0x07000000 and 0x3f000000, and an address.
+fn assembly_of(body: str) -> str {
+    "\t.literal_position\n\t.literal .LCPI1_0, 117440512\n\t.literal .LCPI1_1, chip_stack\n\t.literal .LCPI1_2, 1056964608\nf:\n\tentry\ta1, 32\n$body\tretw.n\n.Lfunc_end1:\n"
+}
+
+test "tool: a constant read as an address stops the build" {
+    let load = "\tl32r\ta9, .LCPI1_0\n"
+    for read in ["l8ui\ta9, a9, 3", "l16ui\ta8, a9, 2", "l16si\ta8, a9, 0"] {
+        assert misread_constant(assembly_of("$load\t$read\n")) == read
+        // A loop keeps the constant in its register, at any distance of the read.
+        assert misread_constant(assembly_of("$load.LBB1_1:\n${"\taddi.n\ta2, a2, 1\n".repeat(40)}\t$read\n\tbnez\ta2, .LBB1_1\n")) == read
+        assert misread_constant(assembly_of("$load\ts32i.n\ta9, a1, 0\n\tcallx8\ta8\n\t$read\n")) == ""
+    }
+    // The mask of six bits looks like an address of the chip.
+    assert misread_constant(assembly_of("\tl32r\ta9, .LCPI1_2\n\tl8ui\ta9, a9, 3\n")) == "l8ui\ta9, a9, 3"
+    assert misread_constant(assembly_of("\tl32r\ta3, .LCPI1_0\n\tmov.n\ta4, a3\n\tcallx8\ta8\n\tl8ui\ta9, a4, 3\n")) == "l8ui\ta9, a4, 3"
+}
+
+test "tool: a constant used as such, or an address, does not stop the build" {
+    let load = "\tl32r\ta9, .LCPI1_0\n"
+    assert misread_constant(assembly_of("$load\tand\ta10, a8, a9\n")) == ""
+    assert misread_constant(assembly_of("\tl32r\ta9, .LCPI1_1\n\tl8ui\ta9, a9, 3\n")) == ""
+    assert misread_constant(assembly_of("$load\tand\ta9, a8, a9\n\tl8ui\ta9, a9, 3\n")) == ""
+    assert misread_constant(assembly_of("$load\tj\t.LBB1_2\n.LBB1_1:\n\tl8ui\ta9, a9, 3\n")) == ""
+}

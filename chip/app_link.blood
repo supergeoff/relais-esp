@@ -1,0 +1,180 @@
+namespace chip.applink
+
+// La voix entre la tâche du son et celle de l'application (`Link` de chip.audio). La tâche du son n'attend
+// jamais l'application : rien n'est partagé que des files du noyau et des mots d'un bloc brut. La session et
+// la réserve restent à l'application, qui verse les blocs de la prise dans la session (`take`) et
+// garde quelques blocs de réponse décodés d'avance (`fill`).
+
+/// Blocs de micro que la file tient, 640 ms : `close` en attend au plus 200.
+const KEPT: u32 = 32
+/// Blocs de réponse décodés d'avance, 100 ms : ce que le haut-parleur garde aussi d'avance.
+const AHEAD: u32 = 5
+/// Un bloc de micro : la prise, le prédicteur et l'indice, 160 octets.
+const KEPT_BYTES: u32 = 168
+/// Un bloc de réponse : sa génération et 320 échantillons.
+const AHEAD_BYTES: u32 = 644
+
+// Le bloc partagé.
+const BLOCKS: u32 = 0
+const RING: u32 = 4
+/// Change à chaque coupure : les blocs décodés d'avant sont jetés.
+const GENERATION: u32 = 8
+/// La réponse a été coupée : l'application le dit à la réserve.
+const STOP: u32 = 12
+/// La réserve n'a plus rien à dire avant une autre trame.
+const OVER: u32 = 16
+const PENDING: u32 = 20
+/// La prise que la session n'accepte plus, 0 sans.
+const REFUSED: u32 = 24
+const RECEIVED: u32 = 28
+const LOST: u32 = 32
+const UNDERRUNS: u32 = 36
+const DROPPED: u32 = 40
+/// Les places de travail, une par côté et par file.
+const KEEP_OUT: u32 = 48
+const KEEP_IN: u32 = KEEP_OUT + KEPT_BYTES
+const PULL_OUT: u32 = KEEP_IN + KEPT_BYTES
+const PULL_IN: u32 = PULL_OUT + AHEAD_BYTES
+const BYTES: u32 = PULL_IN + AHEAD_BYTES
+
+/// `None` sans mémoire.
+pub fn open() -> Option<u32> needs { chip.Chip } {
+    let block = chip.kernel.calloc_outer(BYTES)
+    let blocks = chip.kernel.queue_new_outer(KEPT, KEPT_BYTES)
+    let ring = chip.kernel.queue_new_outer(AHEAD, AHEAD_BYTES)
+    if block == 0 || blocks == 0 || ring == 0 { return .None }
+    chip.Chip.write(block + BLOCKS, blocks)
+    chip.Chip.write(block + RING, ring)
+    chip.Chip.write(block + OVER, 1)
+    .Some(block)
+}
+
+fn get(ipc: u32, at: u32) -> u32 needs { chip.Chip } { chip.Chip.read(ipc + at) }
+fn set(ipc: u32, at: u32, value: u32) needs { chip.Chip } { chip.Chip.write(ipc + at, value) }
+
+pub layer Link.Ipc(ipc: u32): chip.audio.Link needs { chip.Chip } {
+    fn keep(turn: u32, block: badge.session.VoiceBlock) -> bool {
+        if get(ipc, REFUSED) == turn { return false }
+        let at = ipc + KEEP_OUT
+        chip.Chip.write(at, turn)
+        chip.Chip.write(at + 4, block.predictor.to_u16().to_u32() | (block.index.to_u32() << 16))
+        for i in 0..40u32 {
+            let from = i.to_u64() * 4
+            let word = block.data[from].to_u32() | (block.data[from + 1].to_u32() << 8)
+                | (block.data[from + 2].to_u32() << 16) | (block.data[from + 3].to_u32() << 24)
+            chip.Chip.write(at + 8 + i * 4, word)
+        }
+        if !chip.kernel.queue_send(get(ipc, BLOCKS), at, 0) { chip.kernel.say("Audio: a block was lost\n") }
+        true
+    }
+    fn next_voice(mut pcm: [i16; 320]) -> badge.speaker.Next {
+        let at = ipc + PULL_IN
+        while chip.kernel.queue_recv(get(ipc, RING), at, 0) {
+            if chip.Chip.read(at) != get(ipc, GENERATION) { continue }
+            for i in 0..160u32 {
+                let word = chip.Chip.read(at + 4 + i * 4)
+                pcm[i.to_u64() * 2] = (word & 0xffff).to_u16().to_i16()
+                pcm[i.to_u64() * 2 + 1] = (word >> 16).to_u16().to_i16()
+            }
+            chip.kernel.app_signal()
+            return .Sound
+        }
+        if get(ipc, OVER) != 0 { .Over } else { .Wait }
+    }
+    fn voice_pending() -> bool { chip.kernel.queue_len(get(ipc, RING)) > 0 || get(ipc, PENDING) != 0 }
+    fn stop_voice() {
+        set(ipc, GENERATION, get(ipc, GENERATION).wrapping_add(1))
+        set(ipc, STOP, 1)
+        set(ipc, OVER, 1)
+        set(ipc, PENDING, 0)
+        chip.kernel.app_signal()
+    }
+    fn voice_counters() -> badge.playback.Counters {
+        badge.playback.Counters {
+            received: get(ipc, RECEIVED),
+            lost: get(ipc, LOST),
+            underruns: get(ipc, UNDERRUNS),
+            dropped: get(ipc, DROPPED),
+        }
+    }
+}
+
+/// Les blocs de micro qui attendent vont à la session ; rend vrai s'il y en avait.
+pub fn take(ipc: u32, mut session: badge.session.Session) -> bool needs { chip.Chip } {
+    let at = ipc + KEEP_IN
+    let any = false
+    while chip.kernel.queue_recv(get(ipc, BLOCKS), at, 0) {
+        let turn = chip.Chip.read(at)
+        let head = chip.Chip.read(at + 4)
+        let data: [u8; 160] = [0; 160]
+        for i in 0..40u32 {
+            let word = chip.Chip.read(at + 8 + i * 4)
+            for b in 0..4u32 { data[(i * 4 + b).to_u64()] = ((word >> (b * 8)) & 255).to_u8() }
+        }
+        let block = badge.session.VoiceBlock {
+            predictor: (head & 0xffff).to_u16().to_i16(),
+            index: ((head >> 16) & 255).to_u8(),
+            data,
+        }
+        if !session.voice(turn, block) { set(ipc, REFUSED, turn) }
+        any = true
+    }
+    any
+}
+
+fn put(ipc: u32, generation: u32, pcm: [i16; 320]) -> bool needs { chip.Chip } {
+    let at = ipc + PULL_OUT
+    chip.Chip.write(at, generation)
+    for i in 0..160u32 {
+        let low = pcm[i.to_u64() * 2].to_u16().to_u32()
+        let high = pcm[i.to_u64() * 2 + 1].to_u16().to_u32()
+        chip.Chip.write(at + 4 + i * 4, low | (high << 16))
+    }
+    chip.kernel.queue_send(get(ipc, RING), at, 0)
+}
+
+/// La réserve suit : coupure demandée, blocs décodés d'avance, compteurs. La tâche du son est
+/// réveillée quand `arrived` (une trame est venue) ou quand la file se remplit après avoir été vide.
+pub fn fill(ipc: u32, mut p: ble.Peripheral, arrived: bool, sound: Option<u32>, now_ms: u64)
+    needs { chip.Chip }
+{
+    // Lue avant la demande de coupure : la tâche du son peut couper pendant le décodage, et le bloc
+    // de l'ancienne réponse porte alors l'ancienne génération.
+    let generation = get(ipc, GENERATION)
+    if get(ipc, STOP) != 0 {
+        set(ipc, STOP, 0)
+        p.stop_voice(now_ms)
+    }
+    let was_empty = chip.kernel.queue_len(get(ipc, RING)) == 0
+    // La réserve n'est interrogée que si la file est vide ou s'il reste des blocs à prendre : un
+    // manque n'est compté que quand le haut-parleur n'a vraiment plus rien.
+    while chip.kernel.queue_len(get(ipc, RING)) < AHEAD
+        && (p.playback.pending() || chip.kernel.queue_len(get(ipc, RING)) == 0)
+    {
+        let pcm: [i16; 320] = [0; 320]
+        match p.playback.pull(now_ms) {
+            .Sound(block) => {
+                if block is .Some(heard) { heard.samples(mut pcm) }
+                set(ipc, OVER, 0)
+                if !put(ipc, generation, pcm) { break }
+            }
+            .Wait => {
+                set(ipc, OVER, 0)
+                break
+            }
+            .Over => {
+                set(ipc, OVER, 1)
+                break
+            }
+        }
+    }
+    set(ipc, PENDING, if p.playback.pending() { 1 } else { 0 })
+    let counted = p.playback.counters()
+    set(ipc, RECEIVED, counted.received)
+    set(ipc, LOST, counted.lost)
+    set(ipc, UNDERRUNS, counted.underruns)
+    set(ipc, DROPPED, counted.dropped)
+    if sound is .Some(audio) && (arrived || (was_empty && chip.kernel.queue_len(get(ipc, RING)) > 0)) {
+        chip.audio.voice_arrived(audio)
+    }
+}

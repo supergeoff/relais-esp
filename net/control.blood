@@ -1,0 +1,778 @@
+//! The control task: it owns the flash records, writes them, and runs the Wi-Fi radio.
+//!
+//! The radio is created when a network page opens (`on`), or at boot when the image waits for its
+//! self-test, which needs the network time. It is dropped when the pages are left (`off`), or once
+//! the self-test has its verdict. Without it the task still writes what the badge keeps and erases
+//! the phone. The transitions live in `badge.net_state`.
+namespace net.control
+
+/// Longest wait for the association, and for the DHCP address after it.
+const CONNECT_MS: u64 = 30_000
+const DHCP_MS: u64 = 30_000
+/// Longest wait for a scan.
+const SCAN_MS: u32 = 10_000
+/// Longest wait for the whole time request.
+const REQUEST_MS: u64 = 30_000
+/// How often a held self-test verdict looks at `quiet` again.
+const HELD_MS: u64 = 1_000
+/// How often a waiting write looks at `quiet` again.
+const QUIET_MS: u32 = 100
+/// Sleep between two looks at the mailbox and the radio.
+pub const POLL_MS: u32 = 10
+const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// What an association does.
+@derive(Copy, Eq)
+pub enum Link {
+    Waiting
+    Associated
+    /// The reason of the disconnect, as IEEE 802.11 and ESP-IDF number them.
+    Failed(u32)
+    /// The driver refused.
+    Broken
+}
+
+/// The radio of the board. Each call carries its own limit: a completion event can be lost.
+pub service Station {
+    /// Creates the radio. `false` is logged by the board.
+    fn start() -> bool;
+    fn stop();
+    /// The networks seen, unranked. `None` when the scan failed, or did not end within `limit_ms`,
+    /// which the board logs.
+    fn scan(limit_ms: u32) -> Option<Vec<badge.networks.Network>>;
+    /// Configures and starts an association. `false` when the configuration is refused.
+    fn join(ssid: [u8], password: [u8]) -> bool;
+    fn link() -> net.control.Link;
+    /// Turns the IP stack once; `true` once it has an address.
+    fn address() -> bool;
+    fn disconnect();
+    /// The association dropped.
+    fn lost() -> bool;
+}
+
+/// What the self-test looks at, and the waits of the task.
+pub service Device {
+    fn screen_ready() -> bool;
+    fn touch_ready() -> bool;
+    fn sleep_ms(ms: u32);
+}
+
+/// What wakes the control task while it waits.
+priv enum Trigger {
+    Command(badge.network.Command)
+    LinkLost
+    Timer
+    Records
+    Wish
+    Sleep
+}
+
+/// Why a join was stopped before its end.
+priv enum Stop {
+    Cancel
+    Off
+    Replace(badge.credentials.Credentials, badge.networks.Auth)
+    Sleep
+}
+
+priv struct Typed {
+    credentials: badge.credentials.Credentials
+    auth: badge.networks.Auth
+}
+
+/// What stays from one radio session to the next.
+pub struct Control {
+    pub records: flash.records.Records
+    pub updater: net.ota.Updater
+    pub time: net.https.Roots
+    pub clock: net.https_time.UnixClock
+    /// Deadline of the self-test, in milliseconds since the boot.
+    verify_by: Option<u64> = .None
+    /// When a verdict that waits for the end of a take or a call is looked at again.
+    held: Option<u64> = .None
+    /// The self-test verdict was `Valid` once.
+    passed: bool = false
+    /// When the next automatic update check may run, in seconds since the boot. `None`: none has
+    /// run; `NEVER`: one succeeded.
+    check_at: Option<u64> = .None
+    /// The newest release, when it is newer than the running firmware.
+    available: Option<badge.release.Release> = .None
+    // One radio session.
+    phase: badge.net_state.Phase = .Unconfigured
+    link: bool = false
+    deadline: Option<u64> = .None
+    /// Typed credentials: joined first, then written once the link has an address.
+    pending: Option<Typed> = .None
+    saved: Option<badge.credentials.Credentials> = .None
+    stopping: bool = false
+    replaced: bool = false
+}
+
+pub fn Control.new(move records: flash.records.Records) -> Control {
+    Control {
+        records,
+        updater: net.ota.Updater.new(),
+        time: net.https_time.roots(),
+        clock: net.https_time.UnixClock {},
+    }
+}
+
+/// The self-test deadline is armed first, before any flash work of this boot.
+pub fn Control.boot(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>)
+    needs { flash.Flash, net.ota.Slots, net.ota.Board, net.Log }
+{
+    mailbox.with { mut m => m.running = true }
+    if c.updater.read_boot() == .PendingVerify { c.verify_by = .Some(badge.ota_logic.VERIFY_SECS * 1000) }
+    mailbox.with { mut m => {
+        m.boot = .Some(c.updater.boot)
+        m.awaiting_verdict = c.updater.awaiting_verdict()
+    } }
+    // The screen shows the saved network while the radio is off.
+    let saved = flash.records.load_wifi(mut c.records)
+    publish_saved(mailbox, saved)
+}
+
+/// Serves until the board asks for sleep, then writes what waits.
+pub fn Control.serve(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>)
+    needs { Station, Device, net.https.Dialer, flash.Flash, net.ota.Slots, net.ota.Board, net.Clock, net.Log }
+{
+    while !asleep(mailbox) {
+        // The self-test needs the network time, with or without a page.
+        let first: Option<badge.network.Command> = if c.verify_by.is_some() {
+            take_command(mailbox)
+        } else {
+            wait_for_wish(mut c, mailbox)
+        }
+        if asleep(mailbox) { break }
+        if !Station.start() {
+            mailbox.with { mut m => {
+                m.status = .Failed(.Radio)
+                // An empty result ends the search on the list, which then shows the failure.
+                m.scan = .Some([])
+                if first.is_some() { m.end_busy() }
+            } }
+            // The next wish tries again. The self-test cannot pass without a radio: its watchdog
+            // then restarts the board.
+            c.verify_by = .None
+            continue
+        }
+        run(mut c, mailbox, move first)
+        if asleep(mailbox) {
+            // Without the disconnection, which can last 10 s: the board waits 15 s at most.
+            Station.stop()
+            break
+        }
+        close(mut c, mailbox)
+    }
+    write_pending(mailbox, mut c.records)
+    mailbox.with { mut m => m.slept = true }
+}
+
+priv fn asleep(mailbox: view std.sync.Mutex<net.control.Mailbox>) -> bool {
+    mailbox.with { mut m => m.sleep }
+}
+
+priv fn wanted(mailbox: view std.sync.Mutex<net.control.Mailbox>) -> bool {
+    mailbox.with { mut m => m.wanted }
+}
+
+priv fn end_busy(mailbox: view std.sync.Mutex<net.control.Mailbox>) {
+    mailbox.with { mut m => m.end_busy() }
+}
+
+priv fn take_command(mailbox: view std.sync.Mutex<net.control.Mailbox>) -> Option<badge.network.Command> {
+    mailbox.with { mut m => std.mem.take(mut m.command) }
+}
+
+/// Whether a record is due and the flash may be written. While the badge is busy, `look` says when
+/// to look again: a silence shorter than `QUIET_MS` between two sounds is not one.
+priv fn records_due(mailbox: view std.sync.Mutex<net.control.Mailbox>, mut look: u64) -> bool needs { net.Clock } {
+    let now = net.Clock.now_ms()
+    let (due, quiet) = mailbox.with { mut m => (m.due, m.quiet) }
+    if !due || now < look { return false }
+    if !quiet { look = now + QUIET_MS.to_u64() }
+    quiet
+}
+
+/// A flash write stops the processor: it waits for the end of a take or a call. `false` when the
+/// board goes to sleep, which gives up the write.
+priv fn wait_quiet(mailbox: view std.sync.Mutex<net.control.Mailbox>) -> bool needs { Device } {
+    loop {
+        if asleep(mailbox) { return false }
+        if (mailbox.with { mut m => m.quiet }) { return true }
+        Device.sleep_ms(QUIET_MS)
+    }
+}
+
+priv fn publish_saved(mailbox: view std.sync.Mutex<net.control.Mailbox>, credentials: Option<badge.credentials.Credentials>) {
+    let network: Option<badge.networks.Network> = match credentials {
+        .Some(found) => badge.networks.Network.new(found.ssid(), 0, auth_of_saved(found))
+        .None => .None
+    }
+    mailbox.with { mut m => m.saved = network }
+}
+
+/// Writes the records as they come, until a command or an opened page asks for the radio.
+priv fn wait_for_wish(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>) -> Option<badge.network.Command>
+    needs { Device, flash.Flash, net.Clock, net.Log }
+{
+    let look: u64 = 0
+    loop {
+        if asleep(mailbox) { return .None }
+        if records_due(mailbox, mut look) { write_pending(mailbox, mut c.records) }
+        if (mailbox.with { mut m => m.command.is_some() }) {
+            // `wanted` keeps the level: a stale wish would join a network the scan did not see.
+            mailbox.with { mut m => m.wish = false }
+            return take_command(mailbox)
+        }
+        let asked = mailbox.with { mut m => {
+            let asked = m.wish && m.wanted
+            m.wish = false
+            asked
+        } }
+        // The command asked with the page goes first, so that the join does not run before it.
+        if asked { return take_command(mailbox) }
+        Device.sleep_ms(POLL_MS)
+    }
+}
+
+/// Boot dispatch and the command that asked for the radio, then the loop of commands, link events,
+/// timers and records.
+priv fn run(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>, move first: Option<badge.network.Command>)
+    needs { Station, Device, net.https.Dialer, flash.Flash, net.ota.Slots, net.ota.Board, net.Clock, net.Log }
+{
+    c.phase = .Unconfigured
+    c.link = false
+    c.deadline = .None
+    c.pending = .None
+    c.stopping = false
+    c.replaced = false
+    c.saved = flash.records.load_wifi(mut c.records)
+    let saved = c.saved.is_some()
+    net.Log.info(if saved { "Wi-Fi: saved network found" } else { "Wi-Fi: saved network absent" })
+    match first {
+        // The list comes first, so that it does not wait for an absent saved network: that one is
+        // joined only when the scan has seen it.
+        .Some(.Scan) => {
+            command(mut c, mailbox, .Scan)
+            end_busy(mailbox)
+            let seen = saved_in_scan(c, mailbox)
+            dispatch(mut c, mailbox, .Boot { saved: seen })
+        }
+        // A typed network takes the place of the automatic join.
+        .Some(other) => serve_command(mut c, mailbox, move other)
+        .None => dispatch(mut c, mailbox, .Boot { saved })
+    }
+    loop {
+        if asleep(mailbox) { return }
+        // Before each wait, and so also after the boot dispatch: no check starts once no page
+        // wants the radio.
+        if after_dispatch(mut c, mailbox) && wanted(mailbox) { auto_check(mut c, mailbox) }
+        if c.stopping || (!wanted(mailbox) && c.verify_by.is_none()) { return }
+        match wait(c, mailbox) {
+            .Command(asked) => serve_command(mut c, mailbox, move asked)
+            .LinkLost => {
+                c.link = false
+                dispatch(mut c, mailbox, .Lost)
+            }
+            .Timer => {
+                if c.deadline is .Some(at) && at <= net.Clock.now_ms() {
+                    c.deadline = .None
+                    dispatch(mut c, mailbox, .Timer)
+                }
+            }
+            .Records => write_pending(mailbox, mut c.records)
+            // The saved network that the first scan did not see.
+            .Wish => {
+                if wanted(mailbox) && c.phase.joins_on_request() && c.saved.is_some() {
+                    dispatch(mut c, mailbox, .Boot { saved: true })
+                }
+            }
+            .Sleep => return
+        }
+    }
+}
+
+/// Closes the connection, then the radio.
+priv fn close(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>) needs { Station, net.Log } {
+    drop_link(mut c)
+    Station.stop()
+    mailbox.with { mut m => {
+        m.auto_join = false
+        m.scan = .None
+        m.status = .Unconfigured
+    } }
+    net.Log.info("Wi-Fi: off")
+}
+
+/// Whether the last scan, not yet taken by the screen, holds the saved network.
+priv fn saved_in_scan(c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>) -> bool {
+    let .Some(saved) = c.saved else { return false }
+    mailbox.with { mut m => {
+        let .Some(found) = m.scan else { return false }
+        for network in found {
+            if std.bytes.eq(network.ssid(), saved.ssid()) { return true }
+        }
+        false
+    } }
+}
+
+/// Waits for a command, a link drop, the timer, the records or a page.
+priv fn wait(c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>) -> Trigger
+    needs { Station, Device, net.Clock }
+{
+    let wake = wake_at(c)
+    let look: u64 = 0
+    loop {
+        if asleep(mailbox) { return .Sleep }
+        if take_command(mailbox) is .Some(command) { return .Command(move command) }
+        if c.link && Station.lost() { return .LinkLost }
+        if wake is .Some(at) && at <= net.Clock.now_ms() { return .Timer }
+        if records_due(mailbox, mut look) { return .Records }
+        if (mailbox.with { mut m => std.mem.replace(mut m.wish, false) }) { return .Wish }
+        // The stack answers the network while the task waits.
+        if c.link { let _ = Station.address() }
+        Device.sleep_ms(POLL_MS)
+    }
+}
+
+/// When the control task wakes up next without a command, in milliseconds since the boot.
+priv fn wake_at(c: Control) -> Option<u64> needs { net.Clock } {
+    let micros: fn(Option<u64>) -> Option<u64> = |at: Option<u64>| match at {
+        .Some(ms) => .Some(ms.saturating_mul(1000))
+        .None => .None
+    }
+    let check: Option<u64> = match c.check_at {
+        .Some(secs) if secs != NEVER => .Some(secs.saturating_mul(1_000_000))
+        _ => .None
+    }
+    let next: Option<u64> = badge.ota_logic.wake_at(net.Clock.now_ms() * 1000, micros(c.deadline), micros(c.verify_by), check)
+    let millis: Option<u64> = match next {
+        .Some(us) => .Some(us / 1000)
+        .None => .None
+    }
+    match (millis, c.held) {
+        (.Some(a), .Some(b)) => .Some(std.num.min(a, b))
+        (.None, held) => held
+        (at, .None) => at
+    }
+}
+
+/// Runs an accepted command, then frees the place of the next one. A join of the saved network
+/// frees it first, as the automatic one does, so that a typed network can take its place.
+priv fn serve_command(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>, move asked: badge.network.Command)
+    needs { Station, Device, net.https.Dialer, flash.Flash, net.ota.Slots, net.ota.Board, net.Clock, net.Log }
+{
+    if asked is .Rejoin {
+        end_busy(mailbox)
+        command(mut c, mailbox, move asked)
+    } else {
+        command(mut c, mailbox, move asked)
+        end_busy(mailbox)
+    }
+}
+
+priv fn command(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>, move asked: badge.network.Command)
+    needs { Station, Device, net.https.Dialer, flash.Flash, net.ota.Slots, net.ota.Board, net.Clock, net.Log }
+{
+    match asked {
+        .Scan => dispatch(mut c, mailbox, .Command(.Scan))
+        .Rejoin => {
+            let event = c.phase.rejoin_event(c.saved.is_some())
+            dispatch(mut c, mailbox, event)
+        }
+        .Forget => dispatch(mut c, mailbox, .Command(.Forget))
+        .Connect(credentials, auth) => {
+            c.pending = .Some(Typed { credentials: credentials.clone(), auth })
+            dispatch(mut c, mailbox, .Command(.Connect))
+        }
+        .CheckUpdate => { let _ = check_update(mut c, mailbox) }
+        .Install => install(mut c, mailbox)
+    }
+}
+
+/// While the self-test waits, applies its verdict. The deadline is cleared only once `Valid` is
+/// written, so a failed write is retried at the next wake-up. Returns true when an automatic update
+/// check is due.
+priv fn after_dispatch(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>) -> bool
+    needs { Device, net.ota.Slots, net.ota.Board, net.Clock, net.Log }
+{
+    let step = badge.ota_logic.self_test_step(badge.ota_logic.SelfTest {
+        waiting: c.verify_by.is_some(),
+        passed: c.passed,
+        screen: Device.screen_ready(),
+        touch: Device.touch_ready(),
+        time: c.phase == .Ready,
+        elapsed_secs: net.Clock.now_ms() / 1000,
+        check_at: c.check_at,
+    })
+    c.held = .None
+    if step.confirm is .Some(valid) {
+        // Remember the verdict, so a retry after a wait or a failed write does not judge again.
+        if valid { c.passed = true }
+        // The write waits for the end of a take or a call, but not beyond the deadline.
+        let now = net.Clock.now_ms()
+        if !(mailbox.with { mut m => m.quiet }) && c.verify_by is .Some(at) && now < at {
+            c.held = .Some(now + HELD_MS)
+            return false
+        }
+        if c.updater.confirm(valid) && valid { c.verify_by = .None }
+        mailbox.with { mut m => m.awaiting_verdict = c.updater.awaiting_verdict() }
+    }
+    step.check
+}
+
+/// The automatic update check of this boot. It holds `busy` while it runs, as a command does. A
+/// success is never repeated during this boot, and a failure is retried later.
+priv fn auto_check(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>)
+    needs { net.https.Dialer, net.ota.Board, net.Clock, net.Log }
+{
+    // A command accepted meanwhile owns `busy` and its work: leave both alone.
+    let started = mailbox.with { mut m => {
+        if m.busy { return false }
+        m.busy = true
+        m.work = .Some(.Update)
+        true
+    } }
+    if !started { return }
+    let succeeded = check_update(mut c, mailbox)
+    end_busy(mailbox)
+    c.check_at = .Some(if succeeded {
+        NEVER
+    } else {
+        (net.Clock.now_ms() / 1000).saturating_add(badge.ota_logic.CHECK_RETRY_SECS)
+    })
+}
+
+/// Reads the latest release. A newer one becomes `available`, unless the bootloader rolled it back.
+/// A failed check keeps the previous answer.
+priv fn check_update(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>) -> bool
+    needs { net.https.Dialer, net.ota.Board, net.Clock, net.Log }
+{
+    let now = c.clock.now(net.Clock.now_ms())
+    try {
+        let release = c.updater.check(now)?
+        let offered = badge.rules.update_offered(release.version, c.updater.boot.version, c.updater.boot.rejected)
+        c.available = if offered { .Some(release) } else { .None }
+        let version: Option<badge.release.Version> = if offered { .Some(release.version) } else { .None }
+        mailbox.with { mut m => m.available = version }
+        true
+    } catch {
+        // `check` has logged it and published the status.
+        badge.ota_logic.UpdateFailure.NotReady | badge.ota_logic.UpdateFailure.Network | badge.ota_logic.UpdateFailure.Tls
+        | badge.ota_logic.UpdateFailure.Http | badge.ota_logic.UpdateFailure.Release | badge.ota_logic.UpdateFailure.Image
+        | badge.ota_logic.UpdateFailure.Digest | badge.ota_logic.UpdateFailure.Flash => false
+    }
+}
+
+/// Installs `available`. The install returns only when the update stopped, and the update screen
+/// shows why.
+priv fn install(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>)
+    needs { net.https.Dialer, flash.Flash, net.ota.Slots, net.ota.Board, net.Clock, net.Log }
+{
+    let .Some(release) = c.available else {
+        net.Log.warn("OTA: no newer release to install")
+        return
+    }
+    // The reset of an update must not drop a record.
+    write_pending(mailbox, mut c.records)
+    let now = c.clock.now(net.Clock.now_ms())
+    let installed: Result<net.ota.Installed, badge.ota_logic.UpdateFailure> = try { c.updater.install(release, now)? }
+    let _ = installed
+}
+
+/// Applies an event, then the effects it produces, until an effect produces no event.
+priv fn dispatch(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>, first: badge.net_state.Event)
+    needs { Station, Device, net.https.Dialer, flash.Flash, net.Clock, net.Log }
+{
+    let event = first
+    loop {
+        let (phase, effect) = c.phase.next(event)
+        set_phase(mut c, mailbox, phase)
+        let .Some(todo) = effect else { break }
+        let .Some(next) = run_effect(mut c, mailbox, todo) else { break }
+        if asleep(mailbox) { break }
+        event = next
+    }
+    // The command that replaced the automatic join is done.
+    if std.mem.replace(mut c.replaced, false) { end_busy(mailbox) }
+}
+
+priv fn set_phase(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>, phase: badge.net_state.Phase) {
+    if phase != c.phase { c.deadline = .None }
+    c.phase = phase
+    mailbox.with { mut m => {
+        m.auto_join = phase.automatic_join()
+        m.status = phase.status()
+    } }
+}
+
+/// Runs one effect. Returns the event that its result produces, if any.
+priv fn run_effect(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>, effect: badge.net_state.Effect)
+    -> Option<badge.net_state.Event>
+    needs { Station, Device, net.https.Dialer, flash.Flash, net.Clock, net.Log }
+{
+    match effect {
+        .Scan => {
+            scan(mailbox)
+            .None
+        }
+        .Connect { screen } => join_until_stopped(mut c, mailbox, screen)
+        .Save => {
+            save(mut c, mailbox)
+            .Some(.Saved)
+        }
+        .Erase => {
+            if !wait_quiet(mailbox) { return .None }
+            if !flash.records.forget_wifi(mut c.records) { net.Log.warn("Wi-Fi: the saved record stays in flash") }
+            c.saved = .None
+            publish_saved(mailbox, .None)
+            .Some(.Erased)
+        }
+        .Disconnect => {
+            drop_link(mut c)
+            .None
+        }
+        // No TLS request starts once the pages are left, except for the self-test.
+        .FetchTime => if !wanted(mailbox) && c.verify_by.is_none() {
+            c.stopping = true
+            .None
+        } else {
+            .Some(fetch_time(mut c))
+        }
+        .RetryIn(seconds) | .RefreshIn(seconds) => {
+            c.deadline = .Some(net.Clock.now_ms() + seconds.to_u64() * 1000)
+            .None
+        }
+    }
+}
+
+/// Looks whether the join that runs must stop: the pages are left, « Annuler » leaves the typed
+/// one, or a typed network takes the place of the automatic one.
+priv fn stop_asked(c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>, screen: bool) -> Option<Stop> {
+    let self_test = c.verify_by.is_some()
+    mailbox.with { mut m => {
+        if m.sleep { return .Some(.Sleep) }
+        if screen && m.cancel {
+            m.cancel = false
+            return .Some(.Cancel)
+        }
+        if !screen && m.command.is_some() {
+            if std.mem.take(mut m.command) is .Some(.Connect(credentials, auth)) {
+                return .Some(.Replace(credentials.clone(), auth))
+            }
+            // Only a typed join is accepted here. Anything else is dropped.
+            m.end_busy()
+        }
+        if std.mem.replace(mut m.wish, false) && !m.wanted {
+            // The self-test needs the saved network: only the typed one stops.
+            if !self_test { return .Some(.Off) }
+            if screen { return .Some(.Cancel) }
+        }
+        .None
+    } }
+}
+
+priv fn join_until_stopped(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>, screen: bool)
+    -> Option<badge.net_state.Event>
+    needs { Station, Device, net.Clock, net.Log }
+{
+    // The pages may have been left before this join started, during a scan.
+    let stop: Stop = if !wanted(mailbox) && c.verify_by.is_none() {
+        .Off
+    } else {
+        match connect(mut c, mailbox, screen) {
+            .Ok(event) => return .Some(event)
+            .Err(stop) => move stop
+        }
+    }
+    // The radio stops with the task, without a disconnection.
+    if stop is .Sleep { return .None }
+    // The dropped join may have left the radio connecting or connected.
+    Station.disconnect()
+    c.link = false
+    match stop {
+        .Off => {
+            c.pending = .None
+            c.stopping = true
+            .None
+        }
+        .Sleep => .None
+        .Cancel => {
+            c.pending = .None
+            // The automatic join that follows may be replaced in turn.
+            end_busy(mailbox)
+            .Some(.Cancelled)
+        }
+        .Replace(credentials, auth) => {
+            c.pending = .Some(Typed { credentials: credentials.clone(), auth })
+            c.replaced = true
+            .Some(.Command(.Connect))
+        }
+    }
+}
+
+priv fn connect(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>, screen: bool)
+    -> Result<badge.net_state.Event, Stop>
+    needs { Station, Device, net.Clock, net.Log }
+{
+    if screen {
+        let .Some(typed) = std.mem.take(mut c.pending) else {
+            net.Log.error("Wi-Fi: no typed network to join")
+            return .Ok(.RadioFailed)
+        }
+        let outcome = join(mut c, mailbox, screen, typed.credentials, typed.auth)
+        // Kept until `save` writes it to the flash.
+        if outcome is .Ok(.IpUp) { c.pending = .Some(Typed { credentials: typed.credentials.clone(), auth: typed.auth }) }
+        outcome
+    } else {
+        let .Some(saved) = c.saved else {
+            net.Log.error("Wi-Fi: no saved network to join")
+            return .Ok(.RadioFailed)
+        }
+        let credentials = saved.clone()
+        join(mut c, mailbox, screen, credentials, auth_of_saved(credentials))
+    }
+}
+
+/// A record has no security field: an empty password means an open network, any other means WPA2.
+pub fn auth_of_saved(credentials: badge.credentials.Credentials) -> badge.networks.Auth {
+    if credentials.password().len() == 0 { .Open } else { .Wpa2 }
+}
+
+/// Open networks take an empty password, and WPA2 takes 8 characters or more. WPA3 has no
+/// configuration.
+pub fn joinable(credentials: badge.credentials.Credentials, auth: badge.networks.Auth) -> bool {
+    match auth {
+        .Open => credentials.password().len() == 0
+        .Wpa2 | .Wpa2Wpa3 => credentials.password().len() >= 8
+        _ => false
+    }
+}
+
+/// Wrong-password reasons give `AuthFailed`. Other reasons, such as a missing access point, give
+/// `DhcpFailed`, the failure for a link that does not come up.
+pub fn failure_event(reason: u32) -> badge.net_state.Event {
+    // MIC failure, 4-way handshake timeout, differing IE, 802.1X, authentication failed and
+    // handshake timeout.
+    if reason == 14 || reason == 15 || reason == 17 || reason == 23 || reason == 202 || reason == 204 {
+        .AuthFailed
+    } else {
+        .DhcpFailed
+    }
+}
+
+/// Associates with the network and waits for its address. The link flag follows the radio.
+priv fn join(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>, screen: bool,
+    credentials: badge.credentials.Credentials, auth: badge.networks.Auth) -> Result<badge.net_state.Event, Stop>
+    needs { Station, Device, net.Clock, net.Log }
+{
+    if !joinable(credentials, auth) {
+        net.Log.warn("Wi-Fi: the password does not fit ${auth_name(auth)}")
+        return .Ok(.AuthFailed)
+    }
+    drop_link(mut c)
+    if !Station.join(credentials.ssid(), credentials.password()) {
+        net.Log.error("Wi-Fi: configuration refused")
+        return .Ok(.RadioFailed)
+    }
+    net.Log.info("Wi-Fi: joining")
+    let started = net.Clock.now_ms()
+    loop {
+        match Station.link() {
+            .Waiting => {}
+            .Associated => break
+            .Failed(reason) => {
+                net.Log.warn("Wi-Fi: association failed: reason $reason")
+                return .Ok(failure_event(reason))
+            }
+            .Broken => {
+                net.Log.error("Wi-Fi: association error")
+                return .Ok(.RadioFailed)
+            }
+        }
+        if net.Clock.now_ms() - started >= CONNECT_MS {
+            net.Log.warn("Wi-Fi: no association within 30 s")
+            Station.disconnect()
+            return .Ok(.DhcpFailed)
+        }
+        if stop_asked(c, mailbox, screen) is .Some(stop) { return .Err(move stop) }
+        Device.sleep_ms(POLL_MS)
+    }
+    c.link = true
+    net.Log.info("Wi-Fi: associated in ${net.Clock.now_ms() - started} ms")
+    let dhcp = net.Clock.now_ms()
+    while !Station.address() {
+        if net.Clock.now_ms() - dhcp >= DHCP_MS {
+            net.Log.warn("Wi-Fi: no DHCP address within 30 s")
+            Station.disconnect()
+            c.link = false
+            return .Ok(.DhcpFailed)
+        }
+        if stop_asked(c, mailbox, screen) is .Some(stop) { return .Err(move stop) }
+        Device.sleep_ms(POLL_MS)
+    }
+    net.Log.info("Wi-Fi: DHCP address in ${net.Clock.now_ms() - dhcp} ms")
+    .Ok(.IpUp)
+}
+
+priv fn auth_name(auth: badge.networks.Auth) -> str {
+    match auth {
+        .Open => "Open"
+        .Wpa2 => "Wpa2"
+        .Wpa2Wpa3 => "Wpa2Wpa3"
+        .Wpa3 => "Wpa3"
+        .Unsupported => "Unsupported"
+    }
+}
+
+/// Writes the typed credentials, which have just got an address, and keeps them in RAM.
+priv fn save(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>) needs { Device, flash.Flash, net.Log } {
+    let .Some(typed) = std.mem.take(mut c.pending) else { return }
+    let credentials = typed.credentials.clone()
+    // The screen knows the network at once, the flash once no sound can suffer.
+    publish_saved(mailbox, .Some(credentials.clone()))
+    if !wait_quiet(mailbox) { return }
+    if !flash.records.save_wifi(mut c.records, credentials.clone()) {
+        net.Log.warn("Wi-Fi: the network works, but it was not saved in flash")
+    }
+    c.saved = .Some(move credentials)
+}
+
+priv fn drop_link(mut c: Control) needs { Station } {
+    if c.link {
+        Station.disconnect()
+        c.link = false
+    }
+}
+
+/// Keeps the networks of a scan, ranked and without duplicates, for `take_scan`.
+priv fn scan(mailbox: view std.sync.Mutex<net.control.Mailbox>) needs { Station, net.Clock, net.Log } {
+    let started = net.Clock.now_ms()
+    let found: Vec<badge.networks.Network> = []
+    if Station.scan(SCAN_MS) is .Some(seen) {
+        net.Log.info("Wi-Fi: scan in ${net.Clock.now_ms() - started} ms, ${seen.len()} access points")
+        let ranked = seen.clone()
+        let total = ranked.len()
+        let count = badge.networks.rank(mut ranked.slice_mut(0, total))
+        for i in 0..std.num.min(count, 8) { found.push(ranked[i]) }
+    }
+    mailbox.with { mut m => m.scan = .Some(found.clone()) }
+}
+
+priv fn fetch_time(mut c: Control) -> badge.net_state.Event needs { net.https.Dialer, net.Clock, net.Log } {
+    let now = c.clock.now(net.Clock.now_ms())
+    let deadline = net.Clock.now_ms() + REQUEST_MS
+    try {
+        let unix = net.https_time.fetch_unix(mut c.time, now, deadline)?
+        c.clock.record(unix, net.Clock.now_ms())
+        net.Log.info("HTTPS: clock set")
+        .TimeOk
+    } catch {
+        e => {
+            if e == .Expired { net.Log.warn("HTTPS: no answer within 30 s") }
+            else { net.Log.warn("HTTPS: time request failed: $e") }
+            .TimeFailed
+        }
+    }
+}

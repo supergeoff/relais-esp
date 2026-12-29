@@ -1,0 +1,181 @@
+namespace chip.audiotest
+
+// Programme d'essai du son, lié quand l'entrée de la construction est `board.audiotest.main` : une
+// réponse, la même pendant que l'écran entier se redessine sans pause, les quatre bips, puis une
+// prise après son bip. Dans l'émulateur, `--wav` enregistre ce qui est joué, `--mic-wav` donne le
+// micro et `--debug i2c` suit les codecs.
+
+/// Trames de la réponse d'essai : 600 ms.
+const FRAMES: u64 = 30
+const ANSWERS: u64 = 2
+const SIDE: u64 = 466
+/// La tâche du son, après la principale, le repos et les minuteries.
+const AUDIO_TASK: u32 = 4
+const PAINT: u32 = 0x5a5aa5a5
+
+fn say(text: str) needs { chip.Chip } {
+    chip.kernel.say(text)
+    chip.kernel.say("\n")
+}
+
+/// Une réponse fixe, la même à chaque essai, telle que le téléphone l'écrit.
+fn frame(seq: u64) -> [u8; 169] {
+    let bytes: [u8; 169] = [0; 169]
+    bytes[0] = 7
+    bytes[4] = seq.to_u8()
+    bytes[8] = 40
+    for i in 0..160u64 { bytes[9 + i] = ((i * 7 + seq * 13) % 251).to_u8() }
+    bytes
+}
+
+fn say_field(name: str, value: u64) needs { chip.Chip } {
+    chip.kernel.say(name)
+    chip.kernel.say_num(value)
+}
+
+/// La prochaine trame de la réponse, et les réponses restantes.
+@derive(Copy)
+struct Reserve {
+    at: u64
+    left: u64
+}
+
+/// La réponse tient dans la place de la prochaine trame et le nombre de réponses restantes. Rien
+/// n'alloue : tout ceci tourne dans la tâche du son.
+layer Link.Test: chip.audio.Link needs { chip.Chip } {
+    let reserve: std.cell.Cell<Reserve> = std.cell.Cell.new(Reserve { at: 0, left: ANSWERS })
+
+    fn keep(turn: u32, block: badge.session.VoiceBlock) -> bool {
+        say_field("essai: bloc ", turn.to_u64())
+        say_field(if block.predictor < 0 { " -" } else { " " }, block.predictor.to_i64().unsigned_abs())
+        say_field(" ", block.index.to_u64())
+        chip.kernel.say(" ")
+        for byte in block.data {
+            for digit in [byte >> 4, byte & 15] { chip.kernel.put(if digit < 10 { 48 + digit.to_u32() } else { 87 + digit.to_u32() }) }
+        }
+        say("")
+        true
+    }
+    fn next_voice(mut pcm: [i16; 320]) -> badge.speaker.Next {
+        let Reserve { at: seq, left } = reserve.get()
+        if seq >= FRAMES { return .Over }
+        reserve.set(Reserve { at: seq + 1, left })
+        if badge.wire.speaker_frame(frame(seq)) is .Some(heard) && heard.sound is .Some(sound) {
+            let state = sound.0
+            state.decode_into(sound.1, mut pcm)
+        }
+        .Sound
+    }
+    fn voice_pending() -> bool { reserve.get().at < FRAMES }
+    fn stop_voice() { reserve.set(Reserve { at: FRAMES, left: reserve.get().left }) }
+    /// Demandé à la fin de chaque réponse : la suivante est alors en réserve.
+    fn voice_counters() -> badge.playback.Counters {
+        let left = reserve.get().left.saturating_sub(1)
+        reserve.set(Reserve { at: if left > 0 { 0 } else { FRAMES }, left })
+        badge.playback.Counters {}
+    }
+}
+
+pub fn lent_sounds(state: u32, alert: [u8], cancelled: [u8], open: [u8], sent: [u8]) needs { chip.Chip } {
+    provide { chip.sleep.Soc.Live, Link.Test } {
+        chip.audio.serve(state, chip.audio.Sounds { alert, cancelled, open, sent })
+    }
+}
+
+/// Attend le début du son puis sa fin, et dit sa durée.
+fn heard(state: u32, what: str) needs { chip.Chip } {
+    let asked = chip.kernel.now_us()
+    while !chip.audio.playing(state) && chip.kernel.now_us() - asked < 100000 { chip.kernel.sleep_ms(1) }
+    let start = chip.kernel.now_us()
+    while chip.audio.playing(state) && chip.kernel.now_us() - start < 3000000 { chip.kernel.sleep_ms(1) }
+    say("essai: ${what}, ${(chip.kernel.now_us() - start) / 1000} ms")
+    chip.kernel.sleep_ms(100)
+}
+
+/// La réponse pendant que cette tâche, moins prioritaire, dessine et envoie l'écran entier sans
+/// jamais dormir : le DMA du son ne doit pas se vider.
+fn drawn(state: u32, letters: [u8]) needs { chip.Chip, chip.screen.Panel } fails { chip.screen.ScreenError } {
+    let screen = chip.screen.Screen.new()
+    screen.init()?
+    let .Some(shown) = scene.Scene.new(letters) else { return }
+    let frame: Vec<u16> = Vec.filled(SIDE * SIDE, 0u16)
+    let view = badge.screen.State { heading: "Dîner avec des courgettes", battery: "82 %" }
+    shown.step(mut view, letters, .None, chip.kernel.now_us() / 1000)
+    let whole = scene.Area { x: 0, y: 0, w: 466, h: 466 }
+    chip.audio.voice_arrived(state)
+    while !chip.audio.playing(state) { chip.kernel.sleep_ms(1) }
+    let images: u64 = 0
+    let longest: u64 = 0
+    while chip.audio.playing(state) {
+        let start = chip.kernel.now_us()
+        shown.draw(letters, whole, mut frame.items.slice_mut(0, SIDE * SIDE), SIDE)
+        let took = chip.kernel.now_us() - start
+        if took > longest { longest = took }
+        screen.write_area(0, 0, chip.screen.WIDTH, chip.screen.HEIGHT, frame.view_of())?
+        images += 1
+    }
+    screen.wait()?
+    say("essai: ${images} images pendant la voix, dessin le plus long ${longest} us")
+}
+
+/// L'écran, et la réponse pendant qu'il se dessine.
+pub fn spoken(state: u32, letters: [u8]) needs { chip.Chip } {
+    if chip.screen.open() is .Some(block) {
+        provide { chip.screen.Panel.Qspi(block) } {
+            if (try drawn(state, letters)) is .Err(e) { say("essai: ECHEC ecran ${e.name()}") }
+        }
+    }
+}
+
+/// Remplit ce que la tâche endormie n'a pas encore touché de sa pile.
+fn paint() needs { chip.Chip } {
+    let (bottom, sp) = chip.kernel.task_stack(AUDIO_TASK)
+    // Sous la trame sauvée, 64 octets de garde.
+    for at in 4..(sp - bottom) / 4 - 16 { chip.Chip.write(bottom + at * 4, PAINT) }
+}
+
+fn stack_left() -> u32 needs { chip.Chip } {
+    let (bottom, _) = chip.kernel.task_stack(AUDIO_TASK)
+    loop (at: u32 = 16) {
+        if chip.Chip.read(bottom + at) != PAINT { break at }
+        continue(at + 4)
+    }
+}
+
+fn codecs() needs { chip.Chip } {
+    let Some(bus) = chip.i2c.open() else { return }
+    provide { chip.i2c.Bus.Live(bus), chip.audio.Setup.Live } { chip.audio.init_codecs() }
+    say("essai: codecs regles")
+}
+
+pub fn chip_audiotest(unused: u32) needs { chip.Chip, chip.assets.Flash } {
+    let _ = unused
+    chip.assets.Flash.lend()
+}
+
+pub fn run(letters: [u8], alert: [u8], cancelled: [u8], open: [u8], sent: [u8]) needs { chip.Chip } {
+    let _ = (alert.len(), cancelled.len(), open.len(), sent.len())
+    provide { chip.sleep.Soc.Live } { chip.i2s.amp_init() }
+    codecs()
+    if chip.audio.start() is .Some(state) {
+        chip.kernel.sleep_ms(1)
+        paint()
+        chip.audio.voice_arrived(state)
+        heard(state, "voix")
+        spoken(state, letters)
+        chip.kernel.sleep_ms(100)
+        for chime in [badge.speaker.Chime.Open, .Sent, .Cancelled, .Alert] {
+            chip.audio.chime(state, chime)
+            heard(state, chime.file())
+        }
+        chip.audio.open(state, 1, true)
+        chip.kernel.sleep_ms(1200)
+        chip.audio.close(state, 1)
+        say("essai: prise fermee")
+        if chip.audio.take_level(state) is .Some(level) { say("essai: niveau ${(level * 1000.0).to_u32()}/1000") }
+        if chip.audio.take_fault(state) is .Some(turn) { say("essai: defaut ${turn}") }
+    }
+    say("essai: pile du son, ${stack_left()} octets jamais touches")
+    say("essai: fin")
+    while chip.kernel.now_us() != 0 { chip.kernel.sleep_ms(1000) }
+}

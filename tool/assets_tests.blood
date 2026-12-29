@@ -1,0 +1,12 @@
+namespace tool
+
+test "tool: the assets are included as they are and lent in order" {
+    let ir = assets_ir([("/a/x.bin", 10u64, "d1"), ("/a/y.pcm", 4u64, "d2")])
+    assert ir.contains("; d1\nmodule asm \".section .rodata.board_asset_0, \\22a\\22, @progbits\"")
+    assert ir.contains("module asm \".incbin \\22/a/y.pcm\\22\"\n@board_asset_1 = external constant [4 x i8]\n")
+    assert ir.contains("call void @chip_with_assets(ptr @board_asset_0, i32 10, ptr @board_asset_1, i32 4)")
+    assert ir.contains("declare extern_weak void @chip_with_assets(ptr, i32, ptr, i32)")
+    // Les seuls sons vont à la tâche audio, après son état.
+    assert ir.contains("call void @chip_with_sounds(i32 %state, ptr @board_asset_1, i32 4)")
+    assert ir.contains("declare extern_weak void @chip_with_sounds(i32, ptr, i32)")
+}

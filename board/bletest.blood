@@ -1,0 +1,15 @@
+namespace board.bletest
+
+// Entrée `board.bletest.main` du programme d'essai chip/bletest.blood.
+
+@export("chip_selftest") pub fn chip_bletest(unused: u32) needs { chip.Chip, chip.Radio, chip.btdm.Controller } { chip.bletest.chip_bletest(unused) }
+
+pub fn main() {
+    provide { chip.Chip, chip.Radio, chip.btdm.Controller } {
+        // `main` n'est jamais exécuté : il enracine les entrées que le noyau et le matériel appellent.
+        board.kernel_roots()
+        board.wifi_roots()
+        board.bluetooth_roots()
+        chip_bletest(0)
+    }
+}

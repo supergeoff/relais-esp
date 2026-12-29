@@ -1,0 +1,154 @@
+namespace chip.axp2101
+
+// L'AXP2101 (alimentation, jauge, chargeur), lu comme src/axp2101.rs. Seul `set_aldo1` écrit,
+// et le firmware ne s'en sert que pour rallumer ALDO1 au démarrage.
+
+pub const ADDRESS: u8 = 0x34
+const CHIP_ID: u8 = 0x4a
+const REG_STATUS: u8 = 0x00
+const REG_CHARGE: u8 = 0x01
+const REG_ID: u8 = 0x03
+const REG_LDO_ENABLE: u8 = 0x90
+const REG_ALDO1_VOLTAGE: u8 = 0x92
+const REG_PERCENT: u8 = 0xa4
+
+@derive(Copy, Eq)
+pub enum ChargeStage {
+    Trickle
+    PreCharge
+    ConstantCurrent
+    ConstantVoltage
+    Done
+    Stopped
+    Unknown(u8)
+}
+
+pub fn ChargeStage.from_status(status: u8) -> ChargeStage {
+    match status & 7 {
+        0 => .Trickle,
+        1 => .PreCharge,
+        2 => .ConstantCurrent,
+        3 => .ConstantVoltage,
+        4 => .Done,
+        5 => .Stopped,
+        code => .Unknown(code),
+    }
+}
+
+/// Sens du courant de la batterie, bits 6 et 5 du registre 0x01.
+@derive(Copy, Eq)
+pub enum Flow {
+    Standby
+    Charging
+    Discharging
+    Unknown
+}
+
+pub fn Flow.from_status(status: u8) -> Flow {
+    match (status >> 5) & 3 {
+        0 => .Standby,
+        1 => .Charging,
+        2 => .Discharging,
+        _ => .Unknown,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Telemetry {
+    pub battery_percent: Option<u8>
+    pub charge_stage: ChargeStage
+    pub aldo1_enabled: bool
+    pub aldo1_setpoint_mv: Option<u16>
+    pub usb_present: bool
+    pub flow: Flow
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    Read(u8, chip.i2c.I2cError)
+    Write(u8, chip.i2c.I2cError)
+    UnexpectedId(u8)
+    InvalidBatteryPercent(u8)
+}
+
+pub fn ChargeStage.text(s: ChargeStage) -> str {
+    match s {
+        .Trickle => "Trickle",
+        .PreCharge => "PreCharge",
+        .ConstantCurrent => "ConstantCurrent",
+        .ConstantVoltage => "ConstantVoltage",
+        .Done => "Done",
+        .Stopped => "Stopped",
+        .Unknown(code) => "Unknown(${code.to_u64()})",
+    }
+}
+
+/// La ligne du journal, celle du `Display` d'origine.
+pub fn Telemetry.line(t: Telemetry) -> str {
+    let battery = match t.battery_percent {
+        .Some(p) => "battery=${p.to_u64()}%",
+        .None => "battery=absent",
+    }
+    let aldo1 = if t.aldo1_enabled { "on" } else { "off" }
+    let setpoint = match t.aldo1_setpoint_mv {
+        .Some(mv) => "${mv.to_u64()}mV",
+        .None => "unknown",
+    }
+    let stage = t.charge_stage.text()
+    "${battery} charger=${stage} ALDO1=${aldo1} setpoint=${setpoint}"
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .Read(r, source) => "Read { register: ${r.to_u64()}, source: ${source.name()} }",
+        .Write(r, source) => "Write { register: ${r.to_u64()}, source: ${source.name()} }",
+        .UnexpectedId(id) => "UnexpectedId(${id.to_u64()})",
+        .InvalidBatteryPercent(v) => "InvalidBatteryPercent(${v.to_u64()})",
+    }
+}
+
+priv fn read_register(register: u8) -> u8 needs { chip.i2c.Bus } fails { Error } {
+    let value: [u8; 1] = [0]
+    match try chip.i2c.Bus.write_read(ADDRESS, [register], mut value) {
+        .Ok(_) => value[0],
+        .Err(source) => fail Error.Read(register, source),
+    }
+}
+
+pub fn probe() -> u8 needs { chip.i2c.Bus } fails { Error } {
+    let id = read_register(REG_ID)?
+    if id != CHIP_ID { fail Error.UnexpectedId(id) }
+    id
+}
+
+pub fn sample() -> Telemetry needs { chip.i2c.Bus } fails { Error } {
+    let status = read_register(REG_STATUS)?
+    let battery_percent: Option<u8> = if status & 8 != 0 {
+        let value = read_register(REG_PERCENT)?
+        if value > 100 { fail Error.InvalidBatteryPercent(value) }
+        .Some(value)
+    } else {
+        .None
+    }
+    let usb_present = status & 0x20 != 0
+    let charge = read_register(REG_CHARGE)?
+    let aldo1_enabled = read_register(REG_LDO_ENABLE)? & 1 != 0
+    let code = read_register(REG_ALDO1_VOLTAGE)? & 0x1f
+    let aldo1_setpoint_mv: Option<u16> = if code < 31 { .Some(500 + 100 * code.to_u16()) } else { .None }
+    Telemetry {
+        battery_percent, charge_stage: ChargeStage.from_status(charge), aldo1_enabled, aldo1_setpoint_mv,
+        usb_present, flow: Flow.from_status(charge),
+    }
+}
+
+/// Bascule ALDO1 (bit 0 du registre 0x90) en gardant les autres bits. N'écrit que si le bit change,
+/// et le dit.
+pub fn set_aldo1(on: bool) -> bool needs { chip.i2c.Bus } fails { Error } {
+    let current = read_register(REG_LDO_ENABLE)?
+    let wanted = (current & 0xfe) | (if on { 1u8 } else { 0u8 })
+    if wanted == current { return false }
+    match try chip.i2c.Bus.write(ADDRESS, [REG_LDO_ENABLE, wanted]) {
+        .Ok(_) => true,
+        .Err(source) => fail Error.Write(REG_LDO_ENABLE, source),
+    }
+}

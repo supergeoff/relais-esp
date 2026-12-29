@@ -1,0 +1,6 @@
+namespace board_esp
+
+/// `blood build` à la racine compile la commande du dépôt, la même que `blood run tool.main`.
+pub fn main() -> u8 {
+    provide { std.sys.Host } { tool.command_line() }
+}

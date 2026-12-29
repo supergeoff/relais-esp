@@ -1,0 +1,8 @@
+{"covers":["HW-002"],"id":"processeur","in":{"op":"cpu"},"out":{"mhz":240}}
+{"covers":["HW-003"],"id":"chiens-de-garde","in":{"op":"watchdogs"},"out":{"rwdt":false,"super_fed":true,"timer_groups":[false,false]}}
+{"covers":["HW-027"],"id":"chien-de-garde-de-l-autotest","in":{"op":"self_test_watchdog"},"out":{"armed":{"on":true,"others":0,"seconds":210,"stage0":4,"stops_asleep":true},"at_start":false,"judged":false}}
+{"covers":["HW-053"],"id":"ecran","in":{"op":"screen"},"out":{"hz":40000000,"mode":0,"signals":{"cs":12,"reset":1,"sck":38,"sio0":4,"sio1":5,"sio2":6,"sio3":7},"taken":[1,4,5,6,7,12,38]}}
+{"covers":["HW-120","HW-121"],"id":"son","in":{"op":"sound"},"out":{"amp":{"at_start":"low","pin":46},"bclk":9,"bits":16,"din":10,"dout":8,"mclk":16,"mclk_hz":4096000,"philips":true,"rate":16000,"receiver_follows":true,"slots":2,"ws":45}}
+{"covers":["HW-039"],"id":"i2c","in":{"op":"i2c"},"out":{"hz":100000,"scl":14,"sda":15,"timeout_us":5000}}
+{"covers":["HW-031","HW-037"],"id":"boutons","in":{"op":"buttons"},"out":{"boot":{"output":false,"pin":0,"pull":"none","waits":"low","wakes":true},"pwr":{"output":false,"pin":3,"pull":"none","waits":"high","wakes":true}}}
+{"covers":["HW-071","HW-084"],"id":"tactile","in":{"op":"touch"},"out":{"address":90,"irq":{"output":false,"pin":11,"pull":"up","waits":"low","wakes":true},"reset":{"high":true,"output":true,"pin":2}}}

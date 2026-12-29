@@ -1,0 +1,246 @@
+//! The HTTPS client and the updater against a real TLS 1.3 server (`net.fake`) in memory, through
+//! `TlsDialer`.
+namespace net.https
+
+/// The instant of the tests, in 2026, and the life of the roots around it.
+priv const NOW: u64 = 1_798_500_000
+priv const ROOT_LIFE: u64 = 3000 * net.fake.DAY
+
+/// The server, its current connection and the bytes it has sent.
+priv struct Host {
+    site: net.fake.Site
+    peer: Option<net.fake.Peer> = .None
+    waiting: std.bytes.Bytes
+    connections: u64 = 0
+}
+
+/// Every name is the server, which answers at once.
+priv layer HostTcp(host: view std.sync.Mutex<Host>): net.Tcp {
+    fn resolve(name: str, deadline: u64) -> net.https.Resolved { .Address(1) }
+    fn connect(address: u32, deadline: u64) -> net.https.Dialed {
+        host.with { mut h => {
+            shut(mut h)
+            h.connections += 1
+            let next = net.fake.Peer.new(h.site, [h.connections.to_u8(); 32])
+            if std.mem.replace(mut h.peer, .Some(move next)) is .Some(old) { old.retire() }
+        } }
+        .Open
+    }
+    fn send(data: [u8], deadline: u64) -> bool {
+        host.with { mut h => {
+            let .Some(peer) = std.mem.take(mut h.peer) else { return false }
+            let open = !peer.closed
+            peer.feed(h.site, data, mut h.waiting)
+            if std.mem.replace(mut h.peer, .Some(move peer)) is .Some(old) { old.retire() }
+            open
+        } }
+    }
+    fn receive(mut into: Vec<u8>, max: u64, deadline: u64) -> net.https.Received {
+        host.with { mut h => {
+            into.clear()
+            let n = std.num.min(max, h.waiting.len())
+            // The server answers a request at once: nothing to read is the end of the stream.
+            if n == 0 { return .End }
+            for b in h.waiting.view_of()[0..n] { into.push(b) }
+            h.waiting.consume(n)
+            .Data
+        } }
+    }
+    fn close() { host.with { mut h => shut(mut h) } }
+    fn abort() { host.with { mut h => shut(mut h) } }
+}
+
+priv fn shut(mut h: Host) {
+    h.waiting.clear()
+    if std.mem.take(mut h.peer) is .Some(peer) { peer.retire() }
+}
+
+priv fn retire(move h: Host) {
+    let Host { site, peer, .. } = move h
+    site.retire()
+    match peer {
+        .Some(open) => open.retire()
+        .None => {}
+    }
+}
+
+priv layer Silent: net.Log {
+    fn info(line: str) {}
+    fn warn(line: str) {}
+    fn error(line: str) {}
+}
+
+priv layer Frozen: net.Clock {
+    fn now_ms() -> u64 { 0 }
+}
+
+priv layer Fixed: net.Entropy {
+    fn random_u32() -> u32 { 0x5ca1ab1e }
+}
+
+/// The flash of the updater: only what the inactive slot receives, and whether it was selected.
+priv struct Flash {
+    slot: Vec<u8> = []
+    selected: bool = false
+    new: bool = false
+    restarted: bool = false
+}
+
+priv layer Slots(flash: view std.sync.Mutex<Flash>): net.ota.Slots {
+    fn open() fails { net.ota.SlotFault } {}
+    fn booted() -> Option<flash.partitions.AppPartitionSubType> fails { net.ota.SlotFault } { .Some(.Ota(0)) }
+    fn selected() -> flash.partitions.AppPartitionSubType fails { net.ota.SlotFault } { .Ota(0) }
+    fn state() -> badge.ota_logic.SlotState fails { net.ota.SlotFault } { .Valid }
+    fn set_state(state: badge.ota_logic.SlotState) fails { net.ota.SlotFault } {
+        flash.with { mut f => f.new = state == .New }
+    }
+    fn next() -> (flash.partitions.AppPartitionSubType, u32) fails { net.ota.SlotFault } { (.Ota(1), 0x40_0000) }
+    fn erase(from: u32, to: u32) fails { net.ota.SlotFault } {}
+    fn write(at: u32, data: [u8]) fails { net.ota.SlotFault } {
+        flash.with { mut f => for b in data { f.slot.push(b) } }
+    }
+    fn activate_next() fails { net.ota.SlotFault } { flash.with { mut f => f.selected = true } }
+    fn select(slot: flash.partitions.AppPartitionSubType) fails { net.ota.SlotFault } {}
+    fn read_head(slot: flash.partitions.AppPartitionSubType, len: u32) -> Vec<u8> fails { net.ota.SlotFault } { [] }
+}
+
+priv layer Board(flash: view std.sync.Mutex<Flash>): net.ota.Board {
+    fn arm_watchdog(secs: u64) -> bool { true }
+    fn disarm_watchdog() {}
+    fn restart() { flash.with { mut f => f.restarted = true } }
+    fn sleep_ms(ms: u32) {}
+    fn publish(status: badge.network.UpdateStatus) {}
+}
+
+priv fn root_named(name: str) -> Vec<u8> fails { tls.CertWriteError } {
+    net.fake.root(name, NOW - ROOT_LIFE, NOW + ROOT_LIFE)?
+}
+
+/// A server with the fault `fault`, whose certificates are valid from `from` to `to` days from now.
+priv fn server(fault: net.fake.Fault, hosts: [str], from: i64, to: i64) -> std.sync.Mutex<Host>
+    fails { tls.CertWriteError, tls.ServerConfigError }
+{
+    let day: i64 = net.fake.DAY.to_i64()
+    let start = (NOW.to_i64() + from * day).to_u64()
+    let end = (NOW.to_i64() + to * day).to_u64()
+    let site = net.fake.Site.new(root_named("root")?, hosts, start, end, sent_image(), net.fake.TRACE_UNIX)?
+    site.fault = fault
+    std.sync.Mutex.new(Host { site, waiting: std.bytes.Bytes.new() })
+}
+
+/// The time read from `host`, or the name of the error, and the connections it took.
+priv fn time(move host: std.sync.Mutex<Host>, root: str, now: Option<u64>) -> (str, u64) fails { tls.CertWriteError } {
+    let der: Result<Vec<u8>, tls.CertWriteError> = try { root_named(root)? }
+    let wire: std.sync.Mutex<Wire> = std.sync.Mutex.new(Wire.new())
+    let got: str = ""
+    if der is .Ok(bytes) {
+        let roots = net.https.Roots { anchors: [net.https.Anchor.new(root, bytes)], first: 0 }
+        got = provide { HostTcp(host), TlsDialer(wire), Silent, Frozen, Fixed } {
+            try { "${net.https_time.fetch_unix(mut roots, now, net.https.FOREVER)?}" } catch { e => "$e" }
+        }
+    }
+    let connections = host.with { mut h => h.connections }
+    retire(host.into_inner())
+    retire_wire(wire.into_inner())
+    let _ = der?
+    (got, connections)
+}
+
+priv fn trusted(der: [u8]) -> net.https.Roots {
+    net.https.Roots { anchors: [net.https.Anchor.new("root", der)], first: 0 }
+}
+
+/// A check then an install over `host`.
+priv fn update(move host: std.sync.Mutex<Host>, der: [u8]) -> (str, Flash) {
+    let u = net.ota.Updater.new()
+    u.api = trusted(der)
+    u.web = trusted(der)
+    u.asset = trusted(der)
+    let wire: std.sync.Mutex<Wire> = std.sync.Mutex.new(Wire.new())
+    let flash: std.sync.Mutex<Flash> = std.sync.Mutex.new(Flash {})
+    let now: Option<u64> = .Some(NOW)
+    let got: str = provide {
+        HostTcp(host), TlsDialer(wire), Silent, Frozen, Fixed, Slots(flash), Board(flash),
+    } {
+        try {
+            let release = u.check(now)?
+            let _ = u.install(release, now)?
+            "installed"
+        } catch {
+            e => match e {
+                .Network => "Network"
+                .Tls => "Tls"
+                .Http => "Http"
+                .Image => "Image"
+                .Digest => "Digest"
+                _ => "other"
+            }
+        }
+    }
+    retire(host.into_inner())
+    retire_wire(wire.into_inner())
+    (got, flash.into_inner())
+}
+
+priv fn sent_image() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..40000u64 { out.push(((i * 7 + 3) % 251).to_u8()) }
+    out[0] = 0xE9
+    out[12] = 9
+    out[13] = 0
+    out
+}
+
+test "net time over a real TLS 1.3 server" {
+    let now: Option<u64> = .Some(NOW)
+    let other: [str; 1] = ["example.org"]
+    let read = "${net.fake.TRACE_UNIX}"
+    assert time(server(.Nothing, net.fake.HOSTS, -1, 30)?, "root", now)?.0 == read
+    assert time(server(.Nothing, net.fake.HOSTS, -1, 30)?, "other", now)?.0 == "TimeError.Tls"  // unknown root
+    assert time(server(.Nothing, net.fake.HOSTS, -400, -300)?, "root", now)?.0 == "TimeError.Tls"  // expired
+    assert time(server(.Nothing, net.fake.HOSTS, 1, 30)?, "root", now)?.0 == "TimeError.Tls"  // not valid yet
+    assert time(server(.Nothing, other, -1, 30)?, "root", now)?.0 == "TimeError.Tls"
+    for (fault, error) in [
+        (net.fake.Fault.CutAccept, "TimeError.Tls"), (.CutHello, "TimeError.Tls"),
+        (.CutRequest, "TimeError.Http"), (.CutHead, "TimeError.Http"),
+    ] {
+        assert time(server(fault, net.fake.HOSTS, -1, 30)?, "root", now)?.0 == error
+    }
+}
+
+test "net before the time is known, only the dates are not checked, over one connection" {
+    let other: [str; 1] = ["example.org"]
+    let read = "${net.fake.TRACE_UNIX}"
+    // Around the guess, then far before and far after it, for a month only.
+    for (from, to) in [(-1i64, 30i64), (-2900, -2870), (2000, 2030), (-400, -300)] {
+        assert time(server(.Nothing, net.fake.HOSTS, from, to)?, "root", .None)? == (read.clone(), 1u64)
+    }
+    assert time(server(.Nothing, other, -1, 30)?, "root", .None)?.0 == "TimeError.Tls"
+    assert time(server(.Nothing, other, -400, -300)?, "root", .None)?.0 == "TimeError.Tls"
+    assert time(server(.Nothing, net.fake.HOSTS, -1, 30)?, "other", .None)?.0 == "TimeError.Tls"
+    assert time(server(.Nothing, net.fake.HOSTS, -400, -300)?, "other", .None)?.0 == "TimeError.Tls"
+}
+
+test "net update over a real TLS 1.3 server" {
+    let der = root_named("root")?
+    for fault in [net.fake.Fault.Nothing, .Chunked] {
+        let (got, flash) = update(server(fault, net.fake.HOSTS, -1, 30)?, der.view_of())
+        assert got == "installed"  // $fault
+        assert flash.selected && flash.new && flash.restarted
+        // The last word is padded with erased bits.
+        assert std.bytes.eq(flash.slot.view_of()[0..40000], sent_image().view_of())
+    }
+    let other: [str; 1] = ["example.org"]
+    for (fault, from, to, error) in [
+        (net.fake.Fault.Nothing, -400i64, -300i64, "Tls"), (.CutAccept, -1, 30, "Tls"), (.CutHello, -1, 30, "Tls"),
+        (.CutRequest, -1, 30, "Http"), (.CutHead, -1, 30, "Http"), (.CutBody, -1, 30, "Image"),
+        (.ShortSize, -1, 30, "Http"), (.BadSha, -1, 30, "Digest"), (.NoLocation, -1, 30, "Http"),
+    ] {
+        let (got, flash) = update(server(fault, net.fake.HOSTS, from, to)?, der.view_of())
+        assert got == error
+        assert !flash.selected && !flash.new && !flash.restarted
+    }
+    let (got, flash) = update(server(.Nothing, other, -1, 30)?, der.view_of())
+    assert got == "Tls"
+    assert !flash.selected && !flash.new && !flash.restarted
+}

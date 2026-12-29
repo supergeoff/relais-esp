@@ -1,0 +1,32 @@
+namespace badge.rest
+
+test "rest: a paired badge rests lightly" {
+    assert mode(true, .None) == .Light
+    assert mode(true, .Some(0)) == .Light
+}
+
+test "rest: ten minutes without a link sleep deeply" {
+    assert mode(true, .Some(599_999)) == .Light
+    assert mode(true, .Some(600_000)) == .Deep
+}
+
+test "rest: a link back restarts the count" {
+    let clock = LinkClock.new()
+    assert clock.observe(false, 1_000) == .Some(0)
+    assert clock.observe(false, 401_000) == .Some(400_000)
+    assert clock.deadline_ms() == .Some(601_000)
+    assert clock.observe(true, 500_000) == .None
+    assert clock.deadline_ms() == .None
+    assert clock.observe(false, 900_000) == .Some(0)
+    assert clock.deadline_ms() == .Some(1_500_000)
+}
+
+test "rest: an unpaired badge sleeps deeply" {
+    assert mode(false, .None) == .Deep
+    assert mode(false, .Some(0)) == .Deep
+}
+
+test "rest: a link off the slow interval is asked again" {
+    for ms in [0u32, 15, 399, 601] { assert !is_slow(ms) }
+    for ms in [400u32, REST_INTERVAL_MS, 600] { assert is_slow(ms) }
+}

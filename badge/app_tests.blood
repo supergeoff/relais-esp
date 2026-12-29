@@ -1,0 +1,379 @@
+namespace badge.app
+
+/// A scene of plain geometry: a list has lines of 100 pixels from the top of a window of 466, and
+/// a text of more than 60 bytes does not fit. The real layout is replayed by the `scene` package.
+layer PlainScene: Surface {
+    let down: std.cell.Cell<Option<u16>> = std.cell.Cell.new(Option<u16>.None)
+    let from: std.cell.Cell<f32> = std.cell.Cell.new(0.0f32)
+
+    fn advance(now_ms: u64, mut screen: badge.screen.State, mut calls: Vec<badge.screen.Call>) {}
+    fn point(now_ms: u64, event: badge.touch.Event, mut screen: badge.screen.State, mut calls: Vec<badge.screen.Call>) {
+        match event {
+            .Press(_, y) => {
+                down.set(.Some(y))
+                from.set(screen.scroll)
+            }
+            .Move(_, y) => {
+                let .Some(start) = down.get() else { return }
+                if apart(start, y) <= DRAG_PX { return }
+                let wanted = from.get() + y.to_f32() - start.to_f32()
+                screen.scroll = std.num.max(std.num.min(wanted, 0.0), 0.0 - plain_max(screen))
+            }
+            .Release(_, y) => {
+                if down.get().is_some() && screen.scroll == from.get() { plain_click(screen, y, mut calls) }
+                down.set(.None)
+            }
+            .Cancel => down.set(.None)
+        }
+    }
+    fn scroll_max(screen: badge.screen.State) -> f32 { plain_max(screen) }
+    fn permission_fits(screen: badge.screen.State) -> bool { screen.request_text.len() <= 60 }
+}
+
+priv fn plain_max(screen: badge.screen.State) -> f32 {
+    let lines: u64 = match screen.page {
+        .Conversations => screen.conversations.len() + screen.waiting.len()
+        .Permission => if screen.reading { 9 } else { 0 }
+        _ => 0
+    }
+    if lines < 5 { 0.0 } else { (lines * 100 - 466).to_f32() }
+}
+
+priv fn plain_click(screen: badge.screen.State, y: u16, mut calls: Vec<badge.screen.Call>) {
+    match screen.page {
+        .Conversations => {
+            let line = ((y.to_f32() - screen.scroll) / 100.0).to_i32()
+            let first = screen.waiting.len().to_i32()
+            calls.push(if line < first { .WaitingChosen(line) } else { .Chosen(line - first) })
+        }
+        .Settings => calls.push(if screen.confirm { .Forgetting(true) } else { .Forget })
+        .Permission => calls.push(if y < 200 { .ReadAll } else { .Decided(true) })
+        _ => {}
+    }
+}
+
+priv fn drain(mut a: BadgeApp, now: u64) -> Vec<badge.state.Effect> needs { badge.network.Radio, Surface } {
+    let out: Vec<badge.state.Effect> = []
+    while a.step(now) is .Some(effect) { out.push(effect) }
+    a.drawn()
+    out
+}
+
+priv fn turn(mut a: BadgeApp, now: u64, event: badge.touch.Event) -> Vec<badge.state.Effect> needs { badge.network.Radio, Surface } {
+    a.touch(now, event)
+    drain(mut a, now)
+}
+
+priv fn tap(mut a: BadgeApp, now: u64, y: u16) -> Vec<badge.state.Effect> needs { badge.network.Radio, Surface } {
+    let _ = turn(mut a, now, .Press(233, y))
+    turn(mut a, now + 100, .Release(233, y))
+}
+
+priv fn drag(mut a: BadgeApp, now: u64, from: (u16, u16), to: (u16, u16)) -> Vec<badge.state.Effect> needs { badge.network.Radio, Surface } {
+    let _ = turn(mut a, now, .Press(from.0, from.1))
+    let _ = turn(mut a, now + 100, .Move(to.0, to.1))
+    turn(mut a, now + 200, .Release(to.0, to.1))
+}
+
+priv fn only(effects: Vec<badge.state.Effect>, move message: badge.messages.ToPhone) -> bool {
+    let wanted: badge.state.Effect = .Phone(message)
+    effects.len() == 1 && effects[0] == wanted
+}
+
+priv fn home() -> BadgeApp needs { badge.network.Radio, Surface } {
+    let bond: [u8; 40] = [0; 40]
+    let a = BadgeApp.new(0, badge.memory.Memory { bond: .Some(bond), notes: badge.memory.Notes.default() })
+    a.phone(0, .Link(true))
+    let _ = drain(mut a, 0)
+    a
+}
+
+/// The list of nine conversations and of the new one.
+priv fn listing() -> BadgeApp needs { badge.network.Radio, Surface } {
+    let a = home()
+    let list: Vec<badge.messages.Conversation> = []
+    for i in 0..9 { list.push(badge.messages.Conversation { id: "c$i", title: "Conversation $i", when: "Hier" }) }
+    a.phone(0, .Conversations(list))
+    let _ = drag(mut a, 100, (330, 233), (110, 233))
+    a
+}
+
+/// A permission opened at 1 700 ms, not drawn since.
+priv fn permission(text: str) -> BadgeApp needs { badge.network.Radio, Surface } {
+    let a = home()
+    a.phone(1_000, asked("a", "Titre", text))
+    let _ = drain(mut a, 1_000)
+    let _ = turn(mut a, 1_600, .Press(233, 233))
+    a.touch(1_700, .Release(233, 233))
+    a
+}
+
+priv fn asked(id: str, title: str, text: str) -> badge.messages.FromPhone {
+    .Alert(badge.messages.Alert { id: id.clone(), title: title.clone(), sound: false,
+        ask: .Permission { tool: "Outil", text: text.clone(), cut: false } })
+}
+
+const LONG: str = "Un texte assez long pour ne pas tenir sur la page de l'autorisation."
+
+test "app: a tap chooses a line" {
+    provide { badge.network.NoRadio, PlainScene } {
+        let a = listing()
+        assert a.screen.page == .Conversations && a.screen.conversations.len() == 10
+        assert only(tap(mut a, 1_000, 50), .NewConversation)
+        assert a.screen.page == .Home
+        let b = listing()
+        assert only(tap(mut b, 1_000, 150), .Select("c0"))
+    }
+}
+
+test "app: a swipe that scrolls chooses nothing and does not leave" {
+    provide { badge.network.NoRadio, PlainScene } {
+        let a = listing()
+        assert drag(mut a, 1_000, (233, 320), (233, 120)).len() == 0
+        assert a.screen.page == .Conversations && a.screen.scroll == -200.0
+        let _ = drag(mut a, 2_000, (233, 120), (233, 320))
+        assert a.screen.page == .Conversations && a.screen.scroll == 0.0
+    }
+}
+
+test "app: a horizontal swipe closes without choosing" {
+    provide { badge.network.NoRadio, PlainScene } {
+        let a = listing()
+        assert drag(mut a, 1_000, (110, 120), (330, 120)).len() == 0
+        assert a.screen.page == .Home
+    }
+}
+
+test "app: a new content starts at the top, and nothing else moves it" {
+    provide { badge.network.NoRadio, PlainScene } {
+        let a = listing()
+        let _ = drag(mut a, 1_000, (233, 320), (233, 120))
+        a.power(1_300, .Some(40), false)
+        a.phone(1_300, .Current { id: .Some("c3"), title: "Autre" })
+        assert a.screen.battery == "40 %" && a.screen.scroll == -200.0
+        assert a.screen.conversations[4].selected && a.screen.conversations[4].sub == "Actuelle, hier"
+        a.phone(1_400, .Conversations([]))
+        assert a.screen.scroll == 0.0
+    }
+}
+
+test "app: the touch that wakes does nothing else" {
+    provide { badge.network.NoRadio, PlainScene } {
+        let a = home()
+        let _ = drain(mut a, 20_000)
+        assert a.asleep()
+        let _ = drag(mut a, 21_000, (330, 233), (110, 233))
+        assert !a.asleep() && a.screen.page == .Home
+        let _ = drag(mut a, 22_000, (330, 233), (110, 233))
+        assert a.screen.page == .Conversations
+    }
+}
+
+test "app: the touch that stops a fling chooses nothing, a list at rest does" {
+    provide { badge.network.NoRadio, PlainScene } {
+        let a = listing()
+        a.screen.scroll = -50.0
+        let _ = drain(mut a, 1_000)
+        assert tap(mut a, 1_016, 150).len() == 0
+        assert a.screen.page == .Conversations
+        let _ = drain(mut a, 2_000)
+        assert only(tap(mut a, 2_016, 150), .Select("c1"))
+    }
+}
+
+test "app: a list that changes under the finger chooses nothing" {
+    provide { badge.network.NoRadio, PlainScene } {
+        let a = listing()
+        let _ = turn(mut a, 1_000, .Press(233, 50))
+        a.phone(1_020, .Conversations([]))
+        assert turn(mut a, 1_040, .Release(233, 50)).len() == 0
+        assert a.screen.page == .Conversations
+    }
+}
+
+test "app: a held button acts at its release" {
+    provide { badge.network.NoRadio, PlainScene } {
+        let a = home()
+        let _ = drag(mut a, 1_000, (233, 120), (233, 320))
+        assert a.screen.page == .Settings
+        let _ = tap(mut a, 2_000, 233)
+        assert a.screen.confirm
+        let _ = turn(mut a, 3_000, .Press(233, 245))
+        let _ = drain(mut a, 3_750)
+        assert a.screen.confirm
+        assert only(turn(mut a, 3_800, .Release(233, 245)), .ForgetPhone)
+        assert a.screen.page == .Pairing
+    }
+}
+
+test "app: a short permission can be allowed once drawn" {
+    provide { badge.network.NoRadio, PlainScene } {
+        let a = permission("Court")
+        let _ = a.step(1_700)
+        assert a.screen.page == .Permission && a.screen.request_title == "Outil" && !a.screen.can_allow
+        let _ = drain(mut a, 1_716)
+        let _ = drain(mut a, 1_732)
+        assert a.screen.can_allow
+        assert only(tap(mut a, 2_300, 301), .Decide { id: "a", allow: true })
+        assert a.screen.locked && !a.screen.can_allow
+        a.phone(2_500, .AlertResult("a", .Allowed))
+        assert a.screen.done_title == "Action autorisée" && a.screen.done_text == "Outil"
+    }
+}
+
+test "app: a long permission is allowed at the end of its text only" {
+    provide { badge.network.NoRadio, PlainScene } {
+        let a = permission(LONG)
+        let _ = drain(mut a, 1_716)
+        let _ = drain(mut a, 1_732)
+        assert !a.screen.can_allow
+        let _ = tap(mut a, 2_300, 150)
+        assert a.screen.reading && !a.screen.can_allow
+        let _ = drag(mut a, 3_000, (233, 400), (233, 60))
+        assert a.screen.scroll == -340.0 && !a.screen.can_allow
+        let _ = drag(mut a, 4_000, (233, 400), (233, 60))
+        assert a.screen.can_allow
+        // A new title leaves the place read, a new text does not.
+        a.phone(5_000, asked("a", "Autre", LONG))
+        assert a.screen.scroll < 0.0 && a.screen.reading
+        a.phone(5_100, asked("a", "Autre", "$LONG Encore."))
+        assert a.screen.scroll == 0.0 && !a.screen.reading && !a.screen.can_allow
+    }
+}
+
+test "app: a line of the current conversation says its day in lower case" {
+    provide { badge.network.NoRadio, PlainScene } {
+        let a = home()
+        a.phone(0, .Conversations([badge.messages.Conversation { id: "c", title: "T", when: "ÉTÉ À 10 H" }]))
+        a.phone(0, .Current { id: .Some("c"), title: "T" })
+        assert a.screen.conversations[1].sub == "Actuelle, été à 10 h"
+        a.phone(0, .PairingCode(.Some(4_056)))
+        assert a.screen.code == "004 056"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn turns(mut a: BadgeApp, from: u64) needs { badge.network.Radio, Surface } {
+    for i in 0..20 { let _ = a.step(from + i * 16) }
+}
+
+test "app: a turn where nothing happens allocates nothing" {
+    provide { badge.network.NoRadio, PlainScene } {
+        let a = listing()
+        a.phone(1_000, .Phone { name: "Le téléphone de quelqu'un", can_replay: true })
+        a.phone(1_000, .Current { id: .Some("c1"), title: "Un titre qui ne tient pas en vingt-trois octets" })
+        let _ = drain(mut a, 1_000)
+        turns(mut a, 1_016)
+        let p = permission(LONG)
+        let _ = drain(mut p, 1_716)
+        turns(mut p, 1_732)
+        assert p.screen.page == .Permission
+    }
+}
+
+/// With a saved network, its name is written at every turn: in the settings, and in the list.
+test "badge-network a turn with a saved network allocates nothing" {
+    let f = badge.state.TestRadio.new()
+    f.saved.set(.Some(badge.state.test_network("Un réseau au nom trop long", .Wpa2)))
+    f.status.set(.Ready)
+    provide { badge.state.FakeRadio(f), PlainScene } {
+        let a = home()
+        let _ = drag(mut a, 1_000, (233, 120), (233, 320))
+        assert a.screen.page == .Settings
+        assert a.screen.wifi_row == "Connecté à Un réseau au nom trop long"
+        turns(mut a, 1_216)
+        a.badge.open_wifi(2_000)
+        f.finds([badge.state.test_network("Un réseau au nom trop long", .Wpa2), badge.state.test_network("cafe", .Open)])
+        let _ = drain(mut a, 2_016)
+        assert a.screen.page == .Networks && a.screen.networks.len() == 2
+        turns(mut a, 2_032)
+        a.badge.pick(2_400, 1)
+        let _ = drain(mut a, 2_416)
+        turns(mut a, 2_432)
+    }
+}
+
+/// A call of the scene, taken with the next touch as every one is.
+priv fn reports(mut a: BadgeApp, now: u64, move call: badge.screen.Call) needs { badge.network.Radio, Surface } {
+    a.calls.push(call)
+    a.touch(now, .Cancel)
+}
+
+test "badge-network the calls of the pages reach the badge" {
+    let f = badge.state.TestRadio.new()
+    provide { badge.state.FakeRadio(f), PlainScene } {
+        let a = home()
+        let _ = drag(mut a, 1_000, (233, 120), (233, 320))
+        let at: u64 = 2_000
+        reports(mut a, at, .OpenWifi)
+        f.finds([badge.state.test_network("maison", .Wpa2)])
+        let _ = drain(mut a, at)
+        assert a.screen.page == .Networks && a.screen.networks[0].title == "maison"
+        assert f.taken() == "on scan"
+        reports(mut a, at, .Picked(0))
+        let _ = drain(mut a, at)
+        assert a.screen.page == .Password && a.screen.network_name == "maison"
+        for _ in 0..9 { reports(mut a, at, .Key("a")) }
+        reports(mut a, at, .Erase)
+        reports(mut a, at, .ToggleShown)
+        let _ = drain(mut a, at)
+        assert a.screen.password == "aaaaaaaa" && a.screen.password_shown && a.screen.can_connect
+        reports(mut a, at, .Connect)
+        assert f.taken() == "connect"
+        reports(mut a, at, .Cancel)
+        reports(mut a, at, .Rescan)
+        reports(mut a, at, .ForgetNetwork)
+        assert f.taken() == "cancel scan forget"
+        f.saved.set(.Some(badge.state.test_network("maison", .Wpa2)))
+        f.status.set(.Ready)
+        a.badge.gesture(at, .Right, badge.browse.ScrollEdge { top: true, bottom: true })
+        reports(mut a, at, .OpenUpdate)
+        reports(mut a, at, .CheckUpdate)
+        reports(mut a, at, .Install)
+        assert f.taken() == "off on check install"
+        reports(mut a, at, .OpenNetworks)
+        let _ = drain(mut a, at)
+        assert a.screen.page == .Networks
+    }
+}
+
+test "badge-network a turn of the keyboard and of the update page allocates nothing" {
+    let f = badge.state.TestRadio.new()
+    let known = badge.state.test_network("Un réseau au nom trop long", .Wpa2)
+    let newer = badge.release.Version { major: 65535, minor: 65535, patch: 65535 }
+    provide { badge.state.FakeRadio(f), PlainScene } {
+        let a = home()
+        let _ = drag(mut a, 1_000, (233, 120), (233, 320))
+        a.badge.open_wifi(2_000)
+        f.finds([known])
+        let _ = drain(mut a, 2_000)
+        a.badge.pick(2_000, 0)
+        for _ in 0..20 { a.badge.key(2_000, "a") }
+        f.accept.set(false)
+        a.badge.connect(2_000)
+        let _ = drain(mut a, 2_000)
+        assert a.screen.page == .Password && a.screen.password_note == "Occupé, réessaie"
+        turns(mut a, 2_016)
+        a.badge.toggle_shown(2_400)
+        let _ = drain(mut a, 2_400)
+        assert a.screen.password == "aaaaaaaaaaaaaa"
+        turns(mut a, 2_416)
+
+        a.badge.cancel(3_000)
+        f.saved.set(.Some(known))
+        f.status.set(.Ready)
+        a.badge.gesture(3_000, .Right, badge.browse.ScrollEdge { top: true, bottom: true })
+        a.badge.open_update(3_000)
+        a.badge.install(3_000)
+        let states: [badge.network.UpdateStatus; 9] = [.Idle, .Checking, .UpToDate, .Available(newer), .Downloading(100),
+            .Verifying, .Restarting, .Failed(.NotReady), .Rejected(newer)]
+        let at: u64 = 3_000
+        for update in states {
+            f.update.set(update)
+            let _ = drain(mut a, at)
+            assert a.screen.page == .Update
+            turns(mut a, at + 16)
+            at += 400
+        }
+    }
+}

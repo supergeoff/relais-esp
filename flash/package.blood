@@ -1,0 +1,6 @@
+Package {
+    name: "flash"
+    version: "1.3.0"
+    caps: []
+    deps: [Dep { name: "badge" }]
+}

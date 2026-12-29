@@ -1,0 +1,440 @@
+//! The simulated network and update of the badge page. They run on timelines driven by
+//! `advance`.
+//!
+//! The state machines move only through `advance(now_ms)`. Each step of a chain is dated from the
+//! end of the previous one, so one late call finishes everything that came due.
+namespace sim.board
+
+/// Password that the simulated protected networks accept.
+pub const PASSWORD: str = "demo1234"
+
+const SCAN_MS: u64 = 500
+const CONNECT_MS: u64 = 1_000
+const TIME_MS: u64 = 700
+const CHECK_MS: u64 = 1_000
+const DOWNLOAD_MS: u64 = 10_000
+const VERIFY_MS: u64 = 500
+const RESTART_MS: u64 = 1_000
+/// A failing download stops half way.
+const FAIL_AT_MS: u64 = 5_000
+
+const START: badge.release.Version = badge.release.Version { major: 1, minor: 3, patch: 0 }
+const NEXT: badge.release.Version = badge.release.Version { major: 1, minor: 4, patch: 0 }
+
+/// The fictitious networks: name, signal in dBm, security. The emulator takes channels 6, 1 and
+/// 11 for them on its command line.
+fn network(index: u64) -> (str, i8, badge.networks.Auth) {
+    match index {
+        0 => ("demo", -50, .Open)
+        1 => ("Voisin", -70, .Wpa2)
+        _ => ("Bureau", -75, .Wpa3)
+    }
+}
+
+/// What the board keeps across a restart.
+@derive(Copy, Eq)
+pub struct Saved {
+    /// The joined network, whose name only is kept: never the password.
+    pub network: Option<badge.networks.Network> = .None
+    pub version: badge.release.Version
+    /// The version that the simulated releases offer.
+    pub next: badge.release.Version
+    pub slot: u8 = 0
+    pub rolled_back: bool = false
+    pub rejected: Option<badge.release.Version> = .None
+}
+
+pub fn Saved.default() -> Saved {
+    Saved { version: START, next: NEXT }
+}
+
+/// How the simulated update behaves.
+@derive(Copy, Eq)
+pub enum Scenario {
+    UpToDate
+    NewVersion
+    DownloadFails
+    RolledBack
+}
+
+/// A network step that takes time.
+@derive(Copy)
+enum Job {
+    Scan
+    /// `accepted` is whether the typed password is the right one, `None` for the saved network,
+    /// which was accepted once.
+    Connect { ssid: badge.networks.Network, accepted: Option<bool> }
+    Time
+    Check
+}
+
+@derive(Copy)
+struct Pending {
+    at_ms: u64
+    job: Job
+}
+
+@derive(Copy)
+struct Install {
+    start_ms: u64
+    fails: bool
+    rolls_back: bool
+    applied: bool = false
+}
+
+@derive(Copy)
+struct Typed {
+    ssid: badge.networks.Network
+    accepted: bool
+}
+
+@derive(Copy)
+struct Sim {
+    saved: Saved
+    booted: badge.network.BootInfo
+    now_ms: u64
+    phase: badge.net_state.Phase = badge.net_state.Phase.Unconfigured
+    job: Option<Pending> = .None
+    joining: Option<badge.networks.Network> = .None
+    /// The typed network of a join in progress, dropped as it starts.
+    typed: Option<Typed> = .None
+    /// When the failed join of a saved network is tried again.
+    retry: Option<u64> = .None
+    /// The automatic update check ran once in this boot.
+    auto_checked: bool = false
+    scanned: bool = false
+    scenario: Scenario = Scenario.UpToDate
+    status: badge.network.UpdateStatus = badge.network.UpdateStatus.Idle
+    available: Option<badge.release.Version> = .None
+    install: Option<Install> = .None
+}
+
+fn Sim.new(saved: Saved, now_ms: u64) -> Sim {
+    let booted = badge.network.BootInfo {
+        version: saved.version,
+        slot: saved.slot,
+        rolled_back: saved.rolled_back,
+        rejected: saved.rejected,
+    }
+    let s = Sim { saved, booted, now_ms }
+    s.fire(.Boot { saved: saved.network.is_some() }, now_ms)
+    s
+}
+
+/// Moves the network state machine and runs the effect it asks for.
+fn Sim.fire(mut s: Sim, event: badge.net_state.Event, at: u64) {
+    let (phase, effect) = s.phase.next(event)
+    // As in the firmware, only a change of phase drops the pending retry.
+    if phase != s.phase { s.retry = .None }
+    s.phase = phase
+    if effect is .Some(asked) { s.run_effect(asked, at) }
+}
+
+fn Sim.run_effect(mut s: Sim, effect: badge.net_state.Effect, at: u64) {
+    match effect {
+        .Scan => { s.job = .Some(Pending { at_ms: at + SCAN_MS, job: .Scan }) }
+        .FetchTime => { s.job = .Some(Pending { at_ms: at + TIME_MS, job: .Time }) }
+        .Save => {
+            s.saved.network = s.joining
+            s.joining = .None
+            s.fire(.Saved, at)
+        }
+        .Erase => {
+            s.saved.network = .None
+            s.fire(.Erased, at)
+        }
+        .Connect { screen } => s.start_attempt(screen, at)
+        .RetryIn(seconds) => { s.retry = .Some(at + seconds.to_u64() * 1_000) }
+        // The hourly refresh never comes within a session of the page.
+        .Disconnect | .RefreshIn(_) => {}
+    }
+}
+
+/// Schedules an attempt: the typed network with its password, or the saved one without.
+fn Sim.start_attempt(mut s: Sim, screen: bool, at: u64) {
+    let typed = s.typed
+    s.typed = .None
+    let job: Job = match typed {
+        .Some(t) if screen => .Connect { ssid: t.ssid, accepted: .Some(t.accepted) }
+        _ => match s.saved.network {
+            .Some(name) => .Connect { ssid: name, accepted: .None }
+            .None => return
+        }
+    }
+    s.job = .Some(Pending { at_ms: at + CONNECT_MS, job })
+}
+
+fn Sim.busy(s: Sim) -> bool {
+    s.job.is_some() || s.install.is_some()
+}
+
+fn Sim.request(mut s: Sim, move command: badge.network.Command) -> bool {
+    // A typed join takes the place of the automatic one, whose job it drops.
+    let automatic = s.phase.automatic_join()
+    let replaces = automatic && command is .Connect(_, _)
+    let status = badge.rules.judged_status(s.phase.status(), automatic, command)
+    if !badge.rules.command_accepted(true, s.busy() && !replaces, status, command) { return false }
+    match command {
+        .Scan => s.fire(.Command(.Scan), s.now_ms)
+        .Connect(credentials, _) => s.start_join(credentials)
+        .Rejoin => {
+            let event = s.phase.rejoin_event(s.saved.network.is_some())
+            s.fire(event, s.now_ms)
+        }
+        .Forget => s.fire(.Command(.Forget), s.now_ms)
+        .CheckUpdate => {
+            s.status = .Checking
+            s.job = .Some(Pending { at_ms: s.now_ms + CHECK_MS, job: .Check })
+        }
+        .Install => return s.start_install()
+    }
+    true
+}
+
+fn Sim.start_join(mut s: Sim, credentials: badge.credentials.Credentials) {
+    // Credentials hold 1 to 32 bytes of name, which a network accepts.
+    let .Some(ssid) = badge.networks.Network.new(credentials.ssid(), 0, .Open) else { return }
+    s.joining = .Some(ssid)
+    s.typed = .Some(Typed { ssid, accepted: same(credentials.password(), PASSWORD) })
+    s.fire(.Command(.Connect), s.now_ms)
+}
+
+fn same(bytes: [u8], text: str) -> bool {
+    if bytes.len() != text.len() { return false }
+    for i in 0..bytes.len() {
+        if bytes[i] != text.byte(i) { return false }
+    }
+    true
+}
+
+/// « Annuler »: the typed join stops, and the saved network is joined again.
+fn Sim.cancel_join(mut s: Sim) {
+    let typed = match s.job {
+        .Some(pending) => match pending.job {
+            .Connect { accepted, .. } => accepted.is_some()
+            _ => false
+        }
+        .None => false
+    }
+    if typed {
+        s.job = .None
+        s.joining = .None
+        s.fire(.Cancelled, s.now_ms)
+    }
+}
+
+fn Sim.start_install(mut s: Sim) -> bool {
+    if s.available.is_none() { return false }
+    s.install = .Some(Install {
+        start_ms: s.now_ms,
+        fails: s.scenario == .DownloadFails,
+        rolls_back: s.scenario == .RolledBack,
+    })
+    s.status = .Downloading(0)
+    true
+}
+
+fn Sim.advance(mut s: Sim, now_ms: u64) {
+    s.now_ms = std.num.max(s.now_ms, now_ms)
+    // The earliest step that is due now. The retry waits for a running job, so that it never
+    // overwrites it.
+    loop {
+        match s.job {
+            .Some(pending) => {
+                if pending.at_ms > s.now_ms { break }
+                s.job = .None
+                s.finish(pending.job, pending.at_ms)
+            }
+            .None => {
+                let .Some(at) = s.retry else { break }
+                if at > s.now_ms { break }
+                s.retry = .None
+                s.fire(.Timer, at)
+            }
+        }
+    }
+    s.run_install()
+}
+
+fn Sim.finish(mut s: Sim, job: Job, at: u64) {
+    match job {
+        .Scan => { s.scanned = true }
+        .Connect { ssid, accepted } => s.fire(join_outcome(ssid, accepted), at)
+        .Time => {
+            s.fire(.TimeOk, at)
+            s.start_auto_check(at)
+        }
+        .Check => s.finish_check()
+    }
+}
+
+/// Once the time is known, the board looks for an update by itself, once per boot.
+fn Sim.start_auto_check(mut s: Sim, at: u64) {
+    if s.phase == .Ready && !s.auto_checked {
+        s.auto_checked = true
+        s.status = .Checking
+        s.job = .Some(Pending { at_ms: at + CHECK_MS, job: .Check })
+    }
+}
+
+fn Sim.finish_check(mut s: Sim) {
+    let latest = if s.scenario == .UpToDate { s.booted.version } else { s.saved.next }
+    let offered = badge.rules.update_offered(latest, s.booted.version, s.booted.rejected)
+    s.available = if offered { .Some(latest) } else { .None }
+    s.status = if s.booted.rejected == .Some(latest) {
+        .Rejected(latest)
+    } else if offered {
+        .Available(latest)
+    } else {
+        .UpToDate
+    }
+}
+
+/// The install is a function of the time since its start, so a long gap lands in the right stage.
+fn Sim.run_install(mut s: Sim) {
+    let .Some(install) = s.install else { return }
+    let elapsed = s.now_ms.saturating_sub(install.start_ms)
+    if install.fails && elapsed >= FAIL_AT_MS {
+        s.status = .Failed(.Network)
+        s.install = .None
+        return
+    }
+    s.status = install_status(elapsed)
+    if elapsed >= DOWNLOAD_MS + VERIFY_MS && !install.applied {
+        let next = install
+        next.applied = true
+        s.install = .Some(next)
+        s.apply_install(install.rolls_back)
+    }
+}
+
+fn Sim.apply_install(mut s: Sim, rolls_back: bool) {
+    if rolls_back {
+        s.saved.rolled_back = true
+        s.saved.rejected = .Some(s.saved.next)
+    } else {
+        s.saved.version = s.saved.next
+        s.saved.slot = 1 - s.saved.slot
+        s.saved.rolled_back = false
+        s.saved.rejected = .None
+    }
+}
+
+fn Sim.restart_due(s: Sim) -> bool {
+    match s.install {
+        .Some(install) => s.now_ms.saturating_sub(install.start_ms) >= DOWNLOAD_MS + VERIFY_MS + RESTART_MS
+        .None => false
+    }
+}
+
+/// What the access point answers to an attempt. The saved network, which has no password at
+/// hand, was accepted once and is accepted again.
+fn join_outcome(ssid: badge.networks.Network, accepted: Option<bool>) -> badge.net_state.Event {
+    for i in 0..3 {
+        let (name, _, auth) = network(i)
+        if same(ssid.ssid(), name) {
+            return if auth == .Open || accepted.is_none() || accepted == .Some(true) { .IpUp } else { .AuthFailed }
+        }
+    }
+    .DhcpFailed
+}
+
+fn install_status(elapsed: u64) -> badge.network.UpdateStatus {
+    if elapsed >= DOWNLOAD_MS + VERIFY_MS {
+        .Restarting
+    } else if elapsed >= DOWNLOAD_MS {
+        .Verifying
+    } else {
+        // Reaches 100 a little before the end of the download.
+        .Downloading(std.num.min(elapsed * 100 / (DOWNLOAD_MS - 100), 100).to_u8())
+    }
+}
+
+/// The simulated board. The radio layer and the page see the same one.
+pub struct SimBoard {
+    priv cell: std.cell.Cell<Sim>
+}
+
+/// A board that just started from `saved`. A saved network is joined again.
+pub fn SimBoard.new(saved: Saved, now_ms: u64) -> SimBoard {
+    SimBoard { cell: std.cell.Cell.new(Sim.new(saved, now_ms)) }
+}
+
+/// Moves every timeline to `now_ms`.
+pub fn SimBoard.advance(b: SimBoard, now_ms: u64) {
+    let s = b.cell.get()
+    s.advance(now_ms)
+    b.cell.set(s)
+}
+
+pub fn SimBoard.saved(b: SimBoard) -> Saved {
+    b.cell.get().saved
+}
+
+pub fn SimBoard.set_scenario(b: SimBoard, scenario: Scenario) {
+    let s = b.cell.get()
+    s.scenario = scenario
+    b.cell.set(s)
+}
+
+/// The install ended in a restart, which the page performs by building a new board.
+pub fn SimBoard.restart_due(b: SimBoard) -> bool {
+    b.cell.get().restart_due()
+}
+
+/// The simulated board as the badge sees it. Its radio is always there, so on and off change
+/// nothing.
+pub layer SimRadio(board: view SimBoard): badge.network.Radio {
+    fn on() {}
+
+    fn off() {}
+
+    fn cancel() {
+        let s = board.cell.get()
+        s.cancel_join()
+        board.cell.set(s)
+    }
+
+    fn request(move command: badge.network.Command) -> bool {
+        let s = board.cell.get()
+        let accepted = s.request(command)
+        board.cell.set(s)
+        accepted
+    }
+
+    fn status() -> badge.net_state.Status {
+        board.cell.get().phase.status()
+    }
+
+    fn take_scan(mut out: [badge.networks.Network; 8]) -> Option<u64> {
+        let s = board.cell.get()
+        if !s.scanned { return .None }
+        s.scanned = false
+        board.cell.set(s)
+        for i in 0..3 {
+            let (name, rssi, auth) = network(i)
+            if badge.networks.Network.new(name, rssi, auth) is .Some(found) { out[i] = found }
+        }
+        .Some(3)
+    }
+
+    fn saved() -> Option<badge.networks.Network> {
+        board.cell.get().saved.network
+    }
+
+    fn update() -> badge.network.UpdateStatus {
+        board.cell.get().status
+    }
+
+    fn available() -> Option<badge.release.Version> {
+        board.cell.get().available
+    }
+
+    fn boot_info() -> badge.network.BootInfo {
+        board.cell.get().booted
+    }
+
+    fn awaiting_verdict() -> bool {
+        false
+    }
+}

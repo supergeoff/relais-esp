@@ -1,0 +1,79 @@
+namespace chip.powertest
+
+// Essai de l'alimentation et de la veille, sur l'émulateur ou sur la carte : la jauge, le repos et le
+// retour des codecs, une veille profonde finie par la minuterie, puis la veille du badge. Entrée
+// `board.powertest.main` (BOARD_ENTRY).
+
+priv fn line(name: str, value: u64) needs { chip.Chip } {
+    chip.kernel.say("essai: ")
+    chip.kernel.say(name)
+    chip.kernel.say(" ")
+    chip.kernel.say_num(value)
+    chip.kernel.say("\n")
+}
+
+/// Le retour d'une veille légère, sans la veille : l'horloge avance d'un coup pendant qu'une tâche
+/// et une minuterie attendent. Rend au journal la durée vraie de ces attentes de 3 et 4 s.
+fn time_jump() needs { chip.Chip } {
+    let done = chip.kernel.sem_new(2, 0)
+    let timer = chip.kernel.timer_new(chip.Chip.entry(8), done)
+    if done == 0 || timer == 0 || chip.kernel.task_spawn(chip.Chip.entry(9), done, 1, 4096) == 0 { return }
+    chip.kernel.timer_start(timer, 4000000, false)
+    chip.kernel.sleep_ms(50)
+    let begin = chip.kernel.now_us()
+    let ps = chip.Chip.lock()
+    provide { chip.sleep.Soc.Live } { chip.sleep.systimer_set(chip.sleep.systimer_count() + 10000000 * 16) }
+    chip.Chip.unlock(ps)
+    let both = chip.kernel.sem_take(done, 20000) && chip.kernel.sem_take(done, 20000)
+    let passed = chip.kernel.now_us() - begin
+    line("saut de 10 s, reveils", if both { 2 } else { 0 })
+    line("saut de 10 s, duree en ms", passed / 1000)
+    chip.kernel.timer_delete(timer)
+}
+
+pub fn jump_timer(done: u32) needs { chip.Chip } { let _ = chip.kernel.sem_give(done) }
+
+pub fn jump_task(done: u32) needs { chip.Chip } {
+    chip.kernel.sleep_ms(3000)
+    let _ = chip.kernel.sem_give(done)
+}
+
+fn run(bus: u32, gpio: u32) needs { chip.Chip } {
+    let wake = provide { chip.sleep.Soc.Live } { chip.power.start_up() }
+    line("cause du reveil", wake.cause.to_u64())
+    line("periode horloge lente", chip.Chip.read(chip.sleep.STORE1).to_u64())
+    let Some(state) = chip.power.open(bus) else { return }
+    let Some(buttons) = chip.buttons.start(gpio) else { return }
+    let Some(touch) = chip.touch.start(bus, gpio) else { return }
+    let queues = chip.power.Queues { buttons, touch }
+    provide { chip.i2c.Bus.Live(bus), chip.power.Report.Live } { chip.power.codecs_supply() }
+    if !chip.power.start_gauge(state) || !chip.power.start_bus_task(state) { return }
+    chip.kernel.sleep_ms(1500)
+    if wake.cause == 0 && chip.Chip.read(chip.sleep.RESET_STATE) & 0x3f != 5 {
+        chip.kernel.say("essai: repos des codecs\n")
+        chip.power.codecs(state, true)
+        chip.kernel.say("essai: retour des codecs\n")
+        chip.power.codecs(state, false)
+        time_jump()
+        chip.kernel.say("essai: veille profonde de 2 s\n")
+        chip.kernel.sleep_ms(100)
+        let ps = chip.Chip.lock()
+        let refused = provide { chip.sleep.Soc.Live, chip.sleep.Radio.Live } {
+            chip.sleep.enter(chip.sleep.Request { deep: true, wake_in_us: .Some(2000000), pins: chip.sleep.Pins {} })
+        }
+        chip.Chip.unlock(ps)
+        line("veille refusee", if refused { 1 } else { 0 })
+    } else {
+        chip.kernel.say("essai: reveil ; veille du badge\n")
+        chip.power.enter(state, queues)
+    }
+}
+
+pub fn chip_powertest(unused: u32) needs { chip.Chip } {
+    let _ = unused
+    if chip.gpio.open() is .Some(gpio) {
+        if chip.i2c.open() is .Some(bus) { run(bus, gpio) }
+    }
+    chip.kernel.say("essai: fin\n")
+    while chip.kernel.now_us() != 0 { chip.kernel.sleep_ms(1000) }
+}

@@ -1,0 +1,57 @@
+//! Acceptance rules that the firmware and the web simulator share: which commands the network
+//! takes, and which activities keep the board awake.
+namespace badge.rules
+
+/// The work that a command stands for, if it keeps the board awake.
+pub fn work_of(command: badge.network.Command) -> Option<badge.network.Work> {
+    match command {
+        // « Oublier » counts as a join: a sleep that dropped it would leave the network saved.
+        .Connect(_, _) | .Rejoin | .Forget => .Some(.Join)
+        .CheckUpdate | .Install => .Some(.Update)
+        .Scan => .None
+    }
+}
+
+/// False for a connect request whose security mode cannot be joined. Scans and forgets always pass.
+priv fn joinable(command: badge.network.Command) -> bool {
+    match command {
+        .Connect(_, auth) => !(auth is .Wpa3 | .Unsupported)
+        _ => true
+    }
+}
+
+/// False for an update command while the network time is not known, since the certificate dates
+/// depend on it.
+priv fn time_ok_for(command: badge.network.Command, status: badge.net_state.Status) -> bool {
+    match command {
+        .CheckUpdate | .Install => status == .Ready
+        _ => true
+    }
+}
+
+/// Whether the network takes `command`: the radio runs, no command is queued or running, no
+/// attempt is in progress, the security mode can be joined, and an update command has the time.
+pub fn command_accepted(running: bool, busy: bool, status: badge.net_state.Status, command: badge.network.Command) -> bool {
+    running && joinable(command) && !busy && status != .Connecting && time_ok_for(command, status)
+}
+
+/// The status that `command_accepted` judges by: an automatic join does not refuse a typed one,
+/// which replaces it.
+pub fn judged_status(status: badge.net_state.Status, automatic_join: bool, command: badge.network.Command) -> badge.net_state.Status {
+    if automatic_join && command is .Connect(_, _) { .Unconfigured } else { status }
+}
+
+/// The activities that run now.
+pub fn activity(update: badge.network.UpdateStatus, work: Option<badge.network.Work>, self_test: bool) -> badge.power_logic.Activity {
+    badge.power_logic.Activity {
+        update: work == .Some(.Update) || update is .Checking | .Downloading(_) | .Verifying | .Restarting,
+        self_test,
+        connecting: work == .Some(.Join),
+    }
+}
+
+/// Whether a check offers `latest`: it is newer than the running version, and it is not the
+/// release that the bootloader rolled back.
+pub fn update_offered(latest: badge.release.Version, running: badge.release.Version, rejected: Option<badge.release.Version>) -> bool {
+    latest > running && rejected != .Some(latest)
+}

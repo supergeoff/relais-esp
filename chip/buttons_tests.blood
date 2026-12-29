@@ -1,0 +1,28 @@
+namespace chip.buttons
+
+test "buttons: a press is confirmed 20 ms after its level, a bounce is not" {
+    let w = Watch.starting(.Boot, true)
+    assert !w.target_high() && w.remaining(0) == .None
+    // Un appui bref : le niveau relu est déjà revenu.
+    w.reached(5000)
+    assert w.remaining(5000) == .Some(20000)
+    assert w.settle(true) == .None
+    assert !w.target_high() && w.remaining(25000) == .None
+    w.reached(30000)
+    // Un rebond ne relance pas l'attente.
+    w.reached(40000)
+    assert w.remaining(49999) == .Some(1) && w.remaining(50000) == .Some(0) && w.remaining(70000) == .Some(0)
+    assert w.settle(false) == .Some(.Press)
+    assert w.target_high()
+    w.reached(100000)
+    assert w.settle(true) == .Some(.Release)
+}
+
+test "buttons: PWR held at boot reports only its release" {
+    let w = Watch.starting(.Pwr, true)
+    assert !w.target_high()
+    w.reached(10000)
+    assert w.settle(false) == .Some(.Release)
+    w.reached(40000)
+    assert w.settle(true) == .Some(.Press)
+}

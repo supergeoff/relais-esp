@@ -1,0 +1,58 @@
+/// The simulator of the badge: `blood run sim.main`, from the root of the repository, serves its
+/// page on http://127.0.0.1:8765/ (localhost, which browsers require for the microphone).
+/// `-- --build` only builds it.
+namespace sim
+
+const PORT: u16 = 8765
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        // The relay is reached in clear, on this machine.
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "--build" { return 0 }
+        let .Some(why) = launch(PORT) else { return 0 }
+        std.sys.Stdio.eprintln(why)
+        1
+    }
+}
+
+/// Serves the page on `port`, and gives the reason when it does not start or stops on its own.
+fn launch(port: u16) -> Option<str>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup } {
+    start(port) catch {
+        std.sys.IoError { path, kind } => .Some("Le badge simulé n'a pas démarré : $path : ${std.sys.IoKind.message(kind)}")
+    }
+}
+
+priv fn start(port: u16) -> Option<str>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup }
+    fails { std.sys.IoError } {
+    let files = sim.server.assets(".")?
+    let letters = std.sys.Fs.read("scene/lettres.bin")?
+    if !sim.glass.readable(letters.view_of()) {
+        return .Some("Le badge simulé n'a pas démarré : scene/lettres.bin est illisible")
+    }
+    let listener = http.listen(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("Simulateur du badge : http://127.0.0.1:$port/")
+    let stop = std.sync.WaitFlag.new()
+    defer stop.close()
+    provide {
+        sim.glass.LiveGlass(letters),
+        sim.glass.GlassSurface,
+    } {
+        sim.server.serve(listener, sim.bridge.URL, move files, stop)?
+    }
+    .None
+}

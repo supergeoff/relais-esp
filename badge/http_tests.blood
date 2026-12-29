@@ -1,0 +1,125 @@
+namespace badge.http
+
+priv fn bytes(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+priv fn status_of(head: str) -> Option<u16> { status(bytes(head).view_of()) }
+
+priv fn value(head: str, name: str) -> Option<str> {
+    let .Some(found) = header(bytes(head).view_of(), name) else { return .None }
+    .Some(std.text.from_utf8_lossy(found.view_of()))
+}
+
+priv fn length(head: str) -> Option<u32> { content_length(bytes(head).view_of()) }
+
+priv fn chunked(head: str) -> bool { is_chunked(bytes(head).view_of()) }
+
+priv fn end(head: str) -> Option<u64> { head_end(bytes(head).view_of()) }
+
+/// The decoded body, `None` for a malformed one.
+priv fn decode(input: str) -> Option<str> {
+    let buf = bytes(input)
+    let .Some(len) = dechunk(mut buf.slice_mut(0, buf.len())) else { return .None }
+    .Some(std.text.from_utf8_lossy(buf.view_of()[0..len]))
+}
+
+priv fn location(text: str) -> Option<Location> { asset_location(bytes(text).view_of()) }
+
+test "badge-network head end finds the blank line" {
+    let head = "HTTP/1.1 200 OK\r\nA: b\r\n\r\n"
+    assert end("HTTP/1.1 200 OK\r\nA: b\r\n\r\nbody") == .Some(head.len())
+    assert end("HTTP/1.1 200 OK\r\nA: b\r\n").is_none()
+    assert end("HTTP/1.1 200 OK\r\nA: b\r\n\r").is_none()
+}
+
+test "badge-network status line is not a header" {
+    let head = "location: https://x/\r\nServer: y\r\n\r\n"
+    assert value(head, "Location").is_none()
+    assert value(head, "Server") == .Some("y")
+}
+
+test "badge-network status and headers" {
+    let head = "HTTP/1.1 302 Found\r\ncontent-length: 42\r\nLocation:  https://x/ \r\n\r\n"
+    assert status_of(head) == .Some(302)
+    assert value(head, "Content-Length") == .Some("42")
+    assert value(head, "location") == .Some("https://x/")
+    assert value(head, "absent").is_none()
+}
+
+test "badge-network status needs a three digit code" {
+    assert status_of("HTTP/1.0 200 OK\r\n\r\n") == .Some(200)
+    assert status_of("HTTP/1.1 2000 X\r\n\r\n").is_none()
+    assert status_of("HTTP/1.1 1x0 X\r\n\r\n").is_none()
+    assert status_of("302 Found\r\n\r\n").is_none()
+    assert status_of("").is_none()
+}
+
+test "badge-network header matches whole names at line start" {
+    let head = "HTTP/1.1 302 Found\r\nX-Note: content-length: 9\r\ncontent-length-x: 3\r\n\r\n"
+    assert value(head, "content-length").is_none()
+    assert value(head, "content-length-x") == .Some("3")
+    assert value("HTTP/1.1 302 Found\r\n\r\n", "HTTP/1.1").is_none()
+    assert value("HTTP/1.1 200 OK\r\n\r\nLocation: https://x/", "location").is_none()
+}
+
+test "badge-network content length and chunked" {
+    let sized = "HTTP/1.1 200 OK\r\nContent-Length: 1234567\r\n\r\n"
+    assert length(sized) == .Some(1_234_567)
+    assert !chunked(sized)
+    assert length("HTTP/1.1 200 OK\r\n\r\n").is_none()
+    assert length("HTTP/1.1 200 OK\r\nContent-Length: 4294967296\r\n\r\n").is_none()
+    assert length("HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\n").is_none()
+    assert chunked("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, Chunked\r\n\r\n")
+    assert !chunked("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n")
+}
+
+test "badge-network chunked body" {
+    assert decode("3\r\nabc\r\n0A\r\n0123456789\r\n0\r\n\r\n") == .Some("abc0123456789")
+    assert decode("a\r\n0123456789\r\n0\r\n\r\n") == .Some("0123456789")
+    assert decode("3;x=1\r\nabc\r\n0\r\n\r\n") == .Some("abc")
+    assert decode("0\r\n\r\n") == .Some("")
+    assert decode("1\r\na\r\n0\r\nX-Sum: 1\r\n\r\n") == .Some("a")
+    for bad in ["Z\r\nabc\r\n0\r\n\r\n", " 3\r\nabc\r\n0\r\n\r\n", "\r\nabc\r\n0\r\n\r\n", "3\r\nab",
+        "3\r\nabc\r\n", "3\r\nabc\r\n0\r\n", "3\r\nabcd\r\n0\r\n\r\n", "FFFFFFFFFFFFFFFFFFFF\r\nabc\r\n0\r\n\r\n",
+        "FFFFFFFFFFFFFFFF\r\nabc\r\n0\r\n\r\n", "FFFFFFFFFFFFFFF0\r\n"] {
+        assert decode(bad).is_none()
+    }
+}
+
+test "badge-network location host checked" {
+    let .Some(found) = location("https://release-assets.githubusercontent.com/a/b?c=d") else { assert false; return }
+    assert std.text.from_utf8_lossy(found.host.view_of()) == "release-assets.githubusercontent.com"
+    assert std.text.from_utf8_lossy(found.path.view_of()) == "/a/b?c=d"
+    assert location("https://Release-Assets.GitHubUserContent.com/x").is_some()
+    for bad in ["http://release-assets.githubusercontent.com/", "https://githubusercontent.com.evil.io/",
+        "https://evil.io/x.githubusercontent.com", "https://githubusercontent.com/a", "https://.githubusercontent.com/a",
+        "https://release-assets.githubusercontent.com", "https://release-assets.githubusercontent.com:443/a",
+        "https://user@release-assets.githubusercontent.com/a"] {
+        assert location(bad).is_none()
+    }
+}
+
+test "badge-network location path is plain" {
+    assert location("https://a.githubusercontent.com/x y").is_none()
+    assert location("https://a.githubusercontent.com/x\ny").is_none()
+    assert location("https://a.githubusercontent.com/é").is_none()
+    assert location("https://a.githubusercontent.com/\u{7F}").is_none()
+    assert location("https://a.githubusercontent.com/x?y=1&z=%20").is_some()
+}
+
+/// Data from the Internet: whatever it holds, the readers answer and never trap.
+test "badge-network hostile response never traps" {
+    let whole = bytes("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nTransfer-Encoding: x, chunked\r\n\r\n3;a\r\nabc\r\nff\r\n\r\n0\r\nT: 1\r\n\r\n")
+    for from in 0..whole.len() {
+        for to in from..whole.len() + 1 {
+            let part = Vec.with_capacity<u8>(to - from)
+            for i in from..to { part.push(whole[i]) }
+            let _ = head_end(part.view_of())
+            let _ = status(part.view_of())
+            let _ = content_length(part.view_of())
+            let _ = is_chunked(part.view_of())
+            let _ = asset_location(part.view_of())
+            let decoded = dechunk(mut part.slice_mut(0, part.len()))
+            assert (decoded ?? 0) <= part.len()
+        }
+    }
+}

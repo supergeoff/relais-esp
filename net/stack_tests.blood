@@ -1,0 +1,575 @@
+namespace net.ip
+
+layer Dice: net.Entropy {
+    fn random_u32() -> u32 { 0x1234_5678 }
+}
+
+priv fn eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn badge_mac() -> [u8; 6] { [0x02, 0, 0, 0, 0, 0x01] }
+
+priv fn peer_mac() -> [u8; 6] { [0x02, 0, 0, 0, 0, 0x02] }
+
+test "net the IPv4 header checksum of a known packet" {
+    let head: [u8; 20] = [0x45, 0, 0, 0x73, 0, 0, 0x40, 0, 0x40, 0x11, 0, 0, 0xc0, 0xa8, 0, 1, 0xc0, 0xa8, 0, 0xc7]
+    assert checksum(head) == 0xb861
+    let odd: [u8; 3] = [0x01, 0x02, 0x03]
+    assert checksum(odd) == 0xfbfd
+}
+
+test "net a TCP SYN has the checksum computed outside" {
+    let g: Segment = Segment { seq: 0x1122_3344, ack: 0, flags: SYN, window: 4096, mss: 1460, data: [] }
+    let src: u32 = ipv4(192, 168, 1, 2)
+    let dst: u32 = ipv4(93, 184, 216, 34)
+    let t: Vec<u8> = tcp_bytes(src, dst, 49152, 443, g)
+    assert get16(t, 16) == 0x8a7f
+    assert transport_checksum(src, dst, PROTO_TCP, t) == 0
+    let .Some(back) = tcp_parse(src, dst, t) else {
+        assert false
+        return
+    }
+    assert back.seq == 0x1122_3344 && back.mss == 1460 && back.flags == SYN && back.window == 4096
+}
+
+test "net the DHCP discover carries the options of the original in order" {
+    let m: Vec<u8> = dhcp_message(1, 0xAABB_CCDD, badge_mac(), 0, 0, 0)
+    let head: [u8; 12] = [1, 1, 6, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0, 0, 0, 0]
+    assert eq(m[0..12], head)
+    let options: [u8; 26] = [0x63, 0x82, 0x53, 0x63, 53, 1, 1, 61, 7, 1, 2, 0, 0, 0, 0, 1, 57, 2, 0x05, 0x98, 55, 3, 1, 3, 6, 255]
+    assert eq(m[236..m.len()], options)
+}
+
+test "net a DHCP request names the server and the offered address" {
+    let m: Vec<u8> = dhcp_message(3, 1, badge_mac(), 0, ipv4(10, 0, 0, 1), ipv4(10, 0, 0, 9))
+    let options: [u8; 12] = [54, 4, 10, 0, 0, 1, 50, 4, 10, 0, 0, 9]
+    assert eq(m[252..264], options)
+}
+
+test "net a DNS question and its answer through a CNAME" {
+    let .Some(name) = encode_name("a.example.com") else {
+        assert false
+        return
+    }
+    let wire: [u8; 15] = [1, 'a', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0]
+    assert eq(name, wire)
+    let m: Vec<u8> = dns_question(0x4242, name)
+    m[2] = 0x81
+    m[3] = 0x80
+    m[7] = 2
+    // CNAME b.example.com, then its A record, both with compressed names.
+    let records: [u8; 32] = [
+        0xC0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 4, 1, 'b', 0xC0, 14,
+        0xC0, 43, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34,
+    ]
+    put(mut m, records)
+    let q: Query = Query { used: true, name: name.clone(), txid: 0x4242 }
+    q.input(m)
+    assert q.status == .Done { address: ipv4(93, 184, 216, 34) }
+    let other: Query = Query { used: true, name: move name, txid: 0x4243 }
+    other.input(m)
+    assert other.status == .Pending
+}
+
+test "net a DNS name that points to itself is refused" {
+    let .Some(name) = encode_name("x") else {
+        assert false
+        return
+    }
+    let m: Vec<u8> = dns_question(7, name)
+    m[2] = 0x81
+    m[12] = 0xC0
+    m[13] = 12
+    let q: Query = Query { used: true, name: move name, txid: 7 }
+    q.input(m)
+    assert q.status == .Pending
+    assert encode_name("a..b").is_none() && encode_name("").is_none()
+}
+
+test "net DNS resends at 1, 3 and 7 s and fails after 10 s" {
+    let q: Query = Query { used: true, name: [0], txid: 1 }
+    let sent: Vec<u64> = []
+    let failed_at: u64 = 0
+    for t in 0..20_000 {
+        if q.poll(t).is_some() { sent.push(t) }
+        if q.status == .Failed && failed_at == 0 { failed_at = t }
+    }
+    assert sent.len() == 4 && sent[0] == 0 && sent[1] == 1000 && sent[2] == 3000 && sent[3] == 7000
+    assert failed_at == 10_001
+}
+
+priv fn reply(kind: u8, xid: u32, extra: [u8]) -> Vec<u8> {
+    let m: Vec<u8> = dhcp_message(kind, xid, badge_mac(), 0, 0, 0)
+    m[0] = 2
+    m[16] = 10
+    m[19] = 9
+    m.truncate(240)
+    let options: [u8; 9] = [53, 1, kind, 54, 4, 10, 0, 0, 1]
+    put(mut m, options)
+    put(mut m, extra)
+    m.push(255)
+    m
+}
+
+priv fn leased(lease_s: u8) -> Dhcp {
+    let d: Dhcp = Dhcp.new()
+    let _ = d.poll(0, badge_mac(), 5)
+    let none: [u8; 0] = []
+    d.input(reply(2, 5, none), ipv4(10, 0, 0, 1), 0, badge_mac())
+    let _ = d.poll(0, badge_mac(), 6)
+    let extra: [u8; 18] = [1, 4, 255, 255, 255, 0, 3, 4, 10, 0, 0, 1, 51, 4, 0, 0, 0, lease_s]
+    d.input(reply(5, 5, extra), ipv4(10, 0, 0, 1), 0, badge_mac())
+    d
+}
+
+test "net a DHCP lease renews at half, rebinds at seven eighths and expires" {
+    let d: Dhcp = leased(240)
+    assert d.state == .Renewing && d.lease.address == ipv4(10, 0, 0, 9) && d.lease.prefix == 24
+    assert d.renew_at == 120_000 && d.rebind_at == 210_000 && d.expires_at == 240_000
+    assert d.poll(119_999, badge_mac(), 7).is_none()
+    let .Some(renew) = d.poll(120_000, badge_mac(), 7) else {
+        assert false
+        return
+    }
+    assert renew.dst == ipv4(10, 0, 0, 1) && renew.src == d.lease.address
+    let .Some(rebind) = d.poll(210_000, badge_mac(), 8) else {
+        assert false
+        return
+    }
+    assert rebind.dst == IP_BROADCAST
+    d.changed = false
+    let _ = d.poll(240_000, badge_mac(), 9)
+    assert d.state == .Discovering && d.changed
+}
+
+test "net a DHCP request is repeated five times then discovery restarts" {
+    let d: Dhcp = Dhcp.new()
+    let _ = d.poll(0, badge_mac(), 5)
+    let none: [u8; 0] = []
+    d.input(reply(2, 5, none), ipv4(10, 0, 0, 1), 0, badge_mac())
+    let sent: Vec<u64> = []
+    for t in 0..80 {
+        if d.poll(t * 1000, badge_mac(), 6) is .Some(m) {
+            if m.data[242] == 3 { sent.push(t) }
+        }
+    }
+    assert sent.len() >= 5 && sent[0] == 0 && sent[1] == 5 && sent[2] == 10 && sent[3] == 20 && sent[4] == 30
+    assert d.state == .Discovering
+}
+
+test "net a DHCP NAK loses the lease" {
+    let d: Dhcp = leased(240)
+    let _ = d.poll(120_000, badge_mac(), 7)
+    d.changed = false
+    let none: [u8; 0] = []
+    d.input(reply(6, 7, none), ipv4(10, 0, 0, 1), 120_001, badge_mac())
+    assert d.state == .Discovering && d.changed
+}
+
+/// A stack with the address 10.0.0.9/24, its router and DNS at 10.0.0.1.
+priv fn configured() -> Stack {
+    let s: Stack = Stack.new(badge_mac())
+    s.set_link(true, 0)
+    s.dhcp = leased(250)
+    s.dhcp.changed = true
+    apply_lease(mut s)
+    learn(mut s, ipv4(10, 0, 0, 1), peer_mac(), 0)
+    s
+}
+
+test "net an ARP request for the badge is answered, another is not" {
+    provide { Dice } {
+        let s: Stack = configured()
+        let none: [u8; 6] = [0, 0, 0, 0, 0, 0]
+        let asked: Vec<u8> = arp_packet(1, peer_mac(), ipv4(10, 0, 0, 1), none, ipv4(10, 0, 0, 9))
+        s.receive(eth_frame(badge_mac(), peer_mac(), TYPE_ARP, asked), 1)
+        let out: Vec<Vec<u8>> = s.poll(1)
+        assert out.len() == 1 && get16(out[0], 12) == TYPE_ARP && get16(out[0], 20) == 2
+        let other: Vec<u8> = arp_packet(1, peer_mac(), ipv4(10, 0, 0, 1), none, ipv4(10, 0, 0, 8))
+        s.receive(eth_frame(badge_mac(), peer_mac(), TYPE_ARP, other), 2)
+        assert s.poll(2).len() == 0
+    }
+}
+
+priv fn tcp_frame(src_port: u16, dst_port: u16, g: Segment) -> Vec<u8> {
+    let src: u32 = ipv4(10, 0, 0, 1)
+    let dst: u32 = ipv4(10, 0, 0, 9)
+    let t: Vec<u8> = tcp_bytes(src, dst, src_port, dst_port, g)
+    eth_frame(badge_mac(), peer_mac(), TYPE_IPV4, ip_packet(src, dst, PROTO_TCP, 1, t))
+}
+
+priv fn parsed(frame: [u8]) -> Segment {
+    let g: Option<Segment> = tcp_parse(get32(frame, 26), get32(frame, 30), frame[34..frame.len()])
+    let .Some(s) = move g else { return Segment { seq: 0, ack: 0, flags: 0, window: 0, mss: 0, data: [] } }
+    s
+}
+
+priv fn answer(seq: u32, ack: u32, flags: u8, data: [u8]) -> Segment {
+    let d: Vec<u8> = []
+    put(mut d, data)
+    Segment { seq, ack, flags, window: 4096, mss: 0, data: move d }
+}
+
+test "net TCP opens, reads out of order, closes and waits in TIME-WAIT" {
+    provide { Dice } {
+        let s: Stack = configured()
+        let id: u32 = s.open(ipv4(10, 0, 0, 1), 443) ?? 0
+        let out: Vec<Vec<u8>> = s.poll(0)
+        assert out.len() == 1
+        let syn: Segment = parsed(out[0])
+        let port: u16 = get16(out[0], 34)
+        assert syn.flags == SYN && syn.mss == 1460 && syn.window == 4096
+        s.receive(tcp_frame(443, port, answer(1000, syn.seq.wrapping_add(1), SYN | ACK, [])), 5)
+        assert (s.state(id) ?? .Closed) == .Established
+        let ack: Vec<Vec<u8>> = s.poll(5)
+        assert ack.len() == 1 && parsed(ack[0]).ack == 1001
+        let ours: u32 = syn.seq.wrapping_add(1)
+        let tail: [u8; 3] = ['d', 'e', 'f']
+        s.receive(tcp_frame(443, port, answer(1004, ours, ACK, tail)), 6)
+        let dup: Vec<Vec<u8>> = s.poll(6)
+        assert dup.len() == 1 && parsed(dup[0]).ack == 1001
+        let head: [u8; 3] = ['a', 'b', 'c']
+        s.receive(tcp_frame(443, port, answer(1001, ours, ACK, head)), 7)
+        let filled: Vec<Vec<u8>> = s.poll(7)
+        assert filled.len() == 1 && parsed(filled[0]).ack == 1007
+        let got: Vec<u8> = []
+        assert (s.read(id, mut got, 100) ?? 0) == 6 && got[0] == 'a' && got[5] == 'f'
+        s.receive(tcp_frame(443, port, answer(1007, ours, ACK | FIN, [])), 8)
+        assert (s.state(id) ?? .Closed) == .CloseWait && (s.at_eof(id) ?? false)
+        let _ = try s.close(id)
+        let fin: Vec<Vec<u8>> = s.poll(9)
+        assert fin.len() == 1 && (parsed(fin[0]).flags & FIN) != 0
+        s.receive(tcp_frame(443, port, answer(1008, ours.wrapping_add(1), ACK, [])), 10)
+        assert (s.state(id) ?? .Established) == .Closed && (s.ended(id) ?? .Open) == .Done
+    }
+}
+
+test "net TCP resends the SYN with a doubling timer and times out" {
+    provide { Dice } {
+        let s: Stack = configured()
+        let id: u32 = s.open(ipv4(10, 0, 0, 1), 443) ?? 0
+        let _ = try s.set_timeout(id, .Some(10_000))
+        let sent: Vec<u64> = []
+        for t in 0..121 {
+            let now: u64 = t * 100
+            for f in s.poll(now) {
+                if get16(f, 12) == TYPE_IPV4 && f[23] == PROTO_TCP && (parsed(f).flags & SYN) != 0 { sent.push(now) }
+            }
+        }
+        assert sent.len() == 4 && sent[1] == 1000 && sent[2] == 3000 && sent[3] == 7000
+        assert (s.ended(id) ?? .Open) == .TimedOut
+    }
+}
+
+test "net a reset closes the socket and a stray segment gets one" {
+    provide { Dice } {
+        let s: Stack = configured()
+        let id: u32 = s.open(ipv4(10, 0, 0, 1), 443) ?? 0
+        let out: Vec<Vec<u8>> = s.poll(0)
+        let port: u16 = get16(out[0], 34)
+        let ack: u32 = parsed(out[0]).seq.wrapping_add(1)
+        s.receive(tcp_frame(443, port, answer(0, ack, RST | ACK, [])), 1)
+        assert (s.ended(id) ?? .Open) == .Reset
+        s.receive(tcp_frame(80, 5000, answer(7, 99, ACK, [])), 2)
+        let rst: Vec<Vec<u8>> = s.poll(2)
+        assert rst.len() == 1 && parsed(rst[0]).flags == RST && parsed(rst[0]).seq == 99
+    }
+}
+
+test "net losing the link drops the address and the connection" {
+    provide { Dice } {
+        let s: Stack = configured()
+        let id: u32 = s.open(ipv4(10, 0, 0, 1), 443) ?? 0
+        assert s.config().is_some()
+        s.set_link(false, 5)
+        assert s.config().is_none() && (s.ended(id) ?? .Open) == .NoAddress
+        assert s.poll(5).len() == 0
+        assert (s.open(ipv4(10, 0, 0, 1), 443) ?? 0) == 0
+    }
+}
+
+priv fn scramble(x: u64) -> u64 {
+    let a: u64 = x ^ (x << 13)
+    let b: u64 = a ^ (a >> 7)
+    b ^ (b << 17)
+}
+
+test "net truncated, corrupted and random frames never stop the stack" {
+    provide { Dice } {
+        let s: Stack = configured()
+        let _ = s.open(ipv4(10, 0, 0, 1), 443) ?? 0
+        let _ = s.resolve("example.com") ?? 0
+        let out: Vec<Vec<u8>> = s.poll(0)
+        let port: u16 = get16(out[0], 34)
+        let seeds: Vec<Vec<u8>> = []
+        let data: [u8; 4] = [1, 2, 3, 4]
+        seeds.push(tcp_frame(443, port, answer(1000, 0x1234_5679, SYN | ACK, [])))
+        seeds.push(tcp_frame(443, port, answer(5, 0x1234_5679, ACK | FIN, data)))
+        let lease: Vec<u8> = reply(5, 6, data)
+        let udp: Vec<u8> = udp_segment(ipv4(10, 0, 0, 1), IP_BROADCAST, 67, 68, lease)
+        seeds.push(eth_frame(badge_mac(), peer_mac(), TYPE_IPV4, ip_packet(ipv4(10, 0, 0, 1), IP_BROADCAST, PROTO_UDP, 1, udp)))
+        let none: [u8; 6] = [0, 0, 0, 0, 0, 0]
+        let arp: Vec<u8> = arp_packet(1, peer_mac(), ipv4(10, 0, 0, 1), none, ipv4(10, 0, 0, 9))
+        seeds.push(eth_frame(badge_mac(), peer_mac(), TYPE_ARP, arp))
+        for f in seeds {
+            for n in 0..f.len() { s.receive(f[0..n], 1) }
+        }
+        let x: u64 = 0x9E37_79B9_7F4A_7C15
+        let now: u64 = 1
+        for round in 0..20_000 {
+            x = scramble(x)
+            let f: Vec<u8> = seeds[round % seeds.len()].clone()
+            for _ in 0..1 + x % 4 {
+                x = scramble(x)
+                f[x % f.len()] = (x >> 32).to_u8()
+            }
+            // Repair the checksums half of the time, so the damage reaches the deeper parsers.
+            if x % 2 == 0 && get16(f, 12) == TYPE_IPV4 {
+                f[24] = 0
+                f[25] = 0
+                let c: u16 = checksum(f[14..34])
+                f[24] = (c >> 8).to_u8()
+                f[25] = c.to_u8()
+                if f[23] == PROTO_UDP {
+                    f[40] = 0
+                    f[41] = 0
+                } else if f[23] == PROTO_TCP {
+                    f[50] = 0
+                    f[51] = 0
+                    let t: u16 = transport_checksum(get32(f, 26), get32(f, 30), PROTO_TCP, f[34..f.len()])
+                    f[50] = (t >> 8).to_u8()
+                    f[51] = t.to_u8()
+                }
+            }
+            s.receive(f, now)
+            let noise: Vec<u8> = []
+            for _ in 0..x % 80 {
+                x = scramble(x)
+                noise.push((x >> 24).to_u8())
+            }
+            if noise.len() > 14 {
+                for i in 0..6 { noise[i] = badge_mac()[i] }
+                noise[12] = 8
+                noise[13] = if x % 2 == 0 { 0 } else { 6 }
+            }
+            s.receive(noise, now)
+            now += 7
+            let _ = s.poll(now)
+        }
+        assert now > 100_000
+    }
+}
+
+layer Silent: net.Link {
+    fn mac() -> [u8; 6] { [0x02, 0, 0, 0, 0, 0x01] }
+    fn is_up() -> bool { true }
+    fn send(frame: [u8]) { assert frame.len() >= 14 }
+    fn receive(mut _into: Vec<u8>) -> bool { false }
+}
+
+layer Frozen: net.Clock {
+    fn now_ms() -> u64 { 40 }
+}
+
+test "net the driver raises the link and asks for an address at once" {
+    provide { Silent, Frozen, Dice } {
+        let s: Stack = Stack.new(net.Link.mac())
+        net.drive(mut s)
+        // The next discover is ten seconds after the one just sent.
+        assert (s.next_deadline(40) ?? 0) == 10_040
+    }
+}
+
+test "net a lease renewal waits for the server address without spinning" {
+    provide { Dice } {
+        let s: Stack = configured()
+        s.neighbors.clear()
+        let out: Vec<Vec<u8>> = s.poll(125_000)
+        assert out.len() == 1 && get16(out[0], 12) == TYPE_ARP
+        assert (s.next_deadline(125_000) ?? 0) == 126_000
+    }
+}
+
+/// A connection of `configured`, its port and the next sequence number of the badge.
+struct Linked {
+    s: Stack
+    id: u32
+    port: u16
+    ours: u32
+}
+
+priv fn connected(window: u16) -> Linked needs { net.Entropy } {
+    let s: Stack = configured()
+    let id: u32 = s.open(ipv4(10, 0, 0, 1), 443) ?? 0
+    let out: Vec<Vec<u8>> = s.poll(0)
+    let port: u16 = get16(out[0], 34)
+    let ours: u32 = parsed(out[0]).seq.wrapping_add(1)
+    let back: Segment = Segment { seq: 1000, ack: ours, flags: SYN | ACK, window, mss: 1460, sack_ok: true, data: [] }
+    s.receive(tcp_frame(443, port, back), 0)
+    let _ = s.poll(0)
+    Linked { s: move s, id, port, ours }
+}
+
+priv fn bare(seq: u32, ack: u32, flags: u8, window: u16) -> Segment {
+    Segment { seq, ack, flags, window, mss: 0, data: [] }
+}
+
+test "net bytes written into a closed window are probed at once, then with a doubling delay" {
+    provide { Dice } {
+        let c: Linked = connected(0)
+        let data: [u8; 3] = ['a', 'b', 'c']
+        assert (c.s.write(c.id, data) ?? 0) == 3
+        assert (c.s.next_deadline(10) ?? 0) == 10
+        let sent: Vec<u64> = []
+        for t in 0..80 {
+            for f in c.s.poll(10 + t * 100) {
+                if parsed(f).data.len() == 1 { sent.push(t * 100) }
+            }
+        }
+        assert sent.len() == 3 && sent[0] == 0 && sent[1] == 2000 && sent[2] == 6000
+        c.s.receive(tcp_frame(443, c.port, bare(1001, c.ours, ACK, 4096)), 8100)
+        let out: Vec<Vec<u8>> = c.s.poll(8100)
+        assert out.len() == 1 && parsed(out[0]).data.len() == 3
+    }
+}
+
+test "net an accepted probe byte leaves no timer spinning and lets the FIN go" {
+    provide { Dice } {
+        let c: Linked = connected(0)
+        let data: [u8; 1] = ['a']
+        assert (c.s.write(c.id, data) ?? 0) == 1
+        assert c.s.poll(10).len() == 1
+        c.s.receive(tcp_frame(443, c.port, bare(1001, c.ours.wrapping_add(1), ACK, 0)), 20)
+        assert (c.s.unsent(c.id) ?? 9) == 0
+        let _ = c.s.poll(20)
+        // Only the lease renewal is left to wait for.
+        assert (c.s.next_deadline(5000) ?? 0) == 125_000
+        let _ = try c.s.close(c.id)
+        let out: Vec<Vec<u8>> = c.s.poll(5000)
+        assert out.len() == 1 && (parsed(out[0]).flags & FIN) != 0
+    }
+}
+
+test "net a FIN is taken while the receive buffer is full" {
+    provide { Dice } {
+        let c: Linked = connected(4096)
+        let seq: u32 = 1001
+        for i in 0..4 {
+            let block: Vec<u8> = Vec.filled<u8>(1024, i.to_u8())
+            c.s.receive(tcp_frame(443, c.port, answer(seq, c.ours, ACK, block)), 10)
+            seq += 1024
+        }
+        let full: Vec<Vec<u8>> = c.s.poll(10)
+        assert full.len() == 1 && parsed(full[0]).window == 0
+        c.s.receive(tcp_frame(443, c.port, bare(seq, c.ours, ACK | FIN, 4096)), 20)
+        assert (c.s.state(c.id) ?? .Closed) == .CloseWait && !(c.s.at_eof(c.id) ?? true)
+        let out: Vec<Vec<u8>> = c.s.poll(20)
+        assert out.len() == 1 && parsed(out[0]).ack == seq + 1
+        let got: Vec<u8> = []
+        assert (c.s.read(c.id, mut got, 9000) ?? 0) == 4096 && (c.s.at_eof(c.id) ?? false)
+    }
+}
+
+test "net an early segment is reported with a SACK block, even with data to send" {
+    provide { Dice } {
+        let c: Linked = connected(4096)
+        let data: [u8; 3] = ['x', 'y', 'z']
+        c.s.receive(tcp_frame(443, c.port, answer(1010, c.ours, ACK, data)), 10)
+        c.s.receive(tcp_frame(443, c.port, answer(1020, c.ours, ACK, data)), 10)
+        let _ = c.s.write(c.id, data) ?? 0
+        let out: Vec<Vec<u8>> = c.s.poll(10)
+        assert out.len() == 2 && parsed(out[0]).ack == 1001 && parsed(out[1]).data.len() == 3
+        assert parsed(out[0]).sack == .Some(Sack { left: 1020, right: 1023 })
+        let fill: Vec<u8> = Vec.filled<u8>(9, 1)
+        c.s.receive(tcp_frame(443, c.port, answer(1001, c.ours, ACK, fill)), 20)
+        let next: Vec<Vec<u8>> = c.s.poll(20)
+        assert parsed(next[0]).ack == 1013 && parsed(next[0]).sack == .Some(Sack { left: 1020, right: 1023 })
+    }
+}
+
+test "net a DNS server without a route fails after ten seconds without spinning" {
+    provide { Dice } {
+        let s: Stack = configured()
+        s.router = 0
+        s.dns = ipv4(8, 8, 8, 8)
+        let id: u32 = s.resolve("example.com") ?? 0
+        let now: u64 = 0
+        let turns: u64 = 0
+        let _ = s.poll(now)
+        while s.resolved(id) == .Pending && turns < 1000 {
+            now = s.next_deadline(now) ?? now
+            let _ = s.poll(now)
+            turns += 1
+        }
+        assert turns < 20 && now >= 10_000 && now <= 12_000
+    }
+}
+
+test "net a neighbor that moved to another card is asked again" {
+    provide { Dice } {
+        let s: Stack = configured()
+        let other: [u8; 6] = [0x02, 0, 0, 0, 0, 0x07]
+        let f: Vec<u8> = tcp_frame(443, 5000, bare(1, 1, RST, 0))
+        for i in 0..6 { f[6 + i] = other[i] }
+        s.receive(f, 50_000)
+        assert lookup(s, ipv4(10, 0, 0, 1), 60_001).is_none()
+        s.receive(tcp_frame(443, 5000, bare(1, 1, RST, 0)), 50_000)
+        assert lookup(s, ipv4(10, 0, 0, 1), 60_001).is_some()
+        // An ARP packet from another network is not learnt.
+        let none: [u8; 6] = [0, 0, 0, 0, 0, 0]
+        let arp: Vec<u8> = arp_packet(1, other, ipv4(172, 16, 0, 1), none, ipv4(10, 0, 0, 9))
+        s.receive(eth_frame(badge_mac(), other, TYPE_ARP, arp), 50_000)
+        assert s.neighbors.len() == 1
+    }
+}
+
+/// A cable whose other end stays silent.
+priv layer Silence: net.Link {
+    fn mac() -> [u8; 6] { badge_mac() }
+    fn is_up() -> bool { true }
+    fn send(frame: [u8]) {}
+    fn receive(mut into: Vec<u8>) -> bool { false }
+}
+
+priv layer Turned(now: view std.cell.Cell<u64>): net.Clock {
+    fn now_ms() -> u64 { now.get() }
+}
+
+/// The waits advance the clock, and the board goes to sleep at 50 ms.
+priv layer Dozing(now: view std.cell.Cell<u64>): Wait {
+    fn sleep_ms(ms: u32) { now.set(now.get() + ms.to_u64()) }
+    fn stopped() -> bool { now.get() >= 50 }
+}
+
+test "net a sleep ends the network call that waits, and those that follow" {
+    provide { Dice } {
+        for call in 0..3u64 {
+            let s: Stack = configured()
+            let id: u32 = s.open(ipv4(10, 0, 0, 1), 443) ?? 0
+            let syn: Vec<Vec<u8>> = s.poll(0)
+            let seq = parsed(syn[0]).seq.wrapping_add(1)
+            s.receive(tcp_frame(443, get16(syn[0], 34), answer(1000, seq, SYN | ACK, [])), 0)
+            let stream: std.sync.Mutex<Stream> = std.sync.Mutex.new(Stream { stack: s, socket: .Some(id) })
+            let now = std.cell.Cell.new(0u64)
+            let into: Vec<u8> = []
+            provide { Silence, Turned(now), Dozing(now) } {
+                provide { StackTcp(stream), Hosts.Dns } {
+                    let failed = match call {
+                        0 => net.Tcp.receive(mut into, 100, net.https.FOREVER) is .Failed(_)
+                        1 => !net.Tcp.send([1, 2, 3], net.https.FOREVER)
+                        _ => net.Tcp.connect(ipv4(10, 0, 0, 1), net.https.FOREVER) == .Failed
+                    }
+                    assert failed
+                    assert now.get() >= 50 && now.get() < 60
+                    assert net.Tcp.receive(mut into, 100, net.https.FOREVER) is .Failed(_)
+                }
+            }
+            let _ = stream.into_inner()
+        }
+    }
+}

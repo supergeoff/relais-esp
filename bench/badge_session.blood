@@ -1,0 +1,150 @@
+/// Reader of `bench/cases/badge-session`: the steps of one `Session`.
+namespace bench.badge_session
+
+pub fn run(subject: str, c: bench.case.Case) -> Option<str> {
+    if subject != "session" { return .Some("sujet inconnu : $subject") }
+    if c.steps.is_empty() { return .Some("cas sans étape") }
+    if bench.badge_leaves.str_of(c.steps[0].action, "t") != "New" { return .Some("le premier pas n'est pas New") }
+    let session = badge.session.Session.new(bench.badge_leaves.str_of(c.steps[0].action, "id"))
+    // The value of the latest held `Next`, which `Unsent` gives back.
+    let held: Option<badge.session.Out> = .None
+    for i in 0..c.steps.len() {
+        let step = c.steps[i]
+        let action = step.action
+        let out = std.json.object()
+        match bench.badge_leaves.str_of(action, "t") {
+            "New" => {}
+            "Subscribed" => session.subscribed(bench.badge_leaves.u64_of(action, "mtu"))
+            "Closed" => {
+                let lost = session.closed()
+                out.push("lost", turn_value(lost))
+                out.push("closing", messages(badge.session.closing(lost)))
+            }
+            "Incoming" => {
+                let parsed = badge.session.parse(bench.badge_leaves.str_of(action, "text"))
+                let kind: std.json.Value = match parsed {
+                    .Some(.Hello(v)) => bench.badge_leaves.one("hello", bench.badge_leaves.num(v.to_u64()))
+                    .Some(.Message(m)) => bench.badge_leaves.one("message", bench.badge_text.from_phone(m))
+                    .None => .Null
+                }
+                let from = bench.case.member(action, "from").as_u64()
+                let given: Vec<badge.messages.FromPhone> = []
+                if std.mem.replace(mut parsed, .None) is .Some(incoming) {
+                    given = match from {
+                        .Some(n) => session.accept_from(n.to_u32(), move incoming)
+                        .None => session.accept(move incoming)
+                    }
+                }
+                out.push("parsed", kind)
+                out.push("messages", messages(given))
+            }
+            "Received" => {
+                let message: std.json.Value = match session.received(bench.badge_leaves.bytes_of(action, "fragment")) {
+                    .Some(text) => bench.badge_leaves.text(text)
+                    .None => .Null
+                }
+                out.push("message", message)
+            }
+            "Push" => session.push(bench.badge_text.to_phone_of(bench.case.member(action, "message")))
+            "Voice" => {
+                let kept = session.voice(turn_of(action), block(bench.badge_leaves.u64_of(action, "block")))
+                out.push("kept", bench.badge_leaves.flag(kept))
+            }
+            "Voices" => {
+                let first = bench.badge_leaves.u64_of(action, "first")
+                let kept: u64 = 0
+                for n in first..first + bench.badge_leaves.u64_of(action, "count") {
+                    if session.voice(turn_of(action), block(n)) { kept += 1 }
+                }
+                out.push("kept", bench.badge_leaves.num(kept))
+            }
+            "Battery" => session.battery(bench.badge_leaves.u64_of(action, "percent").to_u8())
+            "Next" => {
+                let next = session.next()
+                out.push("out", out_value(next))
+                if bench.badge_leaves.bool_of(action, "held") { held = next.clone() }
+            }
+            "Unsent" => {
+                let .Some(back) = std.mem.replace(mut held, .None) else { return .Some("étape $i : rien à rendre") }
+                session.unsent(back.clone())
+            }
+            "Drain" => drain(mut session, mut out)
+            other => { return .Some("action inconnue : $other") }
+        }
+        out.push("number", bench.badge_leaves.num(session.number().to_u64()))
+        out.push("drained", bench.badge_leaves.flag(session.drained()))
+        if bench.case.step_diff(i, step, out.finish()) is .Some(d) { return .Some(d) }
+    }
+    .None
+}
+
+priv fn turn_of(action: std.json.Value) -> u32 {
+    bench.badge_leaves.u64_of(action, "turn").to_u32()
+}
+
+priv fn turn_value(turn: Option<u32>) -> std.json.Value {
+    match turn {
+        .Some(t) => bench.badge_leaves.num(t.to_u64())
+        .None => .Null
+    }
+}
+
+priv fn messages(given: Vec<badge.messages.FromPhone>) -> std.json.Value {
+    let written: Vec<std.json.Value> = []
+    for message in given { written.push(bench.badge_text.from_phone(message)) }
+    bench.badge_leaves.list(written)
+}
+
+/// The block number `n` of a recorded take.
+priv fn block(n: u64) -> badge.session.VoiceBlock {
+    let data: [u8; 160] = [0; 160]
+    for k in 0..160 { data[k] = (n + k).to_u8() }
+    badge.session.VoiceBlock { predictor: n.to_i16(), index: (n % 89).to_u8(), data }
+}
+
+priv fn out_value(out: Option<badge.session.Out>) -> std.json.Value {
+    match out {
+        .Some(.Message(fragment)) => bench.badge_leaves.one("message",
+            bench.badge_leaves.text(bench.case.hex(fragment.view_of())))
+        .Some(.Voice(frame)) => {
+            let head: view [u8] = frame[0..9]
+            let written = std.json.object()
+            written.push("voice_head", bench.badge_leaves.text(bench.case.hex(head)))
+            written.push("fnv", bench.badge_leaves.num(bench.case.fnv1a(frame).to_u64()))
+            written.finish()
+        }
+        .None => .Null
+    }
+}
+
+/// All that can leave: whole messages as text, voice as `[turn, seq]`.
+priv fn drain(mut session: badge.session.Session, mut out: std.json.ObjectBuilder) {
+    let whole = badge.wire.Reassembly.new()
+    let sent: Vec<std.json.Value> = []
+    let all: Vec<u8> = []
+    while session.next() is .Some(next) {
+        match next {
+            .Message(fragment) => {
+                all.push_bytes(fragment.view_of())
+                if whole.add(fragment) is .Some(text) { sent.push(bench.badge_leaves.text(text)) }
+            }
+            .Voice(frame) => {
+                all.push_bytes(frame)
+                let turn = frame[0].to_u64() | (frame[1].to_u64() << 8) | (frame[2].to_u64() << 16)
+                    | (frame[3].to_u64() << 24)
+                let seq = frame[4].to_u64() | (frame[5].to_u64() << 8)
+                sent.push(bench.badge_leaves.list([bench.badge_leaves.num(turn), bench.badge_leaves.num(seq)]))
+            }
+        }
+    }
+    let count = sent.len()
+    // A long reserve is given by its ends.
+    let ends: Vec<std.json.Value> = []
+    for i in 0..count {
+        if count <= 40 || i < 20 || i >= count - 20 { ends.push(sent[i].clone()) }
+    }
+    out.push("sent", bench.badge_leaves.list(ends))
+    out.push("count", bench.badge_leaves.num(count))
+    out.push("bytes", bench.badge_leaves.num(all.len()))
+    out.push("fnv", bench.badge_leaves.num(bench.case.fnv1a(all.view_of()).to_u64()))
+}

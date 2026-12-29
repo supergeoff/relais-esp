@@ -1,0 +1,150 @@
+//! What the screen and the control task say to each other: the status, the accepted command, the
+//! last scan and the records that wait for the flash.
+namespace net.control
+
+/// Everything shared, in one place. Each side reads and writes it under one lock.
+pub struct Mailbox {
+    pub status: badge.net_state.Status = .Unconfigured
+    /// True from the moment a command is accepted until the control task has finished it.
+    pub busy: bool = false
+    /// The work of the accepted command, or of the automatic update check.
+    pub work: Option<badge.network.Work> = .None
+    /// The control task runs. Before that, `request` refuses every command.
+    pub running: bool = false
+    pub command: Option<badge.network.Command> = .None
+    pub scan: Option<Vec<badge.networks.Network>> = .None
+    /// The network kept in flash, without its password, for the screen.
+    pub saved: Option<badge.networks.Network> = .None
+    /// No take, call nor sound, as the screen loop last saw it: a flash write stops the processor.
+    pub quiet: bool = false
+    /// A network page is open, as `on` and `off` last said.
+    pub wanted: bool = false
+    /// `wanted` changed.
+    pub wish: bool = false
+    pub cancel: bool = false
+    /// A join of the saved network runs, which a typed one may replace.
+    pub auto_join: bool = false
+    pub available: Option<badge.release.Version> = .None
+    pub update: badge.network.UpdateStatus = .Idle
+    pub boot: Option<badge.network.BootInfo> = .None
+    pub awaiting_verdict: bool = false
+    /// An erase goes before a record kept after it.
+    pub erase: bool = false
+    pub keep: Option<badge.memory.Memory> = .None
+    /// A record came since the last write. A failed write does not raise it again.
+    pub due: bool = false
+    /// Set by the board on the way to sleep, and by the control task once the saves are written.
+    pub sleep: bool = false
+    pub slept: bool = false
+}
+
+/// Longest wait of the board for the saves before a sleep.
+const SAVES_MS: u64 = 15_000
+
+/// The end of that wait, asked at `since`: true once the saves are written, false when they last too
+/// long.
+pub fn Mailbox.saves_over(m: Mailbox, since: u64, now: u64) -> Option<bool> {
+    if m.slept { .Some(true) } else if now - since >= SAVES_MS { .Some(false) } else { .None }
+}
+
+/// Asks the control task to run `command`. Returns `false` and changes nothing when a command is
+/// already queued or running, when an attempt is in progress, when the radio is not running, when
+/// the network's security mode cannot be joined, or when an update command runs before the network
+/// time is known.
+pub fn Mailbox.request(mut m: Mailbox, move command: badge.network.Command) -> bool {
+    if command is .Connect(_, _) { m.cancel = false }
+    let status = badge.rules.judged_status(m.status, m.auto_join, command)
+    if !badge.rules.command_accepted(m.running, m.busy, status, command) { return false }
+    if m.command.is_some() { return false }
+    m.busy = true
+    m.work = badge.rules.work_of(command)
+    m.command = .Some(move command)
+    true
+}
+
+/// Clears `busy` and the work with it.
+pub fn Mailbox.end_busy(mut m: Mailbox) {
+    m.busy = false
+    m.work = .None
+}
+
+/// Starts the radio, which then joins the saved network. Nothing happens when it already runs.
+pub fn Mailbox.on(mut m: Mailbox) {
+    m.wanted = true
+    m.wish = true
+}
+
+/// Stops the join and the retries, and drops the radio. An install goes on to its end, and a
+/// self-test keeps the radio until its verdict.
+pub fn Mailbox.off(mut m: Mailbox) {
+    m.wanted = false
+    m.wish = true
+}
+
+/// Gives the control task what the badge keeps, to write it. Only the latest record waits.
+pub fn Mailbox.keep(mut m: Mailbox, move memory: badge.memory.Memory) {
+    m.keep = .Some(move memory)
+    m.due = true
+}
+
+/// Asks the control task to erase everything about the phone.
+pub fn Mailbox.erase_phone(mut m: Mailbox) {
+    m.erase = true
+    m.keep = .None
+    m.due = true
+}
+
+/// Writes what waits. A failed write stays pending, without raising `due`: it is tried again
+/// with the next record, or before a sleep or an update.
+pub fn write_pending(mailbox: view std.sync.Mutex<net.control.Mailbox>, mut records: flash.records.Records)
+    needs { flash.Flash, net.Log }
+{
+    let taken: (bool, Option<badge.memory.Memory>) = mailbox.with { mut m => {
+        m.due = false
+        let erase = m.erase
+        m.erase = false
+        (erase, std.mem.take(mut m.keep))
+    } }
+    let erase = taken.0
+    let keep = taken.1.clone()
+    if erase {
+        if flash.records.erase_phone(mut records) { erase = false }
+        else { net.Log.warn("Store: the phone is not fully erased") }
+    }
+    // A record kept after an erase waits for it: a later erase would drop it.
+    if !erase && keep is .Some(memory) {
+        if flash.records.save_memory(mut records, memory) { keep = .None }
+        else { net.Log.warn("Store: the badge memory is not saved") }
+    }
+    mailbox.with { mut m => {
+        // A newer erase replaces all that failed here, and a newer record the older one.
+        if !m.erase {
+            m.erase = erase
+            if m.keep.is_none() { m.keep = keep.clone() }
+        }
+    } }
+}
+
+/// `badge.network.Radio` of the screen side, over the mailbox.
+pub layer MailboxRadio(mailbox: view std.sync.Mutex<net.control.Mailbox>): badge.network.Radio {
+    fn on() { mailbox.with { mut m => m.on() } }
+    fn off() { mailbox.with { mut m => m.off() } }
+    fn cancel() { mailbox.with { mut m => m.cancel = true } }
+    fn request(move command: badge.network.Command) -> bool { mailbox.with { mut m => m.request(move command) } }
+    fn status() -> badge.net_state.Status { mailbox.with { mut m => m.status } }
+    fn take_scan(mut out: [badge.networks.Network; 8]) -> Option<u64> {
+        mailbox.with { mut m => {
+            let .Some(found) = std.mem.take(mut m.scan) else { return .None }
+            let count = std.num.min(found.len(), 8)
+            for i in 0..count { out[i] = found[i] }
+            .Some(count)
+        } }
+    }
+    fn saved() -> Option<badge.networks.Network> { mailbox.with { mut m => m.saved } }
+    fn update() -> badge.network.UpdateStatus { mailbox.with { mut m => m.update } }
+    fn available() -> Option<badge.release.Version> { mailbox.with { mut m => m.available } }
+    fn boot_info() -> badge.network.BootInfo {
+        mailbox.with { mut m => m.boot ?? badge.network.BootInfo { version: net.ota.current(), slot: 0, rolled_back: false, rejected: .None } }
+    }
+    fn awaiting_verdict() -> bool { mailbox.with { mut m => m.awaiting_verdict } }
+}

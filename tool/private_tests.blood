@@ -1,0 +1,26 @@
+namespace tool
+
+test "tool: a find is shown on 20 lines of 200 bytes at most" {
+    let found = std.bytes.Bytes.new()
+    for _ in 0..25 {
+        for _ in 0..250 { found.push_byte('x') }
+        found.push_byte('\n')
+    }
+    let shown = excerpt(found.view_of())
+    assert shown.len() == 20 * 201
+    assert shown[200] == '\n'
+    assert excerpt([]).is_empty()
+}
+
+test "tool: a push is read line by line, deletions left out" {
+    let zeros = "0000000000000000000000000000000000000000"
+    let commits = pushed_commits("refs/a abc123 refs/a $zeros\n(delete) $zeros refs/b def\nrefs/c 9f refs/c $zeros\nrefs/d unfinished x")
+    assert commits.len() == 2
+    assert commits[0] == "abc123"
+    assert commits[1] == "9f"
+}
+
+test "tool: only the font folder of the sheet changes" {
+    let sheet = "a\nsrc: url(\"fonts/Figtree-Variable.ttf\");\nurl(\"fonts/other\")\n"
+    assert local_font_urls(sheet) == "a\nsrc: url(\"Figtree-Variable.ttf\");\nurl(\"fonts/other\")\n"
+}

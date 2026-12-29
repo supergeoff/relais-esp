@@ -1,0 +1,167 @@
+namespace chip.power
+
+// L'IMU et les codecs pendant le repos et avant la veille profonde (`bus_task` de
+// src/bin/main/power.rs). ALDO1, qui alimente les codecs, reste allumé : l'essai sur la carte a
+// trouvé les deux lignes I2C tenues basses après une veille avec ALDO1 coupé.
+
+const ES7210: u8 = 0x40
+/// Micros, polarisation et partie analogique coupés, puis les horloges.
+const ES7210_REST: [[u8; 2]; 5] = [[0x4b, 0xff], [0x4c, 0xff], [0x40, 0xc0], [0x06, 0x07], [0x01, 0x7f]]
+/// Le redémarrage qui termine le réglage de l'ES7210, après ses horloges et son alimentation.
+const ES7210_RESTART: [[u8; 2]; 2] = [[0x00, 0x71], [0x00, 0x41]]
+const ES8311: u8 = 0x18
+/// Volume du DAC à zéro, blocs analogiques, DAC, partie numérique, horloges puis référence coupés.
+const ES8311_REST: [[u8; 2]; 6] = [[0x32, 0x00], [0x0e, 0xff], [0x12, 0x02], [0x00, 0x1f], [0x01, 0x00], [0x0d, 0xfc]]
+
+/// Les lignes du journal.
+pub service Report {
+    fn line(text: str)
+}
+
+pub layer Report.Live: Report needs { chip.Chip } {
+    fn line(text: str) {
+        chip.kernel.say(text)
+        chip.kernel.say("\n")
+    }
+}
+
+/// Les valeurs des registres avant le repos, lues une seule fois pour qu'une mauvaise remise ne soit
+/// jamais prise pour les valeurs à retrouver.
+@derive(Copy)
+pub struct Codecs {
+    pub mics: Option<[[u8; 2]; 5]> = .None
+    pub speaker: Option<[[u8; 2]; 6]> = .None
+}
+
+/// Écrit un codec au repos ; le premier refus est journalisé et arrête ses écritures.
+priv fn rest_codec(name: str, address: u8, writes: [[u8; 2]]) needs { chip.i2c.Bus, Report } {
+    for pair in writes {
+        if (try chip.i2c.Bus.write(address, [pair[0], pair[1]])) is .Err(e) {
+            Report.line("Sleep: ${name} not at rest: ${e.name()}")
+            return
+        }
+    }
+}
+
+/// La valeur actuelle d'un registre, `None` quand la lecture échoue.
+priv fn read_value(name: str, address: u8, register: u8) -> Option<u8> needs { chip.i2c.Bus, Report } {
+    let value: [u8; 1] = [0]
+    if (try chip.i2c.Bus.write_read(address, [register], mut value)) is .Err(e) {
+        Report.line("Rest: ${name} not read: ${e.name()}")
+        return .None
+    }
+    .Some(value[0])
+}
+
+priv fn read_mics() -> Option<[[u8; 2]; 5]> needs { chip.i2c.Bus, Report } {
+    let saved = ES7210_REST
+    for i in 0..5 {
+        saved[i][1] = read_value("ES7210", ES7210, saved[i][0])?
+    }
+    .Some(saved)
+}
+
+priv fn read_speaker() -> Option<[[u8; 2]; 6]> needs { chip.i2c.Bus, Report } {
+    let saved = ES8311_REST
+    for i in 0..6 {
+        saved[i][1] = read_value("ES8311", ES8311, saved[i][0])?
+    }
+    .Some(saved)
+}
+
+priv fn restore(name: str, address: u8, pair: [u8; 2]) needs { chip.i2c.Bus, Report } {
+    if (try chip.i2c.Bus.write(address, [pair[0], pair[1]])) is .Err(e) {
+        Report.line("Rest: ${name} not restored: ${e.name()}")
+    }
+}
+
+/// Le repos : l'IMU arrêtée puis les codecs parqués, ou les codecs remis, derniers registres d'abord.
+pub fn switch_codecs(mut saved: Codecs, rest: bool) needs { chip.i2c.Bus, Report } {
+    if rest {
+        if (try chip.imu.stop()) is .Err(e) {
+            Report.line("Rest: IMU power-down failed: ${e.name()}")
+        }
+        if saved.mics.is_none() { saved.mics = read_mics() }
+        if saved.mics.is_some() { rest_codec("ES7210", ES7210, ES7210_REST) }
+        if saved.speaker.is_none() { saved.speaker = read_speaker() }
+        if saved.speaker.is_some() { rest_codec("ES8311", ES8311, ES8311_REST) }
+    } else {
+        if saved.speaker is .Some(pairs) {
+            for i in 0..6 { restore("ES8311", ES8311, pairs[5 - i]) }
+        }
+        if saved.mics is .Some(pairs) {
+            for i in 0..5 { restore("ES7210", ES7210, pairs[4 - i]) }
+            for pair in ES7210_RESTART { restore("ES7210", ES7210, pair) }
+        }
+    }
+}
+
+/// Avant la veille profonde : l'IMU éteinte et les codecs au repos, sans retour.
+pub fn power_down() needs { chip.i2c.Bus, Report } {
+    Report.line(match try chip.imu.stop() {
+        .Ok(found) => if found { "Sleep: IMU in power-down" } else { "Sleep: no IMU found at 0x6B or 0x6A" },
+        .Err(e) => "Sleep: IMU power-down failed: ${e.name()}",
+    })
+    rest_codec("ES7210", ES7210, ES7210_REST)
+    rest_codec("ES8311", ES8311, ES8311_REST)
+}
+
+// --- La tâche du bus. ---
+
+const TO_REST: u32 = 1
+const TO_BACK: u32 = 2
+
+/// La tâche qui tient l'IMU et les codecs, une fois les codecs réglés.
+pub fn start_bus_task(state: u32) -> bool needs { chip.Chip } {
+    chip.kernel.task_spawn_driver(chip.Chip.entry(13), state, PRIORITY, STACK_BYTES) != 0
+}
+
+/// Parque les codecs pour le repos, ou les remet, et attend la fin 500 ms au plus ; au-delà, le
+/// travail continue sans retenir l'écran.
+pub fn codecs(state: u32, rest: bool) needs { chip.Chip } {
+    let done = chip.Chip.read(state + CODECS_DONE)
+    let _ = chip.kernel.sem_take(done, 0)
+    chip.Chip.write(state + WANT_CODECS, if rest { TO_REST } else { TO_BACK })
+    let _ = chip.kernel.sem_give(chip.Chip.read(state + ASKED))
+    if !chip.kernel.sem_take(done, CODECS_WAIT_MS) {
+        chip.kernel.say("Rest: the codecs did not answer in time\n")
+    }
+}
+
+/// Demande l'arrêt de l'IMU et des codecs, et l'attend 1 s au plus.
+fn stop_bus(state: u32) needs { chip.Chip } {
+    chip.Chip.write(state + WANT_STOP, 1)
+    let _ = chip.kernel.sem_give(chip.Chip.read(state + ASKED))
+    if !chip.kernel.sem_take(chip.Chip.read(state + STOPPED), BUS_WAIT_MS) {
+        chip.kernel.say("Sleep: the I2C shutdown did not finish in 1 s\n")
+    }
+}
+
+/// La dernière demande de codecs, effacée.
+fn take_request(state: u32) -> u32 needs { chip.Chip } {
+    let ps = chip.Chip.lock()
+    let wanted = chip.Chip.read(state + WANT_CODECS)
+    chip.Chip.write(state + WANT_CODECS, 0)
+    chip.Chip.unlock(ps)
+    wanted
+}
+
+/// `state` ne vaut 0 que dans le `main` d'essai, qui ne fait qu'émettre la tâche.
+pub fn bus_task(state: u32) needs { chip.Chip } {
+    if state == 0 { return }
+    let saved = Codecs {}
+    provide { chip.i2c.Bus.Live(chip.Chip.read(state + BUS)), Report.Live } {
+        // L'arrêt passe avant une demande de codecs, et termine la tâche.
+        while chip.Chip.read(state + WANT_STOP) == 0 {
+            let wanted = take_request(state)
+            if wanted == 0 {
+                let _ = chip.kernel.sem_take(chip.Chip.read(state + ASKED), chip.kernel.NO_TIMEOUT)
+            } else {
+                switch_codecs(mut saved, wanted == TO_REST)
+                let _ = chip.kernel.sem_give(chip.Chip.read(state + CODECS_DONE))
+            }
+        }
+        power_down()
+    }
+    let _ = chip.kernel.sem_give(chip.Chip.read(state + STOPPED))
+}

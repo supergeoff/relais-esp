@@ -1,0 +1,9 @@
+//! What the audio path fixes for the codec.
+namespace badge.tone
+
+pub const SAMPLE_RATE: u32 = 16_000
+
+/// Whether ALDO1, which powers the audio parts, is on at its voltage.
+pub fn powered(enabled: bool, mv: Option<u16>) -> bool {
+    enabled && mv == .Some(3300)
+}

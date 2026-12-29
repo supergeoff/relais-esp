@@ -1,0 +1,77 @@
+namespace chip.i2s
+
+// Les anneaux de descripteurs, sur une mémoire factice.
+
+priv fn blank(words: u64) -> Vec<std.cell.Cell<u32>> {
+    let cells: Vec<std.cell.Cell<u32>> = []
+    for _ in 0..words { cells.push(std.cell.Cell.new(0)) }
+    cells
+}
+
+/// 32 Kio à partir de 0 ; des registres, seul `IN_LINK` est gardé.
+priv layer chip.sleep.Soc.Ram: chip.sleep.Soc {
+    let cells: Vec<std.cell.Cell<u32>> = blank(8193)
+
+    fn read(at: u32) -> u32 { if at < 32768 { cells[(at / 4).to_u64()].get() } else if at == IN_LINK { cells[8192].get() } else { 0 } }
+    fn write(at: u32, value: u32) { if at < 32768 { cells[(at / 4).to_u64()].set(value) } else if at == IN_LINK { cells[8192].set(value) } }
+    fn regi2c(block: u32, host: u32, reg: u32, msb: u32, lsb: u32, data: u32) {}
+    fn delay_us(us: u32) {}
+    fn cpu_mhz(mhz: u32) {}
+}
+
+test "speaker ring: a block takes two descriptors the DMA gave back, linked after the last one" {
+    provide { chip.sleep.Soc.Ram } {
+        assert DMA_BYTES <= 32768
+        assert play(0)
+        // Tout est au DMA : pas de place.
+        assert !room(0, 0)
+        for i in 0..2u32 { write(TX_DESC + i * DESC, TX_CHUNK) }
+        assert room(0, 0)
+        let block: [u8; 1280] = [0; 1280]
+        block[0] = 1
+        block[641] = 2
+        assert push(0, 0, block) == 2
+        assert read(TX_BUF) == 1 && read(TX_BUF + 640) == 0x200
+        assert read(TX_DESC) == (TX_CHUNK | (TX_CHUNK << 12) | SUC_EOF | OWNER_DMA)
+        // Le dernier de l'anneau mène au premier rempli, et le dernier rempli termine la chaîne.
+        assert read(TX_DESC + 9 * DESC + 8) == TX_DESC
+        assert read(TX_DESC + 8) == TX_DESC + DESC
+        assert read(TX_DESC + DESC + 8) == 0
+    }
+}
+
+test "microphone ring: a filled descriptor is read in pieces then given back" {
+    provide { chip.sleep.Soc.Ram } {
+        write(IN_LINK, 1 << 20)
+        assert record(0)
+        // L'adresse et le départ, sans perdre AUTO_RET.
+        assert read(IN_LINK) == RX_DESC | (1 << 20) | (1 << 22)
+        let chunk: [u8; 512] = [0; 512]
+        let at = Cursor {}
+        assert pop(0, mut at, mut chunk) == 0
+        write(RX_DESC, RX_CHUNK | (RX_CHUNK << 12))
+        write(RX_BUF + 512, 0x04030201)
+        assert pop(0, mut at, mut chunk) == 512
+        assert at == Cursor { desc: 0, offset: 512 }
+        assert pop(0, mut at, mut chunk) == 512
+        assert chunk[0] == 1 && chunk[3] == 4
+        assert at == Cursor { desc: 1, offset: 0 }
+        assert read(RX_DESC) == (RX_CHUNK | OWNER_DMA)
+        assert read(RX_DESC + 15 * DESC + 8) == RX_DESC && read(RX_DESC + 8) == 0
+        // Une fin de bloc au milieu d'un mot : ses deux derniers octets comptent, puis le suivant.
+        write(RX_DESC + DESC, RX_CHUNK | (1022 << 12) | SUC_EOF)
+        write(RX_BUF + RX_CHUNK + 1020, 0x08070605)
+        assert pop(0, mut at, mut chunk) == 512
+        assert pop(0, mut at, mut chunk) == 510
+        assert chunk[508] == 5 && chunk[509] == 6
+        assert at == Cursor { desc: 2, offset: 0 }
+    }
+}
+
+test "silent ring: one descriptor that leads to itself, without an end of block" {
+    provide { chip.sleep.Soc.Ram } {
+        assert play_silence(0)
+        assert read(ZERO_DESC) == ZERO_BYTES | (ZERO_BYTES << 12) | OWNER_DMA
+        assert read(ZERO_DESC + 4) == ZERO_BUF && read(ZERO_DESC + 8) == ZERO_DESC
+    }
+}

@@ -1,0 +1,12 @@
+namespace tool
+
+test "tool: the chimes are, byte for byte, those of chimes.mjs" {
+    let digests = [
+        "9357f23ccbbbee3fdc6aeb8dd6e9e8497617fe8c60625a00f4e6bb64a8ebf443",
+        "a23ec704046cbfe3e92ed1440df5ed9853d706e491d652e5579c9e172a80f22f",
+        "f26f7639e826faace1a8a43f4504bac0837683715ee96c2745ca68d22e9bf9d9",
+        "87eb8a583f626bf46b92f4d6f0126102389ef3d7d0c62532271cbf6cfb87f6fe",
+    ]
+    let made = chimes()
+    for i in 0..made.len() { assert sha256_hex(chime_pcm(made[i]).view_of()) == digests[i] }
+}

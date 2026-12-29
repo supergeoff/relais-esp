@@ -1,0 +1,141 @@
+namespace chip.touch
+
+// La tâche du tactile. Elle n'alloue rien dans le tas de Blood.
+
+const RESET_PIN: u32 = 2
+const IRQ_PIN: u32 = 11
+/// Une rafale d'interruptions ne doit pas garder le bus.
+const PAUSE_MS: u32 = 1
+const TRIES: u32 = 5
+const QUEUE_DEPTH: u32 = 8
+const PRIORITY: u32 = 3
+const STACK_BYTES: u32 = 8192
+
+// Bloc de la tâche : mutex du bus, file, prêt, mot envoyé, mot reçu, sémaphore de l'interruption, table des broches.
+const BUS: u32 = 0
+const QUEUE: u32 = 4
+const READY: u32 = 8
+const SENT: u32 = 12
+const RECEIVED: u32 = 16
+const WAKE: u32 = 20
+const GPIO: u32 = 24
+
+layer Lines.Gpio: Lines needs { chip.Chip } {
+    fn reset(high: bool) { chip.Chip.write(if high { 0x60004008 } else { 0x6000400c }, 1u32 << RESET_PIN) }
+    fn wait_ms(ms: u32) { chip.kernel.sleep_ms(ms) }
+}
+
+/// Démarre la tâche sur le bus de `chip.i2c.open` et les broches de `chip.gpio.open` ; `None` sans mémoire.
+pub fn start(bus: u32, gpio: u32) -> Option<u32> needs { chip.Chip } {
+    let block = chip.kernel.calloc(28)
+    let queue = chip.kernel.queue_new(QUEUE_DEPTH, 4)
+    let wake = chip.kernel.sem_new(1, 0)
+    if block == 0 || queue == 0 || wake == 0 { return .None }
+    chip.Chip.write(block + WAKE, wake)
+    chip.Chip.write(block + GPIO, gpio)
+    chip.Chip.write(block + BUS, bus)
+    chip.Chip.write(block + QUEUE, queue)
+    if chip.kernel.task_spawn_driver(chip.Chip.entry(15), block, PRIORITY, STACK_BYTES) == 0 { return .None }
+    .Some(block)
+}
+
+/// Vrai une fois la puce initialisée (autotest).
+pub fn ready(block: u32) -> bool needs { chip.Chip } { chip.Chip.read(block + READY) != 0 }
+
+/// L'événement suivant, attendu `timeout_ms` au plus. Un seul lecteur.
+pub fn next(block: u32, timeout_ms: u32) -> Option<badge.touch.Event> needs { chip.Chip } {
+    if !chip.kernel.queue_recv(chip.Chip.read(block + QUEUE), block + RECEIVED, timeout_ms) { return .None }
+    .Some(decode_event(chip.Chip.read(block + RECEIVED)))
+}
+
+/// Un événement attend dans la file.
+pub fn pending(block: u32) -> bool needs { chip.Chip } { chip.kernel.queue_len(chip.Chip.read(block + QUEUE)) > 0 }
+
+pub fn pins() needs { chip.sleep.Soc } {
+    // Reset en sortie, haut ; interruption en entrée tirée haut.
+    chip.gpio.reset_line(RESET_PIN)
+    chip.sleep.Soc.write(0x60004028, 1u32 << IRQ_PIN)
+    chip.sleep.Soc.write(0x60009004 + IRQ_PIN * 4, (1 << 12) | (2 << 10) | (1 << 9) | (1 << 8))
+}
+
+/// Un rapport attend tant que la broche est basse, ce qui réveille aussi d'une veille légère.
+pub fn listen(table: u32, wake: u32) needs { chip.sleep.Soc } { chip.gpio.follow(table, IRQ_PIN, wake) }
+
+fn say_field(name: str, value: u32) needs { chip.Chip } {
+    chip.kernel.say(name)
+    chip.kernel.say_num(value.to_u64())
+}
+
+fn say_info(info: ChipInfo) needs { chip.Chip } {
+    chip.kernel.say("CST92xx: ")
+    chip.kernel.say(info.model_name())
+    say_field(" ChipInfo { chip_type: ", info.chip_type.to_u32())
+    say_field(", resolution_x: ", info.resolution_x.to_u32())
+    say_field(", resolution_y: ", info.resolution_y.to_u32())
+    say_field(", project_id: ", info.project_id)
+    say_field(", fw_version: ", info.fw_version)
+    say_field(", checksum: ", info.checksum)
+    chip.kernel.say(" }\n")
+}
+
+fn say_error(what: str, error: TouchError) needs { chip.Chip } {
+    chip.kernel.say(what)
+    match error {
+        TouchError.I2c(e) => chip.kernel.say(e.name()),
+        TouchError.InvalidFirmware => chip.kernel.say("InvalidFirmware"),
+        TouchError.InvalidCheckCode => chip.kernel.say("InvalidCheckCode"),
+        TouchError.InvalidChipType(kind) => say_field("InvalidChipType ", kind.to_u32()),
+    }
+    chip.kernel.say("\n")
+}
+
+/// Une résolution nulle ne donne aucun point : le tactile reste arrêté.
+pub fn ChipInfo.has_panel(info: ChipInfo) -> bool { info.resolution_x != 0 && info.resolution_y != 0 }
+
+/// Cinq essais à 100 ms d'écart : un seul raté ne prive pas le badge du tactile.
+pub fn attach() -> ChipInfo needs { chip.i2c.Bus, Lines } fails { TouchError } {
+    loop (tries: u32 = 1) {
+        let failure = try { break init()? } catch { e => e }
+        if tries == TRIES { fail failure }
+        Lines.wait_ms(100)
+        continue(tries + 1)
+    }
+}
+
+fn follow(block: u32) needs { chip.Chip, chip.i2c.Bus, Lines } {
+    let info = try { attach()? } catch {
+        e => {
+            say_error("CST92xx: initialization failed: ", e)
+            return
+        }
+    }
+    say_info(info)
+    if !info.has_panel() {
+        chip.kernel.say("CST92xx: invalid panel resolution\n")
+        return
+    }
+    chip.Chip.write(block + READY, 1)
+    let pointer = badge.touch.Pointer.new()
+    // Les rapports arrivés pendant une lecture ou une file pleine n'en font qu'un.
+    let wake = chip.Chip.read(block + WAKE)
+    let table = chip.Chip.read(block + GPIO)
+    provide { chip.sleep.Soc.Live } { listen(table, wake) }
+    while chip.kernel.sem_take(wake, chip.kernel.NO_TIMEOUT) {
+        let (event, failure) = poll(mut pointer, info)
+        if failure is .Some(e) { say_error("CST92xx: report read failed: ", .I2c(e)) }
+        if event is .Some(seen) {
+            chip.Chip.write(block + SENT, encode(seen))
+            // File pleine : la lecture du tactile attend.
+            let _ = chip.kernel.queue_send(chip.Chip.read(block + QUEUE), block + SENT, chip.kernel.NO_TIMEOUT)
+            chip.kernel.app_signal()
+        }
+        chip.kernel.sleep_ms(PAUSE_MS)
+    }
+}
+
+pub fn touch_task(block: u32) needs { chip.Chip } {
+    provide { chip.sleep.Soc.Live } { pins() }
+    provide { chip.i2c.Bus.Live(chip.Chip.read(block + BUS)), Lines.Gpio } {
+        follow(block)
+    }
+}

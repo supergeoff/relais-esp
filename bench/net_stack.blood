@@ -1,0 +1,150 @@
+namespace bench.net_stack
+
+// Trial of `net.ip.Stack` against the Linux IP stack, through a TAP device owned by a bridge
+// process. The bridge (outside the repository) talks over stdio, integers big-endian:
+//   to this program:  u8 kind, u64 now_ms, u32 length, bytes      kind 1 = frame, 2 = tick
+//   from it:          u8 1, u32 length, frame      a frame for the TAP
+//                     u8 2, u64 deadline_ms        ends the answer to one input record
+//                     u8 3, u32 length, text       a log line
+// Linux must answer DHCP and DNS (`echo.test`) and echo on TCP port 7007.
+
+const TOTAL: u64 = 1_048_576
+const PORT: u16 = 7007
+
+layer Hardware: net.Entropy needs { std.sys.Random, std.sys.Stdio } {
+    fn random_u32() -> u32 {
+        try {
+            let b: Vec<u8> = std.sys.Random.bytes(4)?
+            net.ip.get32(b, 0)
+        } catch {
+            e => {
+                // A trial only: a fixed number keeps it running.
+                std.sys.Stdio.eprintln("net_stack: random: $e")
+                1
+            }
+        }
+    }
+}
+
+@derive(Copy)
+struct Run {
+    started: u64 = 0
+    linger: u64
+    lookup: u32 = 0
+    address: u32 = 0
+    socket: u32 = 0
+    written: u64 = 0
+    received: u64 = 0
+    wrong: u64 = 0
+    finished_at: u64 = 0
+}
+
+fn record(kind: u8, data: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte(kind)
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+fn log(text: str, mut out: std.bytes.Bytes) {
+    record(3, std.bytes.of_str(text), mut out)
+}
+
+fn pattern(i: u64) -> u8 { ((i * 7) ^ (i >> 8) ^ (i >> 16)).to_u8() }
+
+fn dotted(a: u32) -> str {
+    "${a >> 24}.${(a >> 16) & 255}.${(a >> 8) & 255}.${a & 255}"
+}
+
+/// The application: DHCP, then DNS, then 1 MiB there and back, then an optional wait.
+fn step(mut r: Run, mut s: net.ip.Stack, now: u64, mut out: std.bytes.Bytes) -> bool needs { net.Entropy } {
+    if r.lookup == 0 {
+        let .Some(lease) = s.config() else { return false }
+        log("dhcp ${dotted(lease.address)}/${lease.prefix} router ${dotted(lease.router)} dns ${dotted(lease.dns)} after ${now - r.started} ms", mut out)
+        r.lookup = s.resolve("echo.test") ?? 0
+    }
+    if r.address == 0 {
+        match s.resolved(r.lookup) {
+            .Done { address } => {
+                r.address = address
+                log("dns echo.test ${dotted(address)}", mut out)
+                r.socket = s.open(address, PORT) ?? 0
+                try { s.set_timeout(r.socket, .Some(10_000))? } catch { net.ip.NoSocket { .. } => log("no socket", mut out) }
+            }
+            .Failed => r.lookup = 0,
+            .Pending => {}
+        }
+        return false
+    }
+    if r.finished_at != 0 { return now >= r.finished_at + r.linger }
+    let state: net.ip.TcpState = s.state(r.socket) ?? .Closed
+    if state == .Established && r.written < TOTAL {
+        let n: u64 = if TOTAL - r.written < 4096 { TOTAL - r.written } else { 4096 }
+        let chunk: Vec<u8> = Vec.with_capacity<u8>(n)
+        for i in 0..n { chunk.push(pattern(r.written + i)) }
+        r.written += s.write(r.socket, chunk) ?? 0
+    }
+    let got: Vec<u8> = []
+    let n: u64 = s.read(r.socket, mut got, 4096) ?? 0
+    for i in 0..n {
+        if got[i] != pattern(r.received + i) { r.wrong += 1 }
+    }
+    r.received += n
+    if r.received == TOTAL && r.written == TOTAL {
+        try { s.close(r.socket)? } catch { net.ip.NoSocket { .. } => log("no socket", mut out) }
+    }
+    let ended: net.ip.TcpEnd = s.ended(r.socket) ?? .Done
+    if state == .TimeWait || (state == .Closed && r.socket != 0) {
+        r.finished_at = now
+        log("tcp sent ${r.written} received ${r.received} wrong ${r.wrong} state $state end $ended in ${now - r.started} ms", mut out)
+    }
+    false
+}
+
+fn serve(linger: u64) -> bool needs { std.sys.Stdio, net.Entropy } fails { std.sys.IoError } {
+    let mac: [u8; 6] = [0x02, 0xBA, 0xD6, 0xE0, 0x00, 0x01]
+    let s: net.ip.Stack = net.ip.Stack.new(mac)
+    let r: Run = Run { linger }
+    let pending: Vec<u8> = []
+    loop {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in(mut chunk)? == 0 { return false }
+        net.ip.put(mut pending, chunk)
+        let at: u64 = 0
+        while at + 13 <= pending.len() {
+            let len: u64 = net.ip.get32(pending, at + 9).to_u64()
+            if at + 13 + len > pending.len() { break }
+            let kind: u8 = pending[at]
+            let now: u64 = (net.ip.get32(pending, at + 1).to_u64() << 32) | net.ip.get32(pending, at + 5).to_u64()
+            if r.started == 0 {
+                r.started = now
+                s.set_link(true, now)
+            }
+            if kind == 1 { s.receive(pending.view_of()[at + 13..at + 13 + len], now) }
+            at += 13 + len
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let over: bool = step(mut r, mut s, now, mut out)
+            for f in s.poll(now) { record(1, f, mut out) }
+            out.push_byte(2)
+            out.push_u64_be(s.next_deadline(now) ?? now + 1000)
+            std.sys.Stdio.write_out(out)?
+            if over { return r.received == TOTAL && r.wrong == 0 }
+        }
+        net.ip.drop_front(mut pending, at)
+    }
+}
+
+/// Exit status 0 when the mebibyte came back intact. The argument is the wait after it, in ms.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Random } {
+    let args: Vec<str> = std.os.args()
+    let linger: u64 = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 0 } else { 0 }
+    provide { Hardware } {
+        try {
+            if serve(linger)? { 0 } else { 1 }
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("net_stack: $e")
+                2
+            }
+        }
+    }
+}

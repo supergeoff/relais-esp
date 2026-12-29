@@ -1,0 +1,175 @@
+namespace tool
+
+/// One function of `std.crypto` whose body gives way to a call of board/gcm.blood.
+struct Swap {
+    /// Its symbol, whose end depends on its name and its types alone.
+    symbol: str
+    /// SHA-256 of the body it replaces, as `check_crypto` reads it: any change in it stops the build.
+    print: str
+    parameters: str
+    body: str
+}
+
+/// AES-GCM of `std.crypto`, which `tls` calls, computes on vectors of 256 bits: this processor has none,
+/// and Clang splits them into bytes, 6,000 instructions for each byte received. These four functions
+/// hold all of its loops. The keys and the tables that they build are read by the two others alone,
+/// so each pair agrees on its own content.
+const SWAPS: [Swap; 4] = [
+    Swap {
+        symbol: r"blood$std.crypto.aes_rk_to_planes$3a9fd1fe115e512ab672893f64bf0052"
+        print: "5ba7a149238fdecfa3332508abbc73cca8781e3d99e28569cf1e5a22b8d4b496"
+        parameters: "ptr %arg_0, i64 %arg_1, ptr %arg_2, ptr %__blame_fn, i32 %__blame_site"
+        body: "  call void @chip_gcm_keys(ptr %arg_0, i32 240, ptr %arg_2, i32 3840)\n"
+    },
+    Swap {
+        symbol: r"blood$std.crypto.aes_encrypt$b07f027210792006582ae302e36e83ad"
+        print: "4166d1813b4d50f595ab4172b9dd707555b32f773d1725e31a58eb406caf436c"
+        parameters: "ptr %arg_0, i64 %arg_1, ptr %arg_2, ptr %__blame_fn, i32 %__blame_site"
+        body: "  %rounds = trunc i64 %arg_1 to i32\n  call void @chip_gcm_encrypt(ptr %arg_0, i32 3840, i32 %rounds, ptr %arg_2, i32 256)\n"
+    },
+    Swap {
+        symbol: r"blood$std.crypto.gcm_tbl_from_h$962521537b8324c72d2bc8f74210f591"
+        print: "c6ca77753d66e140b2f1ea13e9489b7b78638265616c6f87789e25bfab25ec8d"
+        parameters: "ptr %arg_0_ptr, i64 %arg_0_len, ptr %arg_1, i64 %arg_2, ptr %__blame_fn, i32 %__blame_site"
+        body: "  %h_len = trunc i64 %arg_0_len to i32\n  %table = load ptr, ptr %arg_1, align 4\n  %table_len_at = getelementptr inbounds { ptr, i64 }, ptr %arg_1, i32 0, i32 1\n  %table_len_long = load i64, ptr %table_len_at, align 8\n  %table_len = trunc i64 %table_len_long to i32\n  call void @chip_gcm_h(ptr %arg_0_ptr, i32 %h_len, ptr %table, i32 %table_len)\n"
+    },
+    Swap {
+        symbol: r"blood$std.crypto.gcm_auth_tbl$b6ea36247f50d70f58421085eb128e9b"
+        print: "7d96fd33e8e7e1767fce69857f9579fc008b400cb6aa070de035afffe63b8061"
+        parameters: "ptr %arg_0_ptr, i64 %arg_0_len, i64 %arg_1, ptr %arg_2, ptr %arg_3_ptr, i64 %arg_3_len, ptr %arg_4_ptr, i64 %arg_4_len, ptr %arg_5, ptr %__blame_fn, i32 %__blame_site"
+        body: "  %table_len = trunc i64 %arg_0_len to i32\n  %aad_len = trunc i64 %arg_3_len to i32\n  %text_len = trunc i64 %arg_4_len to i32\n  call void @chip_gcm_tag(ptr %arg_0_ptr, i32 %table_len, ptr %arg_2, i32 16, ptr %arg_3_ptr, i32 %aad_len, ptr %arg_4_ptr, i32 %text_len, ptr %arg_5, i32 16)\n"
+    },
+]
+
+/// The functions of `std.crypto` that hold the keys or the tables of `SWAPS`, and the SHA-256 of their
+/// bodies: one that read them itself, or called `SWAPS` another way, would compute on another content.
+const HOLDERS: [(str, str); 8] = [
+    (r"blood$std.crypto.gcm_auth_sw$ec35fe5880ff48131cfaf24ad178b964", "1c07303183f580cc00c8e0ed2854d74d5fdfe4ea0005c583f136a7dfa1bed702"),
+    (r"blood$std.crypto.gcm_batch_ctr$6231761cb3dae9a28bbe2227686f9fd8", "3c68826ad219f5b4adfde270611c2604be2473188e3e3fc19df2048b415149e1"),
+    (r"blood$std.crypto.gcm_hoist_fill$99f0d9ae16014eed948f98b1e2864785", "39e90605473218c39c849503e2c5e59dce9914c50b05a6969fb044f2bc58f494"),
+    (r"blood$std.crypto.gcm_open_precomputed$6e9f4c5817e0d7f4ac58307adefd55c6", "2ab46c5482bde486a7d8b780443f48f83f36cf1937cd90ca6998839e3a46ac52"),
+    (r"blood$std.crypto.gcm_precompute_h_sw$f0334f5eec1ffd0bb480ba9266a9c593", "59759bcdb42ea606732682cb604b1278063f00e7c0b8f8fbf1cae20533853a28"),
+    (r"blood$std.crypto.gcm_seal_spans_hoisted$a67f614b078cd1343bc60e03c4123b01", "514f84801b58e290a1b3c210c18167c2efeaec932d689f33fd769eca47a10248"),
+    (r"blood$std.crypto.gcm_seal_spans_sw$20f5cee83ae519f41e3941ef36882e01", "5047e92964385c737a2ae942b441e69a4364e01167186ebad1dbe7d32cf236a7"),
+    (r"blood$std.crypto.gcm_xor_span$1e899d223600b5aa0e10ae1e2369466a", "6ae05bf9c07dc287512efb433e80ad7364d539e7590c2c57c67ff13c86334694"),
+]
+
+/// The entries of board/gcm.blood, as `body` calls them.
+const SWAP_ENTRIES: [(str, str); 4] = [
+    ("@chip_gcm_keys(", "declare void @chip_gcm_keys(ptr, i32, ptr, i32)\n"),
+    ("@chip_gcm_encrypt(", "declare void @chip_gcm_encrypt(ptr, i32, i32, ptr, i32)\n"),
+    ("@chip_gcm_h(", "declare void @chip_gcm_h(ptr, i32, ptr, i32)\n"),
+    ("@chip_gcm_tag(", "declare void @chip_gcm_tag(ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr, i32)\n"),
+]
+
+fn unknown_crypto(what: str) -> Error {
+    Error { message: "AES-GCM de Blood : $what a changé, relire SWAPS (tool/swap.blood)" }
+}
+
+/// The types and names of the parameters of a definition, without their attributes.
+fn bare_parameters(line: str) -> str {
+    let open = line.find("(") catch { NotFound => return "" }
+    let out: Vec<str> = []
+    let list = line[open + 1..arguments_end(line) - 1].clone()
+    for parameter in list.split(", ") {
+        let words = parameter.split(" ")
+        out.push("${words[0]} ${words[words.len() - 1]}")
+    }
+    std.text.join(out, ", ")
+}
+
+/// Without the numbers of the attributes and of the metadata, which depend on the rest of the module.
+fn stable(line: str) -> str {
+    if !line.contains("#") && !line.contains("!") { return line.clone() }
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let skipping = false
+    for b in std.bytes.of_str(line) {
+        if skipping && b >= '0' && b <= '9' { continue }
+        skipping = b == '#' || b == '!'
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+/// The SHA-256 expected of a function, or nothing for one that must not call `SWAPS`.
+fn known_print(name: str) -> str {
+    for swap in SWAPS { if swap.symbol == name { return swap.print.clone() } }
+    for (holder, print) in HOLDERS { if holder == name { return print.clone() } }
+    ""
+}
+
+fn calls_swap(line: str) -> bool {
+    for swap in SWAPS { if line.contains("@${swap.symbol}(") { return true } }
+    false
+}
+
+/// Refuses a function of `SWAPS` or `HOLDERS` whose body changed, and any other that calls `SWAPS`.
+fn check_crypto(text: str) fails { Error } {
+    let name = ""
+    let expected = ""
+    let body = std.bytes.Bytes.new()
+    for line in text.split("\n") {
+        if line.starts_with("define ") {
+            name = function_name(line)
+            expected = known_print(name)
+            body.clear()
+            let at = line.find("@") catch { NotFound => 0 }
+            body.push_str(stable(line[at..].clone()))
+        } else if expected.is_empty() {
+            if line.contains(" call ") && calls_swap(line) { fail unknown_crypto(name) }
+            continue
+        } else { body.push_str(stable(line)) }
+        body.push_byte('\n')
+        if line == "}" {
+            if sha256_hex(body.view_of()) != expected { fail unknown_crypto(name) }
+            expected = ""
+        }
+    }
+}
+
+/// Replaces the bodies of `SWAPS`, in their definitions and in the copies meant for inlining, and marks
+/// in `done` those it met.
+fn swap_crypto(text: str, mut done: [bool; 4]) -> str fails { Error } {
+    if !text.contains("@blood$$std.crypto.") { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1024)
+    let skipping = false
+    let called = false
+    for line in text.split("\n") {
+        if skipping {
+            if line != "}" { continue }
+            skipping = false
+        }
+        out.push_str(line)
+        out.push_byte('\n')
+        if !line.starts_with("define ") { continue }
+        let name = function_name(line)
+        for i in 0..4u64 {
+            if SWAPS[i].symbol != name { continue }
+            if !line.contains(" fastcc i8 @") || bare_parameters(line) != SWAPS[i].parameters { fail unknown_crypto(name) }
+            out.push_str(SWAPS[i].body)
+            out.push_str("  ret i8 0\n")
+            done[i] = true
+            skipping = true
+            called = true
+        }
+    }
+    if called {
+        for (entry, declaration) in SWAP_ENTRIES {
+            if !text.contains("define ccc void $entry") { out.push_str(declaration) }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// An image that holds AES-GCM must have its four functions replaced: other names or other types give
+/// them other symbols.
+fn check_swaps(modules: Vec<(str, str)>, done: [bool; 4]) fails { Error } {
+    let used = false
+    for module in modules {
+        for mark in [r"@blood$std.crypto.gcm_", r"@blood$std.crypto.aes_", r"@blood$tls_"] { used = used || module.1.contains(mark) }
+    }
+    if !used { return }
+    for i in 0..4u64 {
+        if !done[i] { fail unknown_crypto(SWAPS[i].symbol) }
+    }
+}

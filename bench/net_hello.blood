@@ -1,0 +1,86 @@
+/// Reader of `bench/cases/net-control/bonjour.jsonl`: the fields of the
+/// ClientHello of the port that must be those of the original.
+namespace bench.net_hello
+
+/// A server that listens, and hangs up.
+priv layer Deaf(sent: view std.sync.Mutex<Vec<u8>>): net.Tcp {
+    fn resolve(host: str, deadline: u64) -> net.https.Resolved { .Address(1) }
+    fn connect(address: u32, deadline: u64) -> net.https.Dialed { .Open }
+    fn send(data: [u8], deadline: u64) -> bool {
+        sent.with { mut s => for b in data { s.push(b) } }
+        true
+    }
+    fn receive(mut into: Vec<u8>, max: u64, deadline: u64) -> net.https.Received { .End }
+    fn close() {}
+    fn abort() {}
+}
+
+priv layer Stopped: net.Clock {
+    fn now_ms() -> u64 { 0 }
+}
+
+priv layer Fixed: net.Entropy {
+    fn random_u32() -> u32 { 0x5ca1ab1e }
+}
+
+/// Bytes taken one after the other. Past the end, `short` stays true.
+priv struct Reader {
+    data: Vec<u8>
+    at: u64 = 0
+    short: bool = false
+}
+
+priv fn Reader.take(mut r: Reader, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in r.at..r.at + n { if i < r.data.len() { out.push(r.data[i]) } else { r.short = true } }
+    r.at += n
+    out
+}
+
+/// A length of `width` bytes, then as many bytes.
+priv fn Reader.sized(mut r: Reader, width: u64) -> Vec<u8> {
+    let n: u64 = 0
+    for b in r.take(width) { n = n * 256 + b.to_u64() }
+    r.take(n)
+}
+
+priv fn hex(bytes: Vec<u8>) -> str { bench.case.hex(bytes.view_of()) }
+
+pub fn run(c: bench.case.Case) -> Option<str> {
+    let host = bench.case.member(c.input, "host").as_str().unwrap_or("")
+    let sent: std.sync.Mutex<Vec<u8>> = std.sync.Mutex.new([])
+    let wire: std.sync.Mutex<net.https.Wire> = std.sync.Mutex.new(net.https.Wire.new())
+    let root = net.https_time.roots().anchors[0].clone()
+    let hung_up = provide { Deaf(sent), Stopped, Fixed, net.https.TlsDialer(wire) } {
+        net.https.Dialer.handshake(host, root, .Some(1_788_000_000), 10_000) is .Refused { .. }
+    }
+    net.https.retire_wire(wire.into_inner())
+    let written = sent.into_inner()
+    if !hung_up { return .Some("poignée de main sans serveur") }
+    let record = Reader { data: written }
+    if hex(record.take(1)) != "16" { return .Some("pas un enregistrement de poignée de main") }
+    let _ = record.take(2)
+    let message = Reader { data: record.sized(2) }
+    if hex(message.take(1)) != "01" { return .Some("pas un ClientHello") }
+    let r = Reader { data: message.sized(3) }
+    let field = bench.case.member(c.input, "field").as_str().unwrap_or("")
+    let got: Option<str> = .None
+    let version = hex(r.take(2))
+    if field == "version" { got = .Some(version) }
+    let _ = r.take(32)
+    let _ = r.sized(1)
+    let _ = r.sized(2)
+    let _ = r.sized(1)
+    let extensions = Reader { data: r.sized(2) }
+    let alpn = "none"
+    while extensions.at < extensions.data.len() && !extensions.short {
+        let kind = hex(extensions.take(2))
+        let body = hex(extensions.sized(2))
+        if kind == "0010" { alpn = body.clone() }
+        if kind == field { got = .Some(body) }
+    }
+    if record.short || message.short || r.short || extensions.short { return .Some("ClientHello tronqué") }
+    if field == "alpn" { got = .Some(alpn) }
+    let .Some(text) = got else { return .Some("champ $field absent") }
+    bench.case.diff(c.output, std.json.Value.Str(text))
+}

@@ -1,0 +1,293 @@
+// The tests of badge-relay.test.mjs, on the bridge: what it asks to do is what reaches the socket.
+//
+// The crash of the badge of the page has no counterpart here: the badge and the link are one
+// program, and `stop` asks to close the socket before it tells the badge.
+namespace sim.bridge
+
+/// What went on the wire: the type of a text, or "voice <turn> <samples>".
+fn wire(acts: Vec<Act>) -> Vec<str> {
+    let out: Vec<str> = []
+    for act in acts {
+        match act {
+            .Text(text) => out.push(kind_of(text).0.clone())
+            .Voice(frame) => {
+                let turn = std.bytes.load_u32_le(frame.view_of(), 0)
+                out.push("voice $turn ${(frame.len() - 4) / 2}")
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn states(acts: Vec<Act>) -> Vec<str> {
+    let out: Vec<str> = []
+    for act in acts {
+        if act is .State(state) { out.push(state.clone()) }
+    }
+    out
+}
+
+fn timers(acts: Vec<Act>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for act in acts {
+        if act is .Timer(ms) { out.push(ms) }
+    }
+    out
+}
+
+fn sockets(acts: Vec<Act>) -> u64 {
+    let count: u64 = 0
+    for act in acts {
+        if act is .Socket(_) { count += 1 }
+    }
+    count
+}
+
+fn say(kind: str, turn: u32) -> str {
+    "{\"type\":\"$kind\",\"turn\":$turn}"
+}
+
+fn block(length: u64) -> Vec<f32> {
+    Vec.filled(length, 0.5)
+}
+
+struct Run {
+    b: Bridge
+    acts: Vec<Act> = []
+}
+
+/// A started bridge whose socket is not open yet.
+fn started() -> Run {
+    let r = Run { b: Bridge.new("s-1") }
+    r.b.start(mut r.acts)
+    r
+}
+
+fn opened() -> Run {
+    let r = started()
+    r.b.opened(mut r.acts)
+    r
+}
+
+fn Run.pump(mut r: Run, takes: Vec<str>) {
+    r.b.pump(takes, mut r.acts)
+}
+
+fn Run.voice(mut r: Run, turn: u32, length: u64) {
+    let samples = block(length)
+    r.b.voice(turn, samples.view_of(), mut r.acts)
+}
+
+test "a voice frame is the turn then 16-bit samples" {
+    let frame = voice_frame(0x01020304, [0.0, 1.0, -1.0, 2.0])
+    let want: Vec<u8> = [4, 3, 2, 1, 0, 0, 0xff, 0x7f, 0, 0x80, 0xff, 0x7f]
+    assert frame == want
+}
+
+test "hello leaves first and messages of the relay reach the badge" {
+    let r = started()
+    assert r.acts[1] is .Socket(url) && url == "ws://127.0.0.1:8766/badge"
+    r.b.opened(mut r.acts)
+    assert r.acts[2] is .Text(hello) && hello == "{\"type\":\"hello\",\"version\":1,\"session\":\"s-1\"}"
+    r.b.message("{\"type\":\"link\",\"on\":true}", mut r.acts)
+    assert r.acts[r.acts.len() - 1] is .Receive(text) && text == "{\"type\":\"link\",\"on\":true}"
+    let want: Vec<str> = ["connecting", "open"]
+    assert states(r.acts) == want
+}
+
+test "send waits for the last block of the voice" {
+    let r = opened()
+    r.b.begin(1)
+    r.pump([say("start", 1)])
+    r.voice(1, 4)
+    r.pump([say("send", 1), say("mute", 1)])
+    let first: Vec<str> = ["hello", "start", "voice 1 4"]
+    assert wire(r.acts) == first
+    r.voice(1, 2)
+    r.b.end(1)
+    r.pump([])
+    let all: Vec<str> = ["hello", "start", "voice 1 4", "voice 1 2", "send", "mute"]
+    assert wire(r.acts) == all
+}
+
+test "the voice of a dictated answer leaves between dictate and send" {
+    let r = opened()
+    r.b.begin(1)
+    r.pump([say("dictate", 1)])
+    r.voice(1, 4)
+    r.pump([say("send", 1)])
+    r.b.end(1)
+    r.pump([])
+    let want: Vec<str> = ["hello", "dictate", "voice 1 4", "send"]
+    assert wire(r.acts) == want
+}
+
+test "voice is kept until dictate leaves" {
+    let r = opened()
+    r.b.begin(1)
+    r.voice(1, 4)
+    let before: Vec<str> = ["hello"]
+    assert wire(r.acts) == before
+    r.pump([say("dictate", 1)])
+    let want: Vec<str> = ["hello", "dictate", "voice 1 4"]
+    assert wire(r.acts) == want
+}
+
+test "kept voice leaves between start and send when the link returns" {
+    let r = started()
+    r.b.begin(1)
+    r.voice(1, 4)
+    r.b.end(1)
+    r.b.opened(mut r.acts)
+    r.pump(["{\"type\":\"output\"}", say("start", 1), say("send", 1)])
+    let want: Vec<str> = ["hello", "output", "start", "voice 1 4", "send"]
+    assert wire(r.acts) == want
+}
+
+test "voice of an abandoned turn never leaves" {
+    let r = started()
+    r.b.begin(1)
+    r.voice(1, 4)
+    r.b.end(1)
+    r.b.begin(2)
+    r.voice(2, 2)
+    r.b.end(2)
+    r.b.opened(mut r.acts)
+    r.pump([say("start", 2)])
+    let want: Vec<str> = ["hello", "start", "voice 2 2"]
+    assert wire(r.acts) == want
+
+    let dropped = started()
+    dropped.b.begin(1)
+    dropped.voice(1, 4)
+    dropped.b.opened(mut dropped.acts)
+    dropped.pump([say("discard", 1), say("start", 1)])
+    let none: Vec<str> = ["hello", "discard", "start"]
+    assert wire(dropped.acts) == none
+}
+
+test "thirty seconds of voice are kept at most" {
+    let r = started()
+    r.b.begin(1)
+    for _ in 0..40 { r.voice(1, 16_000) }
+    r.b.opened(mut r.acts)
+    r.pump([say("start", 1)])
+    // hello, start, then the thirty blocks.
+    assert wire(r.acts).len() == 32
+}
+
+test "send waits 200 ms at most for a last block that does not come" {
+    let r = opened()
+    r.b.begin(1)
+    r.b.closing(1, 0, mut r.acts)
+    r.pump([say("start", 1), say("send", 1)])
+    let waiting: Vec<str> = ["hello", "start"]
+    assert wire(r.acts) == waiting
+    let delays: Vec<u64> = [200]
+    assert timers(r.acts) == delays
+    r.b.due(199, mut r.acts)
+    r.pump([])
+    assert wire(r.acts) == waiting
+    r.b.due(200, mut r.acts)
+    r.pump([])
+    let want: Vec<str> = ["hello", "start", "send"]
+    assert wire(r.acts) == want
+}
+
+test "no block of a discarded turn leaves" {
+    let r = opened()
+    r.b.begin(1)
+    r.pump([say("start", 1), say("discard", 1)])
+    r.voice(1, 4)
+    let want: Vec<str> = ["hello", "start", "discard"]
+    assert wire(r.acts) == want
+}
+
+test "voice of a take cut by the link does not go out on the next socket" {
+    let r = opened()
+    r.b.begin(1)
+    r.pump([say("start", 1)])
+    r.b.closed(1006, 0, mut r.acts)
+    r.b.due(2_000, mut r.acts)
+    r.acts.clear()
+    r.b.opened(mut r.acts)
+    r.voice(1, 4)
+    let want: Vec<str> = ["hello"]
+    assert wire(r.acts) == want
+}
+
+test "stopping closes the socket before the badge hears of it" {
+    let r = opened()
+    r.acts.clear()
+    r.b.stop(mut r.acts)
+    assert r.acts[0] is .Close
+    assert r.acts[1] is .Link(false)
+    assert !r.b.is_open()
+}
+
+test "a lost link tells the badge and tries again two seconds later" {
+    let r = opened()
+    r.acts.clear()
+    r.b.closed(1006, 0, mut r.acts)
+    assert r.acts[0] is .Link(false)
+    let down: Vec<str> = ["down"]
+    assert states(r.acts) == down
+    let delays: Vec<u64> = [2_000]
+    assert timers(r.acts) == delays
+    r.acts.clear()
+    r.b.due(2_000, mut r.acts)
+    assert sockets(r.acts) == 1
+    // The notice stays while the next try is under way.
+    assert states(r.acts).is_empty()
+    r.b.opened(mut r.acts)
+    let open: Vec<str> = ["open"]
+    assert states(r.acts) == open
+}
+
+test "after 4001 and 4002 the page tries again only when asked" {
+    let finals: Vec<(u16, str)> = [(4001, "version"), (4002, "replaced")]
+    for given in finals {
+        let r = opened()
+        r.acts.clear()
+        r.b.closed(given.0, 0, mut r.acts)
+        let want: Vec<str> = [given.1.clone()]
+        assert states(r.acts) == want
+        assert timers(r.acts).is_empty()
+        r.acts.clear()
+        r.b.start(mut r.acts)
+        assert sockets(r.acts) == 1
+    }
+}
+
+test "stopping closes the socket without another try" {
+    let r = opened()
+    r.b.closed(1006, 0, mut r.acts)
+    r.acts.clear()
+    r.b.stop(mut r.acts)
+    r.b.due(10_000, mut r.acts)
+    assert sockets(r.acts) == 0
+    assert timers(r.acts).is_empty()
+}
+
+test "positive and negative samples use their own full scale" {
+    let frame = voice_frame(1, [0.5, -0.5])
+    let want: Vec<u8> = [1, 0, 0, 0, 0xff, 0x3f, 0x00, 0xc0]
+    assert frame == want
+}
+
+test "nothing is taken from the badge without an open socket" {
+    let r = started()
+    r.acts.clear()
+    r.pump([say("replay", 0)])
+    assert r.acts.is_empty()
+    r.b.opened(mut r.acts)
+    r.b.closed(1006, 0, mut r.acts)
+    r.acts.clear()
+    r.pump([say("replay", 0)])
+    assert r.acts.is_empty()
+    r.b.opened(mut r.acts)
+    r.acts.clear()
+    r.pump([])
+    assert r.acts.is_empty()
+}

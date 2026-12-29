@@ -1,0 +1,610 @@
+namespace net.ip
+
+// The client half of TCP with the timers of `smoltcp` 0.13 as the badge ran it: no congestion
+// control, no keep-alive, delayed ACK, Nagle, go-back-N on loss, one SACK block per early segment.
+pub const TCP_BUFFER: u64 = 4096
+const MSS: u64 = 1460
+const DEFAULT_MSS: u64 = 536
+const RTO_INITIAL_MS: u64 = 1_000
+const RTO_MIN_MS: u64 = 1_000
+const RTO_MAX_MS: u64 = 60_000
+const ACK_DELAY_MS: u64 = 10
+const TIME_WAIT_MS: u64 = 10_000
+const CHALLENGE_MS: u64 = 1_000
+/// Separate runs of early bytes kept until the hole before them is filled.
+const MAX_RUNS: u64 = 4
+
+pub const FIN: u8 = 1
+pub const SYN: u8 = 2
+pub const RST: u8 = 4
+pub const PSH: u8 = 8
+pub const ACK: u8 = 16
+
+@derive(Copy, Eq, Show)
+pub enum TcpState {
+    Closed
+    SynSent
+    Established
+    FinWait1
+    FinWait2
+    CloseWait
+    Closing
+    LastAck
+    TimeWait
+}
+
+/// Why a socket is closed.
+@derive(Copy, Eq, Show)
+pub enum TcpEnd {
+    Open
+    /// Both sides closed, or this side gave the connection up.
+    Done
+    /// The peer sent a reset.
+    Reset
+    /// Nothing came from the peer for the socket timeout.
+    TimedOut
+    /// The address of the badge went away.
+    NoAddress
+}
+
+/// Early bytes held by the receiver, `right` excluded.
+@derive(Copy, Eq, Show)
+pub struct Sack {
+    pub left: u32
+    pub right: u32
+}
+
+pub struct Segment {
+    pub seq: u32
+    pub ack: u32
+    pub flags: u8
+    pub window: u16
+    /// MSS option, 0 to leave it out.
+    pub mss: u16
+    /// SACK-permitted option, only in a SYN.
+    pub sack_ok: bool = false
+    pub sack: Option<Sack> = .None
+    pub data: Vec<u8>
+}
+
+/// Bytes that arrived ahead of the next expected one.
+pub struct Run {
+    pub seq: u32
+    pub data: Vec<u8>
+}
+
+pub struct Tcb {
+    pub used: bool = false
+    pub id: u32 = 0
+    pub state: TcpState = .Closed
+    pub end: TcpEnd = .Open
+    pub local_ip: u32 = 0
+    pub local_port: u16 = 0
+    pub remote_ip: u32 = 0
+    pub remote_port: u16 = 0
+    pub iss: u32 = 0
+    /// Oldest unacknowledged, next to send and highest ever sent sequence numbers.
+    pub una: u32 = 0
+    pub nxt: u32 = 0
+    pub max: u32 = 0
+    pub peer_window: u64 = 0
+    pub peer_mss: u64 = 536
+    pub tx: Vec<u8> = []
+    pub rx: Vec<u8> = []
+    pub runs: Vec<Run> = []
+    pub rcv_nxt: u32 = 0
+    pub peer_fin: Option<u32> = .None
+    pub fin_queued: bool = false
+    pub srtt: u64 = 0
+    pub rttvar: u64 = 0
+    pub measured: bool = false
+    pub rto: u64 = RTO_INITIAL_MS
+    pub backoffs: u64 = 0
+    pub sample_at: Option<u64> = .None
+    pub sample_seq: u32 = 0
+    pub retransmit_at: Option<u64> = .None
+    pub probe_at: Option<u64> = .None
+    pub probe_delay: u64 = 0
+    pub ack_at: Option<u64> = .None
+    /// The peer reads SACK blocks.
+    pub sack_ok: bool = false
+    /// An ACK without data is due, since only that one carries a SACK block.
+    pub bare_ack: bool = false
+    /// Start of the last segment accepted: its run is the one to report.
+    pub heard_seq: u32 = 0
+    pub close_at: Option<u64> = .None
+    pub challenge_after: u64 = 0
+    pub dup_acks: u64 = 0
+    pub last_ack: u32 = 0
+    pub advertised: u64 = 0
+    pub timeout: Option<u64> = .None
+    pub heard_at: Option<u64> = .None
+    /// A reset owed to the peer after an abort.
+    pub send_rst: bool = false
+}
+
+pub fn seq_add(a: u32, n: u64) -> u32 { a.wrapping_add(n.to_u32()) }
+
+pub fn seq_lt(a: u32, b: u32) -> bool { a.wrapping_sub(b).to_i32() < 0 }
+
+pub fn seq_le(a: u32, b: u32) -> bool { a.wrapping_sub(b).to_i32() <= 0 }
+
+/// Distance from `from` to `to`, for `from <= to`.
+fn seq_diff(to: u32, from: u32) -> u64 { to.wrapping_sub(from).to_u64() }
+
+/// Removes the first `n` bytes.
+pub fn drop_front(mut v: Vec<u8>, n: u64) {
+    let len: u64 = v.len()
+    if n >= len {
+        v.clear()
+        return
+    }
+    for i in n..len { v[i - n] = v[i] }
+    v.truncate(len - n)
+}
+
+fn window(k: Tcb) -> u64 { TCP_BUFFER - k.rx.len() }
+
+pub fn Tcb.connect(mut k: Tcb, iss: u32) {
+    k.state = .SynSent
+    k.iss = iss
+    k.una = iss
+    k.nxt = iss
+    k.max = iss
+}
+
+/// Queues up to the free room of the send buffer and returns how much was taken.
+pub fn Tcb.write(mut k: Tcb, data: [u8]) -> u64 {
+    if (k.state != .Established && k.state != .CloseWait) || k.fin_queued { return 0 }
+    let room: u64 = TCP_BUFFER - k.tx.len()
+    let n: u64 = if data.len() < room { data.len() } else { room }
+    // The socket timeout counts from the first send after a quiet time.
+    if n > 0 && k.tx.len() == 0 { k.heard_at = .None }
+    put(mut k.tx, data[0..n])
+    // Nothing else would ask the peer for its window if the update that reopens it is lost.
+    if n > 0 && k.peer_window == 0 && k.probe_at.is_none() {
+        k.probe_delay = k.rto
+        k.probe_at = .Some(0)
+    }
+    n
+}
+
+pub fn Tcb.read(mut k: Tcb, mut into: Vec<u8>, max: u64) -> u64 {
+    let n: u64 = if k.rx.len() < max { k.rx.len() } else { max }
+    for i in 0..n { into.push(k.rx[i]) }
+    drop_front(mut k.rx, n)
+    n
+}
+
+/// The peer closed its side and everything before it was read.
+pub fn Tcb.at_eof(k: Tcb) -> bool {
+    k.rx.len() == 0 && (k.state == .CloseWait || k.state == .Closing || k.state == .LastAck
+        || k.state == .TimeWait || (k.state == .Closed && k.end == .Done))
+}
+
+fn finish(mut k: Tcb, end: TcpEnd) {
+    k.state = .Closed
+    k.end = end
+    k.tx.clear()
+    k.runs.clear()
+    k.retransmit_at = .None
+    k.probe_at = .None
+    k.ack_at = .None
+    k.bare_ack = false
+    k.close_at = .None
+}
+
+pub fn Tcb.close(mut k: Tcb) {
+    match k.state {
+        .SynSent => finish(mut k, .Done),
+        .Established => {
+            k.fin_queued = true
+            k.state = .FinWait1
+        }
+        .CloseWait => {
+            k.fin_queued = true
+            k.state = .LastAck
+        }
+        _ => {}
+    }
+}
+
+/// Closes at once; one reset goes to the peer.
+pub fn Tcb.abort(mut k: Tcb, end: TcpEnd) {
+    if k.state == .Closed { return }
+    finish(mut k, end)
+    k.send_rst = true
+}
+
+/// Timers that run even when the peer cannot be reached.
+pub fn Tcb.expire(mut k: Tcb, now: u64) {
+    if k.state == .Closed { return }
+    if k.close_at is .Some(t) && now >= t {
+        finish(mut k, .Done)
+        return
+    }
+    if k.timeout is .Some(limit) {
+        if k.heard_at is .Some(at) {
+            if now >= at + limit { k.abort(.TimedOut) }
+        } else {
+            k.heard_at = .Some(now)
+        }
+    }
+}
+
+fn sample_rtt(mut k: Tcb, rtt: u64) {
+    if k.measured {
+        let diff: u64 = if k.srtt > rtt { k.srtt - rtt } else { rtt - k.srtt }
+        k.rttvar = (k.rttvar * 3 + diff + 3) / 4
+        k.srtt = (k.srtt * 7 + rtt + 7) / 8
+    } else {
+        k.measured = true
+        k.srtt = rtt
+        k.rttvar = rtt / 2
+    }
+    let margin: u64 = if k.rttvar * 4 > 5 { k.rttvar * 4 } else { 5 }
+    let rto: u64 = k.srtt + margin
+    k.rto = if rto < RTO_MIN_MS { RTO_MIN_MS } else if rto > RTO_MAX_MS { RTO_MAX_MS } else { rto }
+    k.backoffs = 0
+}
+
+fn challenge(mut k: Tcb, now: u64) {
+    if now < k.challenge_after { return }
+    k.challenge_after = now + CHALLENGE_MS
+    k.ack_at = .Some(now)
+}
+
+/// Keeps `data` at `offset` bytes after `rcv_nxt`, merged with the runs it touches.
+fn store_run(mut k: Tcb, seq: u32, data: [u8]) {
+    let lo: u64 = seq_diff(seq, k.rcv_nxt)
+    let hi: u64 = lo + data.len()
+    let start: u64 = lo
+    let stop: u64 = hi
+    let touched: u64 = 0
+    for r in k.runs {
+        let a: u64 = seq_diff(r.seq, k.rcv_nxt)
+        let b: u64 = a + r.data.len()
+        if a <= hi && b >= lo {
+            if a < start { start = a }
+            if b > stop { stop = b }
+            touched += 1
+        }
+    }
+    if touched == 0 && k.runs.len() >= MAX_RUNS { return }
+    let merged: Vec<u8> = Vec.filled<u8>(stop - start, 0)
+    let kept: Vec<Run> = []
+    while k.runs.len() > 0 {
+        let .Ok(r) = try k.runs.pop() else { break }
+        let a: u64 = seq_diff(r.seq, k.rcv_nxt)
+        if a <= hi && a + r.data.len() >= lo {
+            for i in 0..r.data.len() { merged[a - start + i] = r.data[i] }
+        } else {
+            kept.push(move r)
+        }
+    }
+    for i in 0..data.len() { merged[lo - start + i] = data[i] }
+    kept.push(Run { seq: seq_add(k.rcv_nxt, start), data: move merged })
+    k.runs = move kept
+}
+
+/// Moves the run that starts at `rcv_nxt`, if the hole before it closed.
+fn drain_runs(mut k: Tcb) {
+    let kept: Vec<Run> = []
+    while k.runs.len() > 0 {
+        let .Ok(r) = try k.runs.pop() else { break }
+        if seq_le(r.seq, k.rcv_nxt) {
+            let skip: u64 = seq_diff(k.rcv_nxt, r.seq)
+            if skip < r.data.len() {
+                put(mut k.rx, r.data[skip..r.data.len()])
+                k.rcv_nxt = seq_add(k.rcv_nxt, r.data.len() - skip)
+            }
+        } else {
+            kept.push(move r)
+        }
+    }
+    k.runs = move kept
+}
+
+fn input_syn_sent(mut k: Tcb, s: Segment, now: u64) -> Option<Segment> {
+    let has_ack: bool = (s.flags & ACK) != 0
+    if has_ack && s.ack != seq_add(k.iss, 1) {
+        if (s.flags & RST) != 0 { return .None }
+        return .Some(Segment { seq: s.ack, ack: 0, flags: RST, window: 0, mss: 0, data: [] })
+    }
+    if (s.flags & RST) != 0 {
+        if has_ack { finish(mut k, .Reset) }
+        return .None
+    }
+    // A SYN without ACK would be a simultaneous open, which a client of HTTPS never meets.
+    if (s.flags & SYN) == 0 || !has_ack { return .None }
+    k.rcv_nxt = seq_add(s.seq, 1)
+    k.una = s.ack
+    k.nxt = s.ack
+    k.max = s.ack
+    k.last_ack = s.ack
+    k.peer_window = s.window.to_u64()
+    k.sack_ok = s.sack_ok
+    let mss: u64 = if s.mss == 0 { DEFAULT_MSS } else { s.mss.to_u64() }
+    k.peer_mss = if mss > MSS { MSS } else { mss }
+    if k.sample_at is .Some(at) { sample_rtt(mut k, now - at) }
+    k.sample_at = .None
+    k.retransmit_at = .None
+    k.heard_at = .Some(now)
+    k.state = .Established
+    k.ack_at = .Some(now)
+    .None
+}
+
+/// Handles one segment for this socket. The result is an immediate reset, when one is due.
+pub fn Tcb.input(mut k: Tcb, s: Segment, now: u64) -> Option<Segment> {
+    if k.state == .Closed { return .None }
+    if k.state == .SynSent { return input_syn_sent(mut k, s, now) }
+
+    let len: u64 = s.data.len() + (if (s.flags & FIN) != 0 { 1 } else { 0 })
+    let win: u64 = window(k)
+    let right: u32 = seq_add(k.rcv_nxt, win)
+    // A FIN alone needs no room: it is taken even when the receive buffer is full.
+    let acceptable: bool = if s.data.len() == 0 {
+        s.seq == k.rcv_nxt || (seq_le(k.rcv_nxt, s.seq) && seq_lt(s.seq, right))
+    } else {
+        win > 0 && seq_lt(k.rcv_nxt, seq_add(s.seq, len)) && seq_lt(s.seq, right)
+    }
+    if (s.flags & RST) != 0 {
+        if acceptable { finish(mut k, .Reset) }
+        return .None
+    }
+    if !acceptable {
+        // A repeated FIN restarts TIME-WAIT, or the peer would never get its ACK.
+        if k.state == .TimeWait && (s.flags & FIN) != 0 { k.close_at = .Some(now + TIME_WAIT_MS) }
+        challenge(mut k, now)
+        return .None
+    }
+    if (s.flags & SYN) != 0 {
+        challenge(mut k, now)
+        return .None
+    }
+    if (s.flags & ACK) == 0 { return .None }
+    if seq_lt(k.max, s.ack) {
+        challenge(mut k, now)
+        return .None
+    }
+    if seq_lt(s.ack, k.una) && seq_diff(k.una, s.ack) > TCP_BUFFER * 16 { return .None }
+    k.heard_at = .Some(now)
+
+    let new_window: u64 = s.window.to_u64()
+    if seq_le(k.una, s.ack) {
+        let window_changed: bool = new_window != k.peer_window
+        k.peer_window = new_window
+        let acked: u64 = seq_diff(s.ack, k.una)
+        if acked > 0 {
+            // The FIN takes the sequence number after the last byte.
+            let fin_acked: bool = k.fin_queued && acked > k.tx.len()
+            drop_front(mut k.tx, acked)
+            k.una = s.ack
+            if seq_lt(k.nxt, k.una) { k.nxt = k.una }
+            if k.sample_at is .Some(at) && seq_le(k.sample_seq, s.ack) {
+                sample_rtt(mut k, now - at)
+                k.sample_at = .None
+            }
+            k.retransmit_at = if k.una == k.max { .None } else { .Some(now + k.rto) }
+            k.dup_acks = 0
+            if fin_acked {
+                k.fin_queued = false
+                match k.state {
+                    .FinWait1 => k.state = .FinWait2,
+                    .Closing => {
+                        k.state = .TimeWait
+                        k.close_at = .Some(now + TIME_WAIT_MS)
+                    }
+                    .LastAck => {
+                        finish(mut k, .Done)
+                        return .None
+                    }
+                    _ => {}
+                }
+            }
+        } else if s.data.len() == 0 && s.ack == k.last_ack && seq_lt(s.ack, k.nxt) && !window_changed {
+            k.dup_acks += 1
+            if k.dup_acks == 3 {
+                k.nxt = k.una
+                k.sample_at = .None
+                k.retransmit_at = .None
+            }
+        } else {
+            k.dup_acks = 0
+        }
+        k.last_ack = s.ack
+    }
+    if k.peer_window > 0 || k.tx.len() == 0 {
+        // Without data there is nothing to probe with, and a FIN needs no window.
+        k.probe_at = .None
+    } else if k.probe_at.is_none() {
+        k.probe_delay = k.rto
+        k.probe_at = .Some(now + k.rto)
+        k.retransmit_at = .None
+        k.nxt = k.una
+    }
+
+    if k.state == .TimeWait || k.state == .CloseWait || k.state == .LastAck || k.state == .Closing {
+        return .None
+    }
+    if s.data.len() > 0 {
+        let skip: u64 = if seq_lt(s.seq, k.rcv_nxt) { seq_diff(k.rcv_nxt, s.seq) } else { 0 }
+        if skip < s.data.len() {
+            let seq: u32 = seq_add(s.seq, skip)
+            let room: u64 = seq_diff(right, seq)
+            let avail: u64 = s.data.len() - skip
+            let n: u64 = if avail < room { avail } else { room }
+            if n > 0 {
+                let early: bool = seq != k.rcv_nxt || k.runs.len() > 0
+                k.heard_seq = seq
+                if early {
+                    store_run(mut k, seq, s.data[skip..skip + n])
+                    drain_runs(mut k)
+                    k.bare_ack = true
+                } else {
+                    put(mut k.rx, s.data[skip..skip + n])
+                    k.rcv_nxt = seq_add(k.rcv_nxt, n)
+                }
+                // An early or hole-filling segment is acknowledged at once, so the peer sees
+                // the duplicate ACKs that trigger its fast retransmit.
+                k.ack_at = if early || k.ack_at.is_some() { .Some(now) } else { .Some(now + ACK_DELAY_MS) }
+            }
+        }
+    }
+    if (s.flags & FIN) != 0 { k.peer_fin = .Some(seq_add(s.seq, s.data.len())) }
+    if k.peer_fin is .Some(at) && at == k.rcv_nxt {
+        k.peer_fin = .None
+        k.rcv_nxt = seq_add(k.rcv_nxt, 1)
+        k.ack_at = .Some(now)
+        match k.state {
+            .Established => k.state = .CloseWait,
+            .FinWait1 => k.state = .Closing,
+            .FinWait2 => {
+                k.state = .TimeWait
+                k.close_at = .Some(now + TIME_WAIT_MS)
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// The run that holds the last accepted segment, or the one nearest to the hole.
+fn sack_block(k: Tcb) -> Option<Sack> {
+    let best: Option<Sack> = .None
+    let nearest: u64 = 0
+    for r in k.runs {
+        let block: Sack = Sack { left: r.seq, right: seq_add(r.seq, r.data.len()) }
+        if seq_le(block.left, k.heard_seq) && seq_lt(k.heard_seq, block.right) { return .Some(block) }
+        let ahead: u64 = seq_diff(r.seq, k.rcv_nxt)
+        if best.is_none() || ahead < nearest {
+            best = .Some(block)
+            nearest = ahead
+        }
+    }
+    best
+}
+
+fn emit(mut k: Tcb, mut out: Vec<Segment>, seq: u32, flags: u8, move data: Vec<u8>) {
+    let syn: bool = (flags & SYN) != 0
+    let win: u64 = window(k)
+    out.push(Segment {
+        seq,
+        ack: if (flags & ACK) != 0 { k.rcv_nxt } else { 0 },
+        flags,
+        window: win.to_u16(),
+        mss: if syn { MSS.to_u16() } else { 0 },
+        sack_ok: syn,
+        sack: if k.sack_ok && flags == ACK && data.len() == 0 { sack_block(k) } else { .None },
+        data: move data,
+    })
+    if (flags & ACK) != 0 {
+        k.ack_at = .None
+        k.bare_ack = false
+        k.advertised = win
+    }
+}
+
+fn part(v: Vec<u8>, from: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in from..from + n { out.push(v[i]) }
+    out
+}
+
+/// The segments due now. Called only when the peer can be reached, so nothing is lost unsent.
+pub fn Tcb.poll(mut k: Tcb, now: u64, mut out: Vec<Segment>) {
+    if k.send_rst {
+        k.send_rst = false
+        emit(mut k, mut out, k.nxt, RST | ACK, [])
+        return
+    }
+    if k.state == .Closed { return }
+    if k.retransmit_at is .Some(t) && now >= t {
+        k.retransmit_at = .None
+        k.nxt = k.una
+        k.sample_at = .None
+        k.rto = if k.rto * 2 > RTO_MAX_MS { RTO_MAX_MS } else { k.rto * 2 }
+        k.backoffs += 1
+        if k.backoffs >= 3 {
+            k.backoffs = 0
+            k.measured = false
+        }
+    }
+    if k.state == .SynSent {
+        if k.retransmit_at.is_some() { return }
+        // Only the first SYN is measured.
+        if k.max == k.iss { k.sample_at = .Some(now) }
+        emit(mut k, mut out, k.iss, SYN, [])
+        k.nxt = seq_add(k.iss, 1)
+        k.max = k.nxt
+        k.retransmit_at = .Some(now + k.rto)
+        return
+    }
+    if k.bare_ack { emit(mut k, mut out, k.nxt, ACK, []) }
+    if k.probe_at is .Some(t) {
+        if now >= t && k.tx.len() > 0 {
+            emit(mut k, mut out, k.una, ACK, part(k.tx, 0, 1))
+            // An accepted probe byte counts as sent.
+            if k.max == k.una { k.max = seq_add(k.una, 1) }
+            k.probe_delay = if k.probe_delay * 2 > RTO_MAX_MS { RTO_MAX_MS } else { k.probe_delay * 2 }
+            k.probe_at = .Some(now + k.probe_delay)
+        }
+    } else {
+        send_data(mut k, now, mut out)
+    }
+    if k.ack_at is .Some(t) && now >= t { emit(mut k, mut out, k.nxt, ACK, []) }
+    // The peer learns at once that a closed window reopened.
+    let win: u64 = window(k)
+    if (k.state == .Established || k.state == .FinWait1 || k.state == .FinWait2)
+        && win > 0 && win >= k.advertised * 2 && win != k.advertised {
+        emit(mut k, mut out, k.nxt, ACK, [])
+    }
+}
+
+fn send_data(mut k: Tcb, now: u64, mut out: Vec<Segment>) {
+    for _ in 0..8 {
+        let sent: u64 = seq_diff(k.nxt, k.una)
+        let queued: u64 = k.tx.len()
+        // A FIN already sent counts one past the data.
+        if sent > queued { return }
+        let left: u64 = queued - sent
+        let room: u64 = if k.peer_window > sent { k.peer_window - sent } else { 0 }
+        let n: u64 = if left < room { left } else { room }
+        if n > k.peer_mss { n = k.peer_mss }
+        let fin: bool = k.fin_queued && n == left
+        if n == 0 && !fin { return }
+        // Nagle: one short segment at a time.
+        if n > 0 && n < k.peer_mss && sent > 0 && !k.fin_queued { return }
+        let flags: u8 = ACK | (if fin { FIN } else { 0 }) | (if n > 0 && n == left { PSH } else { 0 })
+        let data: Vec<u8> = part(k.tx, sent, n)
+        emit(mut k, mut out, k.nxt, flags, move data)
+        let fresh: bool = k.nxt == k.max
+        k.nxt = seq_add(k.nxt, n + (if fin { 1 } else { 0 }))
+        if seq_lt(k.max, k.nxt) { k.max = k.nxt }
+        if fresh && k.sample_at.is_none() {
+            k.sample_at = .Some(now)
+            k.sample_seq = k.nxt
+        }
+        if k.retransmit_at.is_none() { k.retransmit_at = .Some(now + k.rto) }
+        if fin { return }
+    }
+}
+
+fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(if x < y { x } else { y })
+}
+
+/// Next time a timer of this socket is due.
+pub fn Tcb.deadline(k: Tcb, now: u64) -> Option<u64> {
+    if k.send_rst { return .Some(now) }
+    if k.state == .Closed { return .None }
+    let due: Option<u64> = earlier(earlier(k.retransmit_at, k.probe_at), earlier(k.ack_at, k.close_at))
+    if k.state == .SynSent && k.retransmit_at.is_none() { due = .Some(now) }
+    if k.timeout is .Some(limit) {
+        due = earlier(due, .Some(if k.heard_at is .Some(at) { at + limit } else { now }))
+    }
+    due
+}

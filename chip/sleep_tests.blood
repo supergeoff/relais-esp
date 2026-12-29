@@ -1,0 +1,364 @@
+namespace chip.sleep
+
+// Les gestes de veille relus registre par registre contre esp-hal 1.3. La puce factice rend la
+// graine ou 0, ou la valeur dernière écrite.
+
+/// Endormie par STATE0, elle avance le compteur RTC de `slept`. La bande garde chaque écriture en
+/// hexadécimal, sauf les demandes de lecture de l'heure et leurs attentes d'une microseconde.
+priv layer Soc.Fake(seed: Vec<(u32, u32)>, slept: u32): Soc needs { chip.Tape } {
+    let cells: Vec<std.cell.Cell<u64>> = cells_of(512)
+    let clock: std.cell.Cell<u32> = std.cell.Cell.new(1000u32)
+
+    fn read(at: u32) -> u32 {
+        if at == TIME_LOW0 { return clock.get() }
+        // Le compteur du noyau répond toujours que sa valeur est prête.
+        if at == SYSTIMER + 4 { return 1u32 << 29 }
+        loop (i: u64 = 0) {
+            if i >= 256 { break seeded(seed, at) }
+            if cells[i * 2].get() == at.to_u64() { break cells[i * 2 + 1].get().to_u32() }
+            continue(i + 1)
+        }
+    }
+    fn write(at: u32, value: u32) {
+        if at == TIME_UPDATE { return }
+        chip.Tape.note("${hex(at)}=${hex(value)}")
+        // Ces registres effacent : ce qu'on y écrit ne se relit pas.
+        if at == INT_CLR { return }
+        if at == STATE0 && value & 0x80000000 != 0 { clock.set(clock.get() + slept) }
+        loop (i: u64 = 0) {
+            assert i < 256
+            let key = cells[i * 2].get()
+            if key == at.to_u64() || key == 0 {
+                cells[i * 2].set(at.to_u64())
+                cells[i * 2 + 1].set(value.to_u64())
+                break
+            }
+            continue(i + 1)
+        }
+    }
+    fn regi2c(block: u32, host: u32, reg: u32, msb: u32, lsb: u32, data: u32) {
+        chip.Tape.note("i2c ${hex(block)}/${host.to_u64()}/${reg.to_u64()}[${msb.to_u64()}:${lsb.to_u64()}]=${hex(data)}")
+    }
+    fn delay_us(us: u32) { if us > 1 { chip.Tape.note("wait ${us.to_u64()}") } }
+    fn cpu_mhz(mhz: u32) { chip.Tape.note("mhz ${mhz.to_u64()}") }
+}
+
+/// Une radio qui rend toujours le même vote.
+priv layer Radio.Fake(vote: Vote): Radio needs { chip.Tape } {
+    fn enter(deep: bool, hardware_us: u32) -> Vote {
+        chip.Tape.note("radio enter ${hardware_us.to_u64()}")
+        vote
+    }
+    fn exit() { chip.Tape.note("radio exit") }
+    fn measured(software_us: u32, latency_us: u32) {
+        chip.Tape.note("radio measured ${software_us.to_u64()} ${latency_us.to_u64()}")
+    }
+}
+
+priv fn hex(value: u32) -> str {
+    let out: Vec<u8> = []
+    let digits = std.bytes.of_str("0123456789abcdef")
+    loop (shift: u32 = 28, begun = false) {
+        let digit = (value >> shift) & 15
+        let shown = begun || digit != 0 || shift == 0
+        if shown { out.push(digits[digit.to_u64()]) }
+        if shift == 0 { break }
+        continue(shift - 4, shown)
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn tape_is(parts: Vec<str>) -> bool needs { chip.Tape } { chip.Tape.holds(0, std.text.join(parts, "; ")) }
+
+priv fn cells_of(n: u64) -> Vec<std.cell.Cell<u64>> {
+    let v: Vec<std.cell.Cell<u64>> = Vec.new()
+    for _ in 0..n { v.push(std.cell.Cell.new(0u64)) }
+    v
+}
+
+priv fn seeded(seed: Vec<(u32, u32)>, at: u32) -> u32 {
+    for i in 0..seed.len() {
+        let (register, value) = seed[i]
+        if register == at { return value }
+    }
+    0
+}
+
+priv fn none() -> Vec<(u32, u32)> { Vec.new() }
+
+test "sleep: the deep configuration leaves the expected power registers" {
+    provide { chip.Tape.Memory } {
+        provide { Soc.Fake(none(), 0) } {
+            apply(Config { deep: true })
+            // Wi-Fi, CPU, périphériques numériques coupés, DG_WRAP aussi, mémoires forcées.
+            assert Soc.read(DIG_PWC) == (1u32 << 30) | (1u32 << 29) | (1u32 << 28) | (1u32 << 31) | (1u32 << 4)
+            assert Soc.read(PWC) == 1u32 << 20
+            assert Soc.read(BIAS_CONF) == (15u32 << 18) | (15u32 << 14)
+            assert Soc.read(RTC_REG) == 0
+            assert Soc.read(SDIO_CONF) == 1u32 << 21
+            assert Soc.read(SLP_REJECT_CONF) == 3u32 << 30
+            assert Soc.read(TIMER2) == 0xffu32 << 15
+        }
+    }
+}
+
+test "sleep: the light configuration keeps every domain, the timer keeps the RTC peripherals" {
+    provide { chip.Tape.Memory } {
+        provide { Soc.Fake(none(), 0) } {
+            apply(Config { deep: false })
+            assert Soc.read(DIG_PWC) == 1u32 << 4
+            assert Soc.read(PWC) == 0
+            assert Soc.read(BIAS_CONF) == (5u32 << 18) | (15u32 << 14)
+            assert Soc.read(REGULATOR_DRV) == 15u32 << 12
+            assert Soc.read(RTC_REG) == 1u32 << 31
+            assert Soc.read(SDIO_CONF) == 0
+        }
+    }
+    provide { chip.Tape.Memory } {
+        provide { Soc.Fake(none(), 0) } {
+            apply(Config { deep: true, keep_rtc_periph: true })
+            assert Soc.read(PWC) == 0
+        }
+    }
+}
+
+test "sleep: the majority level goes to EXT1, the other pin to EXT0" {
+    let all = plan(Pins { touch_high: .Some(false), boot_high: .Some(false), pwr_high: .Some(true) })
+    assert all.ext1 == (1u32 << 0) | (1u32 << 11) && !all.ext1_high
+    assert all.ext0 == .Some((3, true)) && all.per_pin == 0
+    // À égalité, le niveau du plus petit GPIO.
+    let tie = plan(Pins { boot_high: .Some(false), pwr_high: .Some(true) })
+    assert tie.ext1 == 1 && !tie.ext1_high && tie.ext0 == .Some((3, true))
+    let alone = plan(Pins { pwr_high: .Some(true) })
+    assert alone.ext1 == 8 && alone.ext1_high && alone.ext0 == .None
+    assert plan(Pins {}) == Plan {}
+}
+
+test "sleep: arming the three pins holds their pads and enables GPIO, EXT0 and EXT1" {
+    provide { chip.Tape.Memory } {
+        provide { Soc.Fake(none(), 0) } {
+            let armed = arm_pins(Pins { touch_high: .Some(false), boot_high: .Some(false), pwr_high: .Some(true) }, true)
+            assert armed.sources == 7 && armed.leftover && !armed.digital
+            assert armed.prepared == (1u32 << 0) | (1u32 << 3) | (1u32 << 11)
+            assert Soc.read(PAD_HOLD) == armed.prepared
+            assert Soc.read(EXT_WAKEUP1) & 0x3fffff == (1u32 << 0) | (1u32 << 11)
+            assert Soc.read(EXT_WAKEUP_CONF) == 1u32 << 30
+            assert Soc.read(0x600084dc) == 3u32 << 27
+            release_pins(armed.prepared)
+            assert Soc.read(PAD_HOLD) == 0
+        }
+    }
+}
+
+test "sleep: the wake pin is told from the cause and the status of its source" {
+    let seed: Vec<(u32, u32)> = Vec.new()
+    seed.push((WAKEUP_CAUSE, 3))
+    seed.push((EXT_WAKEUP1_STATUS, 1))
+    seed.push((0x600084dc, 3u32 << 27))
+    provide { chip.Tape.Memory } {
+        provide { Soc.Fake(seed, 0) } {
+            assert caused_wakeup(PIN_BOOT)
+            assert caused_wakeup(PIN_PWR)
+            assert !caused_wakeup(PIN_TOUCH)
+        }
+    }
+}
+
+test "sleep: RTC ticks and microseconds convert with the calibrated period" {
+    // 136 kHz : 7,35 us par tic, à 19 bits de fraction.
+    let period = 3855059u32
+    assert us_to_rtc_ticks(60000000, period) == 8159999
+    assert rtc_ticks_to_us(136000, period) == 1000000
+    assert us_to_rtc_ticks(1, 0) == 0
+}
+
+test "sleep: the low voltage setting defaults to 27 and follows the eFuse within two steps" {
+    assert dbias_low(0, 0, 0, 0) == (27, 27)
+    let (_, dig) = dbias_low(1u32 << 24, 0, 20u32 << 11, 0)
+    assert dig <= 22
+}
+
+// Les écritures attendues, dans l'ordre d'esp-hal et d'ESP-IDF, depuis l'état des graines.
+
+const LOW_VOLTAGE: str = "i2c 6d/1/4[4:0]=1b; i2c 6d/1/6[4:0]=1b; wait 40; 600081fc=e000"
+const HIGH_VOLTAGE: str = "i2c 6d/1/4[4:0]=1c; i2c 6d/1/6[4:0]=1c; wait 40; 600081fc=0"
+const TO_XTAL: str = "600c0060=0; mhz 40"
+const PLL_ON: str = "6000e044=0; 60008000=0; 600081fc=e000; i2c 66/1/4[7:0]=6b; i2c 66/1/2[7:0]=50; i2c 66/1/3[7:0]=8; i2c 66/1/5[2:0]=0; i2c 66/1/5[6:4]=0; i2c 66/1/6[7:0]=73; i2c 66/1/9[1:0]=3; 6000e040=1000008; wait 10; 6000e040=1000004"
+const TO_PLL: str = "600c0010=6; 600c0060=400; mhz 240; 600081fc=0"
+
+/// L'état de la puce à 240 MHz : PLL forcée éteinte, étalonnage fini, compteur du noyau à 2^32 + 16.
+priv fn running() -> Vec<(u32, u32)> {
+    let seed: Vec<(u32, u32)> = [(ANA_CONFIG, 0x20000), (OPTIONS0, 0x540), (ANA_CONF0, 0x1000004)]
+    seed.push((SYSCLK_CONF, 0x400))
+    seed.push((CPU_PER_CONF, 6))
+    seed.push((STORE1, 3855059))
+    seed.push((SAR_POWER, 0x60000001))
+    seed.push((SYSTIMER + 0x40, 1))
+    seed.push((SYSTIMER + 0x44, 16))
+    seed
+}
+
+test "sleep: the CPU leaves the PLL before the voltage drops" {
+    provide { chip.Tape.Memory } {
+        provide { Soc.Fake(running(), 0) } {
+            cpu_to_xtal()
+            assert tape_is([TO_XTAL, LOW_VOLTAGE])
+        }
+    }
+}
+
+test "sleep: the voltage of 240 MHz is back before the CPU returns to the PLL" {
+    provide { chip.Tape.Memory } {
+        provide { Soc.Fake(running(), 0) } {
+            cpu_to_pll()
+            assert tape_is([PLL_ON, LOW_VOLTAGE, HIGH_VOLTAGE, TO_PLL])
+        }
+    }
+}
+
+const LIGHT_POWER: str = "60008090=0; 60008090=0; 60008090=0; 60008088=0; i2c 6d/1/5[4:0]=17; i2c 6d/1/7[4:0]=5; 60008080=17c000; 6000808c=f000; 60008090=0; 60008090=10; 60008084=80000000; 60008074=0; 6000807c=0; 60008068=c0000000; 60008020=7f8000; 60008000=540; 60008074=0"
+
+test "sleep: a light sleep writes the sequence of esp-hal and moves the kernel clock by its length" {
+    let seed = running()
+    seed.push((INT_RAW, 1))
+    seed.push((WAKEUP_CAUSE, SOURCE_TIMER))
+    provide { chip.Tape.Memory } {
+        // Réveil 10 tics après l'alarme : 136 009 tics, soit 1 000 066 us, en 16 tics de 62,5 ns.
+        provide { Soc.Fake(seed, 136009), Radio.Fake(Vote {}) } {
+            assert !enter(Request { deep: false, wake_in_us: .Some(1000000), pins: Pins {} })
+            assert tape_is([
+                "radio enter 441; 6000804c=400; 60008004=21727; 60008008=10000", LIGHT_POWER,
+                "60023004=40000000; 6000883c=1", TO_XTAL, LOW_VOLTAGE,
+                "60008038=2000; 6000803c=40000; 60008068=c0008000; 6000801c=1084100; 60008018=80000000",
+                "6000804c=3; 60008020=80000", PLL_ON, LOW_VOLTAGE, HIGH_VOLTAGE, TO_PLL,
+                "6000883c=60000001; 6002300c=1; 60023010=f42830; 6002305c=1; radio exit; radio measured 0 73",
+            ])
+        }
+    }
+}
+
+test "sleep: a rejected light sleep comes back the same way, without a wake time" {
+    let seed = running()
+    seed.push((INT_RAW, 2))
+    provide { chip.Tape.Memory } {
+        provide { Soc.Fake(seed, 0), Radio.Fake(Vote { sources: SOURCE_WIFI }) } {
+            assert enter(Request { deep: false, wake_in_us: .None, pins: Pins {} })
+            assert tape_is([
+                "radio enter 441; 60008008=0; 6000804c=400", LIGHT_POWER,
+                "60023004=40000000; 6000883c=1", TO_XTAL, LOW_VOLTAGE,
+                "60008038=2000; 6000803c=100000; 60008068=c0020000; 6000801c=1084100; 60008018=80000000",
+                "6000804c=3; 60008020=80000", PLL_ON, LOW_VOLTAGE, HIGH_VOLTAGE, TO_PLL,
+                "6000883c=60000001; 6002300c=1; 60023010=10; 6002305c=1; radio exit",
+            ])
+        }
+    }
+}
+
+test "sleep: a deep sleep powers the domains down before it is asked for" {
+    let seed = running()
+    seed.push((INT_RAW, 2))
+    // Le maintien des pads est automatique : les pads numériques sont isolés, sauf ceux déjà tenus.
+    seed.push((DIG_ISO, 1u32 << 11))
+    seed.push((DIG_PAD_HOLD, 0x0ffffffc))
+    // L'étalonnage de l'horloge lente est fini, à 4705 tics de quartz.
+    seed.push((TIMG_CALI, 1u32 << 15))
+    seed.push((TIMG_CALI + 4, 4705u32 << 7))
+    provide { chip.Tape.Memory } {
+        provide { Soc.Fake(seed, 0), Radio.Fake(Vote { reject: true }) } {
+            // Le refus d'une radio n'arrête pas une veille profonde.
+            assert enter(Request { deep: true, wake_in_us: .Some(2000000), pins: Pins {} })
+            assert tape_is([
+                "6001f068=8000; 6001f080=ffffff98; 6001f068=8000; 6001f068=8000; 6001f080=126118; 6001f068=80108000",
+                "wait 117; 6001f068=108000; 60008054=3ad000; radio enter 441; 6000804c=400; 60008004=42a9b; 60008008=10000",
+                "60008094=800; 60008090=40000000; 60008094=800; 60008090=60000000; 60008094=800; 60008090=70000000",
+                "60008088=0; i2c 6d/1/5[4:0]=17; i2c 6d/1/7[4:0]=0; 60008080=3fc000; 60008090=f0000000; 60008034=0",
+                "60008000=540; 60008090=f0000010; 60008084=0; 60008074=0; 6000807c=200000; 60008068=c0000000",
+                "60008020=7f8000; 60008000=540; 60008074=0; 60023004=40000000; 6000883c=1", TO_XTAL, LOW_VOLTAGE,
+                "60008038=2000; 6000803c=40000; 60008068=c0008000; 6000801c=14190500; 600045ac=100; 6000905c=1000",
+                "60008018=80000000; 6000804c=3; 60008020=80000", PLL_ON, LOW_VOLTAGE, HIGH_VOLTAGE, TO_PLL,
+                "6000883c=60000001; 6002300c=1; 60023010=10; 6002305c=1; radio exit",
+            ])
+        }
+    }
+}
+
+test "sleep: a refusal or a limit nearer than the transition leaves the chip awake and untouched" {
+    let near: Vec<Vote> = [Vote { reject: true }, Vote { limit_us: 100 }, Vote { limit_us: 0 }]
+    for vote in near {
+        provide { chip.Tape.Memory } {
+            provide { Soc.Fake(running(), 0), Radio.Fake(vote) } {
+                assert enter(Request { deep: false, wake_in_us: .Some(1000000), pins: Pins {} })
+                assert tape_is(["radio enter 441; radio exit"])
+            }
+        }
+    }
+}
+
+test "sleep: the shortest limit wins, and either radio can refuse" {
+    let bluetooth = Vote { limit_us: 5000, keep_xtal: true }
+    let both = bluetooth.with(Vote { sources: SOURCE_WIFI })
+    assert both == Vote { limit_us: 5000, sources: SOURCE_WIFI, keep_xtal: true }
+    assert Vote {}.with(bluetooth) == bluetooth
+    assert bluetooth.with(Vote { reject: true }).reject && Vote { reject: true }.with(bluetooth).reject
+}
+
+test "sleep: the slow clock period is rounded like esp-hal, and none forbids the sleep" {
+    // 16 périodes à 136 kHz font 4705 tics à 40 MHz ; à 150 kHz, 4266.
+    assert slow_period(4705) == 3854336 && slow_period(4266) == 3494707 && slow_period(0) == 0
+    provide { chip.Tape.Memory } {
+        provide { Soc.Fake(none(), 0), Radio.Fake(Vote {}) } {
+            assert enter(Request { deep: false, wake_in_us: .Some(1000000), pins: Pins {} })
+            assert tape_is([""])
+        }
+    }
+}
+
+test "sleep: the factory voltage reference is set after a power-on only" {
+    for (reset, version, expected) in [(1u32, 1u32, "i2c 61/1/6[7:0]=a5; i2c 61/1/5[6:6]=1"), (5, 1, ""), (1, 0, "")] {
+        provide { chip.Tape.Memory } {
+            let seed: Vec<(u32, u32)> = [(RESET_STATE, reset), (0x6000706c, (0xa5u32 << 13) | version)]
+            provide { Soc.Fake(seed, 0) } {
+                trim_bandgap()
+                assert chip.Tape.holds(0, expected)
+            }
+        }
+    }
+}
+
+test "sleep: the start-up settings are those of esp-hal, in its order" {
+    let seed: Vec<(u32, u32)> = []
+    for at in [DIG_PWC, DIG_ISO, PWC, OPTIONS0, ANA_CONF, RTC_REG, CLK_CONF] { seed.push((at, 0xffffffff)) }
+    provide { chip.Tape.Memory } {
+        provide { Soc.Fake(seed, 0) } {
+            base_settings()
+            assert tape_is([
+                "60008090=fffdffff; 60008094=efffffff; i2c 6d/1/13[2:2]=0; i2c 6d/1/13[3:3]=0; 60008034=fbffffff",
+                "6000801c=14000500; 6000802c=200; 60008024=2010201; 60008030=201; 60008028=2010201; 60008030=2010201",
+                "i2c 6d/1/5[4:0]=17; i2c 6d/1/4[4:0]=17; 60008020=80000; i2c 6d/1/4[4:0]=1e; i2c 6d/1/6[4:0]=1e",
+                "600c412c=0; 600260a8=0; 600c4008=0; 600c4068=0; 600030e8=0; 600020e8=0",
+                "60008074=fbffffff; 60008000=ffffdfff; 60008034=fbfbffff; 60008000=ffffd57f; 60008088=fff7ffff",
+                "60008084=5fffffff; 60008088=fff7fffa; 60008084=5fffffff; 600c0014=0",
+                "60008090=fffdffef; 60008088=fff7f6fa; 6002609c=0; 6001d054=0; 6001ccd4=0; 60006090=0; 600050f0=0; 600260b0=0",
+                "60008090=ffedffef; 60008094=2fffffff; 60008094=fffffff; 60008090=ffe9ffef; 60008094=f3fffff",
+                "60008090=ffe9efef; 60008094=33fffff; 60008090=ffa9efef; 60008094=3fffff; 60008090=ffa9afef",
+                "60008088=fff7f6ca; 600c0010=0; 60008094=3fafff; 60008094=103fafff; 60008090=ffabafef",
+                "60008040=0; 6000804c=ffffffff",
+            ])
+        }
+    }
+}
+
+test "sleep: a pad goes to the RTC domain, held, before its source is armed, and comes back" {
+    provide { chip.Tape.Memory } {
+        provide { Soc.Fake(none(), 0) } {
+            let armed = arm_pins(Pins { pwr_high: .Some(true) }, true)
+            release_pins(armed.prepared)
+            let lines: Vec<str> = []
+            for lp in 0u32..22 { lines.push("${hex(0x60008428 + lp * 4)}=200") }
+            lines.push("60008420=fffffc00; 60008490=0; 60008490=0; 60008904=80000000; 60008490=82000; 600080d8=8")
+            lines.push("600080e0=400000; 600080e0=400008; 60008064=80000000")
+            lines.push("600080d8=0; 60008904=80000000; 60008490=2000")
+            assert tape_is(lines)
+        }
+    }
+}

@@ -1,0 +1,189 @@
+namespace tool
+
+fn note(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("setup : $text") }
+
+/// What a step of the setup brings: `path`, at the version `stamp`.
+struct Step {
+    name: str
+    stamp: str
+    path: str
+}
+
+/// Whether the product of a step is there at its version.
+fn installed(cache: str, step: Step) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    (std.sys.Fs.read_text("$cache/stamps/${step.name}") ?? "") == step.stamp && std.sys.Fs.exists(step.path)?
+}
+
+/// Whether a step must be redone. Its old stamp goes first: an interrupted step must not pass for a finished one.
+fn stale(cache: str, step: Step) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if installed(cache, step)? { return false }
+    remove_if_present("$cache/stamps/${step.name}")?
+    true
+}
+
+/// Refuses to build with a tool that is absent or not at its frozen version.
+fn check_tools(cache: str) needs { std.sys.Host } fails { Error, std.sys.IoError } {
+    let missing: Vec<str> = []
+    for tool in host_tools()? {
+        if !installed(cache, Step { name: tool.name.clone(), stamp: tool.sha256.clone(), path: "$cache/${tool.name}/${tool.program}" })? { missing.push(tool.name.clone()) }
+    }
+    if !installed(cache, Step { name: "radio", stamp: RADIO_SHA, path: "$cache/radio/libs" })? { missing.push("radio") }
+    for script in rom_scripts() {
+        let name = "esp32s3.rom${script.0}"
+        if !installed(cache, Step { name: name.clone(), stamp: script.1.clone(), path: "$cache/romld/$name" })? { missing.push(name) }
+    }
+    if !missing.is_empty() {
+        fail Error { message: "${std.text.join(missing, ", ")} : absent ou d'une autre version. Lancer `blood run tool.main -- setup`." }
+    }
+}
+
+fn mark(cache: str, name: str, stamp: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$cache/stamps")?
+    std.sys.write_text("$cache/stamps/$name", stamp)?
+}
+
+fn remove_if_present(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
+}
+
+/// Downloads into `dl/`, keeping only a file whose SHA-256 is the frozen one.
+fn download(cache: str, url: str, sha256: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let parts = url.split("/")
+    let file = "$cache/dl/${parts[parts.len() - 1]}"
+    if std.sys.Fs.exists(file)? && sha256_file(file)? == sha256 { return file }
+    std.sys.Fs.make_dir_all("$cache/dl")?
+    note("téléchargement de $url")
+    let partial = "$file.partial"
+    exec(command("curl", ["-fsSL", "--retry", "5", "--retry-all-errors", "-o", partial.clone(), url.clone()], ""))?
+    let found = sha256_file(partial)?
+    if found != sha256 {
+        std.sys.Fs.remove(partial)?
+        fail Error { message: "empreinte SHA-256 inattendue pour $url : $found au lieu de $sha256" }
+    }
+    std.sys.Fs.rename(partial, file)?
+    file
+}
+
+/// Extracts a tar archive without its top folder, then moves the result in place at once.
+fn unpack(archive: str, dest: str) needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let partial = "$dest.partial"
+    remove_if_present(partial)?
+    std.sys.Fs.make_dir_all(partial)?
+    exec(command("tar", ["-xf", archive.clone(), "-C", partial.clone(), "--strip-components=1"], ""))?
+    remove_if_present(dest)?
+    std.sys.Fs.rename(partial, dest)?
+}
+
+fn install_espflash(cache: str, archive: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let zip = std.sys.Fs.read(archive)?
+    let binary = unzip_member(zip, "espflash")?
+    std.sys.Fs.make_dir_all("$cache/espflash")?
+    std.sys.Fs.write("$cache/espflash/espflash", binary)?
+    let fd = std.sys.Fs.open("$cache/espflash/espflash", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o755)?
+}
+
+fn host_tools() -> Vec<Archive> fails { Error } {
+    let .Some(arch) = std.os.host_arch_raw() else { fail Error { message: "processeur non pris en charge" } }
+    host_archives(std.os.target(), arch)?
+}
+
+fn setup_host_tools(cache: str) needs { std.sys.Host } fails { Error, std.sys.IoError } {
+    for tool in host_tools()? {
+        if !stale(cache, Step { name: tool.name.clone(), stamp: tool.sha256.clone(), path: "$cache/${tool.name}/${tool.program}" })? { continue }
+        let archive = download(cache, tool.url, tool.sha256)?
+        note("installation de ${tool.name}")
+        if tool.name == "espflash" {
+            install_espflash(cache, archive)?
+        } else {
+            unpack(archive, "$cache/${tool.name}")?
+        }
+        mark(cache, tool.name, tool.sha256)?
+        std.sys.Fs.remove(archive)?
+    }
+}
+
+fn setup_radio(cache: str) needs { std.sys.Host } fails { Error, std.sys.IoError } {
+    if !stale(cache, Step { name: "radio", stamp: RADIO_SHA, path: "$cache/radio/libs" })? { return }
+    let archive = download(cache, RADIO_URL, RADIO_SHA)?
+    note("installation des bibliothèques radio")
+    unpack(archive, "$cache/radio")?
+    mark(cache, "radio", RADIO_SHA)?
+    std.sys.Fs.remove(archive)?
+}
+
+fn setup_rom_elf(cache: str) needs { std.sys.Host } fails { Error, std.sys.IoError } {
+    if !stale(cache, Step { name: "roms", stamp: ROM_ELF_SHA, path: "$cache/roms/$ROM_ELF" })? { return }
+    let archive = download(cache, ROMS_URL, ROMS_SHA)?
+    note("installation de la ROM")
+    let out = "$cache/roms"
+    std.sys.Fs.make_dir_all(out)?
+    exec(command("tar", ["-xf", archive.clone(), "-C", out.clone(), ROM_ELF], ""))?
+    if sha256_file("$out/$ROM_ELF")? != ROM_ELF_SHA { fail Error { message: "$ROM_ELF : empreinte SHA-256 inattendue" } }
+    mark(cache, "roms", ROM_ELF_SHA)?
+    std.sys.Fs.remove(archive)?
+}
+
+fn setup_rom_scripts(cache: str) needs { std.sys.Host } fails { Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$cache/romld")?
+    for script in rom_scripts() {
+        let name = "esp32s3.rom${script.0}"
+        if !stale(cache, Step { name: name.clone(), stamp: script.1.clone(), path: "$cache/romld/$name" })? { continue }
+        let file = download(cache, "$ROM_LD_URL$name", script.1)?
+        std.sys.Fs.rename(file, "$cache/romld/$name")?
+        mark(cache, name, script.1)?
+    }
+}
+
+/// The emulator: the frozen revision with this board's patch, rebuilt only when one of them changes.
+fn setup_emulator(cache: str, root: str) needs { std.sys.Host } fails { Error, std.sys.IoError, std.Malformed } {
+    let upstream = std.sys.Fs.read_text("$root/tools/esp32sim/upstream")?
+    let url = upstream_value(upstream, "url")?
+    let rev = upstream_value(upstream, "rev")?
+    let patch = "$root/tools/esp32sim/amoled175c.patch"
+    let stamp = "$rev ${sha256_file(patch)?}"
+    let home = "$cache/esp32sim"
+    let binary = "$home/target/release/esp32sim"
+    if !stale(cache, Step { name: "esp32sim", stamp: stamp.clone(), path: binary })? { return }
+    let src = "$home/src"
+    std.sys.Fs.make_dir_all(src)?
+    if !std.sys.Fs.exists("$src/.git")? { exec(command("git", ["init", "-q"], src))? }
+    note("récupération d'esp32sim $rev")
+    let present = command("git", ["cat-file", "-e", "$rev^{commit}"], src)
+    let known = succeeded(std.sys.Process.run_status(present)?.status)
+    if !known { exec(command("git", ["fetch", "-q", "--depth", "1", url.clone(), rev.clone()], src))? }
+    // A clean copy of the revision: the previous patch disappears.
+    exec(command("git", ["checkout", "-q", "--force", "--detach", rev.clone()], src))?
+    exec(command("git", ["clean", "-qfdx"], src))?
+    exec(command("git", ["apply", "--whitespace=nowarn", patch.clone()], src)) catch {
+        Error { .. } => fail Error { message: "tools/esp32sim/amoled175c.patch ne s'applique plus à la révision $rev. Adapter le correctif ou revenir à la révision précédente." }
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+    note("compilation d'esp32sim")
+    let build = command("cargo", ["build", "--release", "--locked", "--bin", "esp32sim"], src)
+    build.env = .Some(env_with("CARGO_TARGET_DIR", "$home/target"))
+    exec(move build)?
+    mark(cache, "esp32sim", stamp)?
+}
+
+/// The value of a `key=value` line of tools/esp32sim/upstream.
+fn upstream_value(text: str, key: str) -> str fails { Error } {
+    let prefix = "$key="
+    for line in text.lines() {
+        if line.starts_with(prefix) { return line[prefix.len()..].trim().clone() }
+    }
+    fail Error { message: "tools/esp32sim/upstream : ligne $key absente" }
+}
+
+fn setup() needs { std.sys.Host } fails { Error, std.sys.IoError, std.Malformed } {
+    let cache = cache_dir()?
+    let root = repo_root()?
+    std.sys.Fs.make_dir_all(cache)?
+    setup_host_tools(cache)?
+    setup_radio(cache)?
+    setup_rom_elf(cache)?
+    setup_rom_scripts(cache)?
+    setup_emulator(cache, root)?
+    note("outils prêts dans $cache")
+}

@@ -1,0 +1,11 @@
+namespace chip.audio
+
+priv fn round_trip(kind: u32, value: u32) -> bool {
+    let (again, turn) = Command.of(kind, value).words()
+    again == kind && turn == value
+}
+
+test "sound requests: each one survives the two words of the queue" {
+    assert round_trip(0, 7) && round_trip(1, 7) && round_trip(2, 3) && round_trip(3, 4) && round_trip(4, 0)
+    assert round_trip(5, 0) && round_trip(5, 1) && round_trip(5, 2) && round_trip(5, 3)
+}

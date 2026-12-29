@@ -1,0 +1,22 @@
+namespace board.updatetest_broken
+
+// Le même essai avec un écran qui n'est jamais prêt : l'autotest échoue au bout de 90 s et le
+// chargeur revient à l'ancienne image.
+
+@export("chip_selftest") pub fn chip_updatetest_broken(unused: u32) needs { chip.Chip } {
+    let _ = unused
+    chip.updatetest.run(false)
+}
+
+pub fn main() -> u8 {
+    provide { chip.Chip, chip.Radio } {
+        chip_updatetest_broken(0)
+        // `main` n'est jamais exécuté : il enracine les entrées que le noyau et le matériel appellent.
+        board.network_task(0)
+        board.kernel_roots()
+        board.wifi_roots()
+        board.crypto_roots()
+        board.wpa_roots()
+    }
+    0
+}

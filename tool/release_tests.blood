@@ -1,0 +1,35 @@
+namespace tool
+
+test "tool: the size in MiB is rounded as awk rounds it" {
+    assert mebibytes(24) == "0.00"
+    assert mebibytes(1_048_576) == "1.00"
+    assert mebibytes(2_039_968) == "1.95"
+    // Exact ties go to the even hundredth.
+    assert mebibytes(131_072) == "0.12"
+    assert mebibytes(393_216) == "0.38"
+}
+
+test "tool: the size of ota_0 is read from the line that names it" {
+    assert ota0_text("ota_0, app, ota_0, 0x20000, 4M,\n") == "4M"
+    assert ota0_text("# ota_0\n ota_0, app, ota_0, 0x20000, 4M,\nota_1,a,b,c,1,\n") == ""
+}
+
+test "tool: the features of the firmware are those it knows" {
+    let .Some(plain) = firmware_options(["--sim", "--locked"]) else { assert false
+        return }
+    assert plain.sim && plain.locked && !plain.broken
+    let .Some(both) = firmware_options(["--features", "ota-broken,sim"]) else { assert false
+        return }
+    assert both.sim && both.broken
+    assert firmware_options(["--features", "nlms"]).is_none()
+    assert firmware_options(["--release"]).is_none()
+    assert has_feature("a, sim", "sim")
+    assert !has_feature("simulation", "sim")
+}
+
+test "tool: the published image never has a test entry that was not asked for" {
+    let plain = FirmwareOptions { sim: false, locked: true, broken: false }
+    assert firmware_entry(plain, .Some("board.selftest.main")) == "board.main"
+    assert firmware_entry(FirmwareOptions { sim: false, locked: true, broken: true }, .Some("board.selftest.main")) == "board.main"
+    assert firmware_entry(FirmwareOptions { sim: false, locked: false, broken: false }, .Some("board.selftest.main")) == "board.selftest.main"
+}

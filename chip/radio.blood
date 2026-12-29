@@ -1,0 +1,294 @@
+namespace chip
+
+/// Les seules portes vers les bibliothèques radio d'Espressif et vers leurs tables (`chip.radio.IR`).
+extern service Radio {
+    fn mem() -> u32 = "chip_wifi_mem"
+    fn load8(at: u32) -> u32 = "chip_wifi_load8"
+    fn store8(at: u32, value: u32) = "chip_wifi_store8"
+    fn table(which: u32) -> u32 = "chip_wifi_table"
+    fn coex_adapter_register(table: u32) -> u32 = "esp_coex_adapter_register"
+    fn coex_pre_init() -> u32 = "coex_pre_init"
+    fn coex_init() -> u32 = "coex_init"
+    fn coex_disable() = "coex_disable"
+    fn coex_deinit() = "coex_deinit"
+    fn coex_status(bitmap: u32) -> u32 = "coex_status_get"
+    fn coex_register(kind: u32, callback: u32) -> u32 = "coex_schm_register_callback"
+    fn init(config: u32) -> u32 = "esp_wifi_init_internal"
+    fn set_mode(mode: u32) -> u32 = "esp_wifi_set_mode"
+    fn register_rx(interface: u32, callback: u32) -> u32 = "esp_wifi_internal_reg_rxcb"
+    fn register_eapol_done(callback: u32) -> u32 = "esp_wifi_register_eapol_txdonecb_internal"
+    fn set_country(code: u32, ieee80211d: u32) -> u32 = "esp_wifi_set_country_code"
+    fn set_ps(kind: u32) -> u32 = "esp_wifi_set_ps"
+    fn light_sleep_params(min_mhz: u32, max_mhz: u32) -> u32 = "esp_wifi_internal_update_light_sleep_default_params"
+    fn wake_ahead(us: u32) = "esp_wifi_internal_update_light_sleep_wake_ahead_time"
+    fn tsf_active() -> u32 = "esp_wifi_internal_is_tsf_active"
+    fn set_config(interface: u32, config: u32) -> u32 = "esp_wifi_set_config"
+    fn set_inactive_time(interface: u32, seconds: u32) -> u32 = "esp_wifi_set_inactive_time"
+    fn set_scan_parameters(parameters: u32) -> u32 = "esp_wifi_set_scan_parameters"
+    fn start() -> u32 = "esp_wifi_start"
+    fn stop() -> u32 = "esp_wifi_stop"
+    fn deinit() -> u32 = "esp_wifi_deinit_internal"
+    fn connect() -> u32 = "esp_wifi_connect_internal"
+    fn disconnect() -> u32 = "esp_wifi_disconnect_internal"
+    fn scan_start(config: u32, block: u32) -> u32 = "esp_wifi_scan_start"
+    fn scan_stop() -> u32 = "esp_wifi_scan_stop"
+    fn scan_count(count: u32) -> u32 = "esp_wifi_scan_get_ap_num"
+    fn scan_record(record: u32) -> u32 = "esp_wifi_scan_get_ap_record"
+    fn scan_clear() -> u32 = "esp_wifi_clear_ap_list"
+    fn transmit(interface: u32, buffer: u32, len: u32) -> u32 = "esp_wifi_internal_tx"
+    fn free_rx(buffer: u32) = "esp_wifi_internal_free_rx_buffer"
+    fn register_wpa(table: u32) -> u32 = "esp_wifi_register_wpa_cb_internal"
+    fn unregister_wpa() -> u32 = "esp_wifi_unregister_wpa_cb_internal"
+    fn set_key(alg: u32, address: u32, index: u32, tx: u32, seq: u32, seq_len: u32, key: u32, key_len: u32, flags: u32) -> u32 = "esp_wifi_set_sta_key_internal"
+    fn auth_done() -> u32 = "esp_wifi_auth_done_internal"
+    fn deauthenticate(reason: u32) -> u32 = "esp_wifi_deauthenticate_internal"
+    fn sta_connect(bssid: u32) -> u32 = "esp_wifi_sta_connect_internal"
+    fn sta_group_cipher() -> u32 = "esp_wifi_sta_get_group_cipher_internal"
+    fn sta_authmode() -> u32 = "esp_wifi_sta_get_prof_authmode_internal"
+    fn sta_pmf() -> u32 = "esp_wifi_sta_pmf_enabled"
+    fn sta_mgmt_cipher() -> u32 = "esp_wifi_sta_get_mgmt_group_cipher"
+    fn sta_rsne_complete() -> u32 = "esp_wifi_sta_is_ap_notify_completed_rsne_internal"
+    fn sta_ie(bssid: u32, element: u32) -> u32 = "esp_wifi_sta_get_ie"
+    fn set_igtk(interface: u32, key: u32) -> u32 = "esp_wifi_set_igtk_internal"
+    fn issue_disconnect(reason: u32) -> u32 = "esp_wifi_internal_issue_disconnect"
+    fn set_appie(kind: u32, ie: u32, len: u32, flag: u32) -> u32 = "esp_wifi_set_appie_internal"
+    fn unset_appie(kind: u32) -> u32 = "esp_wifi_unset_appie_internal"
+    fn phy_register(init_data: u32, calibration: u32, mode: u32) -> u32 = "register_chipv7_phy"
+    fn phy_wakeup() = "phy_wakeup_init"
+    fn phy_registers(backup: u32, at: u32) = "phy_dig_reg_backup"
+    fn phy_close() = "phy_close_rf"
+    fn phy_tsens_off() = "phy_xpd_tsens"
+    fn phy_hop_done() = "phy_wait_freq_hw_hop_done"
+    fn phy_wifi(on: u32) = "phy_wifi_enable_set"
+    fn phy_param(value: u32) = "phy_init_param_set"
+    fn phy_usb(on: u32) = "phy_bbpll_en_usb"
+}
+
+/// Généré : table des fonctions système (`wifi_osi_funcs_t`), coexistence, rappels WPA et crypto, données
+/// d'initialisation du PHY d'esp-phy, et les symboles que les bibliothèques appellent par leur nom.
+/// Les références aux exports Blood sont faibles : l'outil ne lie ce module que si la radio est utilisée.
+pub const RADIO_LL: str = r#"
+; Tables and C entry points the closed radio libraries need (generated, see the header).
+target datalayout = "e-m:e-p:32:32-v1:8:8-i64:64-i128:128-n32"
+target triple = "xtensa-esp-unknown-elf"
+declare extern_weak void @chip_c_aes128_decrypt()
+declare extern_weak void @chip_c_aes128_encrypt()
+declare extern_weak void @chip_c_aes_gmac()
+declare extern_weak void @chip_c_aes_unwrap()
+declare extern_weak void @chip_c_aes_wrap()
+declare extern_weak void @chip_c_ccmp_decrypt()
+declare extern_weak void @chip_c_ccmp_encrypt()
+declare extern_weak void @chip_c_hmac_sha256_vector()
+declare extern_weak void @chip_c_omac1_aes128()
+declare extern_weak void @chip_c_pbkdf2_sha1()
+declare extern_weak void @chip_c_sha256_vector()
+declare extern_weak void @chip_w_calloc()
+declare extern_weak void @chip_w_coex_register_cb()
+declare extern_weak void @chip_w_coex_status()
+declare extern_weak void @chip_w_eapol_tx_done()
+declare extern_weak void @chip_w_event_post()
+declare extern_weak void @chip_w_free()
+declare extern_weak void @chip_w_free_heap()
+declare extern_weak void @chip_w_get_random()
+declare extern_weak void @chip_w_in_isr()
+declare extern_weak void @chip_w_int_disable()
+declare extern_weak void @chip_w_int_restore()
+declare extern_weak void @chip_w_ints_off()
+declare extern_weak void @chip_w_ints_on()
+declare extern_weak void @chip_w_malloc()
+declare extern_weak void @chip_w_mutex_create()
+declare extern_weak void @chip_w_mutex_lock()
+declare extern_weak void @chip_w_mutex_unlock()
+declare extern_weak void @chip_w_obj_delete()
+declare extern_weak void @chip_w_phy_disable()
+declare extern_weak void @chip_w_phy_enable()
+declare extern_weak void @chip_w_pm_acquire()
+declare extern_weak void @chip_w_pm_release()
+declare extern_weak void @chip_w_queue_create()
+declare extern_weak void @chip_w_queue_front()
+declare extern_weak void @chip_w_queue_recv()
+declare extern_weak void @chip_w_queue_send()
+declare extern_weak void @chip_w_queue_send_isr()
+declare extern_weak void @chip_w_queue_waiting()
+declare extern_weak void @chip_w_rand()
+declare extern_weak void @chip_w_read_mac()
+declare extern_weak void @chip_w_realloc()
+declare extern_weak void @chip_w_recursive_create()
+declare extern_weak void @chip_w_reset_mac()
+declare extern_weak void @chip_w_rx()
+declare extern_weak void @chip_w_sem_create()
+declare extern_weak void @chip_w_sem_give()
+declare extern_weak void @chip_w_sem_give_isr()
+declare extern_weak void @chip_w_sem_take()
+declare extern_weak void @chip_w_sem_take_isr()
+declare extern_weak void @chip_w_set_isr()
+declare extern_weak void @chip_w_sleep_enter()
+declare extern_weak void @chip_w_slowclk()
+declare extern_weak void @chip_w_spin_create()
+declare extern_weak void @chip_w_task_create()
+declare extern_weak void @chip_w_task_current()
+declare extern_weak void @chip_w_task_delay()
+declare extern_weak void @chip_w_task_delete()
+declare extern_weak void @chip_w_thread_sem()
+declare extern_weak void @chip_w_time_ms()
+declare extern_weak void @chip_w_time_us()
+declare extern_weak void @chip_w_timer_arm()
+declare extern_weak void @chip_w_timer_arm_us()
+declare extern_weak void @chip_w_timer_disarm()
+declare extern_weak void @chip_w_timer_done()
+declare extern_weak void @chip_w_timer_setfn()
+declare extern_weak void @chip_w_wifi_queue_create()
+declare extern_weak void @chip_w_wifi_queue_delete()
+declare extern_weak void @chip_w_yield_from_isr()
+declare extern_weak void @chip_w_zalloc()
+declare extern_weak void @chip_wpa_clear_pmksa()
+declare extern_weak void @chip_wpa_config_done()
+declare extern_weak void @chip_wpa_config_reload()
+declare extern_weak void @chip_wpa_connect()
+declare extern_weak void @chip_wpa_connected()
+declare extern_weak void @chip_wpa_deinit()
+declare extern_weak void @chip_wpa_disconnected()
+declare extern_weak void @chip_wpa_in_4way()
+declare extern_weak void @chip_wpa_init()
+declare extern_weak void @chip_wpa_mic_failure()
+declare extern_weak void @chip_wpa_parse_ie()
+declare extern_weak void @chip_wpa_rx_eapol()
+declare void @coex_init()
+declare void @coex_deinit()
+declare void @coex_enable()
+declare void @coex_disable()
+declare void @coex_wifi_request()
+declare void @coex_wifi_release()
+declare void @coex_wifi_channel_set()
+declare void @coex_event_duration_get()
+declare void @coex_pti_get()
+declare void @coex_schm_status_bit_clear()
+declare void @coex_schm_status_bit_set()
+declare void @coex_schm_interval_set()
+declare void @coex_schm_interval_get()
+declare void @coex_schm_curr_period_get()
+declare void @coex_schm_curr_phase_get()
+declare void @coex_schm_process_restart()
+declare void @coex_register_start_cb()
+declare void @coex_schm_flexible_period_set()
+declare void @coex_schm_flexible_period_get()
+declare void @coex_schm_get_phase_by_idx()
+@chip_osi = global { i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, i32 } { i32 9, ptr @chip_ir_true, ptr @chip_ir_nop, ptr @chip_ir_nop, ptr @chip_w_set_isr, ptr @chip_w_ints_on, ptr @chip_w_ints_off, ptr @chip_ir_true, ptr @chip_w_spin_create, ptr @chip_w_obj_delete, ptr @chip_w_int_disable, ptr @chip_w_int_restore, ptr @chip_w_yield_from_isr, ptr @chip_w_sem_create, ptr @chip_w_obj_delete, ptr @chip_w_sem_take, ptr @chip_w_sem_give, ptr @chip_w_thread_sem, ptr @chip_w_mutex_create, ptr @chip_w_recursive_create, ptr @chip_w_obj_delete, ptr @chip_w_mutex_lock, ptr @chip_w_mutex_unlock, ptr @chip_w_queue_create, ptr @chip_w_obj_delete, ptr @chip_w_queue_send, ptr @chip_w_queue_send_isr, ptr @chip_w_queue_send, ptr @chip_w_queue_front, ptr @chip_w_queue_recv, ptr @chip_w_queue_waiting, ptr @chip_ir_zero, ptr @chip_ir_nop, ptr @chip_ir_zero, ptr @chip_ir_zero, ptr @chip_ir_zero, ptr @chip_w_task_create, ptr @chip_w_task_create, ptr @chip_w_task_delete, ptr @chip_w_task_delay, ptr @chip_ir_same, ptr @chip_w_task_current, ptr @chip_ir_max_priority, ptr @chip_w_malloc, ptr @chip_w_free, ptr @chip_w_event_post, ptr @chip_w_free_heap, ptr @chip_w_rand, ptr @chip_ir_nop, ptr @chip_ir_nop, ptr @chip_w_pm_acquire, ptr @chip_w_pm_release, ptr @chip_w_phy_disable, ptr @chip_w_phy_enable, ptr @chip_ir_zero, ptr @chip_w_read_mac, ptr @chip_w_timer_arm, ptr @chip_w_timer_disarm, ptr @chip_w_timer_done, ptr @chip_w_timer_setfn, ptr @chip_w_timer_arm_us, ptr @chip_w_reset_mac, ptr @chip_ir_nop, ptr @chip_ir_nop, ptr @chip_ir_nop, ptr @chip_ir_nop, ptr @chip_w_time_us, ptr @chip_ir_fail, ptr @chip_ir_fail, ptr @chip_ir_fail, ptr @chip_ir_fail, ptr @chip_ir_fail, ptr @chip_ir_fail, ptr @chip_ir_fail, ptr @chip_ir_nop, ptr @chip_ir_fail, ptr @chip_ir_fail, ptr @chip_ir_fail, ptr @chip_ir_fail, ptr @chip_w_get_random, ptr @chip_ir_zero, ptr @chip_w_rand, ptr @chip_w_slowclk, ptr null, ptr null, ptr @chip_w_time_ms, ptr @chip_w_malloc, ptr @chip_w_realloc, ptr @chip_w_calloc, ptr @chip_w_zalloc, ptr @chip_w_malloc, ptr @chip_w_realloc, ptr @chip_w_calloc, ptr @chip_w_zalloc, ptr @chip_w_wifi_queue_create, ptr @chip_w_wifi_queue_delete, ptr @coex_init, ptr @coex_deinit, ptr @coex_enable, ptr @coex_disable, ptr @chip_w_coex_status, ptr null, ptr @coex_wifi_request, ptr @coex_wifi_release, ptr @coex_wifi_channel_set, ptr @coex_event_duration_get, ptr @coex_pti_get, ptr @coex_schm_status_bit_clear, ptr @coex_schm_status_bit_set, ptr @coex_schm_interval_set, ptr @coex_schm_interval_get, ptr @coex_schm_curr_period_get, ptr @coex_schm_curr_phase_get, ptr @coex_schm_process_restart, ptr @chip_w_coex_register_cb, ptr @coex_register_start_cb, ptr @coex_schm_flexible_period_set, ptr @coex_schm_flexible_period_get, ptr @coex_schm_get_phase_by_idx, i32 -559038801 }, align 4
+@chip_coex = global { i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, i32 } { i32 2, ptr @chip_w_yield_from_isr, ptr @chip_w_sem_create, ptr @chip_w_obj_delete, ptr @chip_w_sem_take_isr, ptr @chip_w_sem_give_isr, ptr @chip_w_sem_take, ptr @chip_w_sem_give, ptr @chip_w_in_isr, ptr @chip_w_malloc, ptr @chip_w_free, ptr @chip_w_time_us, ptr @chip_ir_true, ptr @chip_w_timer_disarm, ptr @chip_w_timer_done, ptr @chip_w_timer_setfn, ptr @chip_w_timer_arm_us, ptr @chip_ir_unsupported, ptr @chip_ir_xtal, i32 -559038801 }, align 4
+@chip_wpa_template = constant [27 x ptr] [ptr @chip_wpa_init, ptr @chip_wpa_deinit, ptr @chip_wpa_connect, ptr @chip_wpa_connected, ptr @chip_wpa_disconnected, ptr @chip_wpa_rx_eapol, ptr @chip_wpa_in_4way, ptr null, ptr null, ptr null, ptr null, ptr null, ptr null, ptr null, ptr null, ptr @chip_wpa_parse_ie, ptr null, ptr @chip_wpa_mic_failure, ptr null, ptr null, ptr null, ptr null, ptr @chip_wpa_config_done, ptr null, ptr null, ptr @chip_wpa_clear_pmksa, ptr @chip_wpa_config_reload], align 4
+@chip_crypto = constant { i32, i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr } { i32 52, i32 1, ptr @chip_c_hmac_sha256_vector, ptr @chip_c_pbkdf2_sha1, ptr @chip_c_aes128_encrypt, ptr @chip_c_aes128_decrypt, ptr @chip_c_omac1_aes128, ptr @chip_c_ccmp_decrypt, ptr @chip_c_ccmp_encrypt, ptr @chip_c_aes_gmac, ptr @chip_c_sha256_vector, ptr @chip_c_aes_wrap, ptr @chip_c_aes_unwrap }, align 4
+@chip_phy_init = constant [128 x i8] [i8 0, i8 0, i8 80, i8 80, i8 80, i8 76, i8 76, i8 72, i8 76, i8 72, i8 72, i8 68, i8 74, i8 70, i8 70, i8 66, i8 0, i8 0, i8 0, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 255, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 116, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0], align 4
+@chip_wifi_state = global [64 x i32] zeroinitializer, align 4
+@chip_event_base = constant [11 x i8] c"WIFI_EVENT\00"
+@WIFI_EVENT = global ptr @chip_event_base, align 4
+define i32 @chip_ir_true() {
+  ret i32 1
+}
+define void @chip_ir_nop() {
+  ret void
+}
+define i32 @chip_ir_zero() {
+  ret i32 0
+}
+define i32 @chip_ir_same(i32 %a) {
+  ret i32 %a
+}
+define i32 @chip_ir_max_priority() {
+  ret i32 31
+}
+define i32 @chip_ir_fail() {
+  ret i32 -1
+}
+define i32 @chip_ir_unsupported() {
+  ret i32 262
+}
+define i32 @chip_ir_xtal() {
+  ret i32 40
+}
+define i32 @_putchar() {
+  ret i32 0
+}
+define i32 @puts() {
+  ret i32 0
+}
+@est_PHY_INIT_FTM_COMP_40_40U_MHZ = constant i32 0, align 4
+@est_PHY_INIT_FTM_COMP_40_40U_MHZ_DIS = constant i32 0, align 4
+@est_PHY_INIT_FTM_COMP_40_40D_MHZ = constant i32 0, align 4
+@est_PHY_INIT_FTM_COMP_40_40D_MHZ_DIS = constant i32 0, align 4
+@est_PHY_INIT_FTM_COMP_20_40U_MHZ = constant i32 0, align 4
+@est_PHY_INIT_FTM_COMP_20_40U_MHZ_DIS = constant i32 0, align 4
+@est_PHY_INIT_FTM_COMP_20_40D_MHZ = constant i32 0, align 4
+@est_PHY_INIT_FTM_COMP_20_40D_MHZ_DIS = constant i32 0, align 4
+@est_PHY_INIT_FTM_COMP_20_20U_MHZ = constant i32 0, align 4
+@est_PHY_INIT_FTM_COMP_20_20U_MHZ_DIS = constant i32 0, align 4
+@est_PHY_INIT_FTM_COMP_20_20D_MHZ = constant i32 0, align 4
+@est_PHY_INIT_FTM_COMP_20_20D_MHZ_DIS = constant i32 0, align 4
+@est_PHY_RESP_FTM_COMP_40_40U_MHZ = constant i32 0, align 4
+@est_PHY_RESP_FTM_COMP_40_40U_MHZ_DIS = constant i32 0, align 4
+@est_PHY_RESP_FTM_COMP_40_40D_MHZ = constant i32 0, align 4
+@est_PHY_RESP_FTM_COMP_40_40D_MHZ_DIS = constant i32 0, align 4
+@est_PHY_RESP_FTM_COMP_20_40U_MHZ = constant i32 0, align 4
+@est_PHY_RESP_FTM_COMP_20_40U_MHZ_DIS = constant i32 0, align 4
+@est_PHY_RESP_FTM_COMP_20_40D_MHZ = constant i32 0, align 4
+@est_PHY_RESP_FTM_COMP_20_40D_MHZ_DIS = constant i32 0, align 4
+@est_PHY_RESP_FTM_COMP_20_20U_MHZ = constant i32 0, align 4
+@est_PHY_RESP_FTM_COMP_20_20U_MHZ_DIS = constant i32 0, align 4
+@est_PHY_RESP_FTM_COMP_20_20D_MHZ = constant i32 0, align 4
+@est_PHY_RESP_FTM_COMP_20_20D_MHZ_DIS = constant i32 0, align 4
+declare extern_weak void @chip_w_printf()
+define i32 @__esp_radio_printf(ptr %f, ...) {
+  %a = ptrtoint ptr %f to i32
+  call void @chip_w_printf(i32 %a)
+  ret i32 0
+}
+define void @chip_radio_free(ptr %p) {
+  %a = ptrtoint ptr %p to i32
+  call void @chip_w_free(i32 %a)
+  ret void
+}
+define i32 @phy_enter_critical() {
+  %r = call i32 @chip_w_int_disable(i32 0)
+  ret i32 %r
+}
+define void @phy_exit_critical(i32 %level) {
+  call void @chip_w_int_restore(i32 0, i32 %level)
+  ret void
+}
+; Bytes of the radio heap: Blood only has 32-bit volatile accesses here.
+define i32 @chip_wifi_load8(i32 %at) section ".iram.text" {
+  %p = inttoptr i32 %at to ptr
+  %v = load volatile i8, ptr %p
+  %r = zext i8 %v to i32
+  ret i32 %r
+}
+define void @chip_wifi_store8(i32 %at, i32 %v) section ".iram.text" {
+  %p = inttoptr i32 %at to ptr
+  %b = trunc i32 %v to i8
+  store volatile i8 %b, ptr %p
+  ret void
+}
+define i32 @chip_wifi_mem() section ".iram.text" {
+  ret i32 ptrtoint (ptr @chip_wifi_state to i32)
+}
+define i32 @chip_wifi_table(i32 %which) {
+  switch i32 %which, label %none [i32 0, label %t0 i32 1, label %t1 i32 2, label %t2 i32 3, label %t3 i32 4, label %t4 i32 5, label %t5 i32 6, label %t6 i32 7, label %t7]
+t0:
+  ret i32 ptrtoint (ptr @chip_osi to i32)
+t1:
+  ret i32 ptrtoint (ptr @chip_coex to i32)
+t2:
+  ret i32 ptrtoint (ptr @chip_crypto to i32)
+t3:
+  ret i32 ptrtoint (ptr @chip_phy_init to i32)
+t4:
+  ret i32 ptrtoint (ptr @chip_wpa_template to i32)
+t5:
+  ret i32 ptrtoint (ptr @chip_w_rx to i32)
+t6:
+  ret i32 ptrtoint (ptr @chip_w_eapol_tx_done to i32)
+t7:
+  ret i32 ptrtoint (ptr @chip_w_sleep_enter to i32)
+none:
+  ret i32 0
+}
+"#

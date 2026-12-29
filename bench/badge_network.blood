@@ -1,0 +1,967 @@
+/// Reader of `bench/cases/badge-network`, and the fake radio that it shares with `badge-state`.
+namespace bench.badge_network
+
+/// What the radio reads back, as a step sets it.
+@derive(Copy)
+pub struct Heard {
+    status: badge.net_state.Status
+    update: badge.network.UpdateStatus
+    available: Option<badge.release.Version>
+    saved: Option<badge.networks.Network>
+    scan: [badge.networks.Network; 8]
+    /// A scan waits to be taken, of this many networks.
+    scanned: Option<u64>
+    accept: bool
+    version: badge.release.Version
+    rolled_back: bool
+    awaiting_verdict: bool
+}
+
+/// The calls of a step: a number of 5 bits each, its kind and whether it was accepted.
+@derive(Copy)
+struct Calls {
+    packed: u64 = 0
+}
+
+/// The credentials and the security of the last `Connect`.
+@derive(Copy)
+struct Joined {
+    record: [u8; 98]
+    auth: badge.networks.Auth
+}
+
+pub struct FakeRadio {
+    heard: std.cell.Cell<Heard>
+    calls: std.cell.Cell<Calls>
+    joined: std.cell.Cell<Joined>
+}
+
+/// The radio of the recorder before any change: version 1.0.0, nothing saved, every command accepted.
+pub fn FakeRadio.new() -> FakeRadio {
+    let heard = Heard {
+        status: .Unconfigured,
+        update: .Idle,
+        available: .None,
+        saved: .None,
+        scan: [badge.networks.Network.empty(); 8],
+        scanned: .None,
+        accept: true,
+        version: badge.release.Version { major: 1, minor: 0, patch: 0 },
+        rolled_back: false,
+        awaiting_verdict: false,
+    }
+    FakeRadio {
+        heard: std.cell.Cell.new(heard),
+        calls: std.cell.Cell.new(Calls {}),
+        joined: std.cell.Cell.new(Joined { record: [0; 98], auth: .Open }),
+    }
+}
+
+priv const ON: u64 = 1
+priv const OFF: u64 = 2
+priv const CANCEL: u64 = 3
+priv const SCAN: u64 = 4
+priv const CONNECT: u64 = 5
+priv const REJOIN: u64 = 6
+priv const FORGET: u64 = 7
+priv const CHECK: u64 = 8
+priv const INSTALL: u64 = 9
+
+priv fn FakeRadio.add(r: FakeRadio, kind: u64, accepted: bool) {
+    let flag: u64 = if accepted { 16 } else { 0 }
+    r.calls.set(Calls { packed: r.calls.get().packed * 32 + (kind | flag) })
+}
+
+priv fn call_name(kind: u64) -> str {
+    match kind {
+        1 => "On"
+        2 => "Off"
+        3 => "Cancel"
+        4 => "Scan"
+        5 => "Connect"
+        6 => "Rejoin"
+        7 => "Forget"
+        8 => "CheckUpdate"
+        9 => "Install"
+        _ => "?"
+    }
+}
+
+/// The calls made since the last step, in order, as a case writes them.
+pub fn FakeRadio.taken(r: FakeRadio) -> std.json.Value {
+    let left = r.calls.replace(Calls {}).packed
+    let calls: Vec<std.json.Value> = []
+    while left > 0 {
+        let code = left % 32
+        left /= 32
+        let kind = code & 15
+        let out = std.json.object()
+        out.push("t", bench.badge_leaves.text(call_name(kind)))
+        if kind >= SCAN { out.push("accepted", bench.badge_leaves.flag(code >= 16)) }
+        if kind == CONNECT {
+            let joined = r.joined.get()
+            if badge.credentials.Credentials.decode(joined.record) is .Some(credentials) {
+                out.push("ssid", bench.badge_leaves.text(bench.case.hex(credentials.ssid())))
+                out.push("password", bench.badge_leaves.text(bench.case.hex(credentials.password())))
+            }
+            out.push("auth", bench.badge_leaves.text(auth_name(joined.auth)))
+        }
+        calls.push(out.finish())
+    }
+    calls.reverse()
+    bench.badge_leaves.list(calls)
+}
+
+pub layer BenchRadio(radio: view FakeRadio): badge.network.Radio {
+    fn on() { radio.add(ON, false) }
+    fn off() { radio.add(OFF, false) }
+    fn cancel() { radio.add(CANCEL, false) }
+    fn request(move command: badge.network.Command) -> bool {
+        let accepted = radio.heard.get().accept
+        let kind: u64 = match command {
+            .Scan => SCAN
+            .Connect(credentials, auth) => {
+                let record: [u8; 98] = [0; 98]
+                let _ = credentials.encode(mut record)
+                radio.joined.set(Joined { record, auth })
+                CONNECT
+            }
+            .Rejoin => REJOIN
+            .Forget => FORGET
+            .CheckUpdate => CHECK
+            .Install => INSTALL
+        }
+        radio.add(kind, accepted)
+        accepted
+    }
+    fn status() -> badge.net_state.Status { radio.heard.get().status }
+    fn take_scan(mut out: [badge.networks.Network; 8]) -> Option<u64> {
+        let heard = radio.heard.get()
+        let .Some(count) = heard.scanned else { return .None }
+        for i in 0..count { out[i] = heard.scan[i] }
+        let next = heard
+        next.scanned = .None
+        radio.heard.set(next)
+        .Some(count)
+    }
+    fn saved() -> Option<badge.networks.Network> { radio.heard.get().saved }
+    fn update() -> badge.network.UpdateStatus { radio.heard.get().update }
+    fn available() -> Option<badge.release.Version> { radio.heard.get().available }
+    fn boot_info() -> badge.network.BootInfo {
+        let heard = radio.heard.get()
+        badge.network.BootInfo { version: heard.version, slot: 0, rolled_back: heard.rolled_back, rejected: .None }
+    }
+    fn awaiting_verdict() -> bool { radio.heard.get().awaiting_verdict }
+}
+
+priv fn has(value: std.json.Value, key: str) -> bool {
+    value.get_view(key).is_some()
+}
+
+/// The change that a `Radio` action makes. An unreadable one leaves the radio as it is, which the
+/// comparison then shows.
+pub fn FakeRadio.change(r: FakeRadio, action: std.json.Value) {
+    let heard = r.heard.get()
+    if has(action, "status") {
+        if status_of(bench.badge_leaves.str_of(action, "status")) is .Some(status) { heard.status = status }
+    }
+    if has(action, "update") {
+        if update_of(bench.case.member(action, "update")) is .Some(update) { heard.update = update }
+    }
+    if has(action, "available") { heard.available = version_of(action, "available") }
+    if has(action, "saved") { heard.saved = network_of(bench.case.member(action, "saved")) }
+    if has(action, "scan") {
+        let listed = bench.case.member(action, "scan")
+        let count: u64 = 0
+        for i in 0..std.num.min(listed.len(), badge.networks.MAX_NETWORKS) {
+            if network_of(bench.case.member_at(listed, i)) is .Some(network) {
+                heard.scan[count] = network
+                count += 1
+            }
+        }
+        heard.scanned = .Some(count)
+    }
+    if has(action, "accept") { heard.accept = bench.badge_leaves.bool_of(action, "accept") }
+    if version_of(action, "version") is .Some(version) { heard.version = version }
+    if has(action, "rolled_back") { heard.rolled_back = bench.badge_leaves.bool_of(action, "rolled_back") }
+    if has(action, "awaiting_verdict") { heard.awaiting_verdict = bench.badge_leaves.bool_of(action, "awaiting_verdict") }
+    r.heard.set(heard)
+}
+
+priv fn version_of(value: std.json.Value, key: str) -> Option<badge.release.Version> {
+    let .Some(text) = bench.case.member(value, key).as_str() else { return .None }
+    badge.release.parse_const(text)
+}
+
+priv fn failure_name(failure: badge.net_state.Failure) -> str {
+    match failure {
+        .Radio => "Radio"
+        .Auth => "Auth"
+        .Dhcp => "Dhcp"
+        .Time => "Time"
+    }
+}
+
+priv fn failure_of(name: str) -> Option<badge.net_state.Failure> {
+    match name {
+        "Radio" => .Some(.Radio)
+        "Auth" => .Some(.Auth)
+        "Dhcp" => .Some(.Dhcp)
+        "Time" => .Some(.Time)
+        _ => .None
+    }
+}
+
+priv fn status_of(name: str) -> Option<badge.net_state.Status> {
+    match name {
+        "Unconfigured" => .Some(.Unconfigured)
+        "Connecting" => .Some(.Connecting)
+        "Fetching" => .Some(.Fetching)
+        "Ready" => .Some(.Ready)
+        _ => {
+            if !name.starts_with("Failed:") { return .None }
+            let cause: view str = name[7..]
+            let .Some(failure) = failure_of(cause) else { return .None }
+            .Some(.Failed(failure))
+        }
+    }
+}
+
+pub fn status_name(status: badge.net_state.Status) -> str {
+    match status {
+        .Unconfigured => "Unconfigured"
+        .Connecting => "Connecting"
+        .Fetching => "Fetching"
+        .Ready => "Ready"
+        .Failed(failure) => "Failed:${failure_name(failure)}"
+    }
+}
+
+priv fn update_failure_of(name: str) -> Option<badge.ota_logic.UpdateFailure> {
+    match name {
+        "NotReady" => .Some(.NotReady)
+        "Network" => .Some(.Network)
+        "Tls" => .Some(.Tls)
+        "Http" => .Some(.Http)
+        "Release" => .Some(.Release)
+        "Image" => .Some(.Image)
+        "Digest" => .Some(.Digest)
+        "Flash" => .Some(.Flash)
+        _ => .None
+    }
+}
+
+priv fn update_of(v: std.json.Value) -> Option<badge.network.UpdateStatus> {
+    match bench.badge_leaves.str_of(v, "t") {
+        "Idle" => .Some(.Idle)
+        "Checking" => .Some(.Checking)
+        "UpToDate" => .Some(.UpToDate)
+        "Verifying" => .Some(.Verifying)
+        "Restarting" => .Some(.Restarting)
+        "Available" => {
+            let .Some(version) = version_of(v, "version") else { return .None }
+            .Some(.Available(version))
+        }
+        "Rejected" => {
+            let .Some(version) = version_of(v, "version") else { return .None }
+            .Some(.Rejected(version))
+        }
+        "Downloading" => .Some(.Downloading(bench.badge_leaves.u64_of(v, "percent").to_u8()))
+        "Failed" => {
+            let .Some(failure) = update_failure_of(bench.badge_leaves.str_of(v, "failure")) else { return .None }
+            .Some(.Failed(failure))
+        }
+        _ => .None
+    }
+}
+
+priv fn auth_of(name: str) -> Option<badge.networks.Auth> {
+    match name {
+        "Open" => .Some(.Open)
+        "Wpa2" => .Some(.Wpa2)
+        "Wpa2Wpa3" => .Some(.Wpa2Wpa3)
+        "Wpa3" => .Some(.Wpa3)
+        "Unsupported" => .Some(.Unsupported)
+        _ => .None
+    }
+}
+
+priv fn auth_name(auth: badge.networks.Auth) -> str {
+    match auth {
+        .Open => "Open"
+        .Wpa2 => "Wpa2"
+        .Wpa2Wpa3 => "Wpa2Wpa3"
+        .Wpa3 => "Wpa3"
+        .Unsupported => "Unsupported"
+    }
+}
+
+priv fn network_of(v: std.json.Value) -> Option<badge.networks.Network> {
+    let .Some(auth) = auth_of(bench.badge_leaves.str_of(v, "auth")) else { return .None }
+    let rssi = bench.case.member(v, "rssi").as_i64() ?? 0
+    badge.networks.Network.new(bench.badge_leaves.bytes_of(v, "ssid").view_of(), rssi.to_i8(), auth)
+}
+
+priv fn network_json(network: Option<badge.networks.Network>) -> std.json.Value {
+    let .Some(n) = network else { return .Null }
+    let out = std.json.object()
+    out.push("ssid", bench.badge_leaves.text(bench.case.hex(n.ssid())))
+    out.push("rssi", bench.badge_leaves.int(n.rssi.to_i64()))
+    out.push("auth", bench.badge_leaves.text(auth_name(n.auth)))
+    out.finish()
+}
+
+pub fn run(subject: str, c: bench.case.Case) -> Option<str> {
+    match subject {
+        "network" => {
+            let radio = FakeRadio.new()
+            provide { bench.badge_network.BenchRadio(radio) } { network_steps(c, radio) }
+        }
+        "net_state" => if c.steps.len() > 0 { phase_steps(c) } else { plain_phase(c) }
+        "credentials" => if c.steps.len() > 0 { entry_steps(c) } else { plain_credentials(c) }
+        "ota_logic" => if c.steps.len() > 0 { writer_steps(c) } else { plain_ota(c) }
+        "rules" => rules(c)
+        "networks" => networks(c)
+        "release" => release(c)
+        _ => .Some("sujet inconnu : $subject")
+    }
+}
+
+priv fn view_json(v: badge.network.NetworkView) -> std.json.Value {
+    let lines: Vec<std.json.Value> = []
+    for line in v.lines {
+        let one = std.json.object()
+        one.push("name", bench.badge_leaves.text(line.name))
+        one.push("sub", bench.badge_leaves.text(line.sub))
+        one.push("joined", bench.badge_leaves.flag(line.joined))
+        lines.push(one.finish())
+    }
+    let percent: std.json.Value = match v.percent {
+        .Some(p) => bench.badge_leaves.num(p.to_u64())
+        .None => .Null
+    }
+    let action: str = match v.action {
+        .None => "None"
+        .Check => "Check"
+        .Install => "Install"
+        .Retry => "Retry"
+    }
+    let out = std.json.object()
+    out.push("wifi_row", bench.badge_leaves.text(v.wifi_row))
+    out.push("update_row", bench.badge_leaves.text(v.update_row))
+    out.push("lines", bench.badge_leaves.list(lines))
+    out.push("note", bench.badge_leaves.text(v.note))
+    out.push("can_forget", bench.badge_leaves.flag(v.can_forget))
+    out.push("ssid", bench.badge_leaves.text(v.ssid))
+    out.push("password", bench.badge_leaves.text(v.password))
+    out.push("shown", bench.badge_leaves.flag(v.shown))
+    out.push("password_note", bench.badge_leaves.text(v.password_note))
+    out.push("password_failed", bench.badge_leaves.flag(v.password_failed))
+    out.push("can_connect", bench.badge_leaves.flag(v.can_connect))
+    out.push("version", bench.badge_leaves.text(v.version))
+    out.push("headline", bench.badge_leaves.text(v.headline))
+    out.push("detail", bench.badge_leaves.text(v.detail))
+    out.push("failed", bench.badge_leaves.flag(v.failed))
+    out.push("percent", percent)
+    out.push("action", bench.badge_leaves.text(action))
+    out.push("offers_networks", bench.badge_leaves.flag(v.offers_networks))
+    out.push("installing", bench.badge_leaves.flag(v.installing))
+    out.finish()
+}
+
+priv fn network_steps(c: bench.case.Case, radio: FakeRadio) -> Option<str> needs { badge.network.Radio } {
+    if c.steps.len() == 0 { return .Some("cas sans étape") }
+    let first = c.steps[0]
+    let b = badge.state.Badge.new(first.at, bench.badge_state.memory(first.action))
+    let seen: std.json.Value = .Null
+    let shown: std.json.Value = .Null
+    // Kept from step to step, as the app keeps it: a member left over would show.
+    let kept = badge.network.NetworkView {}
+    for i in 0..c.steps.len() {
+        let step = c.steps[i]
+        let now = step.at
+        let action = step.action
+        let kind = bench.badge_leaves.str_of(action, "t")
+        match kind {
+            "New" => {}
+            "Radio" => radio.change(action)
+            "Phone" => {
+                let .Some(message) = bench.badge_state.from_phone(bench.case.member(action, "message")) else {
+                    return .Some("message illisible")
+                }
+                b.phone(now, message)
+            }
+            "Button" => b.button(now, bench.badge_state.button(action))
+            "Level" => b.level(now, std.f32.from_bits(bench.badge_leaves.u64_of(action, "level_bits").to_u32()))
+            "Tick" => b.tick(now)
+            "Gesture" => {
+                let .Some(made) = bench.badge_state.gesture(bench.case.member(action, "gesture")) else {
+                    return .Some("geste illisible")
+                }
+                let edge = badge.browse.ScrollEdge {
+                    top: bench.badge_leaves.bool_of(action, "top"),
+                    bottom: bench.badge_leaves.bool_of(action, "bottom"),
+                }
+                b.gesture(now, made, edge)
+            }
+            "Playing" => b.playing(now, bench.badge_leaves.bool_of(action, "on"))
+            "Wake" => b.wake(now)
+            "OpenWifi" => b.open_wifi(now)
+            "OpenUpdate" => b.open_update(now)
+            "OpenNetworks" => b.open_networks(now)
+            "Rescan" => b.rescan(now)
+            "Pick" => b.pick(now, bench.badge_leaves.u64_of(action, "index"))
+            "Key" => b.key(now, bench.badge_leaves.str_of(action, "text"))
+            "Erase" => b.erase(now)
+            "ToggleShown" => b.toggle_shown(now)
+            "Connect" => b.connect(now)
+            "Cancel" => b.cancel(now)
+            "ForgetNetwork" => b.forget_network(now)
+            "CheckUpdate" => b.check_update(now)
+            "Install" => b.install(now)
+            _ => return .Some("action inconnue : $kind")
+        }
+        let effects: Vec<std.json.Value> = []
+        while b.take_effect() is .Some(made) { effects.push(bench.badge_state.effect(made)) }
+        let now_seen = bench.badge_state.view(b, now)
+        b.write_network_view(mut kept)
+        let now_shown = view_json(kept)
+        let got = std.json.object()
+        got.push("screen", bench.badge_leaves.text(bench.badge_state.screen_name(b.screen())))
+        got.push("radio", radio.taken())
+        got.push("effects", bench.badge_leaves.list(effects))
+        got.push("quiet", bench.badge_leaves.flag(b.quiet()))
+        got.push("network", bench.case.changed(shown, now_shown))
+        got.push("view", bench.case.changed(seen, now_seen))
+        seen = now_seen
+        shown = now_shown
+        if bench.case.step_diff(i, step, got.finish()) is .Some(d) { return .Some(d) }
+    }
+    .None
+}
+
+priv fn phase_json(phase: badge.net_state.Phase) -> std.json.Value {
+    let out = std.json.object()
+    match phase {
+        .Unconfigured => out.push("t", bench.badge_leaves.text("Unconfigured"))
+        .Fetching => out.push("t", bench.badge_leaves.text("Fetching"))
+        .Ready => out.push("t", bench.badge_leaves.text("Ready"))
+        .Connecting { screen, saved } => {
+            out.push("t", bench.badge_leaves.text("Connecting"))
+            out.push("screen", bench.badge_leaves.flag(screen))
+            out.push("saved", bench.badge_leaves.flag(saved))
+        }
+        .Failed { failure, saved } => {
+            out.push("t", bench.badge_leaves.text("Failed"))
+            out.push("failure", bench.badge_leaves.text(failure_name(failure)))
+            out.push("saved", bench.badge_leaves.flag(saved))
+        }
+    }
+    out.finish()
+}
+
+priv fn phase_of(v: std.json.Value) -> Option<badge.net_state.Phase> {
+    let saved = bench.badge_leaves.bool_of(v, "saved")
+    match bench.badge_leaves.str_of(v, "t") {
+        "Unconfigured" => .Some(.Unconfigured)
+        "Fetching" => .Some(.Fetching)
+        "Ready" => .Some(.Ready)
+        "Connecting" => .Some(.Connecting { screen: bench.badge_leaves.bool_of(v, "screen"), saved })
+        "Failed" => {
+            let .Some(failure) = failure_of(bench.badge_leaves.str_of(v, "failure")) else { return .None }
+            .Some(.Failed { failure, saved })
+        }
+        _ => .None
+    }
+}
+
+priv fn event_of(v: std.json.Value) -> Option<badge.net_state.Event> {
+    match bench.badge_leaves.str_of(v, "t") {
+        "Boot" => .Some(.Boot { saved: bench.badge_leaves.bool_of(v, "saved") })
+        "Command" => match bench.badge_leaves.str_of(v, "kind") {
+            "Scan" => .Some(.Command(.Scan))
+            "Connect" => .Some(.Command(.Connect))
+            "Rejoin" => .Some(.Command(.Rejoin))
+            "Forget" => .Some(.Command(.Forget))
+            _ => .None
+        }
+        "IpUp" => .Some(.IpUp)
+        "AuthFailed" => .Some(.AuthFailed)
+        "DhcpFailed" => .Some(.DhcpFailed)
+        "RadioFailed" => .Some(.RadioFailed)
+        "Lost" => .Some(.Lost)
+        "Saved" => .Some(.Saved)
+        "Erased" => .Some(.Erased)
+        "TimeOk" => .Some(.TimeOk)
+        "TimeFailed" => .Some(.TimeFailed)
+        "Timer" => .Some(.Timer)
+        "Cancelled" => .Some(.Cancelled)
+        _ => .None
+    }
+}
+
+priv fn event_json(event: badge.net_state.Event) -> std.json.Value {
+    let name: str = match event {
+        .Boot { .. } => "Boot"
+        .Command(_) => "Command"
+        .IpUp => "IpUp"
+        .AuthFailed => "AuthFailed"
+        .DhcpFailed => "DhcpFailed"
+        .RadioFailed => "RadioFailed"
+        .Lost => "Lost"
+        .Saved => "Saved"
+        .Erased => "Erased"
+        .TimeOk => "TimeOk"
+        .TimeFailed => "TimeFailed"
+        .Timer => "Timer"
+        .Cancelled => "Cancelled"
+    }
+    let out = std.json.object()
+    out.push("t", bench.badge_leaves.text(name))
+    if event is .Boot { saved } { out.push("saved", bench.badge_leaves.flag(saved)) }
+    if event is .Command(kind) {
+        let kind_name: str = match kind {
+            .Scan => "Scan"
+            .Connect => "Connect"
+            .Rejoin => "Rejoin"
+            .Forget => "Forget"
+        }
+        out.push("kind", bench.badge_leaves.text(kind_name))
+    }
+    out.finish()
+}
+
+priv fn net_effect(effect: Option<badge.net_state.Effect>) -> std.json.Value {
+    let .Some(e) = effect else { return .Null }
+    let out = std.json.object()
+    match e {
+        .Scan => out.push("t", bench.badge_leaves.text("Scan"))
+        .Save => out.push("t", bench.badge_leaves.text("Save"))
+        .Erase => out.push("t", bench.badge_leaves.text("Erase"))
+        .Disconnect => out.push("t", bench.badge_leaves.text("Disconnect"))
+        .FetchTime => out.push("t", bench.badge_leaves.text("FetchTime"))
+        .Connect { screen } => {
+            out.push("t", bench.badge_leaves.text("Connect"))
+            out.push("screen", bench.badge_leaves.flag(screen))
+        }
+        .RetryIn(secs) => {
+            out.push("t", bench.badge_leaves.text("RetryIn"))
+            out.push("secs", bench.badge_leaves.num(secs.to_u64()))
+        }
+        .RefreshIn(secs) => {
+            out.push("t", bench.badge_leaves.text("RefreshIn"))
+            out.push("secs", bench.badge_leaves.num(secs.to_u64()))
+        }
+    }
+    out.finish()
+}
+
+priv fn facts(phase: badge.net_state.Phase) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    out.push("status", bench.badge_leaves.text(status_name(phase.status())))
+    out.push("automatic_join", bench.badge_leaves.flag(phase.automatic_join()))
+    out.push("joins_on_request", bench.badge_leaves.flag(phase.joins_on_request()))
+    out.push("rejoin_event_saved", event_json(phase.rejoin_event(true)))
+    out.push("rejoin_event_unsaved", event_json(phase.rejoin_event(false)))
+    out
+}
+
+priv fn phase_steps(c: bench.case.Case) -> Option<str> {
+    let phase: badge.net_state.Phase = .Unconfigured
+    for i in 0..c.steps.len() {
+        let step = c.steps[i]
+        let .Some(event) = event_of(step.action) else { return .Some("événement illisible") }
+        let (next, effect) = phase.next(event)
+        phase = next
+        let got = facts(phase)
+        got.push("phase", phase_json(phase))
+        got.push("effect", net_effect(effect))
+        if bench.case.step_diff(i, step, got.finish()) is .Some(d) { return .Some(d) }
+    }
+    .None
+}
+
+priv fn plain_phase(c: bench.case.Case) -> Option<str> {
+    let .Some(phase) = phase_of(bench.case.member(c.input, "phase")) else { return .Some("phase illisible") }
+    match bench.badge_leaves.str_of(c.input, "op") {
+        "facts" => bench.case.diff(c.output, facts(phase).finish())
+        "next" => {
+            let .Some(event) = event_of(bench.case.member(c.input, "event")) else { return .Some("événement illisible") }
+            let (next, effect) = phase.next(event)
+            let got = std.json.object()
+            got.push("phase", phase_json(next))
+            got.push("effect", net_effect(effect))
+            bench.case.diff(c.output, got.finish())
+        }
+        _ => .Some("opération inconnue")
+    }
+}
+
+priv fn entry_steps(c: bench.case.Case) -> Option<str> {
+    let entry = badge.credentials.Entry.new()
+    for i in 0..c.steps.len() {
+        let step = c.steps[i]
+        let got = std.json.object()
+        match bench.badge_leaves.str_of(step.action, "t") {
+            "Push" => {
+                let byte = bench.badge_leaves.u64_of(step.action, "byte").to_u8()
+                got.push("kept", bench.badge_leaves.flag(entry.push(byte)))
+            }
+            "Pop" => entry.pop()
+            "Clear" => entry.clear()
+            _ => return .Some("action inconnue")
+        }
+        got.push("bytes", bench.badge_leaves.text(bench.case.hex(entry.as_bytes())))
+        got.push("can_connect_protected", bench.badge_leaves.flag(entry.can_connect(true)))
+        got.push("can_connect_open", bench.badge_leaves.flag(entry.can_connect(false)))
+        if bench.case.step_diff(i, step, got.finish()) is .Some(d) { return .Some(d) }
+    }
+    .None
+}
+
+priv fn plain_credentials(c: bench.case.Case) -> Option<str> {
+    let made: Option<badge.credentials.Credentials> = match bench.badge_leaves.str_of(c.input, "op") {
+        "new" => badge.credentials.Credentials.new(bench.badge_leaves.bytes_of(c.input, "ssid").view_of(),
+            bench.badge_leaves.bytes_of(c.input, "password").view_of())
+        "decode" => badge.credentials.Credentials.decode(bench.badge_leaves.bytes_of(c.input, "record").view_of())
+        _ => return .Some("opération inconnue")
+    }
+    let out: std.json.Value = match made {
+        .Some(credentials) => {
+            let record: [u8; 98] = [0xaa; 98]
+            let len = credentials.encode(mut record)
+            let one = std.json.object()
+            one.push("ssid", bench.badge_leaves.text(bench.case.hex(credentials.ssid())))
+            one.push("password", bench.badge_leaves.text(bench.case.hex(credentials.password())))
+            one.push("record", bench.badge_leaves.text(bench.case.hex(record)))
+            one.push("len", bench.badge_leaves.num(len))
+            one.finish()
+        }
+        .None => .Null
+    }
+    bench.case.diff(c.output, bench.badge_leaves.one("credentials", out))
+}
+
+priv fn image_error(e: badge.ota_logic.ImageError) -> str {
+    match e {
+        .Magic => "Magic"
+        .Chip => "Chip"
+        .TooBig => "TooBig"
+        .Empty => "Empty"
+    }
+}
+
+priv fn write_error(e: badge.ota_logic.WriteError) -> str {
+    match e {
+        .TooLong => "TooLong"
+        .TooShort => "TooShort"
+        .Digest => "Digest"
+    }
+}
+
+priv fn writer_steps(c: bench.case.Case) -> Option<str> {
+    let size: Option<u32> = .None
+    let writer = badge.ota_logic.Writer.new(0)
+    // `finish` consumes the counter, so it is replayed over the bytes accepted until then.
+    let accepted: u64 = 0
+    for i in 0..c.steps.len() {
+        let step = c.steps[i]
+        let got = std.json.object()
+        match bench.badge_leaves.str_of(step.action, "t") {
+            "New" => {
+                let asked = bench.badge_leaves.u64_of(step.action, "size").to_u32()
+                size = .Some(asked)
+                writer = badge.ota_logic.Writer.new(asked)
+                accepted = 0
+                got.push("percent", bench.badge_leaves.num(writer.percent().to_u64()))
+            }
+            "Accept" => {
+                let len = bench.badge_leaves.u64_of(step.action, "len")
+                match try writer.accept(len) {
+                    .Ok(offset) => {
+                        accepted += len
+                        got.push("offset", bench.badge_leaves.num(offset.to_u64()))
+                        got.push("error", .Null)
+                    }
+                    .Err(e) => {
+                        got.push("offset", .Null)
+                        got.push("error", bench.badge_leaves.text(write_error(e)))
+                    }
+                }
+                got.push("percent", bench.badge_leaves.num(writer.percent().to_u64()))
+            }
+            "Finish" => {
+                let .Some(whole) = size else { return .Some("Finish sans New") }
+                let ending = badge.ota_logic.Writer.new(whole)
+                let _ = try ending.accept(accepted)
+                let digest: [u8; 32] = [7; 32]
+                let other: [u8; 32] = [8; 32]
+                let hash: [u8; 32] = if bench.badge_leaves.bool_of(step.action, "digest_matches") { digest } else { other }
+                let failed: std.json.Value = match try ending.finish(digest, hash) {
+                    .Ok(_) => .Null
+                    .Err(e) => bench.badge_leaves.text(write_error(e))
+                }
+                got.push("error", failed)
+            }
+            _ => return .Some("action inconnue")
+        }
+        if bench.case.step_diff(i, step, got.finish()) is .Some(d) { return .Some(d) }
+    }
+    .None
+}
+
+priv fn slot_state(name: str) -> Option<badge.ota_logic.SlotState> {
+    match name {
+        "Blank" => .Some(.Blank)
+        "New" => .Some(.New)
+        "PendingVerify" => .Some(.PendingVerify)
+        "Valid" => .Some(.Valid)
+        "Invalid" => .Some(.Invalid)
+        "Aborted" => .Some(.Aborted)
+        "Undefined" => .Some(.Undefined)
+        _ => .None
+    }
+}
+
+priv fn update_state(name: str) -> Option<badge.ota_logic.UpdateState> {
+    match name {
+        "Idle" => .Some(.Idle)
+        "Checking" => .Some(.Checking)
+        "UpToDate" => .Some(.UpToDate)
+        "Available" => .Some(.Available)
+        "Downloading" => .Some(.Downloading(1))
+        "Verifying" => .Some(.Verifying)
+        "Restarting" => .Some(.Restarting)
+        "Failed" => .Some(.Failed(.Flash))
+        "Rejected" => .Some(.Rejected((1, 1, 0)))
+        _ => .None
+    }
+}
+
+priv fn optional_num(value: Option<u64>) -> std.json.Value {
+    match value {
+        .Some(n) => bench.badge_leaves.num(n)
+        .None => .Null
+    }
+}
+
+priv fn maybe(input: std.json.Value, key: str) -> Option<u64> {
+    bench.case.member(input, key).as_u64()
+}
+
+priv fn plain_ota(c: bench.case.Case) -> Option<str> {
+    let in_ = c.input
+    let got = std.json.object()
+    let screen = bench.badge_leaves.bool_of(in_, "screen")
+    let touch = bench.badge_leaves.bool_of(in_, "touch")
+    let time = bench.badge_leaves.bool_of(in_, "time")
+    let elapsed = bench.badge_leaves.u64_of(in_, "elapsed_secs")
+    match bench.badge_leaves.str_of(in_, "op") {
+        "constants" => {
+            got.push("verify_secs", bench.badge_leaves.num(badge.ota_logic.VERIFY_SECS))
+            got.push("check_retry_secs", bench.badge_leaves.num(badge.ota_logic.CHECK_RETRY_SECS))
+            got.push("verdict_poll_us", bench.badge_leaves.num(badge.ota_logic.VERDICT_POLL_US))
+        }
+        "boot_report" => {
+            let .Some(state) = slot_state(bench.badge_leaves.str_of(in_, "state")) else { return .Some("état inconnu") }
+            let report = badge.ota_logic.boot_report(bench.badge_leaves.bool_of(in_, "selected_is_booted"), state)
+            let name: str = match report {
+                .Normal => "Normal"
+                .PendingVerify => "PendingVerify"
+                .RolledBack => "RolledBack"
+            }
+            got.push("report", bench.badge_leaves.text(name))
+            got.push("install_allowed", bench.badge_leaves.flag(badge.ota_logic.install_allowed(report)))
+        }
+        "failure_text" => {
+            let .Some(failure) = update_failure_of(bench.badge_leaves.str_of(in_, "failure")) else { return .Some("échec inconnu") }
+            got.push("text", bench.badge_leaves.text(badge.ota_logic.failure_text(failure)))
+        }
+        "installable" => {
+            let .Some(state) = update_state(bench.badge_leaves.str_of(in_, "state")) else { return .Some("état inconnu") }
+            let can = badge.ota_logic.installable(bench.badge_leaves.bool_of(in_, "newer"), state,
+                bench.badge_leaves.bool_of(in_, "pending"))
+            got.push("installable", bench.badge_leaves.flag(can))
+        }
+        "verdict" => {
+            let name: str = match badge.ota_logic.verdict(screen, touch, time, elapsed) {
+                .Wait => "Wait"
+                .Valid => "Valid"
+                .Invalid => "Invalid"
+            }
+            got.push("verdict", bench.badge_leaves.text(name))
+        }
+        "self_test_step" => {
+            let step = badge.ota_logic.self_test_step(badge.ota_logic.SelfTest {
+                waiting: bench.badge_leaves.bool_of(in_, "waiting"),
+                passed: bench.badge_leaves.bool_of(in_, "passed"),
+                screen, touch, time,
+                elapsed_secs: elapsed,
+                check_at: maybe(in_, "check_at"),
+            })
+            got.push("confirm", match step.confirm {
+                .Some(on) => bench.badge_leaves.flag(on)
+                .None => .Null
+            })
+            got.push("check", bench.badge_leaves.flag(step.check))
+        }
+        "wake_at" => {
+            let at = badge.ota_logic.wake_at(bench.badge_leaves.u64_of(in_, "now"), maybe(in_, "deadline"),
+                maybe(in_, "verify_by"), maybe(in_, "check_at"))
+            got.push("at", optional_num(at))
+        }
+        "check_header" => {
+            let first = bench.badge_leaves.bytes_of(in_, "first")
+            let size = bench.badge_leaves.u64_of(in_, "size").to_u32()
+            let slot = bench.badge_leaves.u64_of(in_, "slot").to_u32()
+            got.push("error", match try badge.ota_logic.check_header(first.view_of(), size, slot) {
+                .Ok(_) => .Null
+                .Err(e) => bench.badge_leaves.text(image_error(e))
+            })
+        }
+        "app_version" => {
+            let image = bench.badge_leaves.bytes_of(in_, "image")
+            got.push("version", match badge.ota_logic.app_version(image.view_of()) {
+                .Some(v) => bench.badge_leaves.list([bench.badge_leaves.num(v.0.to_u64()),
+                    bench.badge_leaves.num(v.1.to_u64()), bench.badge_leaves.num(v.2.to_u64())])
+                .None => .Null
+            })
+        }
+        _ => return .Some("opération inconnue")
+    }
+    bench.case.diff(c.output, got.finish())
+}
+
+priv fn command_of(v: std.json.Value) -> Option<badge.network.Command> {
+    match bench.badge_leaves.str_of(v, "t") {
+        "Scan" => .Some(.Scan)
+        "Connect" => {
+            let .Some(auth) = auth_of(bench.badge_leaves.str_of(v, "auth")) else { return .None }
+            let made = badge.credentials.Credentials.new(bench.badge_leaves.bytes_of(v, "ssid").view_of(),
+                bench.badge_leaves.bytes_of(v, "password").view_of())
+            let .Some(credentials) = made else { return .None }
+            .Some(.Connect(credentials, auth))
+        }
+        "Rejoin" => .Some(.Rejoin)
+        "Forget" => .Some(.Forget)
+        "CheckUpdate" => .Some(.CheckUpdate)
+        "Install" => .Some(.Install)
+        _ => .None
+    }
+}
+
+priv fn work_of_name(name: str) -> Option<badge.network.Work> {
+    match name {
+        "Join" => .Some(.Join)
+        "Update" => .Some(.Update)
+        _ => .None
+    }
+}
+
+priv fn work_json(work: Option<badge.network.Work>) -> std.json.Value {
+    match work {
+        .Some(.Join) => bench.badge_leaves.text("Join")
+        .Some(.Update) => bench.badge_leaves.text("Update")
+        .None => .Null
+    }
+}
+
+priv fn rules(c: bench.case.Case) -> Option<str> {
+    let in_ = c.input
+    let got = std.json.object()
+    let command = bench.case.member(in_, "command")
+    let status = status_of(bench.badge_leaves.str_of(in_, "status"))
+    match bench.badge_leaves.str_of(in_, "op") {
+        "work_of" => {
+            let .Some(command) = command_of(command) else { return .Some("commande illisible") }
+            got.push("work", work_json(badge.rules.work_of(command)))
+        }
+        "command_accepted" => {
+            let .Some(command) = command_of(command) else { return .Some("commande illisible") }
+            let .Some(status) = status else { return .Some("état illisible") }
+            let accepted = badge.rules.command_accepted(bench.badge_leaves.bool_of(in_, "running"),
+                bench.badge_leaves.bool_of(in_, "busy"), status, command)
+            got.push("accepted", bench.badge_leaves.flag(accepted))
+        }
+        "judged_status" => {
+            let .Some(command) = command_of(command) else { return .Some("commande illisible") }
+            let .Some(status) = status else { return .Some("état illisible") }
+            let judged = badge.rules.judged_status(status, bench.badge_leaves.bool_of(in_, "automatic_join"), command)
+            got.push("status", bench.badge_leaves.text(status_name(judged)))
+        }
+        "activity" => {
+            let .Some(update) = update_of(bench.case.member(in_, "update")) else { return .Some("état illisible") }
+            let work = work_of_name(bench.badge_leaves.str_of(in_, "work"))
+            let made = badge.rules.activity(update, work, bench.badge_leaves.bool_of(in_, "self_test"))
+            got.push("update", bench.badge_leaves.flag(made.update))
+            got.push("self_test", bench.badge_leaves.flag(made.self_test))
+            got.push("connecting", bench.badge_leaves.flag(made.connecting))
+        }
+        "update_offered" => {
+            let .Some(latest) = version_of(in_, "latest") else { return .Some("version illisible") }
+            let .Some(running) = version_of(in_, "running") else { return .Some("version illisible") }
+            let offered = badge.rules.update_offered(latest, running, version_of(in_, "rejected"))
+            got.push("offered", bench.badge_leaves.flag(offered))
+        }
+        _ => return .Some("opération inconnue")
+    }
+    bench.case.diff(c.output, got.finish())
+}
+
+priv fn networks(c: bench.case.Case) -> Option<str> {
+    let in_ = c.input
+    if has(in_, "found") {
+        let listed = bench.case.member(in_, "found")
+        let found: Vec<badge.networks.Network> = []
+        for i in 0..listed.len() {
+            let .Some(network) = network_of(bench.case.member_at(listed, i)) else { return .Some("réseau illisible") }
+            found.push(network)
+        }
+        let all = found.len()
+        let n = badge.networks.rank(mut found.slice_mut(0, all))
+        let ranked: Vec<std.json.Value> = []
+        for i in 0..n { ranked.push(network_json(.Some(found[i]))) }
+        return bench.case.diff(c.output, bench.badge_leaves.one("ranked", bench.badge_leaves.list(ranked)))
+    }
+    bench.case.diff(c.output, bench.badge_leaves.one("network", network_json(network_of(in_))))
+}
+
+priv fn release_error(e: badge.release.ReleaseError) -> str {
+    match e {
+        .Json => "Json"
+        .NoTag => "NoTag"
+        .NoAsset => "NoAsset"
+        .NoDigest => "NoDigest"
+    }
+}
+
+priv fn release(c: bench.case.Case) -> Option<str> {
+    let in_ = c.input
+    let got = std.json.object()
+    if has(in_, "json") {
+        let json = std.bytes.of_str(bench.badge_leaves.str_of(in_, "json"))
+        match try badge.release.parse_release(json.view_of()) {
+            .Ok(read) => {
+                let one = std.json.object()
+                one.push("version", bench.badge_leaves.text(read.version.text()))
+                one.push("size", bench.badge_leaves.num(read.size.to_u64()))
+                one.push("digest", bench.badge_leaves.text(bench.case.hex(read.digest)))
+                got.push("release", one.finish())
+            }
+            .Err(e) => got.push("error", bench.badge_leaves.text(release_error(e)))
+        }
+    } else {
+        let text = bench.badge_leaves.str_of(in_, "text")
+        let parsed = badge.release.Version.parse(std.bytes.of_str(text).view_of())
+        got.push("parse", version_json(parsed))
+        got.push("parse_const", version_json(badge.release.parse_const(text)))
+    }
+    bench.case.diff(c.output, got.finish())
+}
+
+priv fn version_json(version: Option<badge.release.Version>) -> std.json.Value {
+    match version {
+        .Some(v) => bench.badge_leaves.text(v.text())
+        .None => .Null
+    }
+}

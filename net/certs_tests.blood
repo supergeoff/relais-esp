@@ -1,0 +1,17 @@
+namespace net.certs
+
+fn same(file: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert std.bytes.eq(std.sys.Fs.read("certs/$file.der")?.view_of(), bytes)
+}
+
+test "net the pinned roots are the files of certs/" {
+    provide { std.sys.Host } {
+        same("globalsign-root-ca", GLOBALSIGN)?
+        same("gts-root-r4", GTS_R4)?
+        same("isrg-root-x1", ISRG_X1)?
+        same("usertrust-ecc", USERTRUST)?
+        same("isrg-root-x2", ISRG_X2)?
+        same("sectigo-e46", SECTIGO)?
+        same("isrg-root-yr", ISRG_YR)?
+    }
+}

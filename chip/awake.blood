@@ -1,0 +1,100 @@
+namespace chip.kernel
+
+// Le verrou d'éveil (`WakeLock` d'esp-hal), les crochets de veille des radios et la prochaine
+// échéance : ce que la veille légère demande au noyau.
+
+const AWAKE_COUNT: u32 = 4360
+/// Objet d'attente : toujours nul, `sched_inherited` lit un genre d'objet à cette adresse.
+const AWAKE_WAIT: u32 = 4364
+/// Par radio : l'adresse du crochet d'entrée (0 radio fermée, `UNHOOKED` sans crochet), puis de sortie.
+const RADIO_HOOKS: u32 = 4368
+const UNHOOKED: u32 = 1
+pub const WIFI: u32 = 0
+pub const BLUETOOTH: u32 = 1
+pub const RADIOS: u32 = 2
+/// Le bloc qu'un crochet reçoit (`chip.sleep.Radio.Live`), puis les durées de réveil mesurées.
+const SLEEP_BLOCK: u32 = 4384
+/// La tâche de repos, créée la première par `init`.
+const IDLE_TASK: u32 = 2
+
+/// Interdit la veille légère jusqu'à `awake_release` ; se compte.
+pub fn awake_acquire() needs { chip.Chip } {
+    let ps = chip.Chip.lock()
+    let at = base() + AWAKE_COUNT
+    chip.Chip.write(at, chip.Chip.read(at) + 1)
+    chip.Chip.unlock(ps)
+}
+
+pub fn awake_release() needs { chip.Chip } {
+    let ps = chip.Chip.lock()
+    let at = base() + AWAKE_COUNT
+    let held = chip.Chip.read(at)
+    if held == 0 { panic("verrou d'eveil rendu sans etre pris") }
+    chip.Chip.write(at, held - 1)
+    if held == 1 { wake(base() + AWAKE_WAIT) }
+    chip.Chip.unlock(ps)
+}
+
+pub fn awake_held() -> bool needs { chip.Chip } { chip.Chip.read(base() + AWAKE_COUNT) != 0 }
+
+/// Dort tant qu'un verrou d'éveil est tenu.
+pub fn awake_wait() needs { chip.Chip } {
+    while awake_held() {
+        let ps = chip.Chip.lock()
+        if awake_held() { block(base() + AWAKE_WAIT, FOREVER) }
+        chip.Chip.unlock(ps)
+    }
+}
+
+/// Une radio s'ouvre. `enter` et `exit` sont des fonctions C `void (*)(uint32_t bloc)` appelées
+/// autour de chaque veille, interruptions masquées (voir `chip.sleep.Radio.Live`) ; `exit` peut
+/// valoir 0. Avec `enter` à 0, la radio ne sait pas dormir : un verrou d'éveil est tenu pour elle
+/// jusqu'à `radio_closed`.
+pub fn radio_opened(radio: u32, enter: u32, exit: u32) needs { chip.Chip } {
+    radio_closed(radio)
+    if enter == 0 { awake_acquire() }
+    let at = base() + RADIO_HOOKS + radio * 8
+    let ps = chip.Chip.lock()
+    chip.Chip.write(at + 4, exit)
+    chip.Chip.write(at, if enter == 0 { UNHOOKED } else { enter })
+    chip.Chip.unlock(ps)
+}
+
+/// La radio est éteinte : à appeler avant de fermer sa bibliothèque.
+pub fn radio_closed(radio: u32) needs { chip.Chip } {
+    let at = base() + RADIO_HOOKS + radio * 8
+    let ps = chip.Chip.lock()
+    let was = chip.Chip.read(at)
+    chip.Chip.write(at, 0)
+    chip.Chip.write(at + 4, 0)
+    chip.Chip.unlock(ps)
+    if was == UNHOOKED { awake_release() }
+}
+
+pub fn radio_open(radio: u32) -> bool needs { chip.Chip } { chip.Chip.read(base() + RADIO_HOOKS + radio * 8) != 0 }
+
+/// Les crochets d'entrée et de sortie d'une radio, 0 quand elle n'en a pas.
+pub fn radio_hooks(radio: u32) -> (u32, u32) needs { chip.Chip } {
+    let at = base() + RADIO_HOOKS + radio * 8
+    let enter = chip.Chip.read(at)
+    (if enter == UNHOOKED { 0 } else { enter }, chip.Chip.read(at + 4))
+}
+
+/// Mots partagés avec les crochets et gardés d'une veille à l'autre.
+pub fn sleep_block() -> u32 needs { chip.Chip } { base() + SLEEP_BLOCK }
+
+/// La prochaine échéance des tâches et des minuteries, 0 si une autre tâche est prête ou une
+/// minuterie échue. Interruptions masquées par l'appelant.
+pub fn idle_deadline() -> u64 needs { chip.Chip } {
+    provide { Mem.Live } { deadline_of(base() + TASKS, base() + TIMERS, chip.Chip.read(base() + CUR)) }
+}
+
+pub fn deadline_of(tasks: u32, timers: u32, current: u32) -> u64 needs { Mem } {
+    for i in 0..MAX_TASKS {
+        if i != current && i != IDLE_TASK - 1 && Mem.load(tasks + i * TCB) == READY { return 0 }
+    }
+    // À l'instant 0, aucune tâche n'est encore réveillée : l'appel ne fait que lire.
+    let task = sched_expire(tasks, 0)
+    let (due, timer) = timer_due(timers, 0)
+    if due != 0 { 0 } else if timer < task { timer } else { task }
+}

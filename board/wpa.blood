@@ -1,0 +1,30 @@
+namespace board
+
+// Le suppliant WPA2, appelé par libnet80211.
+
+@export("hexstr2bin") pub fn hexstr2bin(text: u32, out: u32, len: u32) -> u32 needs { chip.Radio } { chip.wifi.hexstr2bin(text, out, len) }
+@export("chip_wpa_init") pub fn wpa_init() -> u32 needs { chip.Radio } { chip.wifi.wpa_init() }
+@export("chip_wpa_deinit") pub fn wpa_deinit() -> u32 needs { chip.Chip } { chip.wifi.wpa_deinit() }
+@export("chip_wpa_connect") pub fn wpa_connect(bssid: u32) -> u32 needs { chip.Chip, chip.Radio } { chip.wifi.wpa_connect(bssid) }
+@export("chip_wpa_connected") pub fn wpa_connected(bssid: u32) needs { chip.Chip } { chip.wifi.wpa_connected(bssid) }
+@export("chip_wpa_disconnected") pub fn wpa_disconnected(reason: u32) needs { chip.Chip, chip.Radio } { chip.wifi.wpa_disconnected(reason) }
+@export("chip_wpa_rx_eapol") pub fn wpa_rx_eapol(source: u32, buffer: u32, len: u32) -> u32 needs { chip.Chip, chip.Radio } { chip.wifi.wpa_rx_eapol(source, buffer, len) }
+@export("chip_wpa_in_4way") pub fn wpa_in_4way() -> u32 needs { chip.Chip, chip.Radio } { chip.wifi.wpa_in_4way() }
+@export("chip_wpa_parse_ie") pub fn wpa_parse_ie(ie: u32, len: u32, out: u32) -> u32 needs { chip.Chip, chip.Radio } { chip.wifi.wpa_parse_ie(ie, len, out) }
+@export("chip_wpa_mic_failure") pub fn wpa_mic_failure(unicast: u32) -> u32 needs { chip.Chip, chip.Radio } { chip.wifi.wpa_mic_failure(unicast) }
+@export("chip_wpa_config_done") pub fn wpa_config_done() -> u32 needs { chip.Chip } { chip.wifi.wpa_config_done() }
+@export("chip_wpa_clear_pmksa") pub fn wpa_clear_pmksa() needs { chip.Chip } { chip.wifi.wpa_clear_pmksa() }
+@export("chip_wpa_config_reload") pub fn wpa_config_reload() needs { chip.Chip } { chip.wifi.wpa_config_reload() }
+@export("chip_w_eapol_tx_done") pub fn w_eapol_tx_done(buffer: u32, len: u32, failed: u32) needs { chip.Chip, chip.Radio } { chip.wifi.w_eapol_tx_done(buffer, len, failed) }
+
+/// Le suppliant.
+pub fn wpa_roots() needs { chip.Chip, chip.Radio } {
+    let _ = wpa_init() + wpa_deinit() + wpa_connect(0) + wpa_rx_eapol(0, 0, 0) + wpa_in_4way() + wpa_parse_ie(0, 0, 0)
+    let _ = wpa_mic_failure(0) + wpa_config_done()
+    wpa_connected(0)
+    wpa_disconnected(0)
+    wpa_clear_pmksa()
+    wpa_config_reload()
+    w_eapol_tx_done(0, 0, 0)
+    let _ = hexstr2bin(0, 0, 0)
+}

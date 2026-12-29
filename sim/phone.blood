@@ -1,0 +1,618 @@
+//! A fictitious phone: it answers the badge the way the real one will, after fixed delays.
+namespace sim.phone
+
+const LINK_MS: u64 = 300
+const UNDERSTOOD_MS: u64 = 1_000
+const ANSWER_MS: u64 = 2_000
+const VOICE_MS: u64 = 15_000
+const FAILURE_VOICE_MS: u64 = 3_000
+const CALL_IDLE_MS: u64 = 20_000
+const BLUETOOTH_BACK_MS: u64 = 5_000
+const PAIRING_MS: u64 = 5_000
+/// The current conversation is left this long after its last exchange, or its choice.
+const CONVERSATION_MS: u64 = 600_000
+/// Longest text, in characters, that the badge shows before "Suite dans Open WebUI".
+const LIMIT: u64 = 1_200
+const TITLE_LIMIT: u64 = 40
+const LISTED: u64 = 10
+const SHOWN_MESSAGES: u64 = 6
+
+const NAME: str = "Pixel de poche"
+const NEW_TITLE: str = "Nouvelle conversation"
+
+const SAYS: str = "Le téléphone dit la réponse."
+const FAILED: str = "Le téléphone dit que le modèle a échoué."
+const CUT: str = "Voix coupée."
+const DISCREET: str = "Réponse seulement écrite. Un appui long sur le texte la fait dire."
+
+/// The faults of the page, as `fault` receives them.
+const NONE: u8 = 0
+const UNREACHABLE: u8 = 1
+const NO_NETWORK: u8 = 2
+const BLUETOOTH: u8 = 3
+const REFUSED: u8 = 4
+const NOT_UNDERSTOOD: u8 = 5
+const MODEL: u8 = 6
+const SESSION: u8 = 7
+const APPROVAL: u8 = 8
+
+/// Questions and answers, said in turn. The last one is longer than the badge shows.
+const QUESTIONS_SAID: [str; 3] = [
+    "Qu'est-ce que je peux cuisiner ce soir avec des courgettes et de la feta ?",
+    "Quel itinéraire à vélo me conseilles-tu pour dimanche ?",
+    "Comment faire un pain au levain à la maison ?",
+]
+
+const ANSWERS_SAID: [str; 3] = [
+    "Tu peux préparer une poêlée de courgettes à la feta, prête en vingt minutes.\n\nCoupe les courgettes en demi-rondelles et fais-les dorer à feu vif dans un filet d'huile d'olive, sans les remuer trop souvent.\n\nAjoute une gousse d'ail hachée, puis émiette la feta hors du feu pour qu'elle garde sa texture.\n\nTermine avec du citron et de la menthe. Du riz ou des pâtes courtes complètent le plat.",
+    "Longe le canal sur une quinzaine de kilomètres, puis reviens par les petites routes du plateau.\n\nLe parcours est presque plat à l'aller et demande un peu plus d'effort au retour.",
+    "Un pain au levain demande surtout du temps, et peu de travail de tes mains.\n\nLa veille au matin, rafraîchis ton levain avec le même poids de farine et d'eau tiède. Couvre le bocal et laisse-le à température ambiante jusqu'à ce qu'il ait doublé et que des bulles apparaissent sur les côtés.\n\nLe soir, mélange cinq cents grammes de farine avec trois cent cinquante grammes d'eau, puis laisse reposer une heure. Ajoute ensuite cent grammes de levain et dix grammes de sel. Pétris quelques minutes, jusqu'à ce que la pâte devienne lisse et se décolle du saladier.\n\nPendant les deux premières heures, replie la pâte sur elle-même toutes les trente minutes. Ce geste lui donne de la force sans la brusquer. Couvre-la ensuite et place-la au réfrigérateur pour toute la nuit.\n\nLe matin, renverse la pâte sur un plan fariné, façonne une boule bien tendue et dépose-la dans un panier garni d'un linge. Laisse-la lever encore une à deux heures, selon la chaleur de la pièce.\n\nFais chauffer le four à deux cent cinquante degrés avec une cocotte à l'intérieur. Retourne la pâte dans la cocotte brûlante, incise le dessus avec une lame, couvre et enfourne pour vingt-cinq minutes.\n\nRetire le couvercle, baisse à deux cent vingt degrés et poursuis la cuisson vingt minutes, jusqu'à obtenir une croûte bien brune. Laisse refroidir le pain sur une grille avant de le trancher, car la mie finit de se former pendant ce temps.",
+]
+
+const LISTING: [[str; 2]; 10] = [
+    ["Dîner avec des courgettes", "Aujourd'hui"],
+    ["Itinéraire à vélo du dimanche", "Aujourd'hui"],
+    ["Idées de cadeau pour Camille", "Hier"],
+    ["Réparer le volet du salon", "Hier"],
+    ["Résumé de la réunion du quartier", "Il y a 2 jours"],
+    ["Réglages de la carte ESP32", "Il y a 3 jours"],
+    ["Semis de printemps", "Il y a 5 jours"],
+    ["Comparer deux assurances", "La semaine dernière"],
+    ["Recette de pain au levain", "La semaine dernière"],
+    ["Week-end à Annecy", "Il y a 2 semaines"],
+]
+
+struct Thread {
+    listed: badge.messages.Conversation
+    messages: Vec<badge.messages.Message>
+}
+
+/// The request being worked on.
+struct Job {
+    turn: u32
+    due_ms: u64
+    /// The question and answer, once the phrase is understood.
+    exchange: Option<u64> = .None
+    muted: bool = false
+    /// The conversation of the request; `None` until a new one is created.
+    target: Option<str>
+    /// The choice of conversation under which the request was made.
+    choice: u32
+}
+
+pub struct FakePhone {
+    outbox: std.VecDeque<badge.messages.FromPhone>
+    /// Messages of the badge that wait for the link.
+    held: Vec<badge.messages.ToPhone> = []
+    linked: bool = false
+    /// When the link comes up on its own: at start, and after a Bluetooth cut.
+    link_at: Option<u64>
+    fault: u8 = 0
+    ear: bool = true
+    speaker: bool = false
+    threads: Vec<Thread>
+    current: Option<str>
+    /// When the current conversation was last used; unset until the first link.
+    used_ms: Option<u64> = .None
+    /// Counts the choices of a conversation by the badge.
+    choice: u32 = 0
+    created: u32 = 0
+    exchanges: u64 = 0
+    job: Option<Job> = .None
+    /// The turn whose answer can be said again.
+    answered: Option<u32> = .None
+    voice: Option<(u32, u64)> = .None
+    /// The turn whose voice a lost link cut: the badge still believes it is being said.
+    unsaid: Option<u32> = .None
+    note: str = ""
+    /// Number of the last `Start` received.
+    turn: u32 = 0
+    call: bool = false
+    listening: bool = false
+    active_ms: u64
+    pairing_until: Option<u64> = .None
+    alerts: Alerts
+}
+
+pub fn FakePhone.new(now_ms: u64) -> FakePhone {
+    let threads: Vec<Thread> = []
+    for i in 0..LISTED {
+        let n = i + 1
+        threads.push(Thread {
+            listed: badge.messages.Conversation { id: "c$n", title: LISTING[i][0].clone(), when: LISTING[i][1].clone() },
+            messages: history(n),
+        })
+    }
+    FakePhone {
+        outbox: std.VecDeque.new(),
+        link_at: .Some(now_ms + LINK_MS),
+        current: .Some("c1"),
+        threads,
+        active_ms: now_ms,
+        alerts: Alerts.new(),
+    }
+}
+
+pub fn FakePhone.send(mut p: FakePhone, now_ms: u64, move message: badge.messages.ToPhone) {
+    if p.linked { p.handle(now_ms, message) } else { p.hold(message) }
+}
+
+/// The next message for the badge, one at a time.
+pub fn FakePhone.poll(mut p: FakePhone, now_ms: u64) -> Option<badge.messages.FromPhone> {
+    p.advance(now_ms)
+    p.outbox.pop_front()
+}
+
+/// What the phone does with the answer, said on the page.
+pub fn FakePhone.voice(p: FakePhone) -> str {
+    p.note.clone()
+}
+
+/// The fault chosen on the page, which stays until the page removes it.
+pub fn FakePhone.fault(mut p: FakePhone, now_ms: u64, fault: u8) {
+    let old = p.fault
+    p.fault = if fault > APPROVAL { NONE } else { fault }
+    if p.fault == UNREACHABLE {
+        p.link_at = .None
+        if p.linked { p.link_down() }
+    } else if !p.linked && (old == UNREACHABLE || (old == BLUETOOTH && p.fault != old)) {
+        p.link_up(now_ms)
+    }
+}
+
+/// Earphones, or else whether the loudspeaker may say the answer.
+pub fn FakePhone.output(mut p: FakePhone, now_ms: u64, ear: bool, speaker: bool) {
+    let was_discreet = p.discreet()
+    p.ear = ear
+    p.speaker = speaker
+    if !p.discreet() {
+        if p.note == DISCREET { p.note = "" }
+    } else if !was_discreet && p.voice is .Some(voice) {
+        p.voice = .None
+        p.outbox.push_back(.Speaking(voice.0, false))
+        p.note = DISCREET.clone()
+        p.active_ms = now_ms
+    }
+    if p.linked { p.outbox.push_back(p.identity()) }
+}
+
+fn FakePhone.discreet(p: FakePhone) -> bool {
+    !p.ear && !p.speaker
+}
+
+fn FakePhone.identity(p: FakePhone) -> badge.messages.FromPhone {
+    .Phone { name: NAME.clone(), can_replay: p.discreet() }
+}
+
+fn FakePhone.current_message(p: FakePhone) -> badge.messages.FromPhone {
+    let title: str = NEW_TITLE.clone()
+    if p.current is .Some(id) && p.position(id) is .Some(at) { title = p.threads[at].listed.title.clone() }
+    .Current { id: p.current.clone(), title }
+}
+
+fn FakePhone.position(p: FakePhone, id: str) -> Option<u64> {
+    for i in 0..p.threads.len() {
+        if p.threads[i].listed.id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn FakePhone.conversations(p: FakePhone) -> badge.messages.FromPhone {
+    let list: Vec<badge.messages.Conversation> = []
+    for i in 0..std.num.min(p.threads.len(), LISTED) {
+        list.push(p.threads[i].listed.clone())
+    }
+    .Conversations(list)
+}
+
+fn FakePhone.messages(p: FakePhone) -> badge.messages.FromPhone {
+    let last: Vec<badge.messages.Message> = []
+    if p.current is .Some(id) && p.position(id) is .Some(at) {
+        let count = p.threads[at].messages.len()
+        for i in count.saturating_sub(SHOWN_MESSAGES)..count {
+            last.push(p.threads[at].messages[i].clone())
+        }
+    }
+    .Messages(last)
+}
+
+fn FakePhone.link_up(mut p: FakePhone, now_ms: u64) {
+    p.linked = true
+    p.link_at = .None
+    if p.used_ms.is_none() { p.used_ms = .Some(now_ms) }
+    p.outbox.push_back(.Link(true))
+    if std.mem.replace(mut p.unsaid, .None) is .Some(turn) {
+        p.outbox.push_back(.Speaking(turn, false))
+    }
+    // Before the held phrase leaves, which must not reach an old conversation.
+    let _ = p.leave_if_old(now_ms)
+    p.send_data()
+    p.send_alerts()
+    let held = std.mem.replace(mut p.held, [])
+    for message in held { p.handle(now_ms, message.clone()) }
+}
+
+fn FakePhone.send_data(mut p: FakePhone) {
+    p.outbox.push_back(p.identity())
+    p.outbox.push_back(p.current_message())
+    p.outbox.push_back(p.conversations())
+}
+
+/// Nothing under way reaches the badge any more.
+fn FakePhone.link_down(mut p: FakePhone) {
+    p.linked = false
+    p.unsaid = match p.voice {
+        .Some(voice) => .Some(voice.0)
+        .None => .None
+    }
+    p.stop_work()
+    p.outbox.clear()
+    p.outbox.push_back(.Link(false))
+}
+
+fn FakePhone.stop_work(mut p: FakePhone) {
+    p.job = .None
+    p.voice = .None
+    p.note = ""
+    p.call = false
+    p.listening = false
+    p.lose_answers()
+}
+
+/// Keeps a message for later. A discarded phrase never leaves.
+fn FakePhone.hold(mut p: FakePhone, move message: badge.messages.ToPhone) {
+    sim.relay.hold(mut p.held, message)
+}
+
+fn FakePhone.handle(mut p: FakePhone, now_ms: u64, move message: badge.messages.ToPhone) {
+    match message {
+        .Start(turn) => p.start(now_ms, turn)
+        .Send(turn) => {
+            if !p.send_dictation(now_ms, turn) { p.request(now_ms, turn) }
+        }
+        .Discard(turn) => p.discard(turn)
+        .Mute(turn) => p.mute(now_ms, turn)
+        .Replay => p.replay(now_ms)
+        .Select(id) => p.select(now_ms, id.clone())
+        .NewConversation => {
+            p.leave()
+            p.current = .None
+            p.outbox.push_back(p.current_message())
+            p.close_call()
+        }
+        .AskMessages => p.outbox.push_back(p.messages())
+        .ForgetPhone => p.forget(now_ms)
+        // The simulator has no battery to report.
+        .Battery(_) => {}
+        .OpenAlert(id) => p.open_request(id.clone())
+        .Choose { id, question, .. } => p.answer_later(now_ms, id.clone(), .Choice(question))
+        .Decide { id, allow } => p.answer_later(now_ms, id.clone(), .Decision(allow))
+        .Dictate { turn, id, question } => p.dictate(now_ms, turn, id.clone(), question)
+        // Nothing to do: the list keeps what the badge has not handled.
+        .AlertReceived(_) | .Awake(_) => {}
+    }
+}
+
+fn FakePhone.start(mut p: FakePhone, now_ms: u64, turn: u32) {
+    p.turn = turn
+    p.call = true
+    p.listening = true
+    p.active_ms = now_ms
+    p.silence()
+}
+
+/// The voice stops, and the awaited one will not start.
+fn FakePhone.silence(mut p: FakePhone) {
+    p.voice = .None
+    p.note = ""
+    if std.mem.replace(mut p.job, .None) is .Some(job) {
+        let muted = job
+        muted.muted = true
+        p.job = .Some(muted)
+    }
+}
+
+/// The badge moves to another conversation.
+fn FakePhone.leave(mut p: FakePhone) {
+    p.choice += 1
+    p.answered = .None
+    p.silence()
+}
+
+fn FakePhone.request(mut p: FakePhone, now_ms: u64, turn: u32) {
+    p.listening = false
+    p.active_ms = now_ms
+    p.job = .Some(Job { turn, due_ms: now_ms + UNDERSTOOD_MS, target: p.current.clone(), choice: p.choice })
+}
+
+fn FakePhone.discard(mut p: FakePhone, turn: u32) {
+    p.discard_dictation(turn)
+    if p.job_turn() == .Some(turn) { p.job = .None }
+    if turn == p.turn {
+        p.listening = false
+        p.close_call()
+    }
+}
+
+fn FakePhone.job_turn(p: FakePhone) -> Option<u32> {
+    match p.job {
+        .Some(job) => .Some(job.turn)
+        .None => .None
+    }
+}
+
+fn FakePhone.close_call(mut p: FakePhone) {
+    if p.call {
+        p.call = false
+        p.outbox.push_back(.CallClosed(p.turn))
+    }
+}
+
+fn FakePhone.mute(mut p: FakePhone, now_ms: u64, turn: u32) {
+    p.active_ms = now_ms
+    if p.voice is .Some(voice) && voice.0 == turn {
+        p.voice = .None
+        p.note = CUT.clone()
+    }
+    if p.job_turn() == .Some(turn) && std.mem.replace(mut p.job, .None) is .Some(job) {
+        let muted = job
+        muted.muted = true
+        p.job = .Some(muted)
+    }
+}
+
+fn FakePhone.replay(mut p: FakePhone, now_ms: u64) {
+    if p.answered is .Some(turn) && p.voice.is_none() {
+        p.active_ms = now_ms
+        p.speak(now_ms, turn)
+    }
+}
+
+fn FakePhone.speak(mut p: FakePhone, now_ms: u64, turn: u32) {
+    p.voice = .Some((turn, now_ms + VOICE_MS))
+    p.note = SAYS.clone()
+    p.outbox.push_back(.Speaking(turn, true))
+}
+
+fn FakePhone.select(mut p: FakePhone, now_ms: u64, move id: str) {
+    p.leave()
+    p.read_chat(id)
+    p.current = .Some(id)
+    p.used_ms = .Some(now_ms)
+    p.outbox.push_back(p.current_message())
+    p.outbox.push_back(p.messages())
+    p.close_call()
+}
+
+fn FakePhone.forget(mut p: FakePhone, now_ms: u64) {
+    p.stop_work()
+    p.answered = .None
+    // Any six digits do: nothing is really paired.
+    let code = 100_000 + (now_ms.wrapping_mul(7_919) % 900_000).to_u32()
+    p.outbox.push_back(.PairingCode(.Some(code)))
+    p.pairing_until = .Some(now_ms + PAIRING_MS)
+}
+
+fn due(at: Option<u64>, now_ms: u64) -> bool {
+    match at {
+        .Some(t) => now_ms >= t
+        .None => false
+    }
+}
+
+/// Plays what became due since the last turn.
+fn FakePhone.advance(mut p: FakePhone, now_ms: u64) {
+    p.link_when_due(now_ms)
+    p.end_pairing_when_due(now_ms)
+    p.end_voice(now_ms)
+    p.work_when_due(now_ms)
+    p.answers_when_due(now_ms)
+    p.rest_when_idle(now_ms)
+}
+
+fn FakePhone.link_when_due(mut p: FakePhone, now_ms: u64) {
+    if due(p.link_at, now_ms) && p.fault != UNREACHABLE { p.link_up(now_ms) }
+}
+
+fn FakePhone.end_pairing_when_due(mut p: FakePhone, now_ms: u64) {
+    if due(p.pairing_until, now_ms) {
+        p.pairing_until = .None
+        p.outbox.push_back(.PairingCode(.None))
+        // Without a link, the data leaves when it comes back.
+        if p.linked {
+            p.outbox.push_back(.Link(true))
+            p.send_data()
+        }
+    }
+}
+
+fn FakePhone.work_when_due(mut p: FakePhone, now_ms: u64) {
+    let ready = match p.job {
+        .Some(job) => now_ms >= job.due_ms
+        .None => false
+    }
+    if ready { p.work(now_ms) }
+}
+
+/// Without anything under way, the call closes, then the conversation is left.
+fn FakePhone.rest_when_idle(mut p: FakePhone, now_ms: u64) {
+    if p.listening || p.job.is_some() || p.voice.is_some() { return }
+    if now_ms >= p.active_ms + CALL_IDLE_MS { p.close_call() }
+    if !p.call && p.leave_if_old(now_ms) { p.outbox.push_back(p.current_message()) }
+}
+
+/// Leaves a conversation unused for too long, and tells whether it did. The badge can only be
+/// told while linked.
+fn FakePhone.leave_if_old(mut p: FakePhone, now_ms: u64) -> bool {
+    let old = match p.used_ms {
+        .Some(used) => now_ms >= used + CONVERSATION_MS
+        .None => false
+    }
+    let leaves = old && p.linked && p.current.is_some()
+    if leaves {
+        p.leave()
+        p.current = .None
+    }
+    leaves
+}
+
+fn FakePhone.end_voice(mut p: FakePhone, now_ms: u64) {
+    let .Some(voice) = p.voice else { return }
+    let (turn, until) = voice
+    if now_ms >= until {
+        p.voice = .None
+        p.note = ""
+        p.active_ms = until
+        p.outbox.push_back(.Speaking(turn, false))
+    }
+}
+
+fn FakePhone.work(mut p: FakePhone, now_ms: u64) {
+    let .Some(job) = std.mem.replace(mut p.job, .None) else { return }
+    p.active_ms = now_ms
+    match job.exchange {
+        .None => p.understand(now_ms, job)
+        .Some(exchange) => p.answer(now_ms, job, exchange)
+    }
+}
+
+fn FakePhone.understand(mut p: FakePhone, now_ms: u64, move job: Job) {
+    let failure: Option<badge.messages.Failure> = match p.fault {
+        NO_NETWORK => .Some(.NoNetwork)
+        REFUSED => .Some(.VoiceUnavailable)
+        NOT_UNDERSTOOD => .Some(.NotUnderstood)
+        SESSION => .Some(.SessionExpired)
+        _ => .None
+    }
+    if failure is .Some(f) {
+        p.outbox.push_back(.Failed(job.turn, f))
+        return
+    }
+    let exchange = p.exchanges % 3
+    p.exchanges += 1
+    let question: str = QUESTIONS_SAID[exchange].clone()
+    let next = job
+    if next.target.is_none() { next.target = .Some(p.create(now_ms, question, next.choice)) }
+    p.outbox.push_back(.Understood(next.turn, question.clone()))
+    // Written at once: a failure or an approval must not leave an empty conversation.
+    p.record(next.target, said(true, question))
+    next.exchange = .Some(exchange)
+    next.due_ms = now_ms + ANSWER_MS
+    p.job = .Some(next)
+}
+
+/// A new conversation enters the list, and is the current one if the badge did not leave.
+fn FakePhone.create(mut p: FakePhone, now_ms: u64, question: str, choice: u32) -> str {
+    p.created += 1
+    let id = "n${p.created}"
+    let (title, _) = shorten(question, TITLE_LIMIT)
+    let listed = badge.messages.Conversation { id: id.clone(), title, when: "Aujourd'hui" }
+    let _ = try p.threads.insert(0, Thread { listed, messages: [] })
+    p.outbox.push_back(p.conversations())
+    if choice == p.choice {
+        p.current = .Some(id.clone())
+        p.used_ms = .Some(now_ms)
+        p.outbox.push_back(p.current_message())
+    }
+    id
+}
+
+fn FakePhone.answer(mut p: FakePhone, now_ms: u64, move job: Job, exchange: u64) {
+    match p.fault {
+        BLUETOOTH => {
+            p.link_down()
+            p.link_at = .Some(now_ms + BLUETOOTH_BACK_MS)
+        }
+        MODEL => p.model_failed(now_ms, job)
+        APPROVAL => p.outbox.push_back(.Approval(job.turn))
+        _ => p.reply(now_ms, job, exchange)
+    }
+}
+
+/// The badge shows the failure, and the voice says it too.
+fn FakePhone.model_failed(mut p: FakePhone, now_ms: u64, job: Job) {
+    p.outbox.push_back(.Failed(job.turn, .ModelFailed))
+    if job.choice == p.choice && !job.muted && !p.discreet() {
+        p.voice = .Some((job.turn, now_ms + FAILURE_VOICE_MS))
+        p.note = FAILED.clone()
+        p.outbox.push_back(.Speaking(job.turn, true))
+    }
+}
+
+fn FakePhone.reply(mut p: FakePhone, now_ms: u64, job: Job, exchange: u64) {
+    let (text, cut) = shorten(ANSWERS_SAID[exchange], LIMIT)
+    p.record(job.target, said(false, text))
+    // The badge has left this conversation: the exchange is only written.
+    if job.choice != p.choice { return }
+    p.used_ms = .Some(now_ms)
+    let turn = job.turn
+    p.outbox.push_back(.Answer { turn, text, cut })
+    p.answered = .Some(turn)
+    if p.discreet() {
+        p.note = DISCREET.clone()
+    } else if job.muted {
+        p.note = CUT.clone()
+    } else {
+        p.speak(now_ms, turn)
+    }
+}
+
+/// Adds a message to its conversation, which moves to the head of the list.
+fn FakePhone.record(mut p: FakePhone, id: Option<str>, move message: badge.messages.Message) {
+    let .Some(wanted) = id else { return }
+    let .Some(index) = p.position(wanted) else { return }
+    let thread = p.threads[index].listed.clone()
+    let messages = std.mem.replace(mut p.threads[index].messages, [])
+    let _ = try p.threads.remove(index)
+    thread.when = "Aujourd'hui"
+    messages.push(message)
+    let _ = try p.threads.insert(0, Thread { listed: thread, messages })
+    p.outbox.push_back(p.conversations())
+}
+
+fn said(mine: bool, text: str) -> badge.messages.Message {
+    badge.messages.Message { mine, text: text.clone() }
+}
+
+/// What conversation `n` of the list already holds.
+fn history(n: u64) -> Vec<badge.messages.Message> {
+    if n == 1 {
+        let parts = ANSWERS_SAID[0].split("\n")
+        let first = parts.get_cloned(0).unwrap_or("")
+        return [
+            said(true, "Il me reste des courgettes et de la feta."),
+            said(false, "Une poêlée ou un gratin conviennent bien."),
+            said(true, "Je n'ai pas beaucoup de temps."),
+            said(false, "Choisis la poêlée, elle demande vingt minutes."),
+            said(true, QUESTIONS_SAID[0]),
+            said(false, first),
+        ]
+    }
+    if n == 7 { return message_history() }
+    [
+        said(true, "Peux-tu m'aider sur ce sujet ?"),
+        said(false, "Oui, dis-moi par quoi tu veux commencer."),
+    ]
+}
+
+/// At most `max` characters, cut between two words, and whether something was cut.
+fn shorten(text: str, max: u64) -> (str, bool) {
+    let count: u64 = 0
+    let at: u64 = 0
+    // The end of the last character that is not white space, now and at the last white space.
+    let solid: u64 = 0
+    let word: Option<u64> = .None
+    for c: u32 in text.chars() {
+        let blank = std.text.is_whitespace(std.text.Char.check(c) ?? std.text.Char(65533))
+        if blank { word = .Some(solid) }
+        // This character, after the limit, only tells whether the last word is whole.
+        if count == max {
+            let head: view str = text[0..word ?? solid]
+            return (head.to_owned(), true)
+        }
+        count += 1
+        at += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        if !blank { solid = at }
+    }
+    (text.clone(), false)
+}

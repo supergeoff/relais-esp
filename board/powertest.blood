@@ -1,0 +1,25 @@
+namespace board.powertest
+
+// Entrée `board.powertest.main` du programme d'essai chip/powertest.blood.
+
+@export("chip_fn0") pub fn jump_timer(done: u32) needs { chip.Chip } { chip.powertest.jump_timer(done) }
+@export("chip_fn1") pub fn jump_task(done: u32) needs { chip.Chip } { chip.powertest.jump_task(done) }
+@export("chip_selftest") pub fn chip_powertest(unused: u32) needs { chip.Chip } { chip.powertest.chip_powertest(unused) }
+
+pub fn main() -> u8 {
+    provide { chip.Chip } {
+        chip_powertest(0)
+        // `main` n'est jamais exécuté : il enracine les entrées que le noyau et le matériel appellent.
+        board.kernel_roots()
+        board.button_task(0)
+        board.touch_task(0)
+        board.gpio_isr(0)
+        board.i2c_isr(0)
+        board.gauge_task(0)
+        board.light_sleep_task(0)
+        board.bus_task(0)
+        jump_timer(0)
+        jump_task(0)
+    }
+    0
+}

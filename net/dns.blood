@@ -1,0 +1,171 @@
+namespace net.ip
+
+// The resolver of `smoltcp` 0.13: one server, one address, resends at 1, 2, 4 s, gives up after 10 s.
+const DNS_RETRY_MS: u64 = 1_000
+const DNS_RETRY_MAX_MS: u64 = 10_000
+const DNS_TIMEOUT_MS: u64 = 10_000
+pub const DNS_PORT: u16 = 53
+pub const DNS_QUERIES: u64 = 4
+const TYPE_A: u16 = 1
+const TYPE_CNAME: u16 = 5
+
+@derive(Copy, Eq, Show)
+pub enum DnsStatus {
+    Pending
+    Done { address: u32 }
+    Failed
+}
+
+pub struct Query {
+    pub used: bool = false
+    pub id: u32 = 0
+    /// Wire form of the name; a CNAME in an answer replaces it.
+    pub name: Vec<u8> = []
+    pub txid: u16 = 0
+    pub port: u16 = 0
+    pub timeout_at: u64 = 0
+    pub started: bool = false
+    pub retransmit_at: u64 = 0
+    pub delay: u64 = 0
+    pub status: DnsStatus = .Pending
+}
+
+/// `www.example.com` as length-prefixed labels, or `.None` for a name the protocol cannot carry.
+pub fn encode_name(host: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let label: Vec<u8> = []
+    let n: u64 = host.len()
+    if n == 0 { return .None }
+    for i in 0..n {
+        let c: u8 = host.byte(i)
+        if c == '.' {
+            if label.len() == 0 || label.len() > 63 { return .None }
+            out.push(label.len().to_u8())
+            put(mut out, label)
+            label.clear()
+        } else {
+            label.push(c)
+        }
+    }
+    if label.len() > 63 { return .None }
+    if label.len() > 0 {
+        out.push(label.len().to_u8())
+        put(mut out, label)
+    }
+    out.push(0)
+    if out.len() > 255 { return .None }
+    .Some(out)
+}
+
+pub fn dns_question(txid: u16, name: [u8]) -> Vec<u8> {
+    let m: Vec<u8> = []
+    put16(mut m, txid)
+    put16(mut m, 0x0100)
+    put16(mut m, 1)
+    put16(mut m, 0)
+    put32(mut m, 0)
+    put(mut m, name)
+    put16(mut m, TYPE_A)
+    put16(mut m, 1)
+    m
+}
+
+/// The message to send now; also expires the query.
+pub fn Query.poll(mut q: Query, now: u64) -> Option<Vec<u8>> {
+    if !q.used || q.status != .Pending { return .None }
+    if !q.started {
+        q.started = true
+        q.timeout_at = now + DNS_TIMEOUT_MS
+        q.retransmit_at = now
+        q.delay = DNS_RETRY_MS
+    }
+    if q.timeout_at < now {
+        q.status = .Failed
+        return .None
+    }
+    if q.retransmit_at > now { return .None }
+    q.retransmit_at = now + q.delay
+    q.delay = if q.delay * 2 > DNS_RETRY_MAX_MS { DNS_RETRY_MAX_MS } else { q.delay * 2 }
+    .Some(dns_question(q.txid, q.name))
+}
+
+pub fn Query.deadline(q: Query, now: u64) -> u64 {
+    if !q.started { return now }
+    if q.retransmit_at < q.timeout_at + 1 { q.retransmit_at } else { q.timeout_at + 1 }
+}
+
+struct Name {
+    wire: Vec<u8>
+    /// Offset after the name where it stands, not where its pointers lead.
+    end: u64
+}
+
+/// Expands a possibly compressed name. Bounded in jumps and length against hostile loops.
+fn read_name(m: [u8], start: u64) -> Option<Name> {
+    let wire: Vec<u8> = []
+    let at: u64 = start
+    let end: u64 = 0
+    let jumps: u64 = 0
+    loop {
+        if at >= m.len() { return .None }
+        let n: u64 = m[at].to_u64()
+        if n == 0 { break }
+        if (n & 0xC0) == 0xC0 {
+            if at + 2 > m.len() { return .None }
+            if end == 0 { end = at + 2 }
+            jumps += 1
+            if jumps > 16 { return .None }
+            at = ((n & 0x3F) << 8) | m[at + 1].to_u64()
+            continue
+        }
+        if n > 63 || at + 1 + n > m.len() || wire.len() + n + 2 > 255 { return .None }
+        put(mut wire, m[at..at + 1 + n])
+        at += 1 + n
+    }
+    wire.push(0)
+    if end == 0 { end = at + 1 }
+    .Some(Name { wire, end })
+}
+
+fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// One response received on the port of this query.
+pub fn Query.input(mut q: Query, m: [u8]) {
+    if !q.used || q.status != .Pending || m.len() < 12 { return }
+    let flags: u16 = get16(m, 2)
+    if get16(m, 0) != q.txid || (flags & 0x8000) == 0 || (flags & 0x7800) != 0 || get16(m, 4) != 1 { return }
+    if (flags & 0x000F) == 3 {
+        q.status = .Failed
+        return
+    }
+    let .Some(question) = read_name(m, 12) else { return }
+    if question.end + 4 > m.len() || get16(m, question.end) != TYPE_A || !same(question.wire, q.name) { return }
+    let at: u64 = question.end + 4
+    let want: Vec<u8> = q.name.clone()
+    let address: Option<u32> = .None
+    for _ in 0..get16(m, 6).to_u64() {
+        let .Some(owner) = read_name(m, at) else { return }
+        let head: u64 = owner.end
+        if head + 10 > m.len() { return }
+        let kind: u16 = get16(m, head)
+        let len: u64 = get16(m, head + 8).to_u64()
+        let data: u64 = head + 10
+        if data + len > m.len() { return }
+        at = data + len
+        if !same(owner.wire, want) { continue }
+        if kind == TYPE_A && len == 4 {
+            if address.is_none() { address = .Some(get32(m, data)) }
+        } else if kind == TYPE_CNAME {
+            let .Some(target) = read_name(m, data) else { return }
+            want = target.wire.clone()
+        }
+    }
+    q.name = move want
+    q.status = if address is .Some(a) { .Done { address: a } } else { .Failed }
+}

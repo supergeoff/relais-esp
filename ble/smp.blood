@@ -1,0 +1,539 @@
+//! The Security Manager as a peripheral that only displays: LE Secure Connections pairing with a
+//! passkey or Just Works, key distribution, and the encryption of a known phone. The states, the
+//! failure codes and the bonds follow trouble-host 0.8.0.
+namespace ble.smp
+
+/// Silence after which a pairing is given up.
+pub const TIMEOUT_MS: u64 = 30_000
+
+const BONDS: u64 = 10
+const UNSPECIFIED: u8 = 0x08
+const INVALID_PARAMETERS: u8 = 0x0a
+const DHKEY_FAILED: u8 = 0x0b
+
+/// A peer: the kind and address it is known by (least significant byte first) and its resolving
+/// key, if it gave one.
+@derive(Copy)
+pub struct Identity {
+    pub kind: u8
+    pub address: [u8; 6]
+    pub irk: Option<[u8; 16]> = .None
+}
+
+/// The controller names a peer that it resolved by the kinds 2 and 3, for public and random.
+priv fn same_kind(a: u8, b: u8) -> bool { (a & 1) == (b & 1) }
+
+/// An address as the check values take it.
+pub fn check_address(kind: u8, address: [u8; 6]) -> [u8; 7] {
+    [kind, address[5], address[4], address[3], address[2], address[1], address[0]]
+}
+
+priv fn same_address(a: Identity, b: Identity) -> bool {
+    if !same_kind(a.kind, b.kind) { return false }
+    for i in 0..6u64 {
+        if a.address[i] != b.address[i] { return false }
+    }
+    true
+}
+
+/// Whether the two identities are one peer, by address or by resolving key.
+pub fn Identity.matches(mine: Identity, other: Identity) -> bool {
+    if same_address(mine, other) { return true }
+    if mine.irk is .Some(irk) && ble.crypto.resolves(irk, other.address) { return true }
+    if other.irk is .Some(theirs) {
+        if mine.irk is .Some(irk) && ble.crypto.equal(irk, theirs) { return true }
+        if ble.crypto.resolves(theirs, mine.address) { return true }
+    }
+    false
+}
+
+@derive(Copy)
+pub struct BondInfo {
+    /// Least significant byte first.
+    pub ltk: [u8; 16]
+    pub identity: Identity
+    /// Made with a passkey.
+    pub authenticated: bool
+    /// Kept after the link.
+    pub bonded: bool
+}
+
+/// The bond of this peer, if any.
+pub fn find(bonds: Vec<BondInfo>, who: Identity) -> Option<BondInfo> {
+    for i in 0..bonds.len() {
+        if bonds[i].identity.matches(who) { return .Some(bonds[i]) }
+    }
+    .None
+}
+
+/// Replaces the bond of the same peer, or adds one.
+pub fn add(mut bonds: Vec<BondInfo>, bond: BondInfo) {
+    for i in 0..bonds.len() {
+        if bonds[i].identity.matches(bond.identity) {
+            bonds[i] = bond
+            return
+        }
+    }
+    if bonds.len() < BONDS { bonds.push(bond) }
+}
+
+/// What the link of a packet or of an event is.
+@derive(Copy)
+pub struct Peer {
+    /// The board's address as the check values take it: kind, then most significant byte first.
+    pub local: [u8; 7]
+    /// The peer's address of this link, in the same form.
+    pub remote: [u8; 7]
+    pub identity: Identity
+    pub bondable: bool
+    /// An encryption with the stored key already failed on this link.
+    pub bond_rejected: bool = false
+}
+
+@derive(Copy)
+pub enum Event {
+    PassKey(u32)
+    Complete { authenticated: bool, bond: Option<BondInfo> }
+    Failed
+    /// A peer gave its resolving key.
+    Added(Identity)
+}
+
+/// Why a pairing ended.
+@derive(Copy)
+pub enum Fail {
+    Reason(u8)
+    /// Out of place: the link is closed too.
+    OutOfPlace
+    Timeout
+}
+
+@derive(Copy)
+pub struct Refused { pub fail: Fail }
+
+@derive(Copy)
+priv enum State {
+    Request
+    PublicKey
+    Confirm(u64)
+    Random(u64)
+    NumericRandom
+    DhKey
+    OutOfBand
+    LinkWait
+    IdInfo
+    IdAddress
+    Success
+    Failed(Fail)
+}
+
+priv struct Pairing {
+    remote: [u8; 7]
+    state: State = .Request
+    /// Authentication requirements, OOB flag and IO capability, of each side.
+    io_remote: [u8; 3] = [0; 3]
+    io_local: [u8; 3] = [0; 3]
+    initiator_keys: u8 = 0
+    bonding: bool = false
+    passkey_method: bool = false
+    passkey: u32 = 0
+    bond: Option<BondInfo> = .None
+    remote_x: [u8; 32] = [0; 32]
+    shared: [u8; 32] = [0; 32]
+    na: [u8; 16] = [0; 16]
+    nb: [u8; 16] = [0; 16]
+    confirm: [u8; 16] = [0; 16]
+    last_ms: u64 = 0
+}
+
+pub struct Manager {
+    priv rng: ble.crypto.Rng
+    priv secret: [u8; 32] = [0; 32]
+    priv public: [u8; 64] = [0; 64]
+    /// Without the controller's randomness the keys are known to all: no pairing.
+    priv seeded: bool = false
+    pub bonds: Vec<BondInfo> = []
+    priv pairing: Option<Pairing> = .None
+    /// Set by a timeout: the link's further packets are ignored.
+    priv dead: bool = false
+    /// Security Manager packets to send.
+    pub out: Vec<Vec<u8>> = []
+    pub events: Vec<Event> = []
+}
+
+pub fn Manager.new() -> Manager {
+    Manager { rng: ble.crypto.Rng.new([0; 32]) }
+}
+
+/// Seeds the generator with the controller's randomness and draws the key pair.
+pub fn Manager.seed(mut m: Manager, seed: [u8; 32]) {
+    m.rng = ble.crypto.Rng.new(seed)
+    m.secret = m.rng.scalar()
+    m.public = ble.crypto.public_key(m.secret)
+    m.seeded = true
+}
+
+/// Once a pairing is over, what it derived its keys from does not stay in memory.
+priv fn Pairing.erase(mut p: Pairing) {
+    p.shared = [0; 32]
+    p.passkey = 0
+    p.na = [0; 16]
+    p.nb = [0; 16]
+    p.confirm = [0; 16]
+}
+
+priv fn finished(state: State) -> bool { state is .Success | .Failed(_) }
+
+priv fn wire(v: [u8; 16]) -> [u8; 16] { ble.crypto.reversed16(v) }
+
+priv fn x_of(key: [u8; 64]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = key[i] }
+    out
+}
+
+priv fn packet(code: u8, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [code]
+    out.push_bytes(data)
+    out
+}
+
+/// The Core specification's debug public key, x then y: a phone must not use it.
+const DEBUG_KEY: [u8; 64] = [0x20, 0xb0, 0x03, 0xd2, 0xf2, 0x97, 0xbe, 0x2c, 0x5e, 0x2c, 0x83, 0xa7, 0xe9, 0xf9, 0xa5, 0xb9, 0xef, 0xf4, 0x91, 0x11, 0xac, 0xf4, 0xfd, 0xdb, 0xcc, 0x03, 0x01, 0x48, 0x0e, 0x35, 0x9d, 0xe6, 0xdc, 0x80, 0x9c, 0x49, 0x65, 0x2a, 0xeb, 0x6d, 0x63, 0x32, 0x9a, 0xbf, 0x5a, 0x52, 0x15, 0x5c, 0x76, 0x63, 0x45, 0xc2, 0x8f, 0xed, 0x30, 0x24, 0x74, 0x1c, 0x8e, 0xd0, 0x15, 0x89, 0xd2, 0x8b]
+
+priv fn same_key(a: [u8; 64], b: [u8; 64]) -> bool {
+    for i in 0..64u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn length_of(code: u8) -> Option<u64> {
+    match code {
+        0x01 | 0x02 => .Some(6)
+        0x03 | 0x04 | 0x06 | 0x08 | 0x0a | 0x0d => .Some(16)
+        0x05 | 0x0b | 0x0e => .Some(1)
+        0x07 => .Some(10)
+        0x09 => .Some(7)
+        0x0c => .Some(64)
+        _ => .None
+    }
+}
+
+priv fn sixteen(data: [u8]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16u64 { out[i] = data[i] }
+    out
+}
+
+priv fn refuse(reason: u8) -> State fails { Refused } {
+    fail Refused { fail: .Reason(reason) }
+}
+
+priv fn Manager.request(mut m: Manager, mut p: Pairing, peer: Peer, data: [u8]) -> State fails { Refused } {
+    let io = data[0]
+    let oob = data[1]
+    let auth = data[2]
+    let size = data[3]
+    if io > 4 || oob > 1 || size < 7 || size > 16 { return refuse(INVALID_PARAMETERS)? }
+    if (auth & 0x08) == 0 { return refuse(0x03)? }
+    if size < 16 { return refuse(0x06)? }
+    // Secure connections, and MITM protection since the board displays a code.
+    let mine: u8 = (if peer.bondable { 0x01u8 } else { 0 }) | 0x0c
+    p.io_remote = [auth, oob, io]
+    p.io_local = [mine, 0, 0]
+    p.initiator_keys = data[4] & 0x02
+    p.bonding = peer.bondable && (auth & 0x03) == 0x01
+    p.passkey_method = oob == 0 && (io == 2 || io == 4)
+    m.out.push([0x02, 0, 0, mine, 16, p.initiator_keys, 0])
+    .PublicKey
+}
+
+priv fn Manager.public_key_exchange(mut m: Manager, mut p: Pairing, data: [u8]) -> State fails { Refused } {
+    let remote: [u8; 64] = [0; 64]
+    for i in 0..32u64 {
+        remote[i] = data[31 - i]
+        remote[32 + i] = data[63 - i]
+    }
+    if same_key(remote, DEBUG_KEY) || same_key(remote, m.public) { return refuse(DHKEY_FAILED)? }
+    let .Some(shared) = ble.crypto.shared_key(m.secret, remote) else { return refuse(DHKEY_FAILED)? }
+    p.shared = shared
+    p.remote_x = x_of(remote)
+    let ours: Vec<u8> = [0x0c]
+    for i in 0..32u64 { ours.push(m.public[31 - i]) }
+    for i in 0..32u64 { ours.push(m.public[63 - i]) }
+    m.out.push(ours)
+    if p.io_remote[1] == 1 { return .OutOfBand }
+    if p.passkey_method {
+        p.passkey = m.rng.passkey()
+        m.events.push(.PassKey(p.passkey))
+        return .Confirm(0)
+    }
+    p.nb = wire(m.rng.bytes16())
+    let confirm = ble.crypto.f4(x_of(m.public), p.remote_x, p.nb, 0)
+    m.out.push(packet(0x03, wire(confirm)))
+    .NumericRandom
+}
+
+priv fn z_of(passkey: u32, round: u64) -> u8 {
+    0x80 | ((passkey >> round.to_u32()) & 1).to_u8()
+}
+
+priv fn Manager.dhkey_check(mut m: Manager, mut p: Pairing, peer: Peer, data: [u8]) -> State fails { Refused } {
+    let r: [u8; 16] = [0; 16]
+    if p.passkey_method {
+        for i in 0..4u64 { r[15 - i] = (p.passkey >> (8 * i.to_u32())).to_u8() }
+    }
+    let keys = ble.crypto.f5(p.shared, p.na, p.nb, peer.remote, peer.local)
+    let ea = ble.crypto.f6(keys.mac, p.na, p.nb, r, p.io_remote, peer.remote, peer.local)
+    if !ble.crypto.equal(ea, wire(sixteen(data))) { return refuse(DHKEY_FAILED)? }
+    p.shared = [0; 32]
+    let eb = ble.crypto.f6(keys.mac, p.nb, p.na, r, p.io_local, peer.local, peer.remote)
+    m.out.push(packet(0x0d, wire(eb)))
+    let bond = BondInfo { ltk: wire(keys.ltk), identity: peer.identity, authenticated: p.passkey_method, bonded: p.bonding }
+    p.bond = .Some(bond)
+    add(mut m.bonds, bond)
+    if bond.identity.irk is .Some(_) { m.events.push(.Added(bond.identity)) }
+    .LinkWait
+}
+
+priv fn Manager.command(mut m: Manager, mut p: Pairing, peer: Peer, code: u8, data: [u8]) -> State fails { Refused } {
+    if code == 0x05 {
+        let reason = data[0]
+        return refuse(if reason >= 1 && reason <= 0x10 { reason } else { UNSPECIFIED })?
+    }
+    if code == 0x0e { return p.state }
+    match p.state {
+        .Request if code == 0x01 => m.request(mut p, peer, data)?
+        .PublicKey if code == 0x0c => m.public_key_exchange(mut p, data)?
+        .NumericRandom if code == 0x04 => {
+            p.na = wire(sixteen(data))
+            m.out.push(packet(0x04, wire(p.nb)))
+            .DhKey
+        }
+        .Confirm(round) if code == 0x03 => {
+            p.confirm = wire(sixteen(data))
+            p.nb = wire(m.rng.bytes16())
+            let ours = ble.crypto.f4(x_of(m.public), p.remote_x, p.nb, z_of(p.passkey, round))
+            m.out.push(packet(0x03, wire(ours)))
+            .Random(round)
+        }
+        .Random(round) if code == 0x04 => {
+            p.na = wire(sixteen(data))
+            let theirs = ble.crypto.f4(p.remote_x, x_of(m.public), p.na, z_of(p.passkey, round))
+            if !ble.crypto.equal(theirs, p.confirm) { return refuse(0x04)? }
+            m.out.push(packet(0x04, wire(p.nb)))
+            if round == 19 { .DhKey } else { .Confirm(round + 1) }
+        }
+        .DhKey if code == 0x0d => m.dhkey_check(mut p, peer, data)?
+        .IdInfo if code == 0x08 => {
+            let irk = sixteen(data)
+            if p.bond is .Some(held) {
+                let bond: BondInfo = held
+                bond.identity.irk = if ble.crypto.equal(irk, [0; 16]) { .None } else { .Some(irk) }
+                p.bond = .Some(bond)
+            }
+            .IdAddress
+        }
+        .IdAddress if code == 0x09 => {
+            if data[0] > 1 { return refuse(UNSPECIFIED)? }
+            // From now on the pairing is the one of this address, no longer of a private one.
+            p.remote = check_address(data[0], [data[1], data[2], data[3], data[4], data[5], data[6]])
+            if p.bond is .Some(held) {
+                let bond: BondInfo = held
+                bond.identity.kind = data[0]
+                for i in 0..6u64 { bond.identity.address[i] = data[1 + i] }
+                p.bond = .Some(bond)
+            }
+            .Success
+        }
+        _ => { fail Refused { fail: .OutOfPlace } }
+    }
+}
+
+/// What a state entry tells the host, run after every input that the pairing takes.
+priv fn Manager.enter(mut m: Manager, p: Pairing) {
+    match p.state {
+        .Failed(_) => m.events.push(.Failed)
+        .Success => if p.bond is .Some(bond) {
+            if p.bonding {
+                add(mut m.bonds, bond)
+                if bond.identity.irk is .Some(_) { m.events.push(.Added(bond.identity)) }
+                m.events.push(.Complete { authenticated: bond.authenticated, bond: .Some(bond) })
+            } else {
+                m.events.push(.Complete { authenticated: bond.authenticated, bond: .None })
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn Manager.send_failed(mut m: Manager, failure: Fail) {
+    let reason: u8 = match failure {
+        .Reason(r) => r
+        .OutOfPlace => UNSPECIFIED
+        .Timeout => return
+    }
+    m.out.push([0x05, reason])
+}
+
+/// Whether the failure asks to close the link.
+@derive(Copy)
+pub struct Verdict {
+    pub close: bool
+}
+
+/// A packet of the Security Manager channel, its code first.
+pub fn Manager.receive(mut m: Manager, peer: Peer, pdu: [u8], now_ms: u64) -> Verdict {
+    if m.dead { return Verdict { close: false } }
+    try {
+        m.take(peer, pdu, now_ms)?
+        Verdict { close: false }
+    } catch {
+        Refused { fail: failure } => {
+            m.send_failed(failure)
+            Verdict { close: failure is .OutOfPlace }
+        }
+    }
+}
+
+priv fn Manager.take(mut m: Manager, peer: Peer, pdu: [u8], now_ms: u64) fails { Refused } {
+    if pdu.len() < 2 { fail Refused { fail: .Reason(INVALID_PARAMETERS) } }
+    let code = pdu[0]
+    let .Some(length) = length_of(code) else { fail Refused { fail: .Reason(0x07) } }
+    if pdu.len() - 1 != length { fail Refused { fail: .Reason(INVALID_PARAMETERS) } }
+    if !m.seeded { fail Refused { fail: .Reason(UNSPECIFIED) } }
+    let idle = if m.pairing is .Some(p) { finished(p.state) } else { true }
+    if idle && code == 0x01 { m.pairing = .Some(Pairing { remote: peer.remote, last_ms: now_ms }) }
+    m.step(peer, code, pdu[1..pdu.len()], now_ms)?
+}
+
+priv fn same_remote(a: [u8; 7], b: [u8; 7]) -> bool {
+    if !same_kind(a[0], b[0]) { return false }
+    for i in 1..7u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Runs one command through the pairing of this link.
+priv fn Manager.step(mut m: Manager, peer: Peer, code: u8, data: [u8], now_ms: u64) fails { Refused } {
+    let .Some(p) = std.mem.replace(mut m.pairing, .None) else { fail Refused { fail: .OutOfPlace } }
+    if !same_remote(p.remote, peer.remote) {
+        m.pairing = .Some(p)
+        fail Refused { fail: .OutOfPlace }
+    }
+    let next: State = try {
+        m.command(mut p, peer, code, data)?
+    } catch {
+        Refused { fail: failure } => .Failed(failure)
+    }
+    p.state = next
+    m.enter(p)
+    if finished(next) { p.erase() }
+    if next is .Failed(failure) {
+        m.pairing = .Some(p)
+        fail Refused { fail: failure }
+    }
+    p.last_ms = now_ms
+    m.pairing = .Some(p)
+}
+
+/// What an encryption event makes of the link's level.
+@derive(Copy, Eq)
+pub enum Level {
+    Unchanged
+    /// 0 clear, 1 encrypted, 2 encrypted with a passkey.
+    Now(u8)
+    /// No pairing of this link waits: the stored bond tells.
+    OfBond
+}
+
+pub fn level_of(bond: Option<BondInfo>) -> u8 {
+    let .Some(b) = bond else { return 0 }
+    if b.authenticated { 2 } else { 1 }
+}
+
+/// The controller's verdict on the encryption: whether it succeeded, and whether it is now on.
+pub fn Manager.encryption(mut m: Manager, peer: Peer, ok: bool, on: bool, now_ms: u64) -> Level {
+    let .Some(p) = std.mem.replace(mut m.pairing, .None) else { return .OfBond }
+    if !same_remote(p.remote, peer.remote) {
+        m.pairing = .Some(p)
+        return .OfBond
+    }
+    let waiting = p.state is .Request | .LinkWait
+    if !ok || !on {
+        p.state = .Failed(if waiting { .Reason(0x0f) } else { .OutOfPlace })
+        m.enter(p)
+        m.pairing = .Some(p)
+        return if ok { .Now(0) } else { .Unchanged }
+    }
+    // trouble-host stops altogether on a second encryption event of a finished pairing, a key
+    // refresh for instance; here it changes nothing.
+    if !waiting {
+        m.pairing = .Some(p)
+        return .Unchanged
+    }
+    if p.state is .Request && !peer.bond_rejected { p.bond = find(m.bonds, peer.identity) }
+    p.state = if (p.initiator_keys & 0x02) != 0 { .IdInfo } else { .Success }
+    p.last_ms = now_ms
+    m.enter(p)
+    let level = level_of(p.bond)
+    m.pairing = .Some(p)
+    .Now(level)
+}
+
+/// Asks the phone to encrypt, or to pair. `false` while another pairing runs.
+pub fn Manager.request_security(mut m: Manager, peer: Peer, now_ms: u64) -> bool {
+    if m.pairing is .Some(p) && !finished(p.state) { return same_remote(p.remote, peer.remote) }
+    m.out.push([0x0b, (if peer.bondable { 0x01u8 } else { 0 }) | 0x0c])
+    m.pairing = .Some(Pairing { remote: peer.remote, last_ms: now_ms })
+    true
+}
+
+/// Refuses a code. `false` when there is no pairing to refuse, or it has failed.
+pub fn Manager.cancel(mut m: Manager, peer: Peer) -> bool {
+    let .Some(p) = std.mem.replace(mut m.pairing, .None) else {
+        m.send_failed(.OutOfPlace)
+        return false
+    }
+    if !same_remote(p.remote, peer.remote) {
+        m.pairing = .Some(p)
+        m.send_failed(.OutOfPlace)
+        return false
+    }
+    m.enter(p)
+    let failure: Option<Fail> = if p.state is .Failed(f) { .Some(f) } else { .None }
+    m.pairing = .Some(p)
+    let .Some(f) = failure else { return true }
+    m.send_failed(f)
+    false
+}
+
+/// When `expire` will have something to give up.
+pub fn Manager.deadline(m: Manager) -> Option<u64> {
+    let .Some(held) = m.pairing else { return .None }
+    if finished(held.state) { .None } else { .Some(held.last_ms + TIMEOUT_MS) }
+}
+
+/// Gives up a silent pairing.
+pub fn Manager.expire(mut m: Manager, now_ms: u64) {
+    if m.pairing is .Some(held) && !finished(held.state) && now_ms >= held.last_ms + TIMEOUT_MS {
+        let .Some(p) = std.mem.replace(mut m.pairing, .None) else { return }
+        p.state = .Failed(.Timeout)
+        p.erase()
+        m.pairing = .Some(p)
+        m.dead = true
+    }
+}
+
+/// The link is gone: its pairing and the bond it did not keep go with it.
+pub fn Manager.link_closed(mut m: Manager, who: Identity) {
+    m.pairing = .None
+    m.dead = false
+    let kept: Vec<BondInfo> = []
+    for i in 0..m.bonds.len() {
+        if m.bonds[i].bonded || !same_address(m.bonds[i].identity, who) { kept.push(m.bonds[i]) }
+    }
+    m.bonds = kept
+}

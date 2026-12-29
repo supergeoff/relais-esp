@@ -1,0 +1,126 @@
+namespace chip.net
+
+// La radio vue par la tâche de contrôle (`net.control.Station`).
+
+/// Attente la plus longue d'une déconnexion.
+const RADIO_MS: u32 = 10000
+
+/// La station, et la pile IP qu'elle fait tourner avec le flux TCP.
+pub struct Wifi {
+    pub station: chip.wifi.Station
+}
+
+pub layer WifiStation(wifi: view std.sync.Mutex<chip.net.Wifi>, stream: view std.sync.Mutex<net.ip.Stream>): net.control.Station
+    needs { chip.Chip, chip.Radio, net.Link, net.Clock, net.Entropy, net.Log }
+{
+    fn start() -> bool {
+        try {
+            chip.wifi.init()?
+            chip.wifi.start()?
+            true
+        } catch {
+            chip.wifi.RadioError { code, what } => {
+                net.Log.error("Wi-Fi: controller unavailable: $what $code")
+                false
+            }
+        } && power_save()
+    }
+    fn stop() {
+        try { chip.wifi.deinit()? } catch {
+            chip.wifi.RadioError { code, what } => net.Log.warn("Wi-Fi: stop: $what $code")
+        }
+    }
+    fn scan(limit_ms: u32) -> Option<Vec<badge.networks.Network>> {
+        try {
+            let found: Vec<badge.networks.Network> = []
+            for ap in chip.wifi.scan(limit_ms)? {
+                if badge.networks.Network.new(ap.ssid.view_of(), ap.rssi.to_i8(), auth_of(ap.auth)) is .Some(network) {
+                    found.push(network)
+                }
+            }
+            .Some(found)
+        } catch {
+            chip.wifi.RadioError { code, what } => {
+                net.Log.warn("Wi-Fi: scan failed: $what $code")
+                .None
+            }
+        }
+    }
+    fn join(ssid: [u8], password: [u8]) -> bool {
+        // La pile ne tourne pas entre deux associations : elle apprend ici la fin de la précédente, et
+        // demande une adresse au nouveau réseau.
+        stream.with { mut s => s.stack.set_link(false, net.Clock.now_ms()) }
+        wifi.with { mut w => {
+            // Les événements d'une association précédente ne concernent pas celle-ci.
+            while chip.wifi.next_event(0).is_some() {}
+            try {
+                w.station.join(ssid, password)?
+                true
+            } catch {
+                chip.wifi.RadioError { code, what } => {
+                    net.Log.warn("Wi-Fi: join: $what $code")
+                    false
+                }
+            }
+        } }
+    }
+    fn link() -> net.control.Link {
+        wifi.with { mut w => {
+            w.station.poll()
+            let got: net.control.Link = match chip.wifi.next_event(0) {
+                .Some(event) => if event.kind == chip.wifi.EVENT_CONNECTED {
+                    .Associated
+                } else if event.kind == chip.wifi.EVENT_DISCONNECTED {
+                    .Failed(event.reason)
+                } else {
+                    .Waiting
+                }
+                .None => .Waiting
+            }
+            got
+        } }
+    }
+    fn address() -> bool {
+        wifi.with { mut w => w.station.poll() }
+        stream.with { mut s => {
+            net.drive(mut s.stack)
+            s.stack.config().is_some()
+        } }
+    }
+    fn disconnect() {
+        wifi.with { mut w => {
+            try {
+                w.station.leave()?
+                let _ = chip.wifi.wait_for(chip.wifi.EVENT_DISCONNECTED, RADIO_MS)
+            } catch {
+                chip.wifi.RadioError { code, what } => net.Log.warn("Wi-Fi: disconnect: $what $code")
+            }
+        } }
+    }
+    fn lost() -> bool {
+        wifi.with { mut w => w.station.poll() }
+        !chip.wifi.connected()
+    }
+}
+
+/// Veille minimale du modem, comme l'original ; un refus est seulement dit.
+fn power_save() -> bool needs { chip.Chip, chip.Radio, net.Log } {
+    try { chip.wifi.set_power_save(chip.wifi.PS_MIN_MODEM)? } catch {
+        chip.wifi.RadioError { code, what } => net.Log.warn("Wi-Fi: power save mode not set: $what $code")
+    }
+    true
+}
+
+pub fn auth_of(code: u32) -> badge.networks.Auth {
+    match code {
+        // WPA/WPA2 mixte se joint en WPA2.
+        3 | 4 => .Wpa2
+        // 11 et 12 : les places de WPA3 EXT_PSK et de son mode mixte.
+        6 | 11 | 12 => .Wpa3
+        7 => .Wpa2Wpa3
+        // WEP, WPA seul, entreprise, WAPI, OWE et DPP.
+        1 | 2 | 5 | 8 | 9 | 10 | 13 | 14 | 15 | 16 => .Unsupported
+        // 0, et tout numéro inconnu : l'original le tient pour ouvert.
+        _ => .Open
+    }
+}

@@ -1,0 +1,43 @@
+namespace board
+
+// Le firmware du badge.
+
+@export("chip_app") pub fn chip_app(psram: u32) needs { chip.Chip, chip.assets.Flash } { chip.chip_app(psram) }
+@export("chip_with_assets") pub fn run(letters: [u8], alert: [u8], cancelled: [u8], open: [u8], sent: [u8]) needs { chip.Chip, chip.Radio, chip.btdm.Controller } {
+    let _ = (alert.len(), cancelled.len(), open.len(), sent.len())
+    chip.app.run(letters)
+}
+@export("chip_with_sounds") pub fn lent_sounds(state: u32, alert: [u8], cancelled: [u8], open: [u8], sent: [u8]) needs { chip.Chip } { chip.app.sounds(state, alert, cancelled, open, sent) }
+
+@export("chip_fn12") pub fn net_task(block: u32) needs { chip.Chip, chip.Radio } {
+    provide { chip.nettask.Trial.Off, net.ip.Hosts.Dns } { chip.nettask.serve(block) }
+}
+
+/// Tout le badge sauf sa tâche réseau, que l'essai de la mise à jour remplace.
+pub fn badge_roots() needs { chip.Chip, chip.assets.Flash, chip.Radio, chip.btdm.Controller } {
+    chip_app(0)
+    run([], [], [], [], [])
+    lent_sounds(0, [], [], [], [])
+    board.kernel_roots()
+    board.wifi_roots()
+    board.bluetooth_roots()
+    board.button_task(0)
+    board.touch_task(0)
+    board.gpio_isr(0)
+    board.i2c_isr(0)
+    board.gauge_task(0)
+    board.light_sleep_task(0)
+    board.bus_task(0)
+    board.audio_task(0)
+    board.crypto_roots()
+    board.wpa_roots()
+}
+
+pub fn main() -> u8 {
+    provide { chip.Chip, chip.assets.Flash, chip.Radio, chip.btdm.Controller } {
+        // `main` n'est jamais exécuté : il enracine les entrées que le noyau et le matériel appellent.
+        badge_roots()
+        net_task(0)
+    }
+    0
+}

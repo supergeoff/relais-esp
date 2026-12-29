@@ -1,0 +1,201 @@
+namespace scene
+
+// One line of a rounded rectangle with its border, antialiased: the code of
+// bench/cases/scene/MOTEUR.md, "Rectangles". Lengths are in 1/16 pixel.
+
+const ONE: i32 = 16
+
+/// A rounded rectangle as one line of it is drawn.
+@derive(Copy)
+struct Shape {
+    tl: i32
+    tr: i32
+    br: i32
+    bl: i32
+    /// Pixels of the shape cut away on each side.
+    left: i32
+    top: i32
+    right: i32
+    bottom: i32
+    border: i32
+    border_color: Rgba
+    color: Rgba
+}
+
+/// The integer square root, rounded to the nearest.
+fn nearest_root(v: i32) -> i32 {
+    let root: i32 = 0
+    let bit: i32 = 1 << 30
+    let rest = v
+    while bit > rest { bit >>= 2 }
+    while bit != 0 {
+        if rest >= root + bit {
+            rest -= root + bit
+            root = (root >> 1) + bit
+        } else {
+            root >>= 1
+        }
+        bit >>= 2
+    }
+    if v - root * root > root { root + 1 } else { root }
+}
+
+/// A corner arc on one pixel line, as its tangent.
+@derive(Copy)
+struct Edge {
+    center: i32
+    normal: i32
+    first: i32
+    end: i32
+}
+
+fn tangent(center: i32, normal: i32, half_width: i32) -> Edge {
+    let first = ((center - ONE / 2 - half_width) >> 4) + 1
+    let end = (center - ONE / 2 + half_width + ONE - 1) >> 4
+    Edge { center, normal, first: std.num.max(first, 0), end: std.num.max(end, 0) }
+}
+
+fn vertical(x: i32) -> Edge { tangent(x, 8192, ONE / 2) }
+
+fn arc(r: i32, circle: i32, y: i32) -> Edge {
+    let center_y = y - ONE / 2
+    if center_y >= circle { return vertical(r) }
+    let x = nearest_root(circle * circle - center_y * center_y)
+    tangent(r - x, x * 8192 / circle, ONE / 2 * circle / x)
+}
+
+/// Coverage of the pixel `x`, counted from the vertical edge of the corner.
+fn coverage(e: Edge, x: i32) -> i32 {
+    let distance = x * ONE + ONE / 2 - e.center
+    std.num.clamp(128 + ((distance * e.normal) >> 9), 0, 255)
+}
+
+fn weigh(a: u32, b: u32, from: u8, to: u8) -> u8 { ((b * from.to_u32() + a * to.to_u32()) / 255).to_u8() }
+
+/// The color between two premultiplied colors: `a` is 0 for `from`, 255 for `to`.
+fn between(a: i32, from: Rgba, to: Rgba) -> Rgba {
+    let near = a.to_u32()
+    let far = 255 - near
+    let m = near * to.a.to_u32() + far * from.a.to_u32()
+    if m == 0 { return Rgba { r: 0, g: 0, b: 0, a: 0 } }
+    Rgba {
+        r: weigh(near, far, from.r, to.r)
+        g: weigh(near, far, from.g, to.g)
+        b: weigh(near, far, from.b, to.b)
+        a: (m / 255).to_u8()
+    }
+}
+
+fn soften(c: Rgba, part: i32) -> Rgba {
+    let share = part.to_u32()
+    Rgba { r: weigh(share, 0, 0, c.r), g: weigh(share, 0, 0, c.g), b: weigh(share, 0, 0, c.b), a: weigh(share, 0, 0, c.a) }
+}
+
+/// Paints the pixels from `from` to `to`, counted on the whole shape.
+fn span(mut buffer: [u16], cut: i32, from: i32, to: i32, color: Rgba) {
+    let width = buffer.len().to_i32()
+    let start = std.num.clamp(from - cut, 0, width)
+    let stop = std.num.clamp(to - cut, 0, width)
+    if start < stop { paint(mut buffer[start.to_u64()..stop.to_u64()], color) }
+}
+
+fn mix_at(mut buffer: [u16], cut: i32, x: i32, color: Rgba) {
+    let i = x - cut
+    if i >= 0 && i < buffer.len().to_i32() {
+        let i = i.to_u64()
+        buffer[i] = blend(buffer[i], color)
+    }
+}
+
+/// The radius and the distance to it of the corner that this line crosses, `0, 0` for none.
+fn crossed(y1: i32, y2: i32, top: i32, bottom: i32) -> (i32, i32) {
+    if y1 < top {
+        (top, y1)
+    } else if y2 < bottom {
+        (bottom, y2)
+    } else {
+        (0, 0)
+    }
+}
+
+fn corner(radius: i32, at: i32, border: i32) -> (Edge, Edge) {
+    if radius == 0 { return (vertical(0), vertical(border)) }
+    let r = radius * ONE
+    let y = r - at * ONE
+    let outer = arc(r, r, y)
+    if border == 0 { return (outer, outer) }
+    (outer, arc(r, std.num.max(r - border, 0), y))
+}
+
+/// Draws the line `line` of `height`, both of the clipped shape, whose pixels `buffer` holds.
+fn rounded_line(mut buffer: [u16], line: i32, height: i32, s: Shape) {
+    let width = buffer.len().to_i32()
+    let y1 = line + s.top
+    let y2 = height - line + s.bottom - 1
+    let (left_radius, left_at) = crossed(y1, y2, s.tl, s.bl)
+    let (right_radius, right_at) = crossed(y1, y2, s.tr, s.br)
+    let border = s.border * ONE
+    let cut = s.left
+    // Coordinates of the whole shape from here; `end` is its right edge.
+    let end = s.left + width + s.right
+    let (outer_left, inner_left) = corner(left_radius, left_at, border)
+    let (outer_right, inner_right) = corner(right_radius, right_at, border)
+    let edge_color = if border == 0 { s.color } else { s.border_color }
+
+    for x in outer_left.first..outer_left.end {
+        mix_at(mut buffer, cut, x, soften(edge_color, coverage(outer_left, x)))
+    }
+    let outer_end = outer_left.end
+    // Pixels of a right edge are mirrored.
+    let outer_start = std.num.max(end - outer_right.end, 0)
+    let outer_stop = std.num.max(end - outer_right.first, 0)
+    if std.num.min(y1, y2) < s.border {
+        span(mut buffer, cut, outer_end, outer_start, s.border_color)
+    } else {
+        let left_first = inner_left.first
+        let left_end = inner_left.end
+        let right_first = std.num.max(end - inner_right.end, 0)
+        let right_end = std.num.max(end - inner_right.first, 0)
+        if left_end <= right_first {
+            if border > 0 {
+                span(mut buffer, cut, outer_end, left_first, s.border_color)
+                for x in left_first..left_end {
+                    mix_at(mut buffer, cut, x, between(coverage(inner_left, x), s.border_color, s.color))
+                }
+            }
+            if s.color.a > 0 { span(mut buffer, cut, left_end, right_first, s.color) }
+            if border > 0 {
+                for x in right_first..right_end {
+                    mix_at(mut buffer, cut, x, between(coverage(inner_right, end - 1 - x), s.border_color, s.color))
+                }
+                span(mut buffer, cut, right_end, outer_start, s.border_color)
+            }
+        } else {
+            // A corner wider than half the shape: both inner edges cross the same pixels.
+            let begin = std.num.min(left_first, right_first)
+            let stop = std.num.max(left_end, right_end)
+            span(mut buffer, cut, outer_end, begin, s.border_color)
+            for x in std.num.max(begin, cut)..std.num.min(stop, cut + width) {
+                let a = if x < left_first {
+                    0
+                } else if x >= left_end {
+                    255
+                } else {
+                    coverage(inner_left, x)
+                }
+                let b = if x < right_first {
+                    255
+                } else if x >= right_end {
+                    0
+                } else {
+                    coverage(inner_right, end - 1 - x)
+                }
+                mix_at(mut buffer, cut, x, between(std.num.min(a, b), s.border_color, s.color))
+            }
+            span(mut buffer, cut, stop, outer_start, s.border_color)
+        }
+    }
+    for x in outer_start..outer_stop {
+        mix_at(mut buffer, cut, x, soften(edge_color, coverage(outer_right, end - 1 - x)))
+    }
+}

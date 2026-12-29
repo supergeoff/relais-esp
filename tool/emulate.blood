@@ -1,0 +1,36 @@
+namespace tool
+
+/// Builds the firmware then runs it in esp32sim; later options win over the defaults.
+fn emulate(args: Vec<str>) -> u8 needs { std.sys.Host } fails { Error, std.sys.IoError, std.Malformed } {
+    let build_only = !args.is_empty() && args[0] == "--build"
+    let cache = cache_dir()?
+    let root = repo_root()?
+    // The tools of the firmware are checked before the long build of the emulator.
+    check_tools(cache)?
+    setup_emulator(cache, root)?
+    let options = FirmwareOptions { sim: true, locked: false, broken: false }
+    let entry = firmware_entry(options, std.sys.Env.var_non_empty("BOARD_ENTRY"))
+    firmware_of(options, entry)?
+    let own_roms = std.sys.Env.var_non_empty("ESP32SIM_ROM_DIR").is_none()
+    if own_roms { setup_rom_elf(cache)? }
+    if build_only { return 0 }
+    let out = product_dir(root, options, entry)
+    let cmd = command("$cache/esp32sim/target/release/esp32sim", [
+        "--chip", "s3", "--board", "waveshare-amoled175c", "--boot", "rom", "--flash-mb", "32", "--psram-mb", "8",
+        "--flash-image", "$out/flash.bin", "--elf", "$out/firmware.elf", "--console", "usb", "--no-dump", "--max-seconds", "10",
+    ], "")
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    if own_roms { cmd.env = .Some(env_with("ESP32SIM_ROM_DIR", "$cache/roms")) }
+    exit_code(std.sys.Process.run_status(cmd)?.status)
+}
+
+/// The code a shell gives for the end of a child.
+fn exit_code(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code(code) => code,
+        .Signal(number) => 128 + number,
+        .Unknown => 1,
+    }
+}

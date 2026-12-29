@@ -1,0 +1,162 @@
+namespace chip.scenetest
+
+// Programme d'essai du dessin et des données en flash : lié seulement quand l'entrée de la
+// construction est `board.scenetest.main`. Il compare les empreintes (FNV-1a 64) des données à celles
+// des fichiers, celles des images aux captures du banc, et affiche le coût de chaque étape.
+
+const SIDE: u64 = 466
+
+@overflow(wrap)
+fn digest(bytes: [u8]) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325
+    for b in bytes { hash = (hash ^ b.to_u64()) * 0x100000001b3 }
+    hash
+}
+
+@overflow(wrap)
+fn frame_digest(frame: [u16]) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325
+    for p in frame {
+        hash = (hash ^ (p & 255).to_u64()) * 0x100000001b3
+        hash = (hash ^ (p >> 8).to_u64()) * 0x100000001b3
+    }
+    hash
+}
+
+fn line(name: str, value: u64) needs { chip.Chip } {
+    chip.kernel.say("scene: ")
+    chip.kernel.say(name)
+    chip.kernel.say(" ")
+    chip.kernel.say_num(value)
+    chip.kernel.say("\n")
+}
+
+fn expect(name: str, found: u64, wanted: u64) needs { chip.Chip } {
+    chip.kernel.say(if found == wanted { "scene: ok " } else { "scene: ECHEC " })
+    chip.kernel.say(name)
+    chip.kernel.say("\n")
+}
+
+/// Remet à zéro ce que la pile garde des étapes passées, loin sous l'appelant.
+fn clean_stack() needs { chip.Chip } {
+    let bottom = chip.Chip.area(2)
+    for i: u32 in 1u32..12288 { chip.Chip.write(bottom + 4 * i, 0) }
+}
+
+/// Cycles et allocations depuis le début d'une étape.
+@derive(Copy)
+struct Start {
+    cycles: u32
+    allocs: u64
+    bytes: u64
+}
+
+fn start() -> Start needs { chip.Chip } {
+    Start { cycles: chip.Chip.ccount(), allocs: std.perf.heap_allocs(), bytes: std.perf.heap_bytes() }
+}
+
+@overflow(wrap)
+fn finish(name: str, from: Start) needs { chip.Chip } {
+    let cycles = chip.Chip.ccount() - from.cycles
+    let allocs = std.perf.heap_allocs() - from.allocs
+    let bytes = std.perf.heap_bytes() - from.bytes
+    line("$name, cycles", cycles.to_u64())
+    line("$name, allocations", allocs)
+    line("$name, octets", bytes)
+    line("$name, pile restante", chip.kernel.stack_left())
+    clean_stack()
+}
+
+fn step(name: str, letters: [u8], mut shown: scene.Scene, mut state: badge.screen.State, now: u64) needs { chip.Chip } {
+    let from = start()
+    shown.step(mut state, letters, .None, now)
+    finish(name, from)
+}
+
+/// Dessine les zones changées, ou l'écran entier.
+fn draw(name: str, letters: [u8], shown: scene.Scene, mut frame: Vec<u16>) needs { chip.Chip } {
+    let from = start()
+    let pixels: i32 = 0
+    for area in shown.dirty {
+        let at = area.y.to_u64() * SIDE + area.x.to_u64()
+        let end = frame.len()
+        shown.draw(letters, area, mut frame.items.slice_mut(at, end), SIDE)
+        pixels += area.w * area.h
+    }
+    finish(name, from)
+    line("$name, pixels", pixels.to_u64())
+}
+
+/// Trente conversations, la plupart sur deux lignes et plus.
+fn list_state() -> badge.screen.State {
+    let rows: Vec<badge.screen.Row> = []
+    for i in 0..30 {
+        rows.push(badge.screen.Row {
+            title: "Dîner avec des courgettes, numéro $i"
+            sub: "Hier, avec un détail assez long pour revenir à la ligne sous le titre"
+            selected: i == 2
+        })
+    }
+    badge.screen.State { page: .Conversations, conversations: rows }
+}
+
+/// Une réponse de 4 000 caractères.
+fn answer_state() -> badge.screen.State {
+    let answer: str = ""
+    for _ in 0..80 { answer.push("Coupe les courgettes en rondelles et fais-les dorer. ") }
+    badge.screen.State { page: .Answer, question: "Que cuisiner ce soir ?", answer, cut: true }
+}
+
+/// Le premier affichage d'une page longue, puis deux images de son défilement.
+fn scrolled(name: str, letters: [u8], mut shown: scene.Scene, move state: badge.screen.State, mut frame: Vec<u16>) needs { chip.Chip } {
+    step("$name 1", letters, mut shown, mut state, 2000)
+    draw("$name 1 dessin", letters, shown, mut frame)
+    for i in 2..4 {
+        state.scroll -= 37.5
+        step("$name $i", letters, mut shown, mut state, 2000 + 16 * i)
+        draw("$name $i dessin", letters, shown, mut frame)
+    }
+}
+
+pub fn run(letters: [u8], alert: [u8], cancelled: [u8], open: [u8], sent: [u8]) needs { chip.Chip } {
+    let data = chip.assets.Assets { letters, alert, cancelled, open, sent }
+    line("pile restante", chip.kernel.stack_left())
+    expect("lettres", digest(data.letters), 0x3f5db88d9cde1abe)
+    expect("alert", digest(data.alert), 0x9d6f53af199c4665)
+    expect("cancelled", digest(data.cancelled), 0x32d6ce5bc6955afb)
+    expect("open", digest(data.open), 0xeab34165f139548d)
+    expect("sent", digest(data.sent), 0xa4d43ca1cbb88018)
+    let from = start()
+    let .Some(shown) = scene.Scene.new(data.letters) else {
+        chip.kernel.say("scene: ECHEC lettres refusees\n")
+        return
+    }
+    finish("ouverture", from)
+    let frame: Vec<u16> = Vec.filled(SIDE * SIDE, 0u16)
+    // Les captures `accueil` puis `ecoute` du banc.
+    let state = badge.screen.State { heading: "Dîner avec des courgettes", battery: "82 %" }
+    step("accueil 1", data.letters, mut shown, mut state, 1000)
+    draw("accueil 1 dessin", data.letters, shown, mut frame)
+    step("accueil 2", data.letters, mut shown, mut state, 1016)
+    draw("accueil 2 dessin", data.letters, shown, mut frame)
+    expect("image accueil", frame_digest(frame.view_of()), 0x09b8e594f29e0665)
+    let state = badge.screen.State { page: .Listening, elapsed: "0:04", level: 0.7 }
+    step("ecoute 1", data.letters, mut shown, mut state, 1032)
+    draw("ecoute 1 dessin", data.letters, shown, mut frame)
+    expect("image ecoute", frame_digest(frame.view_of()), 0x4e33f486e280633b)
+    state.level = 0.9
+    step("ecoute 2", data.letters, mut shown, mut state, 1048)
+    draw("ecoute 2 dessin", data.letters, shown, mut frame)
+    scrolled("liste", data.letters, mut shown, list_state(), mut frame)
+    for page in [badge.screen.Page.Password, .Permission, .Update, .Alert] {
+        let state = badge.screen.State { page, percent: 40, request_title: "Lancer un script", request_text: "rm -rf build" }
+        step("page", data.letters, mut shown, mut state, 1500)
+    }
+    scrolled("reponse", data.letters, mut shown, answer_state(), mut frame)
+    chip.kernel.say("scene: fin\n")
+}
+
+pub fn chip_scenetest(unused: u32) needs { chip.Chip, chip.assets.Flash } {
+    let _ = unused
+    chip.assets.Flash.lend()
+}

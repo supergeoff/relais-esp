@@ -1,0 +1,327 @@
+//! La boîte aux lettres en deux copies : celle de l'écran et celle de la tâche de contrôle, chacune
+//! dans sa tâche. L'écran envoie des ordres, la tâche de contrôle un compte rendu, en octets : Blood
+//! ne sait pas prêter une valeur d'une tâche à une autre.
+namespace net.exchange
+
+const QUIET: u8 = 1
+const SLEEP: u8 = 2
+pub const SCREEN_READY: u8 = 4
+pub const TOUCH_READY: u8 = 8
+/// Taille maximale des ordres : une commande et la mémoire du badge (`badge.memory.MAX_BYTES`).
+pub const ORDERS_BYTES: u64 = 2304
+pub const REPORT_BYTES: u64 = 512
+
+/// Ce que l'écran a déjà envoyé et reçu.
+pub struct Sent {
+    pub seq: u32 = 0
+    levels: u8 = 0
+    scan: u32 = 0
+}
+
+/// Ce que la tâche de contrôle a reçu et garde pour le compte rendu.
+pub struct Heard {
+    seq: u32 = 0
+    /// Les bits `SCREEN_READY` et `TOUCH_READY` des derniers ordres.
+    pub ready: u8 = 0
+    scan_seq: u32 = 0
+    scan: Vec<badge.networks.Network> = []
+}
+
+fn put_u32(mut out: Vec<u8>, value: u32) {
+    for i in 0..4u32 { out.push(((value >> (8 * i)) & 255).to_u8()) }
+}
+
+fn byte(bytes: [u8], mut at: u64) -> u8 {
+    if at >= bytes.len() { return 0 }
+    let b = bytes[at]
+    at += 1
+    b
+}
+
+fn get_u32(bytes: [u8], mut at: u64) -> u32 {
+    let value: u32 = 0
+    for i in 0..4u32 { value |= byte(bytes, mut at).to_u32() << (8 * i) }
+    value
+}
+
+fn put_bytes(mut out: Vec<u8>, data: [u8]) {
+    out.push((data.len() & 255).to_u8())
+    out.push((data.len() >> 8).to_u8())
+    for b in data { out.push(b) }
+}
+
+fn get_bytes(bytes: [u8], mut at: u64) -> Vec<u8> {
+    let low = byte(bytes, mut at).to_u64()
+    let len = low | (byte(bytes, mut at).to_u64() << 8)
+    let out: Vec<u8> = []
+    for _ in 0..len { out.push(byte(bytes, mut at)) }
+    out
+}
+
+fn auth_code(auth: badge.networks.Auth) -> u8 {
+    match auth { .Open => 0, .Wpa2 => 1, .Wpa2Wpa3 => 2, .Wpa3 => 3, .Unsupported => 4 }
+}
+
+fn auth_of(code: u8) -> badge.networks.Auth {
+    match code { 0 => .Open, 1 => .Wpa2, 2 => .Wpa2Wpa3, 3 => .Wpa3, _ => .Unsupported }
+}
+
+fn put_network(mut out: Vec<u8>, network: badge.networks.Network) {
+    put_bytes(mut out, network.ssid())
+    out.push((network.rssi.to_i16() + 128).to_u8())
+    out.push(auth_code(network.auth))
+}
+
+fn get_network(bytes: [u8], mut at: u64) -> Option<badge.networks.Network> {
+    let ssid = get_bytes(bytes, mut at)
+    let rssi = (byte(bytes, mut at).to_i16() - 128).to_i8()
+    let auth = auth_of(byte(bytes, mut at))
+    badge.networks.Network.new(ssid.view_of(), rssi, auth)
+}
+
+fn put_version(mut out: Vec<u8>, v: badge.release.Version) {
+    put_u32(mut out, v.major.to_u32() | (v.minor.to_u32() << 16))
+    put_u32(mut out, v.patch.to_u32())
+}
+
+fn get_version(bytes: [u8], mut at: u64) -> badge.release.Version {
+    let low = get_u32(bytes, mut at)
+    let patch = get_u32(bytes, mut at)
+    badge.release.Version { major: (low & 0xffff).to_u16(), minor: (low >> 16).to_u16(), patch: (patch & 0xffff).to_u16() }
+}
+
+fn put_maybe_version(mut out: Vec<u8>, v: Option<badge.release.Version>) {
+    out.push(if v.is_some() { 1 } else { 0 })
+    if v is .Some(version) { put_version(mut out, version) }
+}
+
+fn get_maybe_version(bytes: [u8], mut at: u64) -> Option<badge.release.Version> {
+    if byte(bytes, mut at) == 0 { return .None }
+    .Some(get_version(bytes, mut at))
+}
+
+fn put_command(mut out: Vec<u8>, command: badge.network.Command) {
+    match command {
+        .Scan => out.push(1)
+        .Connect(credentials, auth) => {
+            out.push(2)
+            out.push(auth_code(auth))
+            let record: [u8; 98] = [0; 98]
+            let len = credentials.encode(mut record)
+            put_bytes(mut out, record[0..len])
+        }
+        .Rejoin => out.push(3)
+        .Forget => out.push(4)
+        .CheckUpdate => out.push(5)
+        .Install => out.push(6)
+    }
+}
+
+fn get_command(bytes: [u8], mut at: u64) -> Option<badge.network.Command> {
+    match byte(bytes, mut at) {
+        1 => .Some(.Scan)
+        2 => {
+            let auth = auth_of(byte(bytes, mut at))
+            let record = get_bytes(bytes, mut at)
+            match badge.credentials.Credentials.decode(record.view_of()) {
+                .Some(credentials) => .Some(.Connect(credentials.clone(), auth))
+                .None => .None
+            }
+        }
+        3 => .Some(.Rejoin)
+        4 => .Some(.Forget)
+        5 => .Some(.CheckUpdate)
+        6 => .Some(.Install)
+        _ => .None
+    }
+}
+
+/// Les ordres de l'écran, `None` sans rien de neuf. `levels` porte `SCREEN_READY` et `TOUCH_READY`.
+pub fn orders(mut m: net.control.Mailbox, mut sent: Sent, ready: u8) -> Option<Vec<u8>> {
+    let levels = ready | (if m.quiet { QUIET } else { 0 }) | (if m.sleep { SLEEP } else { 0 })
+    let pulses = m.wish || m.cancel || m.erase || m.keep.is_some() || m.command.is_some()
+    if !pulses && levels == sent.levels { return .None }
+    sent.levels = levels
+    let out: Vec<u8> = []
+    if m.command.is_some() { sent.seq += 1 }
+    put_u32(mut out, sent.seq)
+    out.push(levels)
+    let flags: u8 = (if m.wish { 1 } else { 0 }) | (if m.wanted { 2 } else { 0 })
+        | (if m.cancel { 4 } else { 0 }) | (if m.erase { 8 } else { 0 })
+    out.push(flags)
+    m.wish = false
+    m.cancel = false
+    m.erase = false
+    m.due = false
+    let command: Option<badge.network.Command> = std.mem.take(mut m.command)
+    out.push(if command.is_some() { 1 } else { 0 })
+    if command is .Some(wanted) { put_command(mut out, wanted) }
+    let keep: Option<badge.memory.Memory> = std.mem.take(mut m.keep)
+    out.push(if keep.is_some() { 1 } else { 0 })
+    if keep is .Some(memory) { put_bytes(mut out, memory.encode().view_of()) }
+    .Some(out)
+}
+
+/// Applique des ordres à la boîte de la tâche de contrôle.
+pub fn obey(mut m: net.control.Mailbox, mut heard: Heard, bytes: [u8]) {
+    let at: u64 = 0
+    heard.seq = get_u32(bytes, mut at)
+    let levels = byte(bytes, mut at)
+    heard.ready = levels & (SCREEN_READY | TOUCH_READY)
+    m.quiet = levels & QUIET != 0
+    if levels & SLEEP != 0 { m.sleep = true }
+    let flags = byte(bytes, mut at)
+    if flags & 1 != 0 {
+        m.wanted = flags & 2 != 0
+        m.wish = true
+    }
+    if flags & 4 != 0 { m.cancel = true }
+    if flags & 8 != 0 { m.erase_phone() }
+    if byte(bytes, mut at) != 0 {
+        // La commande a été jugée par l'écran sur un compte rendu qui peut avoir vieilli.
+        if get_command(bytes, mut at) is .Some(command) { let _ = m.request(move command) }
+    }
+    if byte(bytes, mut at) != 0 {
+        let record = get_bytes(bytes, mut at)
+        if badge.memory.Memory.decode(record.view_of()) is .Some(memory) { m.keep(memory.clone()) }
+    }
+}
+
+fn status_code(status: badge.net_state.Status) -> u8 {
+    match status {
+        .Unconfigured => 0
+        .Connecting => 1
+        .Fetching => 2
+        .Ready => 3
+        .Failed(.Radio) => 4
+        .Failed(.Auth) => 5
+        .Failed(.Dhcp) => 6
+        .Failed(.Time) => 7
+    }
+}
+
+fn status_of(code: u8) -> badge.net_state.Status {
+    match code {
+        1 => .Connecting
+        2 => .Fetching
+        3 => .Ready
+        4 => .Failed(.Radio)
+        5 => .Failed(.Auth)
+        6 => .Failed(.Dhcp)
+        7 => .Failed(.Time)
+        _ => .Unconfigured
+    }
+}
+
+fn failure_code(failure: badge.ota_logic.UpdateFailure) -> u8 {
+    match failure {
+        .NotReady => 0, .Network => 1, .Tls => 2, .Http => 3, .Release => 4, .Image => 5, .Digest => 6, .Flash => 7
+    }
+}
+
+fn failure_of(code: u8) -> badge.ota_logic.UpdateFailure {
+    match code { 0 => .NotReady, 1 => .Network, 2 => .Tls, 3 => .Http, 4 => .Release, 5 => .Image, 6 => .Digest, _ => .Flash }
+}
+
+fn put_update(mut out: Vec<u8>, update: badge.network.UpdateStatus) {
+    match update {
+        .Idle => out.push(0)
+        .Checking => out.push(1)
+        .UpToDate => out.push(2)
+        .Available(version) => { out.push(3); put_version(mut out, version) }
+        .Downloading(percent) => { out.push(4); out.push(percent) }
+        .Verifying => out.push(5)
+        .Restarting => out.push(6)
+        .Failed(failure) => { out.push(7); out.push(failure_code(failure)) }
+        .Rejected(version) => { out.push(8); put_version(mut out, version) }
+    }
+}
+
+fn get_update(bytes: [u8], mut at: u64) -> badge.network.UpdateStatus {
+    match byte(bytes, mut at) {
+        1 => .Checking
+        2 => .UpToDate
+        3 => .Available(get_version(bytes, mut at))
+        4 => .Downloading(byte(bytes, mut at))
+        5 => .Verifying
+        6 => .Restarting
+        7 => .Failed(failure_of(byte(bytes, mut at)))
+        8 => .Rejected(get_version(bytes, mut at))
+        _ => .Idle
+    }
+}
+
+/// Le compte rendu de la tâche de contrôle. Un nouveau balayage est gardé jusqu'au suivant.
+pub fn report(mut m: net.control.Mailbox, mut heard: Heard) -> Vec<u8> {
+    if std.mem.take(mut m.scan) is .Some(found) {
+        heard.scan = []
+        for i in 0..std.num.min(found.len(), badge.networks.MAX_NETWORKS) { heard.scan.push(found[i]) }
+        heard.scan_seq += 1
+    }
+    let out: Vec<u8> = []
+    put_u32(mut out, heard.seq)
+    let flags: u8 = (if m.busy { 1 } else { 0 }) | (if m.running { 2 } else { 0 })
+        | (if m.auto_join { 4 } else { 0 }) | (if m.awaiting_verdict { 8 } else { 0 })
+        | (if m.slept { 16 } else { 0 })
+    out.push(flags)
+    out.push(status_code(m.status))
+    out.push(match m.work { .None => 0, .Some(.Join) => 1, .Some(.Update) => 2 })
+    out.push(if m.saved.is_some() { 1 } else { 0 })
+    if m.saved is .Some(network) { put_network(mut out, network) }
+    put_u32(mut out, heard.scan_seq)
+    out.push(heard.scan.len().to_u8())
+    for network in heard.scan { put_network(mut out, network) }
+    put_maybe_version(mut out, m.available)
+    put_update(mut out, m.update)
+    out.push(if m.boot.is_some() { 1 } else { 0 })
+    if m.boot is .Some(boot) {
+        put_version(mut out, boot.version)
+        out.push(boot.slot)
+        out.push(if boot.rolled_back { 1 } else { 0 })
+        put_maybe_version(mut out, boot.rejected)
+    }
+    out
+}
+
+/// Applique un compte rendu à la boîte de l'écran. Tant que la commande envoyée n'est pas reçue,
+/// l'état qu'elle a changé ici est gardé.
+pub fn learn(mut m: net.control.Mailbox, mut sent: Sent, bytes: [u8]) {
+    let at: u64 = 0
+    let ack = get_u32(bytes, mut at)
+    let flags = byte(bytes, mut at)
+    let status = status_of(byte(bytes, mut at))
+    let work: Option<badge.network.Work> = match byte(bytes, mut at) {
+        1 => .Some(.Join)
+        2 => .Some(.Update)
+        _ => .None
+    }
+    m.running = flags & 2 != 0
+    m.awaiting_verdict = flags & 8 != 0
+    m.slept = flags & 16 != 0
+    if ack == sent.seq && m.command.is_none() {
+        m.busy = flags & 1 != 0
+        m.auto_join = flags & 4 != 0
+        m.status = status
+        m.work = work
+    }
+    m.saved = if byte(bytes, mut at) != 0 { get_network(bytes, mut at) } else { .None }
+    let scan_seq = get_u32(bytes, mut at)
+    let count = byte(bytes, mut at)
+    let found: Vec<badge.networks.Network> = []
+    for _ in 0..count {
+        if get_network(bytes, mut at) is .Some(network) { found.push(network) }
+    }
+    if scan_seq != sent.scan {
+        sent.scan = scan_seq
+        m.scan = .Some(move found)
+    }
+    m.available = get_maybe_version(bytes, mut at)
+    m.update = get_update(bytes, mut at)
+    if byte(bytes, mut at) != 0 {
+        let version = get_version(bytes, mut at)
+        let slot = byte(bytes, mut at)
+        let rolled_back = byte(bytes, mut at) != 0
+        let rejected = get_maybe_version(bytes, mut at)
+        m.boot = .Some(badge.network.BootInfo { version, slot, rolled_back, rejected })
+    }
+}

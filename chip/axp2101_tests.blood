@@ -1,0 +1,165 @@
+namespace chip.axp2101
+
+// Les tests de src/axp2101.rs. Le bus suit un scénario : un pas par transaction, (registre, réponse),
+// une réponse de 0x100 valant un refus et 0x200 un délai dépassé.
+
+const NACK: u32 = 0x100
+const TIMEOUT: u32 = 0x200
+
+priv layer chip.i2c.Bus.Script(steps: Vec<(u8, u32)>): chip.i2c.Bus needs { chip.Tape } {
+    let at: std.cell.Cell<u32> = std.cell.Cell.new(0)
+
+    fn write(address: u8, data: [u8]) fails { chip.i2c.I2cError } {
+        let line = "w ${address.to_u64()}"
+        for b in data { line.push(" ${b.to_u64()}") }
+        chip.Tape.note(line)
+        let (_, value) = steps[at.get().to_u64()]
+        at.set(at.get() + 1)
+        if value == NACK { fail chip.i2c.I2cError.Nack }
+    }
+    fn read(address: u8, mut into: [u8]) fails { chip.i2c.I2cError } {
+        assert false
+    }
+    fn write_read(address: u8, data: [u8], mut into: [u8]) fails { chip.i2c.I2cError } {
+        assert address == ADDRESS && data.len() == 1 && into.len() == 1
+        let (register, value) = steps[at.get().to_u64()]
+        at.set(at.get() + 1)
+        assert data[0] == register
+        chip.Tape.note("r ${register.to_u64()}")
+        if value == NACK { fail chip.i2c.I2cError.Nack }
+        if value == TIMEOUT { fail chip.i2c.I2cError.Timeout }
+        into[0] = (value & 0xff).to_u8()
+    }
+}
+
+priv fn steps(list: [(u8, u32)]) -> Vec<(u8, u32)> {
+    let v: Vec<(u8, u32)> = Vec.new()
+    for s in list { v.push(s) }
+    v
+}
+
+/// La suite des transactions attendue : une lecture par pas du scénario.
+priv fn reads(list: [(u8, u32)]) -> str {
+    let text = ""
+    for i in 0..list.len() {
+        let (register, _) = list[i]
+        if i > 0 { text.push("; ") }
+        text.push("r ${register.to_u64()}")
+    }
+    text
+}
+
+priv fn sampled(list: [(u8, u32)]) -> Result<Telemetry, Error> {
+    provide { chip.Tape.Memory } {
+        let got = provide { chip.i2c.Bus.Script(steps(list)) } { try sample() }
+        assert chip.Tape.holds(0, reads(list))
+        got
+    }
+}
+
+priv fn probed(list: [(u8, u32)]) -> Result<u8, Error> {
+    provide { chip.Tape.Memory } {
+        let got = provide { chip.i2c.Bus.Script(steps(list)) } { try probe() }
+        assert chip.Tape.holds(0, reads(list))
+        got
+    }
+}
+
+/// Le résultat de `set_aldo1` et ses transactions.
+priv fn switched(on: bool, current: u32, answer: u32, expected: str) -> Result<bool, Error> {
+    let list: [(u8, u32); 2] = [(0x90, current), (0x90, answer)]
+    provide { chip.Tape.Memory } {
+        let got = provide { chip.i2c.Bus.Script(steps(list)) } { try set_aldo1(on) }
+        assert chip.Tape.holds(0, expected)
+        got
+    }
+}
+
+priv fn ok(r: Result<Telemetry, Error>) -> Telemetry {
+    assert r is .Ok(_)
+    match r {
+        .Ok(t) => t,
+        .Err(_) => Telemetry {
+            battery_percent: .None, charge_stage: .Done, aldo1_enabled: false,
+            aldo1_setpoint_mv: .None, usb_present: false, flow: .Unknown,
+        },
+    }
+}
+
+test "axp2101: telemetry log distinguishes zero from absent" {
+    let zero = Telemetry {
+        battery_percent: .Some(0), charge_stage: .ConstantVoltage, aldo1_enabled: true,
+        aldo1_setpoint_mv: .Some(3300), usb_present: false, flow: .Standby,
+    }
+    assert zero.line() == "battery=0% charger=ConstantVoltage ALDO1=on setpoint=3300mV"
+}
+
+test "axp2101: telemetry log of an absent battery" {
+    let absent = Telemetry {
+        battery_percent: .None, charge_stage: .Unknown(6), aldo1_enabled: false,
+        aldo1_setpoint_mv: .None, usb_present: false, flow: .Unknown,
+    }
+    assert absent.line() == "battery=absent charger=Unknown(6) ALDO1=off setpoint=unknown"
+}
+
+test "axp2101: probe reads the id, a wrong id stops there" {
+    assert probed([(3u8, 0x4au32)]) == .Ok(0x4a)
+    assert probed([(3u8, 0x42u32)]) == .Err(.UnexpectedId(0x42))
+}
+
+test "axp2101: an absent battery skips the gauge" {
+    let t = ok(sampled([(0u8, 0x10u32), (1, 5), (0x90, 0xfe), (0x92, 28)]))
+    assert t == Telemetry {
+        battery_percent: .None, charge_stage: .Stopped, aldo1_enabled: false,
+        aldo1_setpoint_mv: .Some(3300), usb_present: false, flow: .Standby,
+    }
+}
+
+test "axp2101: battery bounds" {
+    for percent in [0u32, 100] {
+        let t = ok(sampled([(0u8, 8u32), (0xa4, percent), (1, 0), (0x90, 0), (0x92, 0)]))
+        assert t.battery_percent == .Some(percent.to_u8())
+    }
+    for percent in [101u32, 255] {
+        assert sampled([(0u8, 8u32), (0xa4, percent)]) == .Err(.InvalidBatteryPercent(percent.to_u8()))
+    }
+}
+
+test "axp2101: a transport error keeps its context, the next sample works" {
+    assert probed([(3u8, NACK)]) == .Err(.Read(3, .Nack))
+    assert sampled([(0u8, NACK)]) == .Err(.Read(0, .Nack))
+    assert sampled([(0u8, 8u32), (0xa4, TIMEOUT)]) == .Err(.Read(0xa4, .Timeout))
+    let t = ok(sampled([(0u8, 8u32), (0xa4, 0x49), (1, 4), (0x90, 1), (0x92, 0x1c)]))
+    assert t.battery_percent == .Some(73)
+}
+
+test "axp2101: status masks and charge codes" {
+    for code in 0u32..8 {
+        let t = ok(sampled([(0u8, 8u32), (0xa4, 73), (1, 0xe0 | code), (0x90, 0x81), (0x92, 0xfc)]))
+        assert t.flow == .Unknown && t.aldo1_enabled && t.aldo1_setpoint_mv == .Some(3300)
+        assert t.charge_stage == ChargeStage.from_status(code.to_u8())
+    }
+    assert ChargeStage.from_status(6) == .Unknown(6) && ChargeStage.from_status(7) == .Unknown(7)
+    let setpoints: [(u32, Option<u16>); 3] = [(0, .Some(500)), (30, .Some(3500)), (31, .None)]
+    for (code, mv) in setpoints {
+        let t = ok(sampled([(0u8, 0u32), (1, 0), (0x90, 0), (0x92, code)]))
+        assert t.aldo1_setpoint_mv == mv
+    }
+}
+
+test "axp2101: status decodes usb and flow" {
+    let t = ok(sampled([(0u8, 0x28u32), (0xa4, 50), (1, 0x23), (0x90, 0), (0x92, 0)]))
+    assert t.usb_present && t.flow == .Charging && t.charge_stage == .ConstantVoltage
+    let d = ok(sampled([(0u8, 8u32), (0xa4, 50), (1, 0x45), (0x90, 0), (0x92, 0)]))
+    assert !d.usb_present && d.flow == .Discharging && d.charge_stage == .Stopped
+    let flows: [(u8, Flow); 4] = [(0, .Standby), (0x20, .Charging), (0x40, .Discharging), (0x60, .Unknown)]
+    for (bits, flow) in flows { assert Flow.from_status(bits | 0x1f) == flow }
+}
+
+test "axp2101: switching ALDO1 keeps the other bits" {
+    assert switched(false, 0xbf, 0, "r 144; w 52 144 190") == .Ok(true)
+    assert switched(true, 0x80, 0, "r 144; w 52 144 129") == .Ok(true)
+    assert switched(true, 0x01, 0, "r 144") == .Ok(false)
+    assert switched(false, 0x80, 0, "r 144") == .Ok(false)
+    assert switched(true, 0x80, NACK, "r 144; w 52 144 129") == .Err(.Write(0x90, .Nack))
+}

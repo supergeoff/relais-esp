@@ -1,0 +1,282 @@
+namespace tool
+
+/// Where the flash of the emulated board takes the test root: the start of the `storage` partition.
+const TEST_ROOT_AT: u64 = 0x820000
+/// The size of the update that `meet` offers.
+const REFUSED_BYTES: u64 = 40_000
+const APP_VERSION_AT: u64 = 0x30
+const APP_VERSION_BYTES: u64 = 32
+/// The version of the image served, newer than any other of the repository. `net.fake` announces the same.
+const SERVED_VERSION: str = "9.9.9"
+
+/// The update on the whole board, in the emulator: WPA2, address, time, install from a local server
+/// that plays Cloudflare and GitHub (`net.fake`), restart into the new image, self-test. `good`
+/// installs a copy of the test image, which validates itself. `broken` installs the one whose screen
+/// is never ready: its self-test fails and the bootloader goes back. `full` is `good` with the whole
+/// firmware at work around the update, and `app-good` and `app-broken` run the badge itself
+/// (`board.apptrial.main`), the broken one installing the image that panics; ESP32SIM then names an emulator that has Bluetooth. Nothing
+/// leaves the machine.
+fn update_test(args: Vec<str>) -> u8 needs { std.sys.Host } fails { Error, std.sys.IoError, std.Malformed } {
+    let case = args.get_cloned(0) ?? ""
+    let (entry, done) = match case {
+        "good" => ("board.updatetest.main", "self-test verdict written (valid: true)")
+        "broken" => ("board.updatetest.main", "rolled back a failed update")
+        "full" => ("board.fulltest.main", "self-test verdict written (valid: true)")
+        "app-good" => ("board.apptrial.main", "self-test verdict written (valid: true)")
+        "app-broken" => ("board.apptrial.main", "rolled back a failed update")
+        "refusals" => return refusals()?
+        _ => return usage(2)
+    }
+    let cache = cache_dir()?
+    let root = repo_root()?
+    check_tools(cache)?
+    setup_emulator(cache, root)?
+    if own_roms() { setup_rom_elf(cache)? }
+    let options = FirmwareOptions { sim: true, locked: false, broken: false }
+    let out = product_dir(root, options, entry)
+    let served: Vec<u8> = []
+    // L'image servie au scénario cassé : l'autotest jamais passé, ou le badge qui panique avant lui.
+    let broken: str = match case {
+        "broken" => "board.updatetest_broken.main"
+        "app-broken" => "board.main"
+        _ => ""
+    }
+    if !broken.is_empty() {
+        let failing = FirmwareOptions { sim: true, locked: false, broken: case == "app-broken" }
+        firmware_of(failing, broken)?
+        served = std.sys.Fs.read("${product_dir(root, failing, broken)}/board-esp.bin")?
+    }
+    firmware_of(options, entry)?
+    if broken.is_empty() { served = std.sys.Fs.read("$out/board-esp.bin")? }
+    rename_image(mut served, SERVED_VERSION)?
+
+    let now = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    let der = test_root(now, 30)?
+    let cmd = on_the_air(cache, out, der, done)?
+    for i in 1..args.len() { std.sys.arg(mut cmd, args[i]) }
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let visits: Vec<Visit> = []
+    let code = play(test_site(der, net.fake.HOSTS, now - net.fake.DAY, now + 20 * net.fake.DAY, now, served)?, cmd, [], mut visits)?
+    std.sys.Stdio.eprintln(if code == 0 { "update-test $case : ok" } else { "update-test $case : ECHEC" })
+    code
+}
+
+fn own_roms() -> bool needs { std.sys.Env } { std.sys.Env.var_non_empty("ESP32SIM_ROM_DIR").is_none() }
+
+/// The emulator with the image of `out`, the root `der` in its flash and the access point of the tests.
+/// It ends at the journal line `done`.
+fn on_the_air(cache: str, out: str, der: [u8], done: str) -> std.sys.Command needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let flash = std.sys.Fs.read("$out/flash.bin")?
+    flash[TEST_ROOT_AT] = (der.len & 255).to_u8()
+    flash[TEST_ROOT_AT + 1] = (der.len >> 8).to_u8()
+    flash[TEST_ROOT_AT + 2] = 0
+    flash[TEST_ROOT_AT + 3] = 0
+    for i in 0..der.len { flash[TEST_ROOT_AT + 4 + i] = der[i] }
+    std.sys.Fs.write("$out/update-test.bin", flash)?
+    let emulator = std.sys.Env.var_non_empty("ESP32SIM") ?? "$cache/esp32sim/target/release/esp32sim"
+    let cmd = command(emulator, [
+        "--chip", "s3", "--board", "waveshare-amoled175c", "--boot", "rom", "--flash-mb", "32", "--psram-mb", "8",
+        "--flash-image", "$out/update-test.bin", "--elf", "$out/firmware.elf", "--console", "usb", "--no-dump",
+        "--wifi", "ssid=esp32sim,psk=motdepasse12", "--net", "nat", "--max-seconds", "240", "--exit-on", done.clone(),
+    ], "")
+    if own_roms() { cmd.env = .Some(env_with("ESP32SIM_ROM_DIR", "$cache/roms")) }
+    cmd
+}
+
+/// The root of the tests, valid `days` before and after `now`.
+fn test_root(now: u64, days: u64) -> Vec<u8> fails { Error } {
+    try { net.fake.root("test", now - days * net.fake.DAY, now + days * net.fake.DAY)? } catch {
+        _ => fail Error { message: "racine d'essai refusée" }
+    }
+}
+
+fn test_site(der: [u8], hosts: [str], from: u64, to: u64, now: u64, served: Vec<u8>) -> net.fake.Site fails { Error } {
+    try { net.fake.Site.new(der, hosts, from, to, served.clone(), now)? } catch {
+        _ => fail Error { message: "certificats d'essai refusés" }
+    }
+}
+
+/// The server that the badge itself (`board.apptrial.main`) meets in the emulator.
+pub struct Trial {
+    /// The time it gives.
+    pub unix: u64
+    /// The life of its certificates.
+    pub from: u64
+    pub to: u64
+    /// The name in all of its certificates, that of each host when empty.
+    pub named: str = ""
+    /// The journal line that ends the run.
+    pub until: str
+}
+
+const TRIAL_ENTRY: str = "board.apptrial.main"
+const TRIAL_OPTIONS: FirmwareOptions = FirmwareOptions { sim: true, locked: false, broken: false }
+
+/// Builds the image and the emulator of `meet`.
+fn build_trial() needs { std.sys.Host } fails { Error, std.sys.IoError, std.Malformed } {
+    let cache = cache_dir()?
+    check_tools(cache)?
+    setup_emulator(cache, repo_root()?)?
+    if own_roms() { setup_rom_elf(cache)? }
+    firmware_of(TRIAL_OPTIONS, TRIAL_ENTRY)?
+}
+
+/// Runs the badge before the server of `trial`. It offers an update whose last byte is wrong: the badge
+/// visits each host, then keeps its own version.
+fn meet(trial: Trial, lies: [Lie], mut visits: Vec<Visit>) -> u8 needs { std.sys.Host } fails { Error, std.sys.IoError } {
+    // The root outlives every certificate, so that only their own dates count.
+    let der = test_root(trial.unix, 3000)?
+    let image: Vec<u8> = []
+    for i in 0..REFUSED_BYTES { image.push((i % 251).to_u8()) }
+    image[0] = 0xE9
+    // The chip of the header: ESP32-S3.
+    image[12] = 9
+    image[13] = 0
+    let cmd = on_the_air(cache_dir()?, product_dir(repo_root()?, TRIAL_OPTIONS, TRIAL_ENTRY), der, trial.until)?
+    // Without the time, the badge waits about a minute before it tries again.
+    std.sys.arg(mut cmd, "--max-seconds")
+    std.sys.arg(mut cmd, "300")
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let hosts: Vec<str> = if trial.named.is_empty() { std.slice.to_vec(net.fake.HOSTS) } else { [trial.named.clone()] }
+    let site = test_site(der, hosts, trial.from, trial.to, trial.unix, image)?
+    site.fault = .BadSha
+    play(move site, cmd, lies, mut visits)?
+}
+
+/// `build_trial` for the bench: false when it fails, once the reason is told.
+pub fn trial_built() -> bool needs { std.sys.Host } {
+    try {
+        build_trial()?
+        true
+    } catch {
+        Error { message } => failed_run(message)
+        std.sys.IoError { path, kind } => failed_run("$path : ${std.sys.IoKind.message(kind)}")
+        std.Malformed { .. } => failed_run("fichier illisible")
+    }
+}
+
+/// The connections that the badge opened before the server of `trial`, or nothing when the run failed,
+/// once the reason is told.
+pub fn visited(trial: Trial) -> Option<Vec<Visit>> needs { std.sys.Host } {
+    let visits: Vec<Visit> = []
+    let ran = try { meet(trial, [], mut visits)? == 0 } catch {
+        Error { message } => failed_run(message)
+        std.sys.IoError { path, kind } => failed_run("$path : ${std.sys.IoKind.message(kind)}")
+    }
+    if ran { .Some(visits) } else { .None }
+}
+
+fn failed_run(why: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("tool : $why")
+    false
+}
+
+/// The port of the server, on this machine: the network of the emulator brings there what the board sends
+/// to the same port of its hosts.
+pub const HTTPS_PORT: u16 = 443
+
+/// One connection of the board.
+pub struct Visit {
+    /// What the board sent, as it went over the wire.
+    pub said: std.bytes.Bytes
+    /// The path it asked for: nothing when the handshake did not end.
+    pub path: str
+}
+
+/// Runs the emulator, and answers its connections to `HTTPS_PORT` until it ends. With
+/// `lies`, each connection gets the next one as its server hello, and the last one ends the run.
+fn play(move site: net.fake.Site, cmd: std.sys.Command, lies: [Lie], mut visits: Vec<Visit>) -> u8
+    needs { std.sys.Net, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let played: Result<std.sys.Exit, std.sys.IoError> = try { serve_while(site, cmd, lies, mut visits)? }
+    site.retire()
+    match played {
+        .Ok(status) => exit_code(status)
+        .Err(e) => fail e
+    }
+}
+
+fn serve_while(site: net.fake.Site, cmd: std.sys.Command, lies: [Lie], mut visits: Vec<Visit>) -> std.sys.Exit
+    needs { std.sys.Net, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(HTTPS_PORT), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: cmd.stdout.clone(), stderr: cmd.stderr.clone(), own_group: false, reset_sigpipe: true,
+    })?
+    loop {
+        let state: Result<Option<std.sys.Exit>, std.sys.IoError> = try { child.wait_within(20_000_000)? }
+        if !(state is .Ok(.None)) { break }
+        let next: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(listener)? }
+        match move next {
+            .Ok(fd) => {
+                let visit = if visits.len() < lies.len { deceive(lies[visits.len()], move fd) } else { answer(site, ((visits.len() + 1) % 256).to_u8(), move fd) }
+                visits.push(move visit)
+                if visits.len() == lies.len {
+                    child.abort()
+                    return .Code(0)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    child.close_exit()?
+}
+
+/// One connection of the board, which opens them one after the other.
+fn answer(site: net.fake.Site, seed: u8, move fd: std.os.Fd) -> Visit needs { std.sys.Net, std.sys.Stdio } {
+    let peer = net.fake.Peer.new(site, [seed; 32])
+    let said = std.bytes.Bytes.new()
+    let talk: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, false)?
+        let data = std.bytes.Bytes.with_capacity(4096)
+        let out = std.bytes.Bytes.new()
+        while !peer.closed {
+            data.clear()
+            if std.sys.Net.recv_upto(fd, mut data, 4096)? == 0 { break }
+            said.push_bytes(data.view_of())
+            peer.feed(site, data.view_of(), mut out)
+            if out.len() > 0 { std.sys.Net.send(fd, out.view_of())? }
+            out.clear()
+        }
+    }
+    let path = peer.path.clone()
+    let end = match talk {
+        .Ok(_) => path.clone()
+        .Err(e) => "${std.sys.IoKind.message(e.kind)}"
+    }
+    std.sys.Stdio.eprintln("serveur d'essai : $end")
+    peer.retire()
+    std.sys.Net.close_quiet(move fd)
+    Visit { said, path }
+}
+
+/// Gives another version to an application image: its descriptor, then the checksum of its segments
+/// and the SHA-256 at its end, which the bootloader checks.
+fn rename_image(mut image: Vec<u8>, version: str) fails { Error } {
+    let broken = "image de l'application illisible"
+    if image.len() < 256 || image[0] != 0xE9 { fail Error { message: broken } }
+    for i in 0..APP_VERSION_BYTES { image[APP_VERSION_AT + i] = if i < version.len() { version.byte(i) } else { 0 } }
+    let sum: u8 = 0xEF
+    let at: u64 = 24
+    for _ in 0..image[1] {
+        if at + 8 > image.len() { fail Error { message: broken } }
+        let len = image[at + 4].to_u64() | (image[at + 5].to_u64() << 8) | (image[at + 6].to_u64() << 16)
+        at += 8
+        if at + len > image.len() { fail Error { message: broken } }
+        for i in at..at + len { sum = sum ^ image[i] }
+        at += len
+    }
+    // The checksum ends a block of 16 bytes.
+    let body = (at + 16) / 16 * 16
+    let hashed = image[23] == 1
+    if image.len() != body + (if hashed { 32u64 } else { 0 }) { fail Error { message: broken } }
+    image[body - 1] = sum
+    if hashed {
+        let digest = std.crypto.sha256(image.view_of()[0..body])
+        for i in 0..32u64 { image[body + i] = digest[i] }
+    }
+}

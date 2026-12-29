@@ -1,0 +1,306 @@
+// The server, alone and then over the loopback interface.
+namespace sim.server
+
+const TEST_MS: u64 = 20_000
+
+test "only this server's page acts" {
+    assert access(8765, .Some("127.0.0.1:8765"), .None, false) == .Allowed(true)
+    assert access(8765, .Some("localhost:8765"), .None, false) == .Allowed(false)
+    // A name rebound to this machine.
+    assert access(8765, .Some("evil.test:8765"), .None, false) == .Refused
+    assert access(8765, .None, .None, false) == .Refused
+    assert access(8765, .Some("127.0.0.1:8765"), .None, true) == .Refused
+    assert access(8765, .Some("127.0.0.1:8765"), .Some("http://evil.test"), true) == .Refused
+    assert access(8765, .Some("127.0.0.1:8765"), .Some("null"), true) == .Refused
+    assert access(8765, .Some("127.0.0.1:8765"), .Some("http://localhost:8765"), true) == .Refused
+    assert access(8765, .Some("127.0.0.1:8765"), .Some("http://127.0.0.1:8765"), true) == .Allowed(true)
+}
+
+test "only the changed part of the image leaves" {
+    let side = sim.runtime.SIZE
+    let shown: Vec<u8> = Vec.filled(side * side * 4, 0)
+    let image = shown.clone()
+    assert changed_area(shown.view_of(), image.view_of()) is .None
+    image[(3 * side + 10) * 4] = 1
+    image[(7 * side + 2) * 4 + 2] = 1
+    assert changed_area(shown.view_of(), image.view_of()) == .Some((2, 3, 9, 5))
+    let none: Vec<u8> = []
+    assert changed_area(none.view_of(), image.view_of()) == .Some((0, 0, side, side))
+}
+
+test "only a known theme is read" {
+    assert theme_of("badge-sim-theme=dark") == "dark"
+    assert theme_of("x=1; badge-sim-theme=light") == "light"
+    assert theme_of("badge-sim-theme=\"><script>") == "system"
+    assert theme_of("") == "system"
+}
+
+test "a form gives its number" {
+    assert field("battery=40", "battery") == 40
+    assert field("a=1&failure=8", "failure") == 8
+    assert field("battery=x", "battery") == 0
+    assert field("", "battery") == 0
+}
+
+test "htmx is the file of its note" {
+    provide { std.sys.Host } {
+        let note = std.sys.Fs.read_text("sim/www/htmx.VERSION")?
+        let data = std.sys.Fs.read("sim/www/htmx.min.js")?
+        let hash = std.crypto.Sha256.new()
+        hash.update(data.view_of())
+        let digest: Vec<u8> = []
+        for b in hash.finish() { digest.push(b) }
+        assert note.contains("sha256 ${bench_hex(digest.view_of())}")
+    }
+}
+
+fn bench_hex(data: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2)
+    for byte in data {
+        out.push_byte(digits.byte((byte >> 4).to_u64()))
+        out.push_byte(digits.byte((byte & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+/// Sends `request` and reads until the server closes, or has answered without a body: a refused
+/// upgrade keeps the connection.
+fn exchange(port: u16, request: str, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    try {
+        let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        let sock: http.Socket = http.Socket.from_fd(move fd)?
+        defer sock.close_before(deadline)
+        let bytes = std.bytes.of_str(request)
+        sock.write_all(bytes.view_of(), deadline)?
+        loop {
+            let chunk = std.bytes.Bytes.new()
+            if sock.read(mut chunk, 4096, deadline)? == 0 { break }
+            out.push_bytes(chunk.view_of())
+            if (out.to_str() ?? "").ends_with("Content-Length: 0\r\n\r\n") { break }
+        }
+    } catch {
+        std.sys.IoError { .. } => { out.push_str(" [coupé]") }
+        tls.Error.Cert { .. }
+            | tls.Error.Alert { .. }
+            | tls.Error.Protocol { .. }
+            | tls.Error.Truncated { .. }
+            | tls.Error.Io { .. } => { out.push_str(" [coupé]") }
+    }
+    out.to_str() ?? ""
+}
+
+fn request(port: u16, line: str, headers: str, body: str) -> str {
+    "$line HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n$headers\r\n$body"
+}
+
+/// Refused requests, then the page. Empty when all went as expected.
+fn http_rounds(port: u16, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let own = "Origin: http://127.0.0.1:$port\r\n"
+    let rebound = "GET / HTTP/1.1\r\nHost: evil.test:$port\r\nConnection: close\r\n\r\n"
+    if !exchange(port, rebound, deadline).starts_with("HTTP/1.1 403") { return "Host étranger accepté" }
+    if !exchange(port, request(port, "POST /press/pwr", "", ""), deadline).starts_with("HTTP/1.1 403") { return "POST sans Origin accepté" }
+    if !exchange(port, request(port, "POST /press/pwr", "Origin: http://evil.test\r\n", ""), deadline).starts_with("HTTP/1.1 403") {
+        return "POST d'une autre page accepté"
+    }
+    let upgrade = "GET /ws?page=1 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://evil.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    if !exchange(port, upgrade, deadline).starts_with("HTTP/1.1 403") { return "WebSocket d'une autre page acceptée" }
+    if !exchange(port, request(port, "POST /battery", own, "battery=40"), deadline).starts_with("HTTP/1.1 204") { return "POST refusé" }
+    if !exchange(port, request(port, "POST /theme/dark", own, ""), deadline).contains("Set-Cookie: badge-sim-theme=dark; Path=/") {
+        return "thème non gardé"
+    }
+    let page = exchange(port, request(port, "GET /", "Cookie: a=1; badge-sim-theme=dark\r\n", ""), deadline)
+    if !page.contains("frame-ancestors 'none'") { return "pas de politique" }
+    if !page.contains("data-theme=\"dark\"") { return "thème absent de la page" }
+    if !exchange(port, request(port, "GET /sim.js", "", ""), deadline).contains("registerProcessor") { return "script absent" }
+    if !exchange(port, request(port, "GET /../Cargo.toml", "", ""), deadline).starts_with("HTTP/1.1 404") { return "fichier hors page servi" }
+    ""
+}
+
+/// What a tab received: the binary images and the texts.
+struct Tab {
+    sock: http.Socket
+    rx: std.bytes.Bytes
+}
+
+/// The next message, a text as itself and an image as "image x y w h".
+fn next(mut sock: http.Socket, mut rx: std.bytes.Bytes, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        loop {
+            match move http.ws_decode_frame(rx.view_of(), 1_000_000) {
+                .Frame { frame, consumed } => {
+                    rx.consume(consumed)
+                    if frame.opcode == http.WS_OPCODE_BINARY {
+                        let data = frame.payload.view_of()
+                        return "image ${std.bytes.load_u16_le(data, 0)} ${std.bytes.load_u16_le(data, 2)} ${std.bytes.load_u16_le(data, 4)} ${std.bytes.load_u16_le(data, 6)}"
+                    }
+                    return std.text.from_utf8_slice(frame.payload.view_of()) ?? ""
+                }
+                .Incomplete => {
+                    let chunk = std.bytes.Bytes.new()
+                    if sock.read(mut chunk, 65_536, deadline)? == 0 { return "" }
+                    rx.push_bytes(chunk.view_of())
+                }
+                _ => return ""
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => return ""
+        tls.Error.Cert { .. }
+            | tls.Error.Alert { .. }
+            | tls.Error.Protocol { .. }
+            | tls.Error.Truncated { .. }
+            | tls.Error.Io { .. } => return ""
+    }
+    ""
+}
+
+/// Reads until a message holds `wanted`.
+fn wait_for(mut sock: http.Socket, mut rx: std.bytes.Bytes, wanted: str, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let said = next(mut sock, mut rx, deadline)
+        if said.is_empty() { return false }
+        if said.contains(wanted) { return true }
+    }
+    false
+}
+
+fn tell(mut sock: http.Socket, opcode: u8, data: [u8], deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let key: [u8; 4] = [1, 2, 3, 4]
+    let frame = http.ws_encode_frame(true, opcode, data, .Some(key))
+    try { sock.write_all(frame.view_of(), deadline)? } catch {
+        std.sys.IoError { .. } => { return false }
+        tls.Error.Cert { .. }
+            | tls.Error.Alert { .. }
+            | tls.Error.Protocol { .. }
+            | tls.Error.Truncated { .. }
+            | tls.Error.Io { .. } => { return false }
+    }
+    true
+}
+
+fn text_to(mut sock: http.Socket, text: str, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let bytes = std.bytes.of_str(text)
+    tell(mut sock, http.WS_OPCODE_TEXT, bytes.view_of(), deadline)
+}
+
+/// One tab: the whole image, then parts of it, while the relay never answers its dial.
+fn tab_rounds(port: u16, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let sock: http.Socket = http.Socket.from_fd(move fd)?
+    defer sock.close_before(deadline)
+    let upgrade = std.bytes.of_str("GET /ws?page=7 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+    sock.write_all(upgrade.view_of(), deadline)?
+    loop {
+        let .Some(line) = sock.read_line_str(4096, deadline)? else { return "pas de réponse" }
+        if line.len() == 0 { break }
+    }
+    let rx = std.bytes.Bytes.new()
+    if !wait_for(mut sock, mut rx, "Écran du badge : Accueil", deadline) { return "pas d'état" }
+    if !wait_for(mut sock, mut rx, "image 0 0 466 466", deadline) { return "pas d'image entière" }
+    // PWR twice: the screen of the take.
+    for _ in 0..2 {
+        if !exchange(port, request(port, "POST /press/pwr", "Origin: http://127.0.0.1:$port\r\nX-Page: 7\r\n", ""), deadline).starts_with("HTTP/1.1 204") {
+            return "PWR refusé"
+        }
+    }
+    if !wait_for(mut sock, mut rx, "Écran du badge : Écoute", deadline) { return "pas d'écoute" }
+    // The made-up voice moves the level bars only.
+    let partial = false
+    for _ in 0..200 {
+        let said = next(mut sock, mut rx, deadline)
+        if said.starts_with("image ") && said != "image 0 0 466 466" {
+            partial = true
+            break
+        }
+    }
+    if !partial { return "pas d'image partielle" }
+    if !text_to(mut sock, "{\"mic\":\"on\",\"relay\":false}", deadline) { return "micro non dit" }
+    if !wait_for(mut sock, mut rx, "{\"gate\":true}", deadline) { return "capture non ouverte" }
+    let block: Vec<u8> = [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0x3f, 0, 0, 0xc0, 0x7f]
+    if !tell(mut sock, http.WS_OPCODE_BINARY, block.view_of(), deadline) { return "voix non envoyée" }
+    // Nothing that a tab says stops the server.
+    let deep: str = std.text.join(Vec.filled(20_000, "["), "")
+    for text in [deep, "", "null", "{\"p\":0,\"x\":1e300,\"y\":-1e300}", "{\"p\":99999999999,\"x\":\"a\"}", "{\"p\":-1}", "{\"p\":3}",
+        "{\"done\":99999999999999999999999}", "{\"mic\":5}", "{\"mic\":\"fail\",\"why\":\"<b>\",\"relay\":true}", "{\"hidden\":1}"] {
+        if !text_to(mut sock, text, deadline) { return "texte étrange non envoyé" }
+    }
+    for size in [0u64, 1, 4, 5, 60_000] {
+        let odd: Vec<u8> = Vec.filled(size, 0xff)
+        if !tell(mut sock, http.WS_OPCODE_BINARY, odd.view_of(), deadline) { return "bloc étrange non envoyé" }
+    }
+    // The relay accepts the socket and never answers: the badge goes on meanwhile.
+    if !exchange(port, request(port, "POST /phone/relay", "Origin: http://127.0.0.1:$port\r\nX-Page: 7\r\n", ""), deadline).starts_with("HTTP/1.1 204") {
+        return "relais refusé"
+    }
+    if !wait_for(mut sock, mut rx, "Connexion au relais", deadline) { return "pas de connexion" }
+    let dialing = std.sys.Clock.now()
+    if !exchange(port, request(port, "POST /battery", "Origin: http://127.0.0.1:$port\r\nX-Page: 7\r\n", "battery=7"), deadline).starts_with("HTTP/1.1 204") {
+        return "batterie refusée"
+    }
+    if !wait_for(mut sock, mut rx, "[\"batval\",\"text\",\"7 %\"]", deadline) { return "page gelée" }
+    if std.sys.Clock.now() - dialing > 500_000_000 { return "page gelée pendant la connexion" }
+    // A frame that a browser would not send ends the tab.
+    let bare: Vec<u8> = [0x81, 0x01, 0x41]
+    sock.write_all(bare.view_of(), deadline)?
+    for _ in 0..1_000 {
+        if next(mut sock, mut rx, deadline).is_empty() { return "" }
+    }
+    "trame sans masque acceptée"
+}
+
+fn client(port: u16, stop: std.sync.WaitFlag) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer stop.notify_all()
+    let deadline = http.read_deadline(std.sys.Clock.now(), TEST_MS)
+    let report = http_rounds(port, deadline)
+    if !report.is_empty() { return report }
+    try { report = tab_rounds(port, deadline)? } catch {
+        std.sys.IoError { .. } => { report = "erreur réseau" }
+        std.io.TooLong { .. } => { report = "en-tête trop long" }
+        std.Malformed { .. } => { report = "en-tête invalide" }
+        tls.Error.Cert { .. }
+            | tls.Error.Alert { .. }
+            | tls.Error.Protocol { .. }
+            | tls.Error.Truncated { .. }
+            | tls.Error.Io { .. } => { report = "erreur TLS" }
+    }
+    report
+}
+
+test "the server serves its page and its tabs, and nobody else" {
+    let data: Vec<u8> = provide { std.sys.Host } { std.sys.Fs.read("scene/lettres.bin") ?? [] }
+    let files = provide { std.sys.Host } { assets(".") ?? [] }
+    assert !files.is_empty()
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        sim.glass.LiveGlass(data),
+        sim.glass.GlassSurface,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        // A relay that takes the connection and stays silent.
+        let silent: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move silent)
+        let url: str = "ws://127.0.0.1:${std.sys.Net.local_port(silent)?}/badge"
+        let stop = std.sync.WaitFlag.new()
+        defer stop.close()
+        let report: str = scope {
+            let tab = fork { client(port, stop) }
+            let served = try serve(listener, url, move files, stop)
+            let said = tab.join_ok()
+            if served.is_ok() { said } else { "le serveur a échoué" }
+        }
+        assert report == ""
+    }
+}

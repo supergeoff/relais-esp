@@ -1,0 +1,374 @@
+namespace chip.btdm
+
+// Contrôleur Bluetooth fermé (`libbtdm_app`) sur le noyau : configuration, table système, VHCI,
+// mêmes appels qu'esp-radio 1.0.0-rc.0 (dossier ble/btdm). La table est dans `btdm_table.blood`.
+
+pub extern service Controller {
+    fn mem() -> u32 = "chip_bt_mem"
+    fn table() -> u32 = "chip_bt_table"
+    fn callbacks() -> u32 = "chip_bt_callbacks"
+    /// Le crochet de veille, `b_sleep_hook`.
+    fn hook() -> u32 = "chip_bt_hook"
+    fn lpclk_select(source: u32) -> u32 = "btdm_lpclk_select_src"
+    fn lpclk_divider(divider: u32) -> u32 = "btdm_lpclk_set_div"
+    fn lpclk_interval() = "coex_update_lpclk_interval"
+    fn rom_data() = "btdm_controller_rom_data_init"
+    fn register_functions(table: u32) -> u32 = "btdm_osi_funcs_register"
+    fn version() -> u32 = "btdm_controller_get_compile_version"
+    fn init(config: u32) -> u32 = "btdm_controller_init"
+    fn enable(mode: u32) -> u32 = "btdm_controller_enable"
+    fn enable_sleep(on: u32) = "btdm_controller_enable_sleep"
+    fn coex_enable() -> u32 = "coex_enable"
+    fn coex_priorities() = "coex_pti_v2"
+    fn register_callbacks(callbacks: u32) -> u32 = "API_vhci_host_register_callback"
+    fn can_send() -> u32 = "API_vhci_host_check_send_available"
+    fn send(packet: u32, len: u32) = "API_vhci_host_send_packet"
+    fn power_active() -> u32 = "btdm_power_state_active"
+    fn wake_up() = "btdm_wakeup_request"
+    fn waking(on: u32) = "btdm_in_wakeup_requesting_set"
+    fn sleep_sync() -> u32 = "btdm_sleep_clock_sync"
+}
+
+/// Mots de l'état partagé avec les rappels, en RAM interne.
+const EVENT: u32 = 0
+const SENDING: u32 = 1
+const RX_FIRST: u32 = 2
+const RX_LAST: u32 = 3
+const TX: u32 = 4
+const SENT: u32 = 5
+const DEPTH: u32 = 6
+const SAVED: u32 = 7
+const PHY_OFF: u32 = 8
+/// Quand la puce doit être éveillée, en µs sur deux mots ; 0 tant que le contrôleur ne dort pas.
+const WAKE_LOW: u32 = 9
+const WAKE_HIGH: u32 = 10
+
+/// Le plus long paquet de l'hôte.
+const PACKET: u32 = 260
+/// Un paquet reçu, dans le tas du noyau : le suivant, sa longueur, puis ses octets.
+const NEXT: u32 = 0
+const LENGTH: u32 = 4
+const BYTES: u32 = 8
+
+/// Les entrées du processeur, de niveau 1, et les sources du contrôleur.
+const RWBLE_INT: u32 = 4
+const BB_INT: u32 = 5
+const BB_SOURCE: u32 = 5
+const RWBLE_SOURCE: u32 = 8
+
+/// Horloge de veille : le quartz divisé à 1 MHz, période en µs sur 19 bits de fraction.
+const LP_CYCLE: u32 = 1 << 19
+
+/// `esp_bt_controller_config_t` pour l'ESP32-S3, en mots : la configuration par défaut d'esp-radio.
+pub const CONFIG: [u32; 18] = [
+    0x5A5AA5A5, 0x02509280,
+    // Pile de la tâche 8192, priorité 29, cœur 0.
+    0x001D2000,
+    // BLE seul, 6 activités, veille du modem 1, horloge principale.
+    0x00010601,
+    // 30 adresses filtrées, HCI par VHCI, sans fonctions.
+    0x001E0000, 0x01000000, 0,
+    // +9 dBm.
+    0x000B0000,
+    1, 0x00640000, 0, 0x02010000,
+    // 5 µs d'écart esclave, seuil CCA 75.
+    0x004B0005,
+    0,
+    // BLE 5.0, mode d'essai, chiffrement, connexion, balayage, vérification d'adresse, annonce.
+    1, 0x01000000, 0x01010001, 0x00000101,
+]
+
+fn peek(word: u32) -> u32 needs { chip.Chip, Controller } { chip.Chip.read(Controller.mem() + word * 4) }
+
+fn poke(word: u32, value: u32) needs { chip.Chip, Controller } { chip.Chip.write(Controller.mem() + word * 4, value) }
+
+/// Demi-microsecondes de `cycles` de l'horloge de veille, et le reste reporté.
+pub fn cycles_to_hus(cycles: u32, carry: u32) -> (u32, u32) {
+    let total = carry.to_u64() + LP_CYCLE.to_u64() * cycles.to_u64() * 2
+    let hus = total >> 19
+    ((hus & 0xffffffff).to_u32(), (total - (hus << 19)).to_u32())
+}
+
+pub fn hus_to_cycles(hus: u32) -> u32 { (((hus.to_u64() << 19) / LP_CYCLE.to_u64()) >> 1).to_u32() }
+
+/// Les tranches de 625 µs que le contrôleur peut dormir, s'il y en a au moins 24 : 8 sont gardées
+/// pour le réveil.
+pub fn sleep_slots(wanted: u32) -> Option<u32> { if wanted < 24 { .None } else { .Some(wanted - 8) } }
+
+/// Avance de la puce sur le contrôleur : la dérive de l'horloge RC du réveil, 1,8 ms au moins.
+const RC_DRIFT_PERCENT: u64 = 7
+const MIN_UNCERTAINTY_US: u64 = 1800
+
+/// Quand réveiller la puce pour un contrôleur qui dort `hus` demi-microsecondes, jamais 0.
+pub fn chip_wake_at(now_us: u64, hus: u32) -> u64 {
+    let us = (hus >> 1).to_u64()
+    let drift = us * RC_DRIFT_PERCENT / 100
+    let early = if drift > MIN_UNCERTAINTY_US { drift } else { MIN_UNCERTAINTY_US }
+    let at = now_us + us.saturating_sub(early)
+    if at == 0 { 1 } else { at }
+}
+
+/// La plus longue veille légère, s'il y en a une : le contrôleur éveillé tient le PHY et des
+/// horloges qu'elle arrête, et un paquet de l'hôte va le réveiller.
+pub fn nap_us(phy_off: bool, sending: bool, wake_at: u64, now_us: u64) -> Option<u64> {
+    if !phy_off || sending || wake_at <= now_us { .None } else { .Some(wake_at - now_us) }
+}
+
+// --- Fonctions de la table : appelées par le contrôleur, sa tâche et ses interruptions. ---
+
+fn attach(number: u32, handler: u32, arg: u32) needs { chip.Chip } {
+    let (source, cpu_int): (u32, u32) = if number == BB_SOURCE {
+        (BB_SOURCE, BB_INT)
+    } else if number == RWBLE_SOURCE {
+        (RWBLE_SOURCE, RWBLE_INT)
+    } else {
+        chip.kernel.panic("interruption bluetooth inconnue")
+        (0, 0)
+    }
+    chip.kernel.irq_register(cpu_int, handler, arg)
+    chip.kernel.irq_route(source, cpu_int)
+    chip.Chip.ints_on(1u32 << cpu_int)
+}
+
+pub fn b_int_alloc(cpu: u32, source: u32, handler: u32, arg: u32, handle: u32) -> u32 needs { chip.Chip } {
+    let _ = cpu
+    let _ = handle
+    attach(source, handler, arg)
+    0
+}
+
+pub fn b_int_handler_set(number: u32, handler: u32, arg: u32) needs { chip.Chip } {
+    attach(number, handler, arg)
+}
+
+/// Verrou compté et sans argument : le premier masque les interruptions, le dernier les rend.
+pub fn b_int_disable() needs { chip.Chip, Controller } {
+    let ps = chip.Chip.lock()
+    let depth = peek(DEPTH)
+    if depth == 0 { poke(SAVED, ps) }
+    poke(DEPTH, depth + 1)
+}
+
+pub fn b_int_restore() needs { chip.Chip, Controller } {
+    let depth = peek(DEPTH)
+    if depth == 0 { chip.kernel.panic("verrou bluetooth rendu deux fois") }
+    poke(DEPTH, depth - 1)
+    if depth == 1 { chip.Chip.unlock(peek(SAVED)) }
+}
+
+pub fn b_yield() needs { chip.Chip } { chip.kernel.yield_now() }
+
+pub fn b_queue_recv_isr(queue: u32, item: u32, woken: u32) -> u32 needs { chip.Chip } {
+    let _ = woken
+    if chip.kernel.queue_recv(queue, item, 0) { 1 } else { 0 }
+}
+
+pub fn b_task_create(entry: u32, name: u32, stack: u32, arg: u32, priority: u32, handle: u32, core: u32) -> u32 needs { chip.Chip } {
+    let _ = core
+    chip.wifi.w_task_create(entry, name, stack, arg, priority, handle)
+}
+
+/// L'adresse Bluetooth de la puce.
+pub fn b_read_mac(into: u32) -> u32 needs { chip.Chip, chip.Radio } {
+    chip.wifi.w_read_mac(into, 2)
+}
+
+pub fn b_cycles_to_hus(cycles: u32, carry: u32) -> u32 needs { chip.Chip } {
+    let (hus, left) = cycles_to_hus(cycles, if carry == 0 { 0 } else { chip.Chip.read(carry) })
+    if carry != 0 { chip.Chip.write(carry, left) }
+    hus
+}
+
+pub fn b_hus_to_cycles(hus: u32) -> u32 needs { chip.Chip } { hus_to_cycles(hus) }
+
+pub fn b_sleep_check(slots: u32) -> u32 needs { chip.Chip } {
+    let .Some(kept) = sleep_slots(chip.Chip.read(slots)) else { return 0 }
+    chip.Chip.write(slots, kept)
+    1
+}
+
+fn set_wake(at: u64) needs { chip.Chip, Controller } {
+    poke(WAKE_LOW, (at & 0xffffffff).to_u32())
+    poke(WAKE_HIGH, (at >> 32).to_u32())
+}
+
+/// Le contrôleur va dormir `cycles` de son horloge.
+pub fn b_sleep_plan(cycles: u32) needs { chip.Chip, Controller } {
+    let (hus, _) = cycles_to_hus(cycles, 0)
+    set_wake(chip_wake_at(chip.kernel.now_us(), hus))
+}
+
+/// Crochet d'entrée de la veille : `block` est décrit par les `HOOK_*` de `chip.sleep`.
+pub fn b_sleep_hook(block: u32) needs { chip.Chip, chip.Radio, Controller } {
+    // Le contrôleur ne survit pas à la veille profonde.
+    if chip.Chip.read(block + chip.sleep.HOOK_DEEP) != 0 {
+        chip.wifi.phy_deep_sleep()
+        return
+    }
+    let wake_at = (peek(WAKE_HIGH).to_u64() << 32) | peek(WAKE_LOW).to_u64()
+    let .Some(us) = nap_us(peek(PHY_OFF) != 0, peek(SENDING) != 0, wake_at, chip.kernel.now_us()) else {
+        chip.Chip.write(block + chip.sleep.HOOK_REJECT, 1)
+        return
+    }
+    chip.Chip.write(block + chip.sleep.HOOK_LIMIT_LOW, (us & 0xffffffff).to_u32())
+    chip.Chip.write(block + chip.sleep.HOOK_LIMIT_HIGH, (us >> 32).to_u32())
+    chip.Chip.write(block + chip.sleep.HOOK_SOURCES, chip.sleep.SOURCE_BLUETOOTH)
+    // L'horloge de veille du contrôleur vient du quartz.
+    chip.Chip.write(block + chip.sleep.HOOK_KEEP, 1)
+}
+
+pub fn b_sleep_enter() needs { chip.Chip, chip.Radio, Controller } {
+    let ps = chip.Chip.lock()
+    if peek(PHY_OFF) == 0 {
+        poke(PHY_OFF, 1)
+        chip.wifi.phy_give()
+    }
+    chip.Chip.unlock(ps)
+}
+
+pub fn b_sleep_exit() needs { chip.Chip, chip.Radio, Controller } {
+    let ps = chip.Chip.lock()
+    set_wake(0)
+    if peek(PHY_OFF) != 0 {
+        poke(PHY_OFF, 0)
+        chip.wifi.phy_take()
+    }
+    chip.Chip.unlock(ps)
+    while Controller.sleep_sync() & 0xff != 0 {}
+}
+
+pub fn b_coex_register(callback: u32) -> u32 needs { chip.Radio } {
+    chip.Radio.coex_register(1, callback)
+}
+
+pub fn b_coex_wake() -> u32 needs { Controller } {
+    if Controller.power_active() & 0xff != 0 { return 0 }
+    Controller.wake_up()
+    1
+}
+
+pub fn b_assert() needs { chip.Chip } { chip.kernel.panic("controleur bluetooth : assertion") }
+
+/// Fonctions que le contrôleur ne doit jamais appeler (esp-radio les laisse à `todo!`).
+pub fn b_unused() -> u32 needs { chip.Chip } {
+    chip.kernel.panic("controleur bluetooth : fonction absente")
+    0
+}
+
+// --- VHCI ---
+
+pub fn b_host_send_available() needs { chip.Chip, Controller } {
+    poke(SENDING, 0)
+    let _ = chip.kernel.sem_give(peek(SENT))
+}
+
+/// Un paquet du contrôleur, copié dans une file sans limite : l'hôte ne se remettrait pas d'une perte.
+pub fn b_host_recv(data: u32, len: u32) -> u32 needs { chip.Chip, chip.Radio, Controller } {
+    let n = len & 0xffff
+    let item = chip.kernel.malloc(BYTES + n)
+    if item == 0 { chip.kernel.panic("pas de memoire pour un paquet bluetooth") }
+    chip.Chip.write(item + NEXT, 0)
+    chip.Chip.write(item + LENGTH, n)
+    for i in 0..n { chip.Radio.store8(item + BYTES + i, chip.Radio.load8(data + i)) }
+    let ps = chip.Chip.lock()
+    let last = peek(RX_LAST)
+    if last == 0 { poke(RX_FIRST, item) } else { chip.Chip.write(last + NEXT, item) }
+    poke(RX_LAST, item)
+    chip.Chip.unlock(ps)
+    wake()
+    chip.kernel.app_signal()
+    0
+}
+
+// --- Vie du contrôleur ---
+
+fn expect(status: u32, what: str) needs { chip.Chip } {
+    if status == 0 { return }
+    chip.kernel.say(what)
+    chip.kernel.say(" : ")
+    chip.kernel.say_num(status.to_u64())
+    chip.kernel.say("\n")
+    chip.kernel.panic("controleur bluetooth")
+}
+
+/// Allume le contrôleur, une fois pour toutes : la tâche appelante doit être une tâche du noyau.
+pub fn start() needs { chip.Chip, chip.Radio, Controller } {
+    // Sans crochet, le noyau reste éveillé jusqu'à la fin de l'allumage.
+    chip.kernel.radio_opened(chip.kernel.BLUETOOTH, 0, 0)
+    let event = chip.kernel.sem_new(1, 0)
+    let sent = chip.kernel.sem_new(1, 0)
+    let tx = chip.kernel.calloc(PACKET)
+    let config = chip.kernel.calloc(72)
+    if event == 0 || sent == 0 || tx == 0 || config == 0 { chip.kernel.panic("pas de memoire bluetooth") }
+    poke(EVENT, event)
+    poke(SENT, sent)
+    poke(TX, tx)
+    chip.wifi.modem_power_up()
+    expect(chip.Radio.coex_adapter_register(chip.Radio.table(1)), "coexistence")
+    let _ = chip.Radio.coex_pre_init()
+    if Controller.lpclk_select(0) & 0xff == 0 || Controller.lpclk_divider(40) & 0xff == 0 {
+        chip.kernel.panic("horloge de veille bluetooth refusee")
+    }
+    Controller.lpclk_interval()
+    Controller.rom_data()
+    for i in 0..18u32 { chip.Chip.write(config + i * 4, CONFIG[i.to_u64()]) }
+    expect(Controller.register_functions(Controller.table()), "table du controleur")
+    expect(chip.Radio.coex_init(), "coexistence")
+    let _ = Controller.version()
+    expect(Controller.init(config), "btdm_controller_init")
+    chip.kernel.free(config)
+    let _ = Controller.coex_enable()
+    chip.wifi.phy_take()
+    Controller.coex_priorities()
+    expect(Controller.enable(1), "btdm_controller_enable")
+    Controller.enable_sleep(1)
+    let _ = Controller.register_callbacks(Controller.callbacks())
+    chip.kernel.radio_opened(chip.kernel.BLUETOOTH, Controller.hook(), 0)
+}
+
+/// Fait revenir `wait` : un paquet est arrivé, ou l'application a du travail pour la liaison.
+pub fn wake() needs { chip.Chip, Controller } { let _ = chip.kernel.sem_give(peek(EVENT)) }
+
+/// Attend `wake`, `ms` au plus.
+pub fn wait(ms: u32) needs { chip.Chip, Controller } { let _ = chip.kernel.sem_take(peek(EVENT), ms) }
+
+/// Donne un paquet H4 au contrôleur, dès qu'il a pris le précédent.
+pub fn send(packet: [u8]) needs { chip.Chip, chip.Radio, Controller } {
+    let n = packet.len()
+    let tx = peek(TX)
+    if tx == 0 || n > PACKET.to_u64() {
+        chip.kernel.say("bluetooth : paquet de l'hote refuse\n")
+        return
+    }
+    while peek(SENDING) != 0 || Controller.can_send() & 0xff == 0 {
+        let _ = chip.kernel.sem_take(peek(SENT), chip.kernel.NO_TIMEOUT)
+    }
+    for i in 0..n { chip.Radio.store8(tx + i.to_u32(), packet[i].to_u32()) }
+    poke(SENDING, 1)
+    Controller.waking(1)
+    if Controller.power_active() & 0xff == 0 { Controller.wake_up() }
+    Controller.send(tx, n.to_u32() & 0xffff)
+    Controller.waking(0)
+}
+
+/// Remplace `into` par le paquet suivant du contrôleur ; faux quand aucun n'attend.
+pub fn receive(mut into: Vec<u8>) -> bool needs { chip.Chip, chip.Radio, Controller } {
+    let ps = chip.Chip.lock()
+    let item = peek(RX_FIRST)
+    if item != 0 {
+        let next = chip.Chip.read(item + NEXT)
+        poke(RX_FIRST, next)
+        if next == 0 { poke(RX_LAST, 0) }
+    }
+    chip.Chip.unlock(ps)
+    if item == 0 { return false }
+    into.clear()
+    for i in 0..chip.Chip.read(item + LENGTH) { into.push(chip.Radio.load8(item + BYTES + i).to_u8()) }
+    chip.kernel.free(item)
+    true
+}
+
+pub layer Vhci: ble.Hci needs { chip.Chip, chip.Radio, Controller } {
+    fn send(packet: [u8]) { chip.btdm.send(packet) }
+    fn receive(mut into: Vec<u8>) -> bool { chip.btdm.receive(mut into) }
+}

@@ -1,0 +1,291 @@
+namespace badge.capture
+
+/// Stereo bytes of a square wave of `amplitude` on the left, and noise on the right.
+priv fn stereo(amplitude: i16, frames: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for frame in 0..frames {
+        let left = if (frame / 8) % 2 == 0 { amplitude } else { -amplitude }
+        bytes.push(left.to_u16().to_u8())
+        bytes.push((left.to_u16() >> 8).to_u8())
+        bytes.push(12345u16.to_u8())
+        bytes.push((12345u16 >> 8).to_u8())
+    }
+    bytes
+}
+
+priv fn feed(mut c: Capture, bytes: [u8], mut got: Vec<badge.session.VoiceBlock>) {
+    c.add(bytes, { block => got.push(block) })
+}
+
+priv fn blocks(mut c: Capture, bytes: Vec<u8>) -> Vec<badge.session.VoiceBlock> {
+    let got: Vec<badge.session.VoiceBlock> = []
+    feed(mut c, bytes.view_of(), mut got)
+    got
+}
+
+priv fn take(mut c: Capture, amplitude: i16, frames: u64) {
+    let _ = blocks(mut c, stereo(amplitude, frames))
+}
+
+priv fn last_of(mut c: Capture) -> Vec<badge.session.VoiceBlock> {
+    let got: Vec<badge.session.VoiceBlock> = []
+    c.finish({ block => got.push(block) })
+    got
+}
+
+priv fn samples(block: badge.session.VoiceBlock) -> [i16; 320] {
+    let codec = badge.adpcm.Adpcm { predictor: block.predictor, index: block.index }
+    codec.decode(block.data)
+}
+
+/// Whether every sample from `from` to `to` is under `limit` in size.
+priv fn under(pcm: [i16; 320], from: u64, to: u64, limit: i32) -> bool {
+    for i in from..to {
+        let s = pcm[i].to_i32()
+        if s >= limit || -s >= limit { return false }
+    }
+    true
+}
+
+test "capture: only the left microphone is kept" {
+    let c = Capture.new(1)
+    let got = blocks(mut c, stereo(0, 640))
+    assert got.len() == 2
+    assert under(samples(got[1]), 0, 320, 16)
+}
+
+test "capture: pieces of any size give the same blocks" {
+    let bytes = stereo(4000, 967)
+    let first = Capture.new(1)
+    let whole: Vec<badge.session.VoiceBlock> = []
+    feed(mut first, bytes.view_of(), mut whole)
+    for size in [1u64, 3, 5, 256, 1001] {
+        let c = Capture.new(1)
+        let pieces: Vec<badge.session.VoiceBlock> = []
+        let from: u64 = 0
+        while from < bytes.len() {
+            let to = if from + size < bytes.len() { from + size } else { bytes.len() }
+            feed(mut c, bytes[from..to], mut pieces)
+            from = to
+        }
+        assert pieces == whole
+    }
+}
+
+test "capture: each block carries the state from before it" {
+    let c = Capture.new(1)
+    let got = blocks(mut c, stereo(4000, 960))
+    assert got[0].predictor == 0 && got[0].index == 0
+    let codec = badge.adpcm.Adpcm {}
+    for block in got {
+        assert block.predictor == codec.predictor && block.index == codec.index
+        let _ = codec.decode(block.data)
+    }
+}
+
+test "capture: the end pads the last block with silence" {
+    let c = Capture.new(1)
+    assert blocks(mut c, stereo(4000, 500)).len() == 1
+    let last = last_of(mut c)
+    assert last.len() == 1
+    let pcm = samples(last[0])
+    assert !under(pcm, 0, 180, 2001)
+    assert under(pcm, 200, 320, 500)
+    // Nothing is left to pad.
+    assert last_of(mut c).len() == 0
+}
+
+test "capture: the pop of the start is silenced and not heard" {
+    let c = Capture.new(1)
+    assert blocks(mut c, stereo(30000, POP_SAMPLES)).len() == 0
+    assert c.peak() == 0.0
+    let last = last_of(mut c)
+    assert under(samples(last[0]), 0, 320, 16)
+}
+
+test "capture: a click is no speech" {
+    let c = Capture.new(1)
+    take(mut c, 0, 320)
+    take(mut c, 30000, 320 * (SPEECH_BLOCKS.to_u64() - 1))
+    assert c.peak() < badge.state.SPEECH_LEVEL
+    // The log still tells how loud it was, and for how long.
+    assert c.summary().0 == 1.0
+    assert c.loud() == 3
+}
+
+test "capture: a short word is speech even in two parts" {
+    let c = Capture.new(1)
+    take(mut c, 0, 320)
+    take(mut c, 400, 640)
+    take(mut c, 0, 3200)
+    assert c.peak() < badge.state.SPEECH_LEVEL
+    take(mut c, 400, 320 * (SPEECH_BLOCKS.to_u64() - 2))
+    assert c.peak() > badge.state.SPEECH_LEVEL
+    // From then on, every block counts.
+    take(mut c, 400, 320)
+    assert c.peak() > badge.state.SPEECH_LEVEL
+}
+
+test "capture: a peak is kept until it is read" {
+    let c = Capture.new(1)
+    take(mut c, 0, 320)
+    take(mut c, 400, 1600)
+    // Two seconds of silence, without a reading.
+    take(mut c, 0, 32000)
+    assert c.peak() > badge.state.SPEECH_LEVEL
+    assert c.peak() == 0.0
+    let (peak, floor, echo) = c.summary()
+    assert echo == 0.0
+    assert peak > badge.state.SPEECH_LEVEL
+    assert floor == 0.0
+}
+
+priv fn level_of(amplitude: i16, offset: i16) -> f32 {
+    let bytes = stereo(amplitude, 1600)
+    for i in 0..1600 {
+        let left = (bytes[4 * i].to_u16() | (bytes[4 * i + 1].to_u16() << 8)).to_i16() + offset
+        bytes[4 * i] = left.to_u16().to_u8()
+        bytes[4 * i + 1] = (left.to_u16() >> 8).to_u8()
+    }
+    let c = Capture.new(1)
+    let _ = blocks(mut c, bytes)
+    c.peak()
+}
+
+test "capture: speech is above the level of the badge and silence below" {
+    // Soft speech, then a quiet room.
+    assert level_of(150, 0) > badge.state.SPEECH_LEVEL
+    assert level_of(25, 0) < badge.state.SPEECH_LEVEL
+    // A constant offset is no sound.
+    assert level_of(25, 2000) < badge.state.SPEECH_LEVEL
+    assert badge.capture.level(0.0) == 0.0
+    assert badge.capture.level(1.0) == 1.0
+    let off = badge.capture.level(0.01) - 0.01 * MIC_GAIN
+    assert off < 0.000001 && off > -0.000001
+}
+
+test "capture: the square root is close enough" {
+    for x in [0.0f32, 0.000000001, 0.000025, 0.01, 0.25, 1.0] {
+        let exact = std.f32.sqrt(x)
+        let off = sqrt(x) - exact
+        assert off <= exact * 0.001 && -off <= exact * 0.001
+    }
+}
+
+test "capture: the echo of the beep is sent but not heard as speech" {
+    let c = Capture.new(1)
+    c.after_beep()
+    let got = blocks(mut c, stereo(20000, ECHO_SAMPLES))
+    assert !under(samples(got[2]), 0, 320, 10001)
+    assert c.peak() == 0.0
+    let (peak, floor, echo) = c.summary()
+    assert peak == 0.0 && floor == 0.0
+    // Kept apart, to see on the board what the beep leaves.
+    assert echo == 1.0
+    // What comes after is heard, and is no echo.
+    take(mut c, 0, 640)
+    take(mut c, 400, 1600)
+    assert c.peak() > badge.state.SPEECH_LEVEL
+    let (loudest, _, after) = c.summary()
+    assert loudest > badge.state.SPEECH_LEVEL && loudest < echo
+    assert after == echo
+}
+
+test "capture: a stream without a left sample is no microphone" {
+    let c = Capture.new(1)
+    assert !c.heard()
+    // The other microphone alone, cut in the middle of its frames.
+    let right = stereo(0, 64)
+    let got: Vec<badge.session.VoiceBlock> = []
+    feed(mut c, right[0..3], mut got)
+    feed(mut c, right[3..right.len()], mut got)
+    assert !c.heard()
+    // Even while it is silenced.
+    take(mut c, 1, 8)
+    assert c.heard()
+    assert !c.heard()
+}
+
+test "capture: a reopening in the middle of a frame keeps the left microphone" {
+    let c = Capture.new(1)
+    let cut = stereo(0, 256)
+    let got: Vec<badge.session.VoiceBlock> = []
+    feed(mut c, cut[0..1022], mut got)
+    c.reopened()
+    let after = blocks(mut c, stereo(0, 960))
+    assert after.len() == 3
+    for block in after { assert under(samples(block), 0, 320, 16) }
+}
+
+test "capture: the click of a reopening gives no level" {
+    let c = Capture.new(1)
+    // The reopening falls in the middle of a block, and its pop goes over the next one.
+    take(mut c, 0, 570)
+    c.reopened()
+    take(mut c, 30000, POP_SAMPLES)
+    take(mut c, 0, 640)
+    assert c.peak() == 0.0
+}
+
+test "capture: a mute microphone is reopened once then given up" {
+    let watch = Watch.new(1000)
+    assert watch.check(1000 + STALL_MS - 1) == .None
+    watch.heard(1400)
+    assert watch.check(1400 + STALL_MS - 1) == .None
+    assert watch.check(1400 + STALL_MS) == .Some(.Reopen)
+    let reopened = 1400 + STALL_MS
+    assert watch.check(reopened + STALL_MS - 1) == .None
+    // Even after it spoke again.
+    watch.heard(reopened + 100)
+    assert watch.check(reopened + 100 + STALL_MS) == .Some(.GiveUp)
+}
+
+test "capture: only two failures close together end a take" {
+    let watch = Watch.new(0)
+    assert watch.overrun(1000) == .Reopen
+    watch.heard(1000 + REARM_MS - 1)
+    assert watch.overrun(1000 + REARM_MS - 1) == .GiveUp
+    let other = Watch.new(0)
+    assert other.overrun(1000) == .Reopen
+    other.heard(1000 + REARM_MS)
+    let later: u64 = 600_000
+    assert other.overrun(later) == .Reopen
+    // The time of the failure counts, so that the reopened one has its 500 ms.
+    assert other.check(later + STALL_MS - 1) == .None
+    assert other.check(later + STALL_MS) == .Some(.GiveUp)
+}
+
+priv struct Refused {
+    code: u32
+}
+
+test "capture: stereo activation disables the unused pair and stops on fault" {
+    let regs: [u8; 256] = [0xff; 256]
+    activate_pair<Refused>(6, { pair => { regs[pair[0].to_u64()] = pair[1] } })
+    assert regs[1] == 0x34 && regs[6] == 0 && regs[0x40] == 0x43
+    assert regs[0x43] == 0x16 && regs[0x44] == 0x16 && regs[0x45] == 6 && regs[0x46] == 6
+    assert regs[0x4b] == 0 && regs[0x4c] == 0xff
+    let writes: u64 = 0
+    let failed: u32 = 0
+    try { activate_pair<Refused>(6, { _ => {
+        writes += 1
+        fail Refused { code: 42 }
+    } })? } catch { Refused { code } => { failed = code } }
+    assert failed == 42
+    assert writes == 1
+}
+
+test "capture: the echo of the beep lasts 2,400 samples exactly" {
+    for (silent, echoes) in [(2399u64, true), (2400, false)] {
+        let c = Capture.new(1)
+        c.after_beep()
+        take(mut c, 0, silent)
+        take(mut c, 30000, 1)
+        // A second sample of the same kind, since the level leaves out a constant offset.
+        if !echoes { take(mut c, 0, 1) }
+        let _ = last_of(mut c)
+        let (loudest, _, echo) = c.summary()
+        assert (echo > 0.0) == echoes
+        assert (loudest > 0.0) == !echoes
+    }
+}

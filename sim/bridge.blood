@@ -1,0 +1,265 @@
+//! The link to the relay of the Mac. The badge keeps its messages and their order; this side
+//! carries them over the WebSocket, and holds the voice so that it leaves in its place: after the
+//! `start` or `dictate` of its turn and before its `send`, and never after its `discard`. Nothing
+//! here is stored or logged.
+//!
+//! No socket and no clock here: each event adds what must be done to `acts`, in order, and
+//! `sim.link` does it. After an event, while `is_open`, the caller hands the badge's texts to
+//! `pump`.
+namespace sim.bridge
+
+pub const URL: str = "ws://127.0.0.1:8766/badge"
+/// The only page that the relay accepts.
+pub const PAGE_ORIGIN: str = "http://127.0.0.1:8765"
+pub const RATE: u64 = 16_000
+const VERSION: u8 = 1
+const RETRY_MS: u64 = 2_000
+/// How long `send` waits for the last block of a closed take.
+const LAST_BLOCK_MS: u64 = 200
+/// Voice kept while its turn cannot leave yet.
+const KEPT_SAMPLES: u64 = 30 * RATE
+
+/// One thing to do, in order.
+pub enum Act {
+    /// Open a socket to this address.
+    Socket(str)
+    Text(str)
+    /// A block of voice.
+    Voice(Vec<u8>)
+    /// Tell the badge that the socket opened, or was lost.
+    Link(bool)
+    /// A text of the relay, for the badge.
+    Receive(str)
+    /// "connecting", "open", "down", "version" or "replaced".
+    State(str)
+    /// An alarm was set, this many milliseconds ahead.
+    Timer(u64)
+    Close
+}
+
+@derive(Copy, Eq)
+enum What {
+    Retry
+    /// The end of a take whose last block may never come.
+    Closing(u32)
+}
+
+@derive(Copy)
+struct Alarm {
+    at_ms: u64
+    what: What
+}
+
+/// The voice of the latest turn, until its `start` or `dictate` leaves.
+struct Kept {
+    turn: u32
+    blocks: Vec<Vec<f32>> = []
+    length: u64 = 0
+}
+
+pub struct Bridge {
+    session: str
+    /// A socket was asked for, and `stop` closes it.
+    started: bool = false
+    open: bool = false
+    alarms: Vec<Alarm> = []
+    /// Texts taken from the badge that have not left yet.
+    queue: std.VecDeque<str>
+    /// The turn whose `start` or `dictate` has left: its voice goes straight out.
+    sent_turn: Option<u32> = .None
+    /// An older turn is abandoned.
+    kept: Option<Kept> = .None
+    /// Turns whose microphone has not handed over its last block.
+    recording: Vec<u32> = []
+}
+
+pub fn Bridge.new(session: str) -> Bridge {
+    Bridge { session: session.clone(), queue: std.VecDeque.new() }
+}
+
+pub fn Bridge.is_open(b: Bridge) -> bool {
+    b.open
+}
+
+pub fn Bridge.start(mut b: Bridge, mut acts: Vec<Act>) {
+    acts.push(.State("connecting"))
+    b.connect(mut acts)
+}
+
+fn Bridge.connect(mut b: Bridge, mut acts: Vec<Act>) {
+    b.started = true
+    acts.push(.Socket(URL.clone()))
+}
+
+/// The socket opened.
+pub fn Bridge.opened(mut b: Bridge, mut acts: Vec<Act>) {
+    b.open = true
+    let session = std.json.Value.Str(b.session.clone()).encode()
+    acts.push(.Text("{\"type\":\"hello\",\"version\":$VERSION,\"session\":$session}"))
+    acts.push(.Link(true))
+    acts.push(.State("open"))
+}
+
+/// A text of the socket. Binary messages are not for the badge, and are not passed here.
+pub fn Bridge.message(b: Bridge, text: str, mut acts: Vec<Act>) {
+    acts.push(.Receive(text.clone()))
+}
+
+/// The socket closed with this code. 4001 and 4002 are final: the page does not try again alone.
+pub fn Bridge.closed(mut b: Bridge, code: u16, now_ms: u64, mut acts: Vec<Act>) {
+    b.reset(mut acts)
+    let state: str = match code {
+        4001 => "version"
+        4002 => "replaced"
+        _ => "down"
+    }
+    acts.push(.State(state))
+    if code != 4001 && code != 4002 { b.alarm(now_ms, RETRY_MS, .Retry, mut acts) }
+}
+
+fn Bridge.reset(mut b: Bridge, mut acts: Vec<Act>) {
+    b.open = false
+    b.queue.clear()
+    b.sent_turn = .None
+    acts.push(.Link(false))
+}
+
+fn Bridge.alarm(mut b: Bridge, now_ms: u64, after_ms: u64, what: What, mut acts: Vec<Act>) {
+    b.alarms.push(Alarm { at_ms: now_ms + after_ms, what })
+    acts.push(.Timer(after_ms))
+}
+
+pub fn Bridge.stop(mut b: Bridge, mut acts: Vec<Act>) {
+    b.alarms.retain({ a => a.what != .Retry })
+    if !b.started { return }
+    b.started = false
+    acts.push(.Close)
+    b.reset(mut acts)
+}
+
+/// Sends what the badge says, and what waited. `takes` are its new texts, oldest first.
+pub fn Bridge.pump(mut b: Bridge, takes: Vec<str>, mut acts: Vec<Act>) {
+    if !b.open { return }
+    for text in takes { b.queue.push_back(text.clone()) }
+    loop {
+        let .Some(front) = b.queue.front() else { return }
+        let (kind, turn) = kind_of(front)
+        if kind == "send" && turn is .Some(t) && b.is_recording(t) { return }
+        let .Some(text) = b.queue.pop_front() else { return }
+        acts.push(.Text(text))
+        let .Some(t) = turn else { continue }
+        if kind == "start" || kind == "dictate" {
+            b.sent_turn = .Some(t)
+            if b.kept_turn() == .Some(t) && std.mem.replace(mut b.kept, .None) is .Some(kept) {
+                for samples in kept.blocks { acts.push(.Voice(voice_frame(t, samples.view_of()))) }
+            }
+        } else if kind == "discard" {
+            if b.sent_turn == .Some(t) { b.sent_turn = .None }
+            if b.kept_turn() == .Some(t) { b.kept = .None }
+        }
+    }
+}
+
+/// The type of a message of the badge and its turn, when it has one.
+fn kind_of(text: str) -> (str, Option<u32>) {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
+    let .Some(value) = parsed else { return ("", .None) }
+    let kind: str = ""
+    if value.get_view("type") is .Some(found) { kind = found.as_str() ?? "" }
+    let turn: Option<u32> = .None
+    if value.get_view("turn") is .Some(found) && found.as_u64() is .Some(n) { turn = .Some(n.to_u32()) }
+    (kind, turn)
+}
+
+fn Bridge.kept_turn(b: Bridge) -> Option<u32> {
+    match b.kept {
+        .Some(kept) => .Some(kept.turn)
+        .None => .None
+    }
+}
+
+fn Bridge.is_recording(b: Bridge, turn: u32) -> bool {
+    for t in b.recording {
+        if t == turn { return true }
+    }
+    false
+}
+
+/// The microphone opens for `turn`.
+pub fn Bridge.begin(mut b: Bridge, turn: u32) {
+    if !b.is_recording(turn) { b.recording.push(turn) }
+    b.kept = .Some(Kept { turn })
+}
+
+pub fn Bridge.voice(mut b: Bridge, turn: u32, samples: [f32], mut acts: Vec<Act>) {
+    if b.open && b.sent_turn == .Some(turn) {
+        acts.push(.Voice(voice_frame(turn, samples)))
+    } else if b.kept_turn() == .Some(turn) && std.mem.replace(mut b.kept, .None) is .Some(kept) {
+        let next = kept
+        if next.length + samples.len() <= KEPT_SAMPLES {
+            next.blocks.push(samples.to_vec())
+            next.length += samples.len()
+        }
+        b.kept = .Some(next)
+    }
+}
+
+/// The microphone handed over its last block of `turn`.
+pub fn Bridge.end(mut b: Bridge, turn: u32) {
+    b.recording.retain({ t => t != turn })
+}
+
+/// The take of `turn` closes. The last block may never come: the microphone went away, or its
+/// audio thread sleeps.
+pub fn Bridge.closing(mut b: Bridge, turn: u32, now_ms: u64, mut acts: Vec<Act>) {
+    b.alarm(now_ms, LAST_BLOCK_MS, .Closing(turn), mut acts)
+}
+
+/// Fires the alarms that are due.
+pub fn Bridge.due(mut b: Bridge, now_ms: u64, mut acts: Vec<Act>) {
+    let i: u64 = 0
+    while i < b.alarms.len() {
+        if b.alarms[i].at_ms > now_ms {
+            i += 1
+            continue
+        }
+        b.fire(i, mut acts)
+    }
+}
+
+/// Fires the oldest alarm, whatever its time.
+pub fn Bridge.fire_next(mut b: Bridge, mut acts: Vec<Act>) {
+    if !b.alarms.is_empty() { b.fire(0, mut acts) }
+}
+
+fn Bridge.fire(mut b: Bridge, at: u64, mut acts: Vec<Act>) {
+    let what = b.alarms[at].what
+    let _ = try b.alarms.remove(at)
+    match what {
+        .Retry => b.connect(mut acts)
+        .Closing(turn) => b.end(turn)
+    }
+}
+
+/// The turn on 4 bytes, then 16-bit mono PCM, all little-endian.
+pub fn voice_frame(turn: u32, samples: [f32]) -> Vec<u8> {
+    let frame: Vec<u8> = Vec.with_capacity(4 + samples.len() * 2)
+    for i in 0..4 { frame.push(((turn >> (8 * i).to_u32()) & 255).to_u8()) }
+    for sample in samples {
+        let value: u16 = pcm(sample)
+        frame.push((value & 255).to_u8())
+        frame.push((value >> 8).to_u8())
+    }
+    frame
+}
+
+/// Bounded to -1..1 and truncated toward zero, in double precision as the page computed it.
+/// Not a number counts as 0.
+fn pcm(sample: f32) -> u16 {
+    let wide = sample.to_f64()
+    if !(wide < 0.0 || wide > 0.0) { return 0 }
+    let value = if wide > 1.0 { 1.0 } else if wide < -1.0 { -1.0 } else { wide }
+    let scaled = if value < 0.0 { value * 32_768.0 } else { value * 32_767.0 }
+    let whole: i32 = scaled.to_i32()
+    (if whole < 0 { whole + 65_536 } else { whole }).to_u16()
+}

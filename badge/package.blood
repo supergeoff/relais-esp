@@ -1,0 +1,6 @@
+Package {
+    name: "badge"
+    version: "1.3.0"
+    caps: []
+    test_caps: [.Fs]
+}

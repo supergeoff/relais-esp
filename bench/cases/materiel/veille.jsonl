@@ -1,0 +1,13 @@
+{"covers":["HW-117"],"id":"mise-sous-tension","in":{"op":"wake","pins":[],"pressed":false,"reason":1},"out":{"cause":0,"key":null,"word_after":0}}
+{"covers":["HW-117"],"id":"reveil-pwr","in":{"op":"wake","pins":[3],"pressed":false,"reason":5},"out":{"cause":1,"key":"Pwr","word_after":0}}
+{"covers":["HW-117"],"id":"reveil-boot","in":{"op":"wake","pins":[0],"pressed":false,"reason":5},"out":{"cause":3,"key":"Boot","word_after":0}}
+{"covers":["HW-117"],"id":"reveil-tactile","in":{"op":"wake","pins":[11],"pressed":false,"reason":5},"out":{"cause":2,"key":null,"word_after":0}}
+{"covers":["HW-117"],"id":"reveil-pwr-et-boot","in":{"op":"wake","pins":[0,3],"pressed":false,"reason":5},"out":{"cause":1,"key":"Pwr","word_after":0}}
+{"covers":["HW-117"],"id":"reveil-minuterie","in":{"op":"wake","pins":[],"pressed":false,"reason":5},"out":{"cause":0,"key":null,"word_after":0}}
+{"covers":["HW-117"],"id":"redemarrage-apres-pwr","in":{"op":"wake","pins":[],"pressed":true,"reason":3},"out":{"cause":1,"key":"Pwr","word_after":0}}
+{"covers":["HW-117"],"id":"redemarrage-coeur-apres-pwr","in":{"op":"wake","pins":[],"pressed":true,"reason":12},"out":{"cause":1,"key":"Pwr","word_after":0}}
+{"covers":["HW-117"],"id":"redemarrage","in":{"op":"wake","pins":[],"pressed":false,"reason":12},"out":{"cause":0,"key":null,"word_after":0}}
+{"covers":["HW-117"],"id":"mot-apres-une-autre-remise-a-zero","in":{"op":"wake","pins":[],"pressed":true,"reason":1},"out":{"cause":0,"key":null,"word_after":0}}
+{"covers":["HW-111"],"id":"broches-de-reveil","in":{"armed":[true,true,true],"op":"deep_pins"},"out":{"boot_high":false,"pwr_high":true,"touch_high":false}}
+{"covers":["HW-112","HW-113","NET-122"],"id":"entree-trois-broches","in":{"armed":[true,true,true],"op":"arm"},"out":{"fastmem_forced":true,"gpio_out1_w1tc":16384,"resets_held":6}}
+{"covers":["HW-112","HW-113","NET-122"],"id":"entree-sans-broche","in":{"armed":[false,false,false],"op":"arm"},"out":{"fastmem_forced":true,"gpio_out1_w1tc":16384,"resets_held":6}}

@@ -1,0 +1,31 @@
+namespace chip.net
+
+// Ce que la tâche de contrôle et la mise à jour demandent à la carte.
+
+pub layer BoardOta(mailbox: view std.sync.Mutex<net.control.Mailbox>): net.ota.Board needs { chip.Chip } {
+    fn arm_watchdog(secs: u64) -> bool {
+        chip.kernel.rwdt_arm((secs * 1000).to_u32())
+        true
+    }
+    fn disarm_watchdog() { chip.kernel.rwdt_disarm() }
+    fn restart() { chip.Chip.reset() }
+    fn sleep_ms(ms: u32) { chip.kernel.sleep_ms(ms) }
+    fn publish(status: badge.network.UpdateStatus) { mailbox.with { mut m => m.update = status } }
+}
+
+pub layer Console: net.Log needs { chip.Chip } {
+    fn info(line: str) { say("INFO ", line) }
+    fn warn(line: str) { say("WARN ", line) }
+    fn error(line: str) { say("ERROR ", line) }
+}
+
+fn say(level: str, line: str) needs { chip.Chip } {
+    chip.kernel.say(level)
+    chip.kernel.say(line)
+    chip.kernel.say("\n")
+}
+
+pub layer Turns(mailbox: view std.sync.Mutex<net.control.Mailbox>): net.ip.Wait needs { chip.Chip } {
+    fn sleep_ms(ms: u32) { chip.kernel.sleep_ms(ms) }
+    fn stopped() -> bool { mailbox.with { mut m => m.sleep } }
+}

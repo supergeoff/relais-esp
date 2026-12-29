@@ -1,0 +1,457 @@
+//! What a page of the simulator does, as `badge.js` did it, run by the server: each page has its
+//! own badge and its own phone, which start with it and leave with it. No socket to the browser
+//! here: `outbox` holds commands for its script, and `show` says what its elements hold.
+namespace sim.page
+
+const LISTENING: str = "Écoute"
+const SLEEP_TEXT: str = "Le badge dort. Touche l'écran ou appuie sur un bouton pour le réveiller."
+pub const FAKE_NOTE: str = "Micro coupé : une voix fictive est simulée."
+const FAKE_PRIVACY: str = "Le son du micro n'est ni gardé ni envoyé."
+pub const RELAY_NOTE: str = "Micro coupé. Active-le pour parler au relais."
+pub const RELAY_NEEDS_MIC: str = "Active le micro pour parler au relais."
+pub const HIDDEN_NOTE: str = "La prise a été annulée, car la page était cachée."
+const RATE_NOTE: str = "Ce navigateur ne capte pas le micro à 16 kHz. Rien n'est envoyé."
+const ORIGIN_NOTICE: str = "Le relais n'accepte que l'adresse http://127.0.0.1:8765/. Ouvre la page à cette adresse."
+/// Turns the RMS of a block into a level: a normal voice passes 0.05, a quiet room stays under.
+const LEVEL_GAIN: f64 = 5.0
+pub const THEMES: [str; 3] = ["light", "dark", "system"]
+const FAKE_PERIOD_MS: u64 = 120
+/// A screen reader says a sentence again only if it changed: the line empties first.
+const SAY_MS: u64 = 100
+/// The turn of a block of voice that belongs to no take.
+pub const NO_TURN: u32 = 0xffff_ffff
+
+/// What an element of a page holds: its text (`name` "text") or an attribute, absent for `None`.
+pub struct Patch {
+    pub id: str
+    pub name: str
+    pub value: Option<str>
+}
+
+/// A socket to open for the relay, in another task.
+pub struct Dial {
+    pub page: u64
+    pub generation: u64
+    pub url: str
+}
+
+pub struct Hub {
+    pub id: u64
+    pub runtime: sim.runtime.Runtime
+    /// Commands for the script of the page, in JSON.
+    outbox: Vec<str> = []
+    /// "light", "dark" or "system".
+    theme: str
+    /// The line under the microphone button.
+    note: str = FAKE_NOTE
+    /// The link to the relay of the Mac: one at most.
+    links: Vec<sim.link.Link>
+    url: str
+    /// Numbers the links, so that a dial that ends late finds that its link is gone.
+    generation: u64 = 0
+    pub relayed: bool = false
+    /// The page is at the address that the relay accepts.
+    reachable: bool
+    fault: u8 = 0
+    ear: bool = true
+    speaker: bool = false
+    battery: u8 = 82
+    usb: bool = false
+    /// The page captures its microphone.
+    mic: bool = false
+    /// The capture of the fictitious phone runs.
+    gate: bool = false
+    /// The take that the microphone records for the relay.
+    mic_turn: Option<u32> = .None
+    fake_at: u64 = 0
+    /// A take was dropped because the page was hidden.
+    cancelled: bool = false
+    screen: str = ""
+    live: str = ""
+    saying: Option<(str, u64)> = .None
+    /// Changes each time the image does.
+    pub image_version: u64 = 1
+    now_ms: u64
+}
+
+/// The badge of the page `id`, whose scene the caller has chosen.
+pub fn Hub.new(id: u64, reachable: bool, theme: str, now_ms: u64, url: str) -> Hub needs { sim.glass.Glass } {
+    Hub {
+        id, reachable, theme: theme.clone(), runtime: sim.runtime.Runtime.new(now_ms), links: Vec.new_linear(),
+        url: url.clone(), now_ms,
+    }
+}
+
+fn Hub.off_note(h: Hub) -> str {
+    if h.relayed { RELAY_NOTE } else { FAKE_NOTE }
+}
+
+/// The commands that wait for the script of the page.
+pub fn Hub.take_outbox(mut h: Hub) -> Vec<str> {
+    std.mem.take(mut h.outbox)
+}
+
+fn Hub.tell(mut h: Hub, command: str) {
+    h.outbox.push(command.clone())
+}
+
+/// Asks the script for its microphone, for the phone chosen.
+fn Hub.ask_mic(mut h: Hub) {
+    if h.relayed && !h.reachable { return }
+    h.tell("{\"mic\":\"start\",\"relay\":${h.relayed}}")
+}
+
+pub fn Hub.choose_theme(mut h: Hub, theme: str) {
+    h.theme = theme.clone()
+}
+
+fn Hub.say(mut h: Hub, sentence: str) {
+    h.live = ""
+    h.saying = .Some((sentence.clone(), h.now_ms + SAY_MS))
+}
+
+fn Hub.listening(h: Hub) -> bool {
+    h.runtime.status() == LISTENING
+}
+
+/// Ends the take that the microphone records: its last block comes, then the confirmation.
+fn Hub.close_gate(mut h: Hub) {
+    let .Some(turn) = h.mic_turn else { return }
+    h.tell("{\"gate\":false,\"flush\":true}")
+    for link in mut h.links { link.closing(turn, h.now_ms) }
+    h.mic_turn = .None
+}
+
+/// Releases the microphone, and writes `note` under its button.
+fn Hub.close_mic(mut h: Hub, note: str) {
+    h.note = note.clone()
+    if !h.mic { return }
+    if h.relayed {
+        // Without a microphone the take cannot go on.
+        if h.listening() { h.runtime.press(true) }
+        h.close_gate()
+    }
+    h.tell("{\"mic\":\"stop\"}")
+    h.mic = false
+    h.gate = false
+}
+
+/// PWR, or BOOT. With the relay, PWR without a microphone would send an empty take.
+pub fn Hub.press(mut h: Hub, boot: bool) {
+    if !boot && h.relayed && !h.mic {
+        if !h.reachable {
+            h.say(ORIGIN_NOTICE)
+            return
+        }
+        h.note = RELAY_NEEDS_MIC.clone()
+        h.say(RELAY_NEEDS_MIC)
+        return
+    }
+    h.runtime.press(boot)
+}
+
+pub fn Hub.fault(mut h: Hub, code: u8) {
+    h.fault = code
+    h.runtime.fault(code)
+}
+
+pub fn Hub.alert(mut h: Hub, kind: u8) {
+    h.runtime.alert(kind)
+}
+
+pub fn Hub.battery(mut h: Hub, percent: u8) {
+    h.battery = std.num.min(percent, 100)
+    h.runtime.power(h.battery, h.usb)
+}
+
+pub fn Hub.toggle_usb(mut h: Hub) {
+    h.usb = !h.usb
+    h.runtime.power(h.battery, h.usb)
+}
+
+pub fn Hub.toggle_ear(mut h: Hub) {
+    h.ear = !h.ear
+    h.runtime.output(h.ear, h.speaker)
+}
+
+pub fn Hub.speaker(mut h: Hub, speaker: bool) {
+    h.speaker = speaker
+    h.runtime.output(h.ear, h.speaker)
+}
+
+/// The fictitious phone, or else the relay of the Mac.
+pub fn Hub.choose_phone(mut h: Hub, relay: bool)
+    needs { sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if relay == h.relayed { return }
+    h.close_mic(h.off_note())
+    h.stop_link()
+    h.relayed = relay
+    h.runtime.use_phone(relay)
+    h.image_version += 1
+    h.note = h.off_note()
+    if !relay {
+        h.runtime.fault(h.fault)
+        return
+    }
+    if !h.reachable { return }
+    h.generation += 1
+    let link = sim.link.Link.new(h.url)
+    link.defer_dial()
+    link.start(mut h.runtime)
+    h.links.push_linear(link)
+    // Choosing the relay asks for the microphone at once.
+    h.ask_mic()
+}
+
+fn Hub.stop_link(mut h: Hub)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    while !h.links.is_empty() {
+        let link = h.links.pop_linear() ?? break
+        h.generation += 1
+        link.stop(mut h.runtime)
+    }
+}
+
+/// Stops the link and drops the badge, when its page leaves.
+pub fn Hub.shut_down(move h: Hub)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let hub = h
+    hub.stop_link()
+    let Hub {
+        id: _, runtime: _, outbox: _, theme: _, note: _, links, url: _, generation: _, relayed: _, reachable: _, fault: _,
+        ear: _, speaker: _, battery: _, usb: _, mic: _, gate: _, mic_turn: _, fake_at: _, cancelled: _, screen: _, live: _,
+        saying: _, image_version: _, now_ms: _,
+    } = move hub
+    std.Vec.drain_with(move links, { move link => link.discard() })
+}
+
+/// "Reprendre ici", after the relay refused the page or took another.
+pub fn Hub.resume(mut h: Hub)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    for link in mut h.links { link.start(mut h.runtime) }
+}
+
+/// The dial that the link waits for, once.
+pub fn Hub.take_dial(mut h: Hub) -> Option<Dial> {
+    for link in mut h.links {
+        if link.take_dial() is .Some(url) { return .Some(Dial { page: h.id, generation: h.generation, url }) }
+    }
+    .None
+}
+
+/// A dial ended. A socket for a link that is gone is dropped.
+pub fn Hub.dialed(mut h: Hub, generation: u64, move conn: Option<http.WsConn>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if generation == h.generation && !h.links.is_empty() {
+        h.links[0].dialed(mut h.runtime, conn, h.now_ms)
+        return
+    }
+    if move conn is .Some(late) { late.abort() }
+}
+
+/// The button of the microphone.
+pub fn Hub.toggle_mic(mut h: Hub) {
+    if h.mic { h.close_mic(h.off_note()) } else { h.ask_mic() }
+}
+
+/// The script opened the microphone, for the phone that `relay` says.
+pub fn Hub.mic_on(mut h: Hub, relay: bool) {
+    if relay != h.relayed {
+        // The other phone was chosen meanwhile.
+        h.tell("{\"mic\":\"stop\"}")
+        if h.relayed { h.ask_mic() }
+        return
+    }
+    h.mic = true
+    h.note = "Micro activé."
+}
+
+/// The device of the microphone went away.
+pub fn Hub.mic_lost(mut h: Hub) {
+    if h.mic { h.close_mic(h.off_note()) }
+}
+
+/// The microphone did not start: `why` is the name of the browser's error.
+pub fn Hub.mic_failed(mut h: Hub, why: str, relay: bool) {
+    if relay != h.relayed {
+        if h.relayed { h.ask_mic() }
+        return
+    }
+    let said = match why {
+        "NotAllowedError" => "Le navigateur a refusé le micro."
+        "NotSupportedError" if relay => RATE_NOTE
+        _ => "Le micro n'a pas pu démarrer."
+    }
+    h.close_mic("$said ${h.off_note()}")
+}
+
+/// A block of the microphone, of the take `turn` or of none.
+pub fn Hub.voice(mut h: Hub, turn: u32, samples: [f32])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if h.listening() && !samples.is_empty() { h.runtime.level(level(samples)) }
+    if turn == NO_TURN { return }
+    for link in mut h.links { link.voice(mut h.runtime, turn, samples, h.now_ms) }
+}
+
+/// The level of a block, from 0.0 to 1.0.
+pub fn level(samples: [f32]) -> f32 {
+    let sum: f64 = 0.0
+    for sample in samples { sum += sample.to_f64() * sample.to_f64() }
+    let rms = std.f64.sqrt(sum / samples.len().to_f64())
+    let gained = rms * LEVEL_GAIN
+    if gained < 1.0 { gained.to_f32() } else { 1.0 }
+}
+
+/// The microphone handed over its last block of `turn`.
+pub fn Hub.voice_done(mut h: Hub, turn: u32) {
+    for link in mut h.links { link.end(turn) }
+}
+
+/// A hidden page captures late: with the relay, the take is dropped at once rather than sent late.
+pub fn Hub.hidden(mut h: Hub, hidden: bool)
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if hidden {
+        if !h.relayed || !h.listening() { return }
+        h.runtime.press(true)
+        // The badge hands its discard to the phone now, without waiting for a frame.
+        h.turn_loop()
+        h.close_gate()
+        h.cancelled = true
+    } else if h.cancelled {
+        h.cancelled = false
+        h.screen = h.runtime.status()
+        h.say(HIDDEN_NOTE)
+        h.note = HIDDEN_NOTE.clone()
+    }
+}
+
+/// One turn of the badge and of its relay: draws, then sends what it says.
+fn Hub.turn_loop(mut h: Hub)
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if h.runtime.frame(h.now_ms) { h.image_version += 1 }
+    for link in mut h.links { link.turn(mut h.runtime, h.now_ms) }
+}
+
+/// One turn of the page's loop, at `now_ms`.
+pub fn Hub.tick(mut h: Hub, now_ms: u64)
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    h.now_ms = std.num.max(now_ms, h.now_ms)
+    h.turn_loop()
+    if h.runtime.take_beep() { h.tell("{\"beep\":true}") }
+    if h.saying is .Some(said) && said.1 <= h.now_ms {
+        h.live = said.0.clone()
+        h.saying = .None
+    }
+    let status = h.runtime.status()
+    if status != h.screen {
+        h.screen = status.clone()
+        h.live = if status == "Veille" { SLEEP_TEXT.clone() } else { "Écran du badge : $status" }
+    }
+    h.follow_take(status == LISTENING)
+}
+
+/// Opens and closes the capture with the takes of the badge.
+fn Hub.follow_take(mut h: Hub, listening: bool) {
+    if h.relayed {
+        if !h.mic { return }
+        let turn: Option<u32> = if listening { .Some(h.runtime.relay_turn()) } else { .None }
+        if h.mic_turn == turn { return }
+        h.close_gate()
+        let .Some(opened) = turn else { return }
+        for link in mut h.links { link.begin(opened) }
+        h.tell("{\"gate\":true,\"turn\":$opened}")
+        h.mic_turn = turn
+    } else if h.mic {
+        if h.gate == listening { return }
+        // Nothing captured outside a take leaves the audio thread.
+        h.gate = listening
+        h.tell("{\"gate\":$listening}")
+    } else if listening && h.now_ms - h.fake_at >= FAKE_PERIOD_MS {
+        h.fake_at = h.now_ms
+        h.runtime.level(fake_level(h.now_ms))
+    }
+}
+
+/// The voice that the page makes up without a microphone.
+pub fn fake_level(now_ms: u64) -> f32 {
+    let now = now_ms.to_f64()
+    let wave = std.f64.sin(now / 370.0) * std.f64.sin(now / 910.0)
+    (0.25 + 0.75 * (if wave < 0.0 { 0.0 - wave } else { wave })).to_f32()
+}
+
+fn text(id: str, value: str) -> Patch {
+    Patch { id: id.clone(), name: "text", value: .Some(value.clone()) }
+}
+
+fn set(id: str, name: str, value: str) -> Patch {
+    Patch { id: id.clone(), name: name.clone(), value: .Some(value.clone()) }
+}
+
+fn hidden_if(id: str, hidden: bool) -> Patch {
+    Patch { id: id.clone(), name: "hidden", value: if hidden { .Some("") } else { .None } }
+}
+
+fn flag(id: str, name: str, on: bool) -> Patch {
+    set(id, name, "$on")
+}
+
+/// The colour and the sentence of the notice of the relay, or nothing without one.
+fn Hub.notice(h: Hub) -> Option<(str, str, str)> {
+    if !h.relayed { return .None }
+    if !h.reachable { return .Some(("origin", "warning", ORIGIN_NOTICE)) }
+    let state = ""
+    for link in h.links { state = link.state() }
+    match state {
+        "connecting" => .Some(("connecting", "info", "Connexion au relais…"))
+        "open" => .Some(("open", "success", "Le relais est connecté."))
+        "down" => .Some(("down", "warning", "Relais non lancé. Tape cette commande dans un terminal :"))
+        "version" => .Some(("version", "destructive", "La page et le relais n'ont pas la même version. Mets-les à jour, puis reprends ici."))
+        "replaced" => .Some(("replaced", "warning", "Une autre page utilise maintenant le relais."))
+        _ => .None
+    }
+}
+
+/// What the elements of the page hold now.
+pub fn Hub.show(h: Hub) -> Vec<Patch> {
+    let out: Vec<Patch> = []
+    out.push(Patch { id: "page", name: "data-theme", value: if h.theme == "system" { .None } else { .Some(h.theme.clone()) } })
+    for theme in THEMES { out.push(flag("theme-$theme", "aria-pressed", h.theme == theme)) }
+    out.push(text("live", h.live))
+    out.push(text("says", h.runtime.voice()))
+    let shown = h.notice()
+    out.push(hidden_if("relay-notice", shown is .None))
+    let state = ""
+    let tone = "info"
+    let sentence = ""
+    if shown is .Some(notice) {
+        state = notice.0.clone()
+        tone = notice.1.clone()
+        sentence = notice.2.clone()
+    }
+    out.push(set("relay-notice", "class", "notice notice-$tone"))
+    out.push(text("relay-state", sentence))
+    out.push(hidden_if("relay-command", state != "down"))
+    out.push(hidden_if("relay-resume", state != "version" && state != "replaced"))
+    out.push(flag("phone-fake", "aria-pressed", !h.relayed))
+    out.push(flag("phone-relay", "aria-pressed", h.relayed))
+    out.push(hidden_if("failure-field", h.relayed))
+    out.push(hidden_if("alerts-field", h.relayed))
+    out.push(flag("ear", "aria-checked", h.ear))
+    out.push(hidden_if("output", h.ear))
+    out.push(flag("out-quiet", "aria-pressed", !h.speaker))
+    out.push(flag("out-speaker", "aria-pressed", h.speaker))
+    out.push(text("batval", "${h.battery} %"))
+    out.push(flag("usb", "aria-checked", h.usb))
+    let unreachable = h.relayed && !h.reachable
+    out.push(text("mic", if h.mic { "Couper le micro" } else { "Activer le micro" }))
+    out.push(hidden_if("mic", unreachable))
+    out.push(text("mic-note", h.note))
+    out.push(hidden_if("mic-note", unreachable))
+    out.push(text("privacy", if h.relayed {
+        "Avec le relais, ta voix part vers Open WebUI. La page ne l'enregistre pas."
+    } else {
+        FAKE_PRIVACY
+    }))
+    out.push(hidden_if("privacy", unreachable))
+    out
+}

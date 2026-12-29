@@ -1,0 +1,164 @@
+namespace chip.buttons
+
+// BOOT (GPIO0, repos haut) et PWR (GPIO3, repos bas), sans tirage interne. La tâche n'alloue rien
+// dans le tas de Blood.
+
+const BOOT_PIN: u32 = 0
+const PWR_PIN: u32 = 3
+const GPIO_IN: u32 = 0x6000403c
+pub const DEBOUNCE_US: u64 = 20000
+/// Nouvel essai d'un appui que la file pleine a refusé.
+const RETRY_US: u64 = 5000
+const FOREVER: u64 = 0xffffffffffffffff
+const QUEUE_DEPTH: u32 = 8
+const PRIORITY: u32 = 3
+const STACK_BYTES: u32 = 4096
+
+// Bloc de la tâche : file, élément envoyé (bouton, instant sur 64 bits), élément reçu, sémaphore.
+const QUEUE: u32 = 0
+const SENT: u32 = 4
+const RECEIVED: u32 = 16
+const WAKE: u32 = 28
+const ITEM_BYTES: u32 = 12
+
+/// Le suivi d'un bouton : le niveau attendu arrivé, celui relu 20 ms plus tard décide.
+pub struct Watch {
+    priv button: badge.button.Button
+    priv since: Option<u64>
+}
+
+/// Part du niveau lu au démarrage : un bouton tenu alors ne compte pas comme un appui.
+pub fn Watch.starting(key: badge.button.Key, high: bool) -> Watch {
+    let idle_high = key == .Boot
+    Watch { button: badge.button.Button.starting(idle_high, high), since: .None }
+}
+
+/// Le niveau que l'interruption attend.
+pub fn Watch.target_high(w: Watch) -> bool { w.button.target_high() }
+
+/// Le niveau attendu est arrivé à `now_us`, même pour un instant.
+pub fn Watch.reached(mut w: Watch, now_us: u64) {
+    if w.since.is_none() { w.since = .Some(now_us) }
+}
+
+/// Microsecondes avant la relecture, `None` si aucun niveau n'est arrivé.
+pub fn Watch.remaining(w: Watch, now_us: u64) -> Option<u64> {
+    let Some(since) = w.since else { return .None }
+    let passed = now_us - since
+    .Some(if passed < DEBOUNCE_US { DEBOUNCE_US - passed } else { 0 })
+}
+
+/// La relecture : rend la transition confirmée et attend le niveau suivant.
+pub fn Watch.settle(mut w: Watch, high: bool) -> Option<badge.button.Transition> {
+    w.since = .None
+    w.button.confirm(high)
+}
+
+fn key_word(key: badge.button.Key) -> u32 { if key == .Boot { 0 } else { 1 } }
+
+/// Démarre la surveillance ; `gpio` vient de `chip.gpio.open` ; `None` sans mémoire.
+pub fn start(gpio: u32) -> Option<u32> needs { chip.Chip } {
+    let block = chip.kernel.calloc(32)
+    let queue = chip.kernel.queue_new(QUEUE_DEPTH, ITEM_BYTES)
+    let wake = chip.kernel.sem_new(1, 0)
+    if block == 0 || queue == 0 || wake == 0 { return .None }
+    chip.Chip.write(block + WAKE, wake)
+    provide { chip.sleep.Soc.Live } {
+        chip.gpio.watch(gpio, BOOT_PIN, wake)
+        chip.gpio.watch(gpio, PWR_PIN, wake)
+    }
+    chip.Chip.write(block + QUEUE, queue)
+    if chip.kernel.task_spawn_driver(chip.Chip.entry(14), block, PRIORITY, STACK_BYTES) == 0 { return .None }
+    .Some(block)
+}
+
+/// L'appui suivant et son instant en millisecondes, attendu `timeout_ms` au plus. Un seul lecteur.
+pub fn next(block: u32, timeout_ms: u32) -> Option<(badge.button.Key, u64)> needs { chip.Chip } {
+    if !chip.kernel.queue_recv(chip.Chip.read(block + QUEUE), block + RECEIVED, timeout_ms) { return .None }
+    let key: badge.button.Key = if chip.Chip.read(block + RECEIVED) == 0 { .Boot } else { .Pwr }
+    let at = chip.Chip.read(block + RECEIVED + 4).to_u64() | (chip.Chip.read(block + RECEIVED + 8).to_u64() << 32)
+    .Some((key, at))
+}
+
+/// Un appui attend dans la file.
+pub fn pending(block: u32) -> bool needs { chip.Chip } { chip.kernel.queue_len(chip.Chip.read(block + QUEUE)) > 0 }
+
+fn level(pin: u32) -> bool needs { chip.sleep.Soc } { chip.sleep.Soc.read(GPIO_IN) & (1u32 << pin) != 0 }
+
+fn configure(pin: u32) needs { chip.sleep.Soc } {
+    chip.sleep.Soc.write(0x60004028, 1u32 << pin)
+    // GPIO en entrée, sans tirage.
+    chip.sleep.Soc.write(0x60009004 + pin * 4, (1 << 12) | (2 << 10) | (1 << 9))
+}
+
+/// Un bouton suivi et l'appui qui attend une place dans la file.
+pub struct Line {
+    pin: u32
+    key: badge.button.Key
+    watch: Watch
+    pending: Option<u64>
+}
+
+fn line(pin: u32, key: badge.button.Key) -> Line needs { chip.sleep.Soc } {
+    configure(pin)
+    let watch = Watch.starting(key, level(pin))
+    chip.gpio.wait_level(pin, watch.target_high())
+    Line { pin, key, watch: move watch, pending: .None }
+}
+
+priv fn say_change(key: badge.button.Key, press: bool, high: bool) needs { chip.Chip } {
+    chip.kernel.say("Button ")
+    chip.kernel.say(if key == .Boot { "Boot" } else { "Pwr" })
+    chip.kernel.say(if press { ": Press, high=" } else { ": Release, high=" })
+    chip.kernel.say(if high { "true\n" } else { "false\n" })
+}
+
+fn deliver(block: u32, key: badge.button.Key, at: u64) -> bool needs { chip.Chip } {
+    chip.Chip.write(block + SENT, key_word(key))
+    chip.Chip.write(block + SENT + 4, at.to_u32())
+    chip.Chip.write(block + SENT + 8, (at >> 32).to_u32())
+    let sent = chip.kernel.queue_send(chip.Chip.read(block + QUEUE), block + SENT, 0)
+    if sent { chip.kernel.app_signal() }
+    sent
+}
+
+/// Fait avancer un bouton ; rend les microsecondes avant de le revoir sans interruption.
+fn serve(block: u32, mut line: Line) -> u64 needs { chip.Chip, chip.sleep.Soc } {
+    if line.pending is .None {
+        let now = chip.kernel.now_us()
+        if chip.gpio.reached(line.pin) { line.watch.reached(now) }
+        let Some(left) = line.watch.remaining(now) else { return FOREVER }
+        if left > 0 { return left }
+        let high = level(line.pin)
+        if line.watch.settle(high) is .Some(change) {
+            say_change(line.key, change == .Press, high)
+            if change == .Press { line.pending = .Some(chip.kernel.now_us() / 1000) }
+        }
+    }
+    // File pleine : l'appui est gardé et ce bouton attend, l'autre continue.
+    if line.pending is .Some(at) {
+        if !deliver(block, line.key, at) { return RETRY_US }
+        line.pending = .None
+    }
+    chip.gpio.wait_level(line.pin, line.watch.target_high())
+    FOREVER
+}
+
+pub fn button_task(block: u32) needs { chip.Chip } {
+    provide { chip.sleep.Soc.Live } { follow(block) }
+}
+
+/// Les deux boutons, leurs broches prises et leur premier niveau attendu.
+pub fn lines() -> (Line, Line) needs { chip.sleep.Soc } { (line(BOOT_PIN, .Boot), line(PWR_PIN, .Pwr)) }
+
+fn follow(block: u32) needs { chip.Chip, chip.sleep.Soc } {
+    let (boot, pwr) = lines()
+    // L'horloge ne revient jamais à zéro : la tâche ne finit pas.
+    while chip.kernel.now_us() != 0 {
+        let first = serve(block, mut boot)
+        let second = serve(block, mut pwr)
+        let left = if first < second { first } else { second }
+        let ms = if left == FOREVER { chip.kernel.NO_TIMEOUT } else { ((left + 999) / 1000).to_u32() }
+        let _ = chip.kernel.sem_take(chip.Chip.read(block + WAKE), ms)
+    }
+}

@@ -1,0 +1,327 @@
+/// Reader of `bench/cases/badge-audio`.
+namespace bench.badge_audio
+
+pub fn run(subject: str, c: bench.case.Case) -> Option<str> needs { std.sys.Fs } {
+    match subject {
+        "adpcm" => bench.case.diff(c.output, adpcm(c.input))
+        "tone" => bench.case.diff(c.output, tone(c.input))
+        "speaker" => if c.steps.len() > 0 { speech(c) } else { bench.case.diff(c.output, speaker(c.input)) }
+        "playback" => playback(c)
+        "capture" => if c.steps.len() == 0 {
+            bench.case.diff(c.output, activation(c.input))
+        } else if c.id.starts_with("capture-watch-") {
+            watch(c)
+        } else {
+            take(c)
+        }
+        _ => .Some("sujet inconnu : $subject")
+    }
+}
+
+priv fn pcm_of(bytes: Vec<u8>) -> [i16; 320] {
+    let pcm: [i16; 320] = [0; 320]
+    for i in 0..320 {
+        if 2 * i + 1 < bytes.len() {
+            pcm[i] = (bytes[2 * i].to_u16() | (bytes[2 * i + 1].to_u16() << 8)).to_i16()
+        }
+    }
+    pcm
+}
+
+priv fn push_pcm(mut out: Vec<u8>, pcm: [i16; 320]) {
+    for i in 0..320 {
+        let sample = pcm[i].to_u16()
+        out.push(sample.to_u8())
+        out.push((sample >> 8).to_u8())
+    }
+}
+
+priv fn pcm_bytes(pcm: [i16; 320]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(640)
+    push_pcm(mut out, pcm)
+    out
+}
+
+priv fn hex_of(bytes: Vec<u8>) -> std.json.Value {
+    bench.badge_leaves.text(bench.case.hex(bytes.view_of()))
+}
+
+priv fn block_bytes(bytes: Vec<u8>) -> Option<[u8; 160]> {
+    if bytes.len() != 160 { return .None }
+    let out: [u8; 160] = [0; 160]
+    for i in 0..160 { out[i] = bytes[i] }
+    .Some(out)
+}
+
+priv fn adpcm(input: std.json.Value) -> std.json.Value {
+    let state = bench.case.member(input, "state")
+    let codec = badge.adpcm.Adpcm {
+        predictor: (bench.case.member(state, "predictor").as_i64() ?? 0).to_i16(),
+        index: bench.badge_leaves.u64_of(state, "index").to_u8(),
+    }
+    let out = std.json.object()
+    match bench.badge_leaves.str_of(input, "op") {
+        "encode" => {
+            let bytes = bench.badge_leaves.bytes_of(input, "pcm")
+            if bytes.len() != 640 { return bench.badge_leaves.text("pcm illisible") }
+            let data = codec.encode(pcm_of(bytes))
+            out.push("data", bench.badge_leaves.text(bench.case.hex(data)))
+        }
+        "decode" => {
+            let .Some(data) = block_bytes(bench.badge_leaves.bytes_of(input, "data")) else {
+                return bench.badge_leaves.text("bloc illisible")
+            }
+            out.push("pcm", hex_of(pcm_bytes(codec.decode(data))))
+        }
+        op => { return bench.badge_leaves.text("op inconnue : $op") }
+    }
+    let after = std.json.object()
+    after.push("predictor", bench.badge_leaves.int(codec.predictor.to_i64()))
+    after.push("index", bench.badge_leaves.num(codec.index.to_u64()))
+    out.push("state", after.finish())
+    out.finish()
+}
+
+priv fn tone(input: std.json.Value) -> std.json.Value {
+    let mv: Option<u16> = match bench.case.member(input, "mv").as_u64() {
+        .Some(n) => .Some(n.to_u16())
+        .None => .None
+    }
+    let out = std.json.object()
+    out.push("powered", bench.badge_leaves.flag(
+        badge.tone.powered(bench.badge_leaves.bool_of(input, "enabled"), mv)))
+    out.push("sample_rate", bench.badge_leaves.num(badge.tone.SAMPLE_RATE.to_u64()))
+    out.finish()
+}
+
+/// The bytes of a chime, which `badge.speaker` takes from its caller.
+priv fn sound_of(name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let chime: badge.speaker.Chime = match name {
+        "Open" => .Open
+        "Sent" => .Sent
+        "Cancelled" => .Cancelled
+        "Alert" => .Alert
+        _ => { return .None }
+    }
+    let file = chime.file()
+    let read: Option<Vec<u8>> = try std.sys.Fs.read("badge/sounds/$file")
+    read
+}
+
+priv fn speaker(input: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let op = bench.badge_leaves.str_of(input, "op")
+    if op == "stereo" {
+        let bytes: [u8; 1280] = [0; 1280]
+        badge.speaker.stereo(pcm_of(bench.badge_leaves.bytes_of(input, "pcm")), mut bytes)
+        return bench.badge_leaves.one("bytes", bench.badge_leaves.text(bench.case.hex(bytes)))
+    }
+    let .Some(sound) = sound_of(bench.badge_leaves.str_of(input, "chime")) else {
+        return bench.badge_leaves.text("son illisible")
+    }
+    let pcm: [i16; 320] = [0; 320]
+    match op {
+        "chime" => {
+            let all: Vec<u8> = []
+            let count: u64 = 0
+            while badge.speaker.chime_block(sound.view_of(), count, mut pcm) {
+                push_pcm(mut all, pcm)
+                count += 1
+            }
+            let out = std.json.object()
+            out.push("blocks", bench.badge_leaves.num(count))
+            out.push("pcm", hex_of(all))
+            out.finish()
+        }
+        "chime_block" => bench.badge_leaves.one("some", bench.badge_leaves.flag(
+            badge.speaker.chime_block(sound.view_of(), bench.badge_leaves.u64_of(input, "index"), mut pcm)))
+        _ => bench.badge_leaves.text("op inconnue : $op")
+    }
+}
+
+/// The samples as the case writes them: whole, or their digest.
+priv fn push_samples(mut out: std.json.ObjectBuilder, expect: std.json.Value, pcm: [i16; 320]) {
+    let bytes = pcm_bytes(pcm)
+    if bench.case.member(expect, "pcm_fnv").is_null() {
+        out.push("pcm", hex_of(bytes))
+    } else {
+        out.push("pcm_fnv", bench.badge_leaves.num(bench.case.fnv1a(bytes.view_of()).to_u64()))
+    }
+}
+
+@overflow(wrap)
+priv fn ramp(start: i16, delta: i16) -> [i16; 320] {
+    let pcm: [i16; 320] = [0; 320]
+    for i in 0..320 { pcm[i] = start + i.to_i16() * delta }
+    pcm
+}
+
+priv fn speech(c: bench.case.Case) -> Option<str> {
+    let speech = badge.speaker.Speech.new()
+    for i in 0..c.steps.len() {
+        let step = c.steps[i]
+        let pull: badge.speaker.Next = match bench.badge_leaves.str_of(step.action, "pull") {
+            "Sound" => .Sound
+            "Ready" => .Ready
+            "Wait" => .Wait
+            "Over" => .Over
+            other => { return .Some("tirage inconnu : $other") }
+        }
+        let pcm = ramp((bench.case.member(step.action, "start").as_i64() ?? 0).to_i16(),
+            (bench.case.member(step.action, "delta").as_i64() ?? 0).to_i16())
+        let called = false
+        let more = speech.next(mut pcm, { _ => {
+            called = true
+            pull
+        } })
+        let out = std.json.object()
+        out.push("more", bench.badge_leaves.flag(more))
+        out.push("pulled", bench.badge_leaves.flag(called))
+        push_samples(mut out, step.expect, pcm)
+        if bench.case.step_diff(i, step, out.finish()) is .Some(d) { return .Some(d) }
+    }
+    .None
+}
+
+priv fn playback(c: bench.case.Case) -> Option<str> {
+    let playback = badge.playback.Playback.new()
+    for i in 0..c.steps.len() {
+        let step = c.steps[i]
+        let out = std.json.object()
+        match bench.badge_leaves.str_of(step.action, "t") {
+            "Push" => {
+                let frame = bench.badge_leaves.bytes_of(step.action, "frame")
+                playback.push(frame.view_of(), step.at)
+            }
+            "Pull" => {
+                let name: str = match playback.pull(step.at) {
+                    .Over => "Over"
+                    .Wait => "Wait"
+                    .Sound(.None) => "Silence"
+                    .Sound(.Some(block)) => {
+                        let pcm: [i16; 320] = [0; 320]
+                        block.samples(mut pcm)
+                        push_samples(mut out, step.expect, pcm)
+                        "Sound"
+                    }
+                }
+                out.push("pull", bench.badge_leaves.text(name))
+            }
+            "Stop" => playback.stop(step.at)
+            "Release" => playback.release()
+            "Close" => playback.close()
+            "Clear" => playback.clear()
+            other => { return .Some("action inconnue : $other") }
+        }
+        out.push("pending", bench.badge_leaves.flag(playback.pending()))
+        let counters = playback.counters()
+        let written = std.json.object()
+        written.push("received", bench.badge_leaves.num(counters.received.to_u64()))
+        written.push("lost", bench.badge_leaves.num(counters.lost.to_u64()))
+        written.push("underruns", bench.badge_leaves.num(counters.underruns.to_u64()))
+        written.push("dropped", bench.badge_leaves.num(counters.dropped.to_u64()))
+        out.push("counters", written.finish())
+        if bench.case.step_diff(i, step, out.finish()) is .Some(d) { return .Some(d) }
+    }
+    .None
+}
+
+priv fn block_value(block: badge.session.VoiceBlock) -> std.json.Value {
+    let out = std.json.object()
+    out.push("predictor", bench.badge_leaves.int(block.predictor.to_i64()))
+    out.push("index", bench.badge_leaves.num(block.index.to_u64()))
+    out.push("data", bench.badge_leaves.text(bench.case.hex(block.data)))
+    out.finish()
+}
+
+priv fn bits(x: f32) -> std.json.Value {
+    bench.badge_leaves.num(x.to_bits().to_u64())
+}
+
+priv fn take(c: bench.case.Case) -> Option<str> {
+    let capture = badge.capture.Capture.new(0)
+    for i in 0..c.steps.len() {
+        let step = c.steps[i]
+        let out = std.json.object()
+        match bench.badge_leaves.str_of(step.action, "t") {
+            "New" => {
+                capture = badge.capture.Capture.new(bench.badge_leaves.u64_of(step.action, "turn").to_u32())
+                out.push("turn", bench.badge_leaves.num(capture.turn().to_u64()))
+            }
+            "Add" => {
+                let bytes = bench.badge_leaves.bytes_of(step.action, "bytes")
+                let blocks: Vec<std.json.Value> = []
+                capture.add(bytes.view_of(), { b => blocks.push(block_value(b)) })
+                out.push("blocks", bench.badge_leaves.list(blocks))
+            }
+            "Finish" => {
+                let blocks: Vec<std.json.Value> = []
+                capture.finish({ b => blocks.push(block_value(b)) })
+                out.push("blocks", bench.badge_leaves.list(blocks))
+            }
+            "AfterBeep" => capture.after_beep()
+            "Reopened" => capture.reopened()
+            "Heard" => out.push("heard", bench.badge_leaves.flag(capture.heard()))
+            "Peak" => out.push("peak_bits", bits(capture.peak()))
+            "Summary" => {
+                let summary = capture.summary()
+                out.push("loudest_bits", bits(summary.0))
+                out.push("floor_bits", bits(summary.1))
+                out.push("echoed_bits", bits(summary.2))
+                out.push("loud", bench.badge_leaves.num(capture.loud().to_u64()))
+            }
+            other => { return .Some("action inconnue : $other") }
+        }
+        if bench.case.step_diff(i, step, out.finish()) is .Some(d) { return .Some(d) }
+    }
+    .None
+}
+
+priv fn stalled(v: Option<badge.capture.Stalled>) -> std.json.Value {
+    match v {
+        .Some(.Reopen) => bench.badge_leaves.text("Reopen")
+        .Some(.GiveUp) => bench.badge_leaves.text("GiveUp")
+        .None => .Null
+    }
+}
+
+priv fn watch(c: bench.case.Case) -> Option<str> {
+    let watch = badge.capture.Watch.new(0)
+    for i in 0..c.steps.len() {
+        let step = c.steps[i]
+        let out = std.json.object()
+        match bench.badge_leaves.str_of(step.action, "t") {
+            "WatchNew" => { watch = badge.capture.Watch.new(step.at) }
+            "Heard" => watch.heard(step.at)
+            "Check" => out.push("stalled", stalled(watch.check(step.at)))
+            "Overrun" => out.push("stalled", stalled(.Some(watch.overrun(step.at))))
+            other => { return .Some("action inconnue : $other") }
+        }
+        if bench.case.step_diff(i, step, out.finish()) is .Some(d) { return .Some(d) }
+    }
+    .None
+}
+
+priv struct Refused {
+    number: u64
+}
+
+priv fn activation(input: std.json.Value) -> std.json.Value {
+    let op = bench.badge_leaves.str_of(input, "op")
+    if op != "activate_pair" { return bench.badge_leaves.text("op inconnue : $op") }
+    let fail_at = bench.case.member(input, "fail_at").as_u64()
+    let writes: Vec<std.json.Value> = []
+    let error: std.json.Value = .Null
+    try {
+        badge.capture.activate_pair<Refused>(bench.badge_leaves.u64_of(input, "gain").to_u8(), { pair => {
+            let number = writes.len()
+            writes.push(bench.badge_leaves.text(bench.case.hex(pair)))
+            if fail_at == .Some(number) { fail Refused { number } }
+        } })?
+    } catch {
+        Refused { number } => { error = bench.badge_leaves.num(number) }
+    }
+    let out = std.json.object()
+    out.push("writes", bench.badge_leaves.list(writes))
+    out.push("error", error)
+    out.finish()
+}

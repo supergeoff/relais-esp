@@ -1,0 +1,119 @@
+namespace chip.wifi
+
+// CCMP (IEEE 802.11, 12.5.3) des trames de gestion protégées (802.11w), comme `crypto/ccmp.c` :
+// la puce chiffre les données, pas ces trames. Logique pure ; l'AES est celui de `net.wpa`.
+
+/// CCM (RFC 3610) à longueur sur deux octets, nourri bloc par bloc pour ne rien mettre en tampon.
+pub struct Ccm {
+    keys: [u8; 176]
+    mac: [u8; 16]
+    counter: [u8; 16]
+    index: u32 = 0
+}
+
+fn ccm_mac(mut c: Ccm, block: [u8; 16]) {
+    let mixed = c.mac
+    for i in 0..16u64 { mixed[i] = mixed[i] ^ block[i] }
+    c.mac = aes.encrypt(c.keys, mixed)
+}
+
+/// `tag_len` 8, ou 0 (ESP-NOW) ; `aad` d'au plus 30 octets.
+pub fn ccm_new(tk: [u8; 16], nonce: [u8; 13], aad: [u8; 30], aad_len: u64, length: u32, tag_len: u32) -> Ccm {
+    let keys = aes.expand(tk)
+    let first: [u8; 16] = [0u8; 16]
+    first[0] = 0x40 | (if tag_len == 0 { 0u8 } else { (((tag_len - 2) / 2) << 3).to_u8() }) | 1
+    let counter: [u8; 16] = [0u8; 16]
+    counter[0] = 1
+    for i in 0..13u64 {
+        first[i + 1] = nonce[i]
+        counter[i + 1] = nonce[i]
+    }
+    first[14] = ((length >> 8) & 255).to_u8()
+    first[15] = (length & 255).to_u8()
+    let c = Ccm { keys: keys, mac: [0u8; 16], counter: counter }
+    c.mac = aes.encrypt(c.keys, first)
+    let block: [u8; 16] = [0u8; 16]
+    block[1] = aad_len.to_u8()
+    for i in 0..14u64 {
+        if i < aad_len { block[i + 2] = aad[i] }
+    }
+    ccm_mac(mut c, block)
+    if aad_len > 14 {
+        let rest: [u8; 16] = [0u8; 16]
+        for i in 14..aad_len { rest[i - 14] = aad[i] }
+        ccm_mac(mut c, rest)
+    }
+    c
+}
+
+fn key_stream(c: Ccm, index: u32) -> [u8; 16] {
+    let counter = c.counter
+    counter[14] = ((index >> 8) & 255).to_u8()
+    counter[15] = (index & 255).to_u8()
+    aes.encrypt(c.keys, counter)
+}
+
+/// Chiffre ou déchiffre en place le bloc suivant, dont `len` octets comptent.
+pub fn Ccm.block(mut c: Ccm, mut data: [u8; 16], len: u64, decrypting: bool) {
+    c.index += 1
+    let stream = key_stream(c, c.index)
+    let plain: [u8; 16] = [0u8; 16]
+    for i in 0..len {
+        let out = data[i] ^ stream[i]
+        plain[i] = if decrypting { out } else { data[i] }
+        data[i] = out
+    }
+    ccm_mac(mut c, plain)
+}
+
+/// Le MIC, masqué par le bloc de compteur zéro.
+pub fn Ccm.tag(c: Ccm) -> [u8; 16] {
+    let out = key_stream(c, 0)
+    for i in 0..16u64 { out[i] = out[i] ^ c.mac[i] }
+    out
+}
+
+@derive(Copy)
+pub struct CcmpParameters {
+    pub aad: [u8; 30]
+    pub aad_len: u64
+    pub nonce: [u8; 13]
+}
+
+/// Données associées et nonce d'une trame. `header` est l'en-tête 802.11 et ce qui le suit ; `pn` va
+/// du poids fort au poids faible.
+pub fn ccmp_parameters(header: [u8; 32], pn: [u8; 6]) -> CcmpParameters {
+    let fc = header[0].to_u32() | (header[1].to_u32() << 8)
+    let kind = (fc >> 2) & 3
+    let subtype = (fc >> 4) & 15
+    let four = (fc & 0x300) == 0x300
+    let qos = kind == 2 && (subtype & 8) != 0
+    let nonce: [u8; 13] = [0u8; 13]
+    let control = if kind == 2 { fc & 0xff8f } else { fc }
+    let control = if qos { control & 0x7fff } else { control }
+    let control = (control & 0xc7ff) | 0x4000
+    let at: u64 = 22
+    let qos_at: u64 = if four { 30 } else { 24 }
+    if qos { nonce[0] = header[qos_at] & 0x0f }
+    if kind == 0 { nonce[0] = nonce[0] | 0x10 }
+    let aad: [u8; 30] = [0u8; 30]
+    aad[0] = (control & 255).to_u8()
+    aad[1] = (control >> 8).to_u8()
+    for i in 0..18u64 { aad[2 + i] = header[4 + i] }
+    // Le numéro de séquence est masqué, pas celui du fragment.
+    aad[20] = header[at] & 0x0f
+    let len: u64 = 22
+    if four {
+        for i in 0..6u64 { aad[len + i] = header[24 + i] }
+        len += 6
+    }
+    if qos {
+        aad[len] = header[qos_at] & 0x0f
+        len += 2
+    }
+    for i in 0..6u64 {
+        nonce[1 + i] = header[10 + i]
+        nonce[7 + i] = pn[i]
+    }
+    CcmpParameters { aad: aad, aad_len: len, nonce: nonce }
+}

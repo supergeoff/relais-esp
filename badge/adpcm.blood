@@ -1,0 +1,88 @@
+//! IMA ADPCM by blocks of 320 samples (20 ms at 16 kHz), low nibble first.
+namespace badge.adpcm
+
+/// Samples in one block.
+pub const BLOCK_SAMPLES: u64 = 320
+/// Bytes of one encoded block.
+pub const BLOCK_BYTES: u64 = 160
+
+/// Codec state. The values sent with a block are the ones it had before that block.
+@derive(Copy, Eq)
+pub struct Adpcm {
+    pub predictor: i16 = 0
+    pub index: u8 = 0
+}
+
+const STEPS: [u16; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+]
+priv const INDEX_MOVES: [i8; 8] = [-1, -1, -1, -1, 2, 4, 6, 8]
+priv const MAX_INDEX: u8 = 88
+
+pub fn Adpcm.encode(mut c: Adpcm, pcm: [i16; 320]) -> [u8; 160] {
+    let data: [u8; 160] = [0; 160]
+    for i in 0..BLOCK_BYTES {
+        let low = c.encode_sample(pcm[2 * i])
+        data[i] = low | (c.encode_sample(pcm[2 * i + 1]) << 4)
+    }
+    data
+}
+
+pub fn Adpcm.decode(mut c: Adpcm, data: [u8; 160]) -> [i16; 320] {
+    let pcm: [i16; 320] = [0; 320]
+    c.decode_into(data, mut pcm)
+    pcm
+}
+
+/// As `decode`, without a block by value.
+pub fn Adpcm.decode_into(mut c: Adpcm, data: [u8; 160], mut pcm: [i16; 320]) {
+    for i in 0..BLOCK_BYTES {
+        pcm[2 * i] = c.decode_sample(data[i] & 0x0f)
+        pcm[2 * i + 1] = c.decode_sample(data[i] >> 4)
+    }
+}
+
+priv fn Adpcm.step(mut c: Adpcm) -> i32 {
+    if c.index > MAX_INDEX { c.index = MAX_INDEX }
+    STEPS[c.index.to_u64()].to_i32()
+}
+
+priv fn Adpcm.encode_sample(mut c: Adpcm, sample: i16) -> u8 {
+    let step = c.step()
+    let diff = sample.to_i32() - c.predictor.to_i32()
+    let code: u8 = 0
+    if diff < 0 {
+        code = 8
+        diff = -diff
+    }
+    let bit: u8 = 4
+    while bit > 0 {
+        if diff >= step {
+            code |= bit
+            diff -= step
+        }
+        step >>= 1
+        bit >>= 1
+    }
+    // The encoder follows the decoder, so that both keep the same state.
+    let _ = c.decode_sample(code)
+    code
+}
+
+priv fn Adpcm.decode_sample(mut c: Adpcm, code: u8) -> i16 {
+    let step = c.step()
+    let diff = step >> 3
+    if (code & 4) != 0 { diff += step }
+    if (code & 2) != 0 { diff += step >> 1 }
+    if (code & 1) != 0 { diff += step >> 2 }
+    if (code & 8) != 0 { diff = -diff }
+    let next = c.predictor.to_i32() + diff
+    c.predictor = if next < -32768 { -32768 } else if next > 32767 { 32767 } else { next.to_i16() }
+    let index = c.index.to_i32() + INDEX_MOVES[(code & 7).to_u64()].to_i32()
+    c.index = if index < 0 { 0 } else if index > MAX_INDEX.to_i32() { MAX_INDEX } else { index.to_u8() }
+    c.predictor
+}

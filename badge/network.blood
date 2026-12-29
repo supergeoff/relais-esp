@@ -1,0 +1,725 @@
+//! The Wi-Fi and update pages, opened from the settings, over the radio of the board.
+//!
+//! The radio is on only while one of these pages shows. A typed password stays in `Entry` until
+//! `Radio.request` takes a copy, and nothing logs it.
+namespace badge.network
+
+/// Wait before a failure read without having seen `Connecting` is trusted: an attempt that fails
+/// at once can end between two turns.
+priv const SETTLE_MS: u64 = 1_000
+priv const BUSY_TEXT: str = "Occupé, réessaie"
+priv const CONNECTING: str = "Connexion…"
+/// Characters of the password that the field shows: the last ones typed.
+priv const FIELD_CHARS: u64 = 14
+
+/// Request from the screen. A `Connect` carries the typed credentials, which reach the flash
+/// only after the link has an address. `CheckUpdate` and `Install` need the network time.
+pub enum Command {
+    Scan
+    Connect(badge.credentials.Credentials, badge.networks.Auth)
+    /// Joins the saved network with the saved password.
+    Rejoin
+    Forget
+    CheckUpdate
+    Install
+}
+
+/// Network work that keeps the board awake: joining a network, or reading or installing an update.
+@derive(Copy, Eq)
+pub enum Work {
+    Join
+    Update
+}
+
+/// State of the update, as the screen shows it.
+@derive(Copy, Eq)
+pub enum UpdateStatus {
+    /// Nothing has been asked since the boot.
+    Idle
+    /// The latest release is being read.
+    Checking
+    /// The running firmware is the latest release, or a newer one.
+    UpToDate
+    /// A release newer than the running firmware exists.
+    Available(badge.release.Version)
+    /// The firmware is downloading. The value is the share received, in percent.
+    Downloading(u8)
+    /// The download is complete, and the SHA-256 of the received bytes is compared with the
+    /// release digest. The flash is not read back; the bootloader checks the image's own hash.
+    Verifying
+    /// The new image is selected, and the device restarts.
+    Restarting
+    /// The update stopped. The running firmware and the flash map are unchanged.
+    Failed(badge.ota_logic.UpdateFailure)
+    /// The release of this version was rolled back, so it is not offered. The bootloader keeps
+    /// the rolled-back slot selected in `otadata` until the next update, so this holds at every
+    /// boot until a newer release is installed or the board is flashed by cable.
+    Rejected(badge.release.Version)
+}
+
+/// What the bootloader started.
+@derive(Copy, Eq)
+pub struct BootInfo {
+    /// Version of the running firmware.
+    pub version: badge.release.Version
+    /// Number of the running OTA slot: 0 for `ota_0`, 1 for `ota_1`.
+    pub slot: u8
+    /// True when the bootloader rolled back a failed update.
+    pub rolled_back: bool
+    /// Version of the release that the bootloader rolled back, when it could be read.
+    pub rejected: Option<badge.release.Version>
+}
+
+/// What the pages ask of the hardware, and read back.
+pub service Radio {
+    /// Starts the radio, if it is not running.
+    fn on();
+    fn off();
+    /// Stops the join that « Annuler » leaves.
+    fn cancel();
+    /// `false` means the command was refused and nothing changed.
+    fn request(move command: badge.network.Command) -> bool;
+    fn status() -> badge.net_state.Status;
+    /// Takes the networks of a finished scan, written to the front of `out`, once per scan.
+    fn take_scan(mut out: [badge.networks.Network; 8]) -> Option<u64>;
+    /// The network kept in flash, known even while the radio is off.
+    fn saved() -> Option<badge.networks.Network>;
+    fn update() -> badge.network.UpdateStatus;
+    /// The release that is newer than the running firmware, if one is known.
+    fn available() -> Option<badge.release.Version>;
+    fn boot_info() -> badge.network.BootInfo;
+    /// The running image waits for its self-test.
+    fn awaiting_verdict() -> bool;
+}
+
+/// A badge that was given no radio, as in the tests of the rest.
+pub layer NoRadio: Radio {
+    fn on() {}
+    fn off() {}
+    fn cancel() {}
+    fn request(move command: badge.network.Command) -> bool { false }
+    fn status() -> badge.net_state.Status { .Unconfigured }
+    fn take_scan(mut out: [badge.networks.Network; 8]) -> Option<u64> { .None }
+    fn saved() -> Option<badge.networks.Network> { .None }
+    fn update() -> badge.network.UpdateStatus { .Idle }
+    fn available() -> Option<badge.release.Version> { .None }
+    fn boot_info() -> badge.network.BootInfo {
+        badge.network.BootInfo {
+            version: badge.release.Version { major: 0, minor: 0, patch: 0 },
+            slot: 0,
+            rolled_back: false,
+            rejected: .None,
+        }
+    }
+    fn awaiting_verdict() -> bool { false }
+}
+
+/// A connection asked for, until its result is known.
+@derive(Copy)
+pub struct Attempt {
+    pub started_ms: u64
+    /// `Connecting` has been read, so the statuses after it are this attempt's.
+    pub connecting: bool
+    /// Of the saved network, with its saved password. A typed join may take its place.
+    pub rejoin: bool
+}
+
+/// What the pages keep.
+pub struct Pages {
+    /// Networks of the last scan. Only the first `count` entries are valid.
+    pub scanned: [badge.networks.Network; 8]
+    pub count: u64 = 0
+    /// A scan is still to be accepted, or its result still to come.
+    pub wanted: bool = false
+    pub scanning: bool = false
+    /// The network picked for the password.
+    pub chosen: Option<badge.networks.Network> = .None
+    pub entry: badge.credentials.Entry
+    pub shown: bool = false
+    /// The error of the last action.
+    pub error: str = ""
+    /// The status of the update when its last command was refused.
+    pub refused: Option<badge.network.UpdateStatus> = .None
+    /// « Installer » was accepted, and the download has not started yet.
+    pub install_asked: bool = false
+    pub attempt: Option<Attempt> = .None
+}
+
+pub fn Pages.new() -> Pages {
+    Pages {
+        // Placeholders, which `take_scan` overwrites up to `count`.
+        scanned: [badge.networks.Network.empty(); 8],
+        entry: badge.credentials.Entry.new(),
+    }
+}
+
+/// What the button of the update page does.
+@derive(Copy, Eq)
+pub enum Action {
+    None
+    Check
+    Install
+    Retry
+}
+
+/// A line of the list of networks.
+@derive(Eq)
+pub struct Line {
+    pub name: str
+    pub sub: str
+    pub joined: bool
+}
+
+/// What the scene draws of the settings rows and of the pages.
+pub struct NetworkView {
+    pub wifi_row: str = ""
+    pub update_row: str = ""
+    pub lines: Vec<Line> = []
+    /// Under the title of the list.
+    pub note: str = ""
+    pub can_forget: bool = false
+    pub ssid: str = ""
+    /// Dots, unless the password is shown.
+    pub password: str = ""
+    pub shown: bool = false
+    pub password_note: str = ""
+    pub password_failed: bool = false
+    pub can_connect: bool = false
+    pub version: str = ""
+    pub headline: str = ""
+    pub detail: str = ""
+    pub failed: bool = false
+    /// Of a download.
+    pub percent: Option<u8> = .None
+    pub action: Action = Action.None
+    /// The list of networks is the way out of a missing link.
+    pub offers_networks: bool = false
+    pub installing: bool = false
+}
+
+priv fn is_network_page(screen: Option<badge.state.Screen>) -> bool {
+    match screen {
+        .Some(.Networks) | .Some(.Password) | .Some(.Update) => true
+        _ => false
+    }
+}
+
+/// The text of a radio status that is not a link.
+priv fn failure_line(failure: badge.net_state.Failure) -> str {
+    match failure {
+        .Radio => "Wi-Fi indisponible"
+        .Auth => "Mot de passe refusé"
+        .Dhcp => "Échec de connexion"
+        // The link is up.
+        .Time => ""
+    }
+}
+
+/// The link has an address.
+priv fn joined(status: badge.net_state.Status) -> bool {
+    match status {
+        .Fetching | .Ready | .Failed(.Time) => true
+        _ => false
+    }
+}
+
+priv fn same_network(saved: Option<badge.networks.Network>, network: badge.networks.Network) -> bool {
+    let .Some(kept) = saved else { return false }
+    badge.networks.same_ssid(kept, network)
+}
+
+/// Shows `page` over the exchange. The radio follows: on with the first network page, off
+/// with the last. No sound goes on there, since the pages write the flash.
+pub fn badge.state.Badge.browse(mut b: badge.state.Badge, page: Option<badge.state.Screen>) needs { badge.network.Radio } {
+    let was = is_network_page(b.browsing)
+    let is = is_network_page(page)
+    if page != .Some(.Password) {
+        b.pages.entry.clear()
+        b.pages.shown = false
+        b.pages.attempt = .None
+    }
+    b.browsing = page
+    if is && !was {
+        // A voice still awaited must not start over the page either.
+        if b.speaks() || b.sent.is_some() { b.mute() }
+        badge.network.Radio.on()
+    } else if was && !is {
+        badge.network.Radio.off()
+        b.pages.wanted = false
+        b.pages.install_asked = false
+    }
+}
+
+/// A download or what follows it: nothing may leave the page, nor put the badge to sleep.
+pub fn badge.state.Badge.installing(b: badge.state.Badge) -> bool needs { badge.network.Radio } {
+    if b.browsing != .Some(.Update) { return false }
+    match badge.network.Radio.update() {
+        .Downloading(_) | .Verifying | .Restarting => true
+        .Available(_) => b.pages.install_asked
+        _ => false
+    }
+}
+
+/// A finger on a button of a page, which counts only on `page`.
+priv fn badge.state.Badge.on_page(mut b: badge.state.Badge, now_ms: u64, page: badge.state.Screen) -> bool needs { badge.network.Radio } {
+    b.tick(now_ms)
+    b.active_ms = now_ms
+    b.screen() == page && !b.installing()
+}
+
+/// The « Wi-Fi » row of the settings.
+pub fn badge.state.Badge.open_wifi(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    if b.on_page(now_ms, .Settings) { b.list_networks() }
+}
+
+/// The « Mise à jour » row: without a network to join, the list comes first.
+pub fn badge.state.Badge.open_update(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    if !b.on_page(now_ms, .Settings) { return }
+    if badge.network.Radio.saved().is_none() && !joined(badge.network.Radio.status()) {
+        b.list_networks()
+        return
+    }
+    b.pages.refused = .None
+    b.browse(.Some(.Update))
+}
+
+/// « Réseaux » on the update page.
+pub fn badge.state.Badge.open_networks(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    if b.on_page(now_ms, .Update) { b.list_networks() }
+}
+
+priv fn badge.state.Badge.list_networks(mut b: badge.state.Badge) needs { badge.network.Radio } {
+    b.browse(.Some(.Networks))
+    b.scan()
+}
+
+/// « Actualiser ».
+pub fn badge.state.Badge.rescan(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    if b.on_page(now_ms, .Networks) { b.scan() }
+}
+
+priv fn badge.state.Badge.scan(mut b: badge.state.Badge) needs { badge.network.Radio } {
+    b.pages.error = ""
+    b.pages.wanted = true
+    b.pages.scanning = false
+    b.follow_radio(b.active_ms)
+}
+
+/// A line of the list. The saved network is joined with its saved password, unless it is
+/// connected already. Else an open one connects at once, and a protected one asks its password.
+pub fn badge.state.Badge.pick(mut b: badge.state.Badge, now_ms: u64, index: u64) needs { badge.network.Radio } {
+    if !b.on_page(now_ms, .Networks) { return }
+    if b.pages.attempt is .Some(attempt) && !attempt.rejoin { return }
+    if index >= b.pages.count { return }
+    let network = b.pages.scanned[index]
+    b.pages.error = ""
+    if same_network(badge.network.Radio.saved(), network) && network.auth is .Open | .Wpa2 | .Wpa2Wpa3 {
+        let status = badge.network.Radio.status()
+        if !joined(status) { b.rejoin(now_ms, network, status) }
+        return
+    }
+    // The join of the saved network gives way to the picked one.
+    b.pages.attempt = .None
+    match network.auth {
+        .Open => {
+            if badge.credentials.Credentials.new(network.ssid(), []) is .Some(credentials) {
+                b.join(now_ms, credentials, .Open)
+            }
+        }
+        .Wpa2 | .Wpa2Wpa3 => {
+            b.pages.chosen = .Some(network)
+            b.browse(.Some(.Password))
+        }
+        .Wpa3 | .Unsupported => { b.pages.error = "Réseau non pris en charge" }
+    }
+}
+
+/// Follows a join of the saved network, asked for unless one is under way.
+priv fn badge.state.Badge.rejoin(mut b: badge.state.Badge, now_ms: u64, network: badge.networks.Network, status: badge.net_state.Status) needs { badge.network.Radio } {
+    let under_way = status == .Connecting
+    if under_way || badge.network.Radio.request(.Rejoin) {
+        // The keyboard is for this network, if its password is refused.
+        b.pages.chosen = .Some(network)
+        b.pages.attempt = .Some(Attempt { started_ms: now_ms, connecting: under_way, rejoin: true })
+    } else {
+        b.pages.error = BUSY_TEXT
+    }
+}
+
+priv fn badge.state.Badge.join(mut b: badge.state.Badge, now_ms: u64, move credentials: badge.credentials.Credentials, auth: badge.networks.Auth) needs { badge.network.Radio } {
+    if badge.network.Radio.request(.Connect(credentials, auth)) {
+        b.pages.attempt = .Some(Attempt { started_ms: now_ms, connecting: false, rejoin: false })
+        b.pages.error = ""
+    } else {
+        b.pages.error = BUSY_TEXT
+    }
+}
+
+/// Keys reach the password only while no connection runs.
+priv fn badge.state.Badge.typing(mut b: badge.state.Badge, now_ms: u64) -> bool needs { badge.network.Radio } {
+    b.on_page(now_ms, .Password) && b.pages.attempt.is_none()
+}
+
+/// One character of the keyboard. Only printable ASCII is kept.
+pub fn badge.state.Badge.key(mut b: badge.state.Badge, now_ms: u64, text: str) needs { badge.network.Radio } {
+    if !b.typing(now_ms) || text.len() == 0 { return }
+    // The first byte of a longer character is past ASCII, which the entry refuses.
+    if b.pages.entry.push(text.byte(0)) { b.pages.error = "" }
+}
+
+pub fn badge.state.Badge.erase(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    if b.typing(now_ms) {
+        b.pages.entry.pop()
+        b.pages.error = ""
+    }
+}
+
+pub fn badge.state.Badge.toggle_shown(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    if b.on_page(now_ms, .Password) { b.pages.shown = !b.pages.shown }
+}
+
+/// « Connecter ». A refused request keeps the typed text.
+pub fn badge.state.Badge.connect(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    if !b.typing(now_ms) || !b.pages.entry.can_connect(true) { return }
+    let .Some(network) = b.pages.chosen else { return }
+    let made = badge.credentials.Credentials.new(network.ssid(), b.pages.entry.as_bytes())
+    if move made is .Some(credentials) { b.join(now_ms, credentials, network.auth) }
+}
+
+/// « Annuler » on the keyboard.
+pub fn badge.state.Badge.cancel(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    if b.on_page(now_ms, .Password) {
+        if b.pages.attempt.is_some() { badge.network.Radio.cancel() }
+        b.pages.error = ""
+        b.browse(.Some(.Networks))
+    }
+}
+
+/// « Oublier le réseau ».
+pub fn badge.state.Badge.forget_network(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    if b.on_page(now_ms, .Networks) {
+        b.pages.error = if badge.network.Radio.request(.Forget) { "" } else { BUSY_TEXT }
+    }
+}
+
+/// « Rechercher ».
+pub fn badge.state.Badge.check_update(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    if b.on_page(now_ms, .Update) { let _ = b.update_request(.CheckUpdate) }
+}
+
+/// « Installer », which writes the flash: not during a call.
+pub fn badge.state.Badge.install(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    if !b.on_page(now_ms, .Update) { return }
+    if b.call_open {
+        b.pages.error = "Attends la fin de l'appel"
+        b.pages.refused = .Some(badge.network.Radio.update())
+        return
+    }
+    b.cut_voice()
+    // A voice still to come would sound over the download.
+    b.sent = .None
+    b.pages.install_asked = b.update_request(.Install)
+}
+
+priv fn badge.state.Badge.update_request(mut b: badge.state.Badge, move command: Command) -> bool needs { badge.network.Radio } {
+    b.pages.error = ""
+    b.pages.refused = .None
+    if badge.network.Radio.request(command) { return true }
+    b.pages.error = if badge.network.Radio.status() == .Ready {
+        BUSY_TEXT
+    } else {
+        badge.ota_logic.failure_text(.NotReady)
+    }
+    b.pages.refused = .Some(badge.network.Radio.update())
+    false
+}
+
+/// Once per turn: asks the waiting scan again, takes its result, follows the connection.
+pub fn badge.state.Badge.follow_radio(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    if !is_network_page(b.browsing) { return }
+    // Accepted only until the offer goes: a later offer locks nothing.
+    if !(badge.network.Radio.update() is .Available(_)) { b.pages.install_asked = false }
+    if b.pages.wanted && !b.pages.scanning { b.pages.scanning = badge.network.Radio.request(.Scan) }
+    if badge.network.Radio.take_scan(mut b.pages.scanned) is .Some(count) {
+        b.pages.count = std.num.min(count, badge.networks.MAX_NETWORKS)
+        b.pages.wanted = false
+        b.pages.scanning = false
+    }
+    b.settle(now_ms)
+}
+
+/// The result of an attempt is a status read after `Connecting`, or a failure once
+/// `SETTLE_MS` has passed without it.
+priv fn badge.state.Badge.settle(mut b: badge.state.Badge, now_ms: u64) needs { badge.network.Radio } {
+    let status = badge.network.Radio.status()
+    let .Some(before) = b.pages.attempt else { return }
+    let attempt = before
+    attempt.connecting = attempt.connecting || status == .Connecting
+    b.pages.attempt = .Some(attempt)
+    let settled = attempt.connecting || now_ms.saturating_sub(attempt.started_ms) >= SETTLE_MS
+    if joined(status) && attempt.connecting {
+        b.pages.attempt = .None
+        b.pages.error = ""
+        if b.browsing == .Some(.Password) { b.browse(.Some(.Networks)) }
+    } else if status is .Failed(failure) && settled && failure != .Time {
+        if failure == .Auth && attempt.rejoin { b.browse(.Some(.Password)) }
+        b.pages.attempt = .None
+        b.pages.error = failure_line(failure)
+    }
+}
+
+pub fn badge.state.Badge.network_view(b: badge.state.Badge) -> NetworkView needs { badge.network.Radio } {
+    let view = NetworkView {}
+    b.write_network_view(mut view)
+    view
+}
+
+/// Writes `value` over `kept`, whose room is reused.
+priv fn set(mut kept: str, value: str) {
+    kept.clear()
+    kept.push(value)
+}
+
+/// Appends `bytes` as UTF-8, each ill-formed subsequence as U+FFFD, without a passing string:
+/// the name of the saved network is written at every turn.
+priv fn push_lossy(mut out: str, bytes: [u8]) {
+    let at: u64 = 0
+    while at < bytes.len() {
+        match try std.bytes.utf8_step(bytes, at) {
+            .Ok(width) => {
+                if (try out.push_utf8(bytes[at..at + width])) is .Err(_) { out.push("\u{FFFD}") }
+                at += width
+            }
+            .Err(_) => {
+                out.push("\u{FFFD}")
+                at += ill_formed(bytes, at)
+            }
+        }
+    }
+}
+
+/// How many bytes from `at` start a character that is cut short or goes wrong (Unicode table 3-7).
+priv fn ill_formed(bytes: [u8], at: u64) -> u64 {
+    let lead = bytes[at]
+    let wanted: u64 = if lead >= 0xc2 && lead <= 0xdf { 2 }
+        else if lead >= 0xe0 && lead <= 0xef { 3 }
+        else if lead >= 0xf0 && lead <= 0xf4 { 4 }
+        else { 1 }
+    let low: u8 = if lead == 0xe0 { 0xa0 } else if lead == 0xf0 { 0x90 } else { 0x80 }
+    let high: u8 = if lead == 0xed { 0x9f } else if lead == 0xf4 { 0x8f } else { 0xbf }
+    let n: u64 = 1
+    while n < wanted && at + n < bytes.len() {
+        let byte = bytes[at + n]
+        let fits = if n == 1 { byte >= low && byte <= high } else { byte >= 0x80 && byte <= 0xbf }
+        if !fits { break }
+        n += 1
+    }
+    n
+}
+
+priv fn signal_is_weak(rssi: i8) -> bool {
+    rssi < -78
+}
+
+/// `network_view` written over `view`, so that a turn where nothing changed allocates nothing.
+pub fn badge.state.Badge.write_network_view(b: badge.state.Badge, mut view: NetworkView) needs { badge.network.Radio } {
+    let status = badge.network.Radio.status()
+    let saved = badge.network.Radio.saved()
+    let boot = badge.network.Radio.boot_info()
+    write_wifi_row(mut view.wifi_row, status, saved)
+    write_update_row(mut view.update_row, boot, badge.network.Radio.update())
+    if b.browsing != .Some(.Networks) { view.lines.clear() }
+    view.note.clear()
+    view.can_forget = false
+    view.ssid.clear()
+    view.password.clear()
+    view.shown = false
+    view.password_note.clear()
+    view.password_failed = false
+    view.can_connect = false
+    view.version.clear()
+    view.headline.clear()
+    view.detail.clear()
+    view.failed = false
+    view.percent = .None
+    view.action = .None
+    view.offers_networks = false
+    view.installing = false
+    match b.browsing {
+        .Some(.Networks) => b.list_view(mut view, status, saved)
+        .Some(.Password) => b.password_view(mut view)
+        .Some(.Update) => b.update_view(mut view, status, boot)
+        _ => {}
+    }
+}
+
+priv fn badge.state.Badge.list_view(b: badge.state.Badge, mut view: NetworkView, status: badge.net_state.Status, saved: Option<badge.networks.Network>) {
+    view.lines.truncate(b.pages.count)
+    for i in 0..b.pages.count {
+        let network = b.pages.scanned[i]
+        let known = same_network(saved, network)
+        let linked = known && joined(status)
+        let sub: str = if linked {
+            "Connecté"
+        } else if known {
+            "Enregistré"
+        } else {
+            match network.auth {
+                .Open => "Ouvert"
+                // The signal matters only where there is a choice.
+                .Wpa2 | .Wpa2Wpa3 => if signal_is_weak(network.rssi) { "Protégé, signal faible" } else { "Protégé" }
+                .Wpa3 | .Unsupported => "Non pris en charge"
+            }
+        }
+        if i == view.lines.len() { view.lines.push(Line { name: "", sub: "", joined: false }) }
+        view.lines[i].name.clear()
+        push_lossy(mut view.lines[i].name, network.ssid())
+        set(mut view.lines[i].sub, sub)
+        view.lines[i].joined = linked
+    }
+    view.can_forget = saved.is_some()
+    if !b.pages.error.is_empty() {
+        view.note.push(b.pages.error)
+    } else if b.pages.wanted {
+        view.note.push("Recherche…")
+    } else if b.pages.attempt.is_some() || status == .Connecting {
+        view.note.push(CONNECTING)
+    } else if status is .Failed(failure) && failure != .Time {
+        view.note.push(failure_line(failure))
+    } else if b.pages.count == 0 {
+        view.note.push("Aucun réseau trouvé")
+    }
+}
+
+priv fn badge.state.Badge.password_view(b: badge.state.Badge, mut view: NetworkView) {
+    if b.pages.chosen is .Some(network) { push_lossy(mut view.ssid, network.ssid()) }
+    let typed = b.pages.entry.as_bytes()
+    for i in typed.len().saturating_sub(FIELD_CHARS)..typed.len() {
+        // The entry holds printable ASCII only.
+        let byte = typed[i]
+        if b.pages.shown && byte < 128 { view.password.push_byte(byte) } else { view.password.push("•") }
+    }
+    view.shown = b.pages.shown
+    view.can_connect = b.pages.entry.can_connect(true) && b.pages.attempt.is_none()
+    view.password_failed = !b.pages.error.is_empty()
+    if view.password_failed {
+        view.password_note.push(b.pages.error)
+    } else if b.pages.attempt.is_some() {
+        view.password_note.push(CONNECTING)
+    }
+}
+
+priv fn badge.state.Badge.update_view(b: badge.state.Badge, mut view: NetworkView, status: badge.net_state.Status, boot: BootInfo) needs { badge.network.Radio } {
+    let update = badge.network.Radio.update()
+    view.version.push("Version ")
+    boot.version.push_to(mut view.version)
+    view.installing = b.installing()
+    let pending = badge.network.Radio.awaiting_verdict()
+    let offered = badge.network.Radio.available().is_some() && !pending
+    view.action = if view.installing {
+        .None
+    } else if joined(status) && badge.ota_logic.installable(offered, stage(update), pending) {
+        if update is .Failed(_) { .Retry } else { .Install }
+    } else if joined(status) && update != .Checking {
+        .Check
+    } else {
+        .None
+    }
+    view.offers_networks = !view.installing && !joined(status)
+    match update {
+        .Checking => view.headline.push("Recherche…")
+        .UpToDate => view.headline.push("À jour")
+        .Available(version) => {
+            view.headline.push("Version ")
+            version.push_to(mut view.headline)
+            view.headline.push(" disponible")
+        }
+        .Downloading(percent) => {
+            view.percent = .Some(percent)
+            view.headline.push("Téléchargement ")
+            view.headline.push_u64(percent.to_u64())
+            view.headline.push(" %")
+        }
+        .Verifying => view.headline.push("Vérification")
+        .Restarting => view.headline.push("Installée")
+        .Rejected(version) => {
+            view.headline.push("Version ")
+            version.push_to(mut view.headline)
+            view.headline.push(" annulée")
+        }
+        .Failed(failure) => {
+            view.failed = true
+            view.headline.push(badge.ota_logic.failure_text(failure))
+        }
+        .Idle => match status {
+            .Ready => view.headline.push("Pas encore recherchée")
+            .Failed(failure) if failure != .Time => {
+                view.failed = true
+                view.headline.push(failure_line(failure))
+            }
+            _ => view.headline.push("Connexion au Wi-Fi…")
+        }
+    }
+    let detail: str = if view.installing {
+        if update == .Restarting { "Le badge redémarre." } else { "Ne débranche pas le badge." }
+    } else if boot.rolled_back {
+        "Dernière installation annulée"
+    } else {
+        ""
+    }
+    set(mut view.detail, detail)
+    if !b.pages.error.is_empty() && b.pages.refused == .Some(update) {
+        set(mut view.detail, b.pages.error)
+        view.failed = true
+    }
+}
+
+priv fn stage(update: UpdateStatus) -> badge.ota_logic.UpdateState {
+    match update {
+        .Idle => .Idle
+        .Checking => .Checking
+        .UpToDate => .UpToDate
+        .Available(_) => .Available
+        .Downloading(percent) => .Downloading(percent)
+        .Verifying => .Verifying
+        .Restarting => .Restarting
+        .Failed(failure) => .Failed(failure)
+        .Rejected(v) => .Rejected((v.major, v.minor, v.patch))
+    }
+}
+
+/// The « Wi-Fi » row of the settings.
+priv fn write_wifi_row(mut row: str, status: badge.net_state.Status, saved: Option<badge.networks.Network>) {
+    row.clear()
+    if saved is .Some(network) && joined(status) {
+        row.push("Connecté à ")
+        push_lossy(mut row, network.ssid())
+        return
+    }
+    if status == .Connecting {
+        row.push(CONNECTING)
+    } else if status is .Failed(failure) && failure != .Time {
+        row.push(failure_line(failure))
+    } else if saved is .Some(network) {
+        row.push("Enregistré : ")
+        push_lossy(mut row, network.ssid())
+    } else {
+        row.push("Aucun réseau enregistré")
+    }
+}
+
+/// The « Mise à jour » row of the settings.
+priv fn write_update_row(mut row: str, boot: BootInfo, update: UpdateStatus) {
+    row.clear()
+    row.push("Version ")
+    boot.version.push_to(mut row)
+    match update {
+        .UpToDate => row.push(", à jour")
+        .Available(newer) => {
+            row.push(", ")
+            newer.push_to(mut row)
+            row.push(" disponible")
+        }
+        _ => {}
+    }
+}

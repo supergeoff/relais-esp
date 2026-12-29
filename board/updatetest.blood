@@ -1,0 +1,21 @@
+namespace board.updatetest
+
+// Entrée `board.updatetest.main` du programme d'essai chip/updatetest.blood.
+
+@export("chip_selftest") pub fn chip_updatetest(unused: u32) needs { chip.Chip } {
+    let _ = unused
+    chip.updatetest.run(true)
+}
+
+pub fn main() -> u8 {
+    provide { chip.Chip, chip.Radio } {
+        chip_updatetest(0)
+        // `main` n'est jamais exécuté : il enracine les entrées que le noyau et le matériel appellent.
+        board.network_task(0)
+        board.kernel_roots()
+        board.wifi_roots()
+        board.crypto_roots()
+        board.wpa_roots()
+    }
+    0
+}

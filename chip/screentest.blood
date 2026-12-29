@@ -1,0 +1,145 @@
+namespace chip.screentest
+
+// Programme d'essai de l'écran, du tactile et des boutons : lié seulement quand l'entrée de la
+// construction est `board.screentest.main`. Il affiche un motif connu puis dit ce qu'il reçoit ;
+// BOOT éteint, endort puis rallume la dalle ; PWR renvoie un carré blanc.
+
+const RUN_US: u64 = 9000000
+const WHITE: u16 = 0xffff
+
+/// Dégradés qui ne se confondent ni par miroir ni par rotation, et un coin blanc en haut à gauche.
+fn color(x: u64, y: u64) -> u16 {
+    if x < 40 && y < 20 { return WHITE }
+    ((((x >> 4) & 31) << 11) | (((y >> 3) & 63) << 5) | ((x ^ y) & 31)).to_u16()
+}
+
+fn pattern() -> Vec<u16> {
+    let frame: Vec<u16> = Vec.with_capacity(217156)
+    for y in 0..466u64 {
+        for x in 0..466u64 { frame.push(color(x, y)) }
+    }
+    frame
+}
+
+fn line(name: str, value: u64) needs { chip.Chip } {
+    chip.kernel.say("essai: ")
+    chip.kernel.say(name)
+    chip.kernel.say(" ")
+    chip.kernel.say_num(value)
+    chip.kernel.say("\n")
+}
+
+fn say_touch(event: badge.touch.Event) needs { chip.Chip } {
+    let (name, x, y) = match event {
+        badge.touch.Event.Press(x, y) => ("appui", x, y),
+        badge.touch.Event.Move(x, y) => ("glisse", x, y),
+        badge.touch.Event.Release(x, y) => ("lache", x, y),
+        badge.touch.Event.Cancel => ("annule", 0u16, 0u16),
+    }
+    chip.kernel.say("essai: tactile ")
+    chip.kernel.say(name)
+    chip.kernel.say(" ")
+    chip.kernel.say_num(x.to_u64())
+    chip.kernel.say(" ")
+    chip.kernel.say_num(y.to_u64())
+    chip.kernel.say("\n")
+}
+
+fn send_frame(screen: chip.screen.Screen, frame: [u16]) needs { chip.Chip, chip.screen.Panel } fails { chip.screen.ScreenError } {
+    let start = chip.kernel.now_us()
+    screen.write_area(0, 0, chip.screen.WIDTH, chip.screen.HEIGHT, frame)?
+    screen.wait()?
+    line("image envoyee en us", chip.kernel.now_us() - start)
+}
+
+/// Extinction puis rallumage comme la veille légère : l'image part dalle éteinte.
+fn rest(screen: chip.screen.Screen, frame: [u16]) needs { chip.Chip, chip.screen.Panel } fails { chip.screen.ScreenError } {
+    screen.display_off()?
+    screen.sleep_in()?
+    chip.kernel.say("essai: dalle endormie\n")
+    chip.kernel.sleep_ms(200)
+    screen.sleep_out()?
+    send_frame(screen, frame)?
+    screen.display_on()?
+    chip.kernel.say("essai: dalle rallumee\n")
+}
+
+fn square(screen: chip.screen.Screen) needs { chip.screen.Panel } fails { chip.screen.ScreenError } {
+    // La luminosité baisse puis revient, pour la voir sur la carte et dans la suite des commandes.
+    screen.set_brightness(64)?
+    screen.set_brightness(chip.screen.BRIGHTNESS)?
+    let white: [u16; 64] = [WHITE; 64]
+    screen.write_area(200, 300, 8, 8, white)?
+    screen.wait()?
+}
+
+fn follow(screen: chip.screen.Screen, frame: [u16], buttons: u32, touch: u32) needs { chip.Chip, chip.screen.Panel } fails { chip.screen.ScreenError } {
+    let end = chip.kernel.now_us() + RUN_US
+    while chip.kernel.now_us() < end {
+        while chip.touch.next(touch, 0) is .Some(event) { say_touch(event) }
+        if chip.buttons.next(buttons, 0) is .Some((key, at)) {
+            line(if key == .Boot { "appui BOOT a ms" } else { "appui PWR a ms" }, at)
+            if key == .Boot { rest(screen, frame)? } else { square(screen)? }
+        }
+        chip.kernel.sleep_ms(2)
+    }
+}
+
+/// Une adresse absente échoue par NACK et laisse le bus utilisable : l'AXP2101 rend son identifiant.
+fn probe_bus(bus: u32) needs { chip.Chip } {
+    provide { chip.i2c.Bus.Live(bus) } {
+        let register: [u8; 1] = [3]
+        let id: [u8; 1] = [0]
+        let absent = try {
+            chip.i2c.Bus.write(0x11, register)?
+            "aucune erreur"
+        } catch { e => e.name() }
+        chip.kernel.say("essai: adresse absente ")
+        chip.kernel.say(absent)
+        chip.kernel.say("\n")
+        try {
+            chip.i2c.Bus.write_read(0x34, register, mut id)?
+            line("identifiant AXP2101", id[0].to_u64())
+        } catch {
+            e => {
+                chip.kernel.say("essai: AXP2101 ")
+                chip.kernel.say(e.name())
+                chip.kernel.say("\n")
+            }
+        }
+    }
+}
+
+fn run(block: u32, buttons: u32, gpio: u32) needs { chip.Chip } {
+    let Some(bus) = chip.i2c.open() else { return }
+    probe_bus(bus)
+    let Some(touch) = chip.touch.start(bus, gpio) else { return }
+    let frame = pattern()
+    provide { chip.screen.Panel.Qspi(block) } {
+        let screen = chip.screen.Screen.new()
+        try {
+            screen.init()?
+            chip.kernel.say("essai: dalle prete\n")
+            send_frame(screen, frame)?
+            follow(screen, frame, buttons, touch)?
+        } catch {
+            e => {
+                chip.kernel.say("essai: ECHEC ecran ")
+                chip.kernel.say(e.name())
+                chip.kernel.say("\n")
+            }
+        }
+    }
+}
+
+pub fn chip_screentest(unused: u32) needs { chip.Chip } {
+    let _ = unused
+    // Les boutons d'abord : un appui pendant l'initialisation de la dalle attend dans la file.
+    if chip.gpio.open() is .Some(gpio) {
+        if chip.buttons.start(gpio) is .Some(buttons) {
+            if chip.screen.open() is .Some(block) { run(block, buttons, gpio) }
+        }
+    }
+    chip.kernel.say("essai: fin\n")
+    while chip.kernel.now_us() != 0 { chip.kernel.sleep_ms(1000) }
+}
