@@ -10,7 +10,7 @@ Ce dépôt contient le firmware d'un badge vocal sur la carte Waveshare ESP32-S3
 | `scene/` | Écrans, moteur de dessin, lettres, tactile et défilement |
 | `flash/`, `net/`, `ble/`, `aes/` | Écritures en flash, réseau et mise à jour, hôte Bluetooth, chiffrement AES |
 | `chip/`, `board/` | Démarrage, noyau, pilotes et radio, puis les images qui les assemblent |
-| `sim/` | Simulateur web : téléphone fictif, relais, serveur de la page |
+| `sim/`, `web/` | Simulateur web : téléphone fictif, relais, serveur de la page, puis le programme qui le lance |
 | `tool/` | Construction du firmware, émulateur, publication, contrôles, sons |
 | `bench/` | Banc d'équivalence avec la version Rust et parcours dans Chromium |
 | `ui/stack-ui/` | Copie des styles et de la police de Stack UI |
