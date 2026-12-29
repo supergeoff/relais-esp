@@ -184,6 +184,7 @@ priv fn tool_binary() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } 
         let cmd = std.sys.command(blood)
         for a in ["build", "tool.main", "-o"] { std.sys.arg(mut cmd, a) }
         std.sys.arg(mut cmd, binary)
+        cmd.env = .Some(tool.blood_env())
         let done = finish(move cmd)?
         if done.code != 0 { fail std.sys.io(std.sys.IoKind.Invalid, "construction de l'outil : ${done.stderr}") }
     }
