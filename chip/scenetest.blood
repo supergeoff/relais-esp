@@ -118,6 +118,29 @@ fn scrolled(name: str, letters: [u8], mut shown: scene.Scene, move state: badge.
     }
 }
 
+/// Le défilement tel que la boucle du badge l'affiche, dalle comprise. L'image gardée doit rester celle
+/// d'un dessin complet.
+fn streamed(name: str, letters: [u8], block: u32, move state: badge.screen.State) needs { chip.Chip } {
+    let .Some(shown) = scene.Scene.new(letters) else { return }
+    let host = std.sync.Mutex.new(scene.Host.new(move shown))
+    provide { chip.screen.Panel.Qspi(block) } {
+        let screen = chip.screen.Screen.new()
+        if (try screen.init()) is .Err(e) { chip.app.say_screen(e, "panel initialization") }
+        let d = chip.app.Display { screen, frame: Vec.filled(SIDE * SIDE, 0u16) }
+        if (try d.draw(host, letters, mut state, true, 2000)) is .Err(e) { chip.app.say_screen(e, "frame transfer") }
+        let from = chip.kernel.now_us()
+        for i in 1..21 {
+            state.scroll -= 17.5
+            if (try d.draw(host, letters, mut state, false, 2000 + 16 * i)) is .Err(e) { chip.app.say_screen(e, "frame transfer") }
+        }
+        line("$name, 20 images en us", chip.kernel.now_us() - from)
+        let whole: Vec<u16> = Vec.filled(SIDE * SIDE, 0u16)
+        host.with { mut h => h.scene.draw(letters, scene.SCREEN, mut whole.items.slice_mut(0, SIDE * SIDE), SIDE) }
+        expect("image $name", frame_digest(d.frame.view_of()), frame_digest(whole.view_of()))
+    }
+    let _ = host.into_inner()
+}
+
 pub fn run(letters: [u8], alert: [u8], cancelled: [u8], open: [u8], sent: [u8]) needs { chip.Chip } {
     let data = chip.assets.Assets { letters, alert, cancelled, open, sent }
     line("pile restante", chip.kernel.stack_left())
@@ -153,6 +176,10 @@ pub fn run(letters: [u8], alert: [u8], cancelled: [u8], open: [u8], sent: [u8]) 
         step("page", data.letters, mut shown, mut state, 1500)
     }
     scrolled("reponse", data.letters, mut shown, answer_state(), mut frame)
+    if chip.screen.open() is .Some(block) {
+        streamed("liste defilee", data.letters, block, list_state())
+        streamed("reponse defilee", data.letters, block, answer_state())
+    }
     chip.kernel.say("scene: fin\n")
 }
 
