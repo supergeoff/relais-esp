@@ -52,10 +52,10 @@ L'accueil affiche le nombre de demandes en attente, et elles sont en tête de la
 
 ## Installer
 
-Le projet est figé sur Blood 0.0.25. Installez Blood avec l'installateur décrit dans [son dépôt](https://github.com/anomalyco/blood), puis la version du projet :
+Le projet est figé sur Blood 0.0.26. Installez Blood avec l'installateur décrit dans [son dépôt](https://github.com/anomalyco/blood), puis la version du projet :
 
 ```
-blood toolchain install 0.0.25
+blood toolchain install 0.0.26
 ```
 
 Sur un clone neuf, récupérez les paquets **avant toute autre commande**, depuis la racine du dépôt :
