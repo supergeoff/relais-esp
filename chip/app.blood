@@ -381,7 +381,7 @@ fn Display.new(move screen: chip.screen.Screen) -> Display {
 
 /// Lignes dessinées à la fois pendant que les précédentes partent. Plus hautes, l'envoi commence plus
 /// tard ; plus basses, chaque élément est repris plus souvent.
-const STRIP: i32 = 32
+const STRIP: i32 = 64
 
 /// Les lignes à envoyer pour ces zones, premières et fin, paires comme la dalle le demande.
 fn rows(areas: [scene.Area]) -> (i32, i32) {
