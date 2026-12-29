@@ -672,7 +672,7 @@ priv fn web(mut f: Fixture, c: bench.case.Case) -> Option<str>
     for a in args { argv.push(a.clone()) }
     let done = finish(start(f, "${f.tmp}/repo/scripts/web.sh", argv.view_of(), f.tmp))?
 
-    let call: Vec<str> = ["blood", "run", "sim.main", "--"]
+    let call: Vec<str> = ["blood", "run", "web.main", "--"]
     for a in args { call.push(a.clone()) }
     let made: Vec<std.json.Value> = []
     for found in calls(f) { made.push(texts(found.view_of())) }

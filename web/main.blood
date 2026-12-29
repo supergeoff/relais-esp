@@ -1,0 +1,28 @@
+/// The simulator of the badge: `blood run web.main`, from the root of the repository, serves its
+/// page on http://127.0.0.1:8765/ (localhost, which browsers require for the microphone).
+/// `-- --build` only builds it.
+namespace web
+
+const PORT: u16 = 8765
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        // The relay is reached in clear, on this machine.
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "--build" { return 0 }
+        let .Some(why) = sim.launch(PORT) else { return 0 }
+        std.sys.Stdio.eprintln(why)
+        1
+    }
+}

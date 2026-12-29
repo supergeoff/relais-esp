@@ -6,5 +6,6 @@ Package {
     deps: [
         Dep { name: "aes" }
         Dep { name: "chip", allow_ffi: true, caps: [.Fs, .Net] }
+        Dep { name: "net", caps: [.Fs, .Net] }
     ]
 }

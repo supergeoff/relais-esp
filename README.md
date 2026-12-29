@@ -79,7 +79,7 @@ blood check
 blood lint
 blood test
 blood build
-blood build sim.main -o build/sim-server
+blood build web.main -o build/sim-server
 blood build bench.main -o build/banc
 blood run tool.main -- firmware
 ```
