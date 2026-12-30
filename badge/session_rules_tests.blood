@@ -1,0 +1,154 @@
+namespace badge.session
+
+/// A verdict in a line: the size of the proof, or the rule and the shortest way to break it.
+priv fn told(proof: verify.Proof<Deed>) -> str {
+    match proof {
+        .Proved { stats: .Graph { states, edges, depth, .. } } => "proved: $states states, $edges edges, depth $depth"
+        .Violated { id, witness, .. } => {
+            let out = "${id.text()}:"
+            match witness {
+                .Trace { steps, .. } => for a in steps { out.push(" ${deed_name(a)}") }
+                .Edge { steps, .. } => for a in steps { out.push(" ${deed_name(a)}") }
+                _ => {}
+            }
+            out
+        }
+        .Bounded { states, .. } => "bounded: $states states"
+        .Unknown { detail, .. } => "unknown: $detail"
+        _ => "other"
+    }
+}
+
+/// Everything at once is too large: each set mixes what may meet.
+priv const VOICES: u8 = TWO_TAKES | REFUSALS
+priv const ANSWERS: u8 = TWO_TAKES | DICTATED
+priv const LATE: u8 = CHOICES | LETTERS
+priv const CUT_CHOICES: u8 = CHOICES | NOTES | REFUSALS
+priv const FORGOTTEN: u8 = CHOICES | NOTES | FORGETS
+
+/// The rules asked for, then with those beyond them.
+priv const ASKED: u16 = 2 | 4 | 8 | 16 | 32 | 64
+priv const EVERY: u16 = ASKED | 128 | 256
+
+priv fn air(flaws: u32, rules: u16, cast: u8) -> verify.Spec<Air, Talk, Deed, verify.Exact<Air, Talk>> {
+    verify.spec<Air, Talk, Deed>(Air { flaws, rules, cast })
+}
+
+test "session rules: the session as it is written keeps every rule while no phone is forgotten" {
+    for cast in [VOICES, ANSWERS, LATE, CUT_CHOICES] { let _ = air(BUILT, ASKED, cast).explore(.{ name: "session" }) }
+}
+
+test "session rules: when a phone is forgotten it keeps a, c, d and f" {
+    let _ = air(BUILT, 2 | 8 | 16 | 64, FORGOTTEN).explore(.{ name: "session" })
+}
+
+test "session rules: without its three flaws it keeps every rule" {
+    for cast in [VOICES, ANSWERS, LATE, CUT_CHOICES, FORGOTTEN] { let _ = air(0, EVERY, cast).explore(.{ name: "session" }) }
+}
+
+/// By the shortest way to each.
+test "session rules: how the session breaks its rules" {
+    for (rule, cast, way) in [
+        (Rule.E, FORGOTTEN, "e: forget start-0 close")
+        (Rule.B, FORGOTTEN, "b: forget start-0 close voice-0 subscribe finish say-hello hear begin")
+        (Rule.Named, ANSWERS, "named: subscribe say-hello hear say-linked hear dictate-0 send-0 dictate-1 close")
+        (Rule.Nested, ANSWERS, "nested: start-0 send-0 subscribe finish say-hello hear begin finish say-linked hear dictate-1 drop-0 begin finish")
+    ] {
+        let found = told(air(BUILT, rule_bit(rule), cast).try_explore(.{ name: "session" }).verdict)
+        assert found == "session rule custom:$way"
+    }
+}
+
+/// Every step of the model, played on the real session from its start, ends in the same state.
+priv fn conforms(cast: u8) needs { std.test.Asserts } {
+    let sp = air(BUILT, 0, cast)
+    let space = sp.explore(.{ name: "session" })
+    let real = Wire.new(Air { flaws: BUILT, rules: 0, cast })
+    sp.conform(space, mut real, .{ name: "session" })
+}
+
+test "session rules: the model is the real session, with two takes and refusals" { conforms(VOICES) }
+test "session rules: the model is the real session, with dictated answers" { conforms(DICTATED | REFUSALS) }
+test "session rules: the model is the real session, with late letters" { conforms(LATE) }
+test "session rules: the model is the real session, with a forgotten phone" { conforms(FORGETS) }
+
+test "session rules: the real session is not the one without flaws" {
+    let sp = air(0, 0, FORGETS)
+    let space = sp.explore(.{ name: "session" })
+    let real = Wire.new(Air { flaws: 0, rules: 0, cast: FORGETS })
+    assert sp.try_conform(space, mut real, .{ name: "session" }) is .Violated { .. }
+}
+
+/// The session without flaws but one, judged by one rule.
+priv fn caught(name: str, flaw: u32, rule: Rule, cast: u8) -> verify.BreakVerdict {
+    let proof = air(flaw, rule_bit(rule), cast).try_explore(.{ name: "session" }).verdict
+    verify.breaks(name, proof, op: .Some("rule"), kind: .Some(.Custom(rule_name(rule))))
+}
+
+test "session rules: each rule catches its mutants" {
+    verify.assert_all_break([
+        caught("nothing waits for the hello", NO_GATE, .A, LATE)
+        caught("any hello opens", ANY_HELLO, .A, LATE)
+        caught("a message before the hello counts", DEAF_TO_HELLO, .A, LATE)
+        caught("voice after the send", LOSS_KEEPS_VOICE | LATE_VOICE, .B, VOICES)
+        caught("voice goes on after a loss", LOSS_KEEPS_VOICE, .B, VOICES)
+        caught("a forget held against the next link", FORGOTTEN_OFFLINE, .B, FORGOTTEN)
+        caught("a decision waits for the next link", CHOICE_WAITS, .C, LATE)
+        caught("a cut decision leaves again", CHOICE_AGAIN, .C, CUT_CHOICES)
+        caught("a letter of an earlier link counts", OLD_LETTER, .D, LATE)
+        caught("a half letter outlives its link", OLD_HALF, .D, LATE)
+        caught("a loss without a word", MUTE_LOSS, .E, VOICES)
+        caught("a forgotten take without a word", FORGOTTEN_OFFLINE, .E, FORGOTTEN)
+        caught("forgetting keeps the queue", FORGET_KEEPS, .F, FORGOTTEN)
+        caught("the end of a forgotten link keeps the queue", FORGET_KEEPS_LATER, .F, FORGOTTEN)
+        caught("one loss for two", ONE_LOSS, .Named, ANSWERS)
+        caught("a discard goes last", DISCARD_LAST, .Nested, ANSWERS)
+    ])
+}
+
+test "session rules: the situations that matter happen" {
+    let rt = verify.ReachTracker.new()
+    for cast in [VOICES, ANSWERS, LATE, FORGOTTEN] {
+        let space = air(BUILT, 0, cast).explore(.{ name: "session" })
+        for i in 0..space.states_len() {
+            let .Some(s) = space.get_cloned(i) else { continue }
+            if cast == VOICES {
+                let _ = rt.sometimes("a refused block of voice", s.under is .Voice(_, _))
+                let _ = rt.sometimes("two takes wait whole", queued(s, .Start(0)) && queued(s, .Send(0)) && queued(s, .Send(1)))
+                let _ = rt.sometimes("a lost take is to be discarded on the next link", s.zero.named && s.queue[0] == .Discard(0) && s.ready)
+                let _ = rt.sometimes("a take is with the phone before the badge knows the link", s.sent && !s.heard)
+            } else if cast == ANSWERS {
+                let _ = rt.sometimes("a dictated answer waits behind another take", queued(s, .Send(0)) && queued(s, .Dictate(1)))
+            } else if cast == LATE {
+                let _ = rt.sometimes("a hello of an earlier link waits", s.link && s.letter is .Some(l) && l.stale && l.says == .Hello)
+                let _ = rt.sometimes("half a letter waits", s.half && s.link)
+                let _ = rt.sometimes("a decision is partly out", s.under == .Choice)
+            } else {
+                let _ = rt.sometimes("a phone is forgotten in the middle of a take", s.zero.old && s.zero.stage == .Open && s.link)
+                let _ = rt.sometimes("the next phone hears a whole take", !s.forgotten && s.zero.there && !s.zero.old)
+            }
+        }
+    }
+    rt.assert_all()
+}
+
+/// Why `Named` and `Nested` do not reach the user: a second take would have to be dictated while the
+/// badge waits for the answer to the first, and the alerts stay hidden then.
+test "session rules: the badge dictates no answer while it waits for another" {
+    provide { badge.network.NoRadio } {
+        let b = bonded()
+        b.phone(0, .Link(true))
+        b.button(100, .Pwr)
+        b.level(200, 0.5)
+        b.button(300, .Pwr)
+        let ask: badge.messages.Ask = .Question { index: 0, count: 1, text: "q", choices: [], other: true }
+        b.phone(400, .Alert(badge.messages.Alert { id: "a", title: "x", sound: false, ask }))
+        b.gesture(2_000, .Tap(1, 1), badge.browse.ScrollEdge { top: true, bottom: true })
+        assert b.screen() == .Working
+        while b.take_effect() is .Some(_) {}
+        b.button(3_000, .Pwr)
+        let said: Vec<Sent> = []
+        while b.take_effect() is .Some(effect) { if effect is .Phone(message) { said.push(text(message)) } }
+        assert said == [text(.Start(2))]
+    }
+}
