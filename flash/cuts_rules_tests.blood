@@ -1,0 +1,322 @@
+//! The rules of the records under generated runs: saves, erasures and starts, any of them cut at any
+//! byte, one after the other. `records_tests` cuts one operation at a time; here a cut also meets
+//! what an earlier one left, and the repair of a start is cut too.
+//!
+//! These runs are samples: they prove nothing, they look for a way to break a rule.
+namespace flash.records
+
+/// What the badge keeps of its phone. Each phone is another one, so an older value shows.
+@derive(Copy, Eq)
+priv enum Held { Nothing { beep: bool }, Phone(u8) }
+
+/// What the flash holds: the phone, and the number of the network, 0 without one.
+@derive(Copy, Eq)
+priv struct Kept { phone: Held, network: u8 }
+
+@derive(Copy, Eq)
+priv enum Act { Save(u8), Network(u8), ForgetNetwork, ForgetPhone, Start }
+
+/// The cuts that the runs met.
+priv struct Seen {
+    save_old: std.cell.Cell<bool>
+    forget_old: std.cell.Cell<bool>
+    forget_none: std.cell.Cell<bool>
+    repair: std.cell.Cell<bool>
+}
+
+priv fn nothing_seen() -> Seen {
+    Seen { save_old: std.cell.Cell.new(false), forget_old: std.cell.Cell.new(false),
+        forget_none: std.cell.Cell.new(false), repair: std.cell.Cell.new(false) }
+}
+
+fn Seen.note(seen: Seen, act: Act, changed: bool) {
+    match act {
+        .Save(_) => if !changed { seen.save_old.set(true) }
+        .ForgetPhone => if changed { seen.forget_none.set(true) } else { seen.forget_old.set(true) }
+        // A start writes only to repair.
+        .Start => seen.repair.set(true)
+        _ => {}
+    }
+}
+
+/// How an operation is done: as the badge does, or by a wrong way that a rule must catch.
+@derive(Copy, Eq)
+priv enum Way { Built, EraseAlone, RemoveThenSave, LoseNetwork }
+
+/// Of any size, up to ten titles.
+priv fn phone(n: u8) -> badge.memory.Memory {
+    let titles: Vec<str> = []
+    for i in 0..n.to_u32() % 11 {
+        let title = "title-$n-$i-"
+        for _ in 0..45 { title.push("x") }
+        titles.push(title)
+    }
+    badge.memory.Memory { bond: .Some([n; 40]), notes: badge.memory.Notes { phone_name: "phone-$n", beep: n % 2 == 0, titles } }
+}
+
+priv fn content(held: Held) -> badge.memory.Memory {
+    match held {
+        .Nothing { beep } => erased(beep)
+        .Phone(n) => phone(n)
+    }
+}
+
+priv fn network(n: u8) -> badge.credentials.Credentials {
+    let name = "net-$n"
+    let .Some(found) = badge.credentials.Credentials.new(std.bytes.of_str(name), std.bytes.of_str("password1")) else { return wifi() }
+    move found
+}
+
+priv fn records_of(chip: flash.Memory) -> Records {
+    let log: Vec<str> = []
+    let .Some(found) = open(0, chip.bytes().len().to_u32(), mut log) else { return records() }
+    move found
+}
+
+/// A chip that stays without power once it is cut, until the next start: `flash.Memory` alone takes
+/// the writes again right after the one that it cuts.
+layer Unpowered(chip: view flash.Memory, off: view std.cell.Cell<bool>): flash.Flash {
+    fn read_size() -> u32 { provide { flash.Flash.Memory(chip) } { flash.Flash.read_size() } }
+    fn read(at: u32, len: u32) -> Vec<u8> fails { flash.Fault } {
+        if off.get() { fail flash.Fault {} }
+        provide { flash.Flash.Memory(chip) } { flash.Flash.read(at, len)? }
+    }
+    fn write(at: u32, data: [u8]) fails { flash.Fault } {
+        if off.get() { fail flash.Fault {} }
+        provide { flash.Flash.Memory(chip) } {
+            try { flash.Flash.write(at, data)? } catch { flash.Fault {} => {
+                off.set(true)
+                fail flash.Fault {}
+            } }
+        }
+    }
+    fn erase(from: u32, to: u32) fails { flash.Fault } {
+        if off.get() { fail flash.Fault {} }
+        provide { flash.Flash.Memory(chip) } {
+            try { flash.Flash.erase(from, to)? } catch { flash.Fault {} => {
+                off.set(true)
+                fail flash.Fault {}
+            } }
+        }
+    }
+}
+
+/// One operation of the badge. Whether it succeeded.
+priv fn run(chip: flash.Memory, act: Act, way: Way) -> bool {
+    let r = records_of(chip)
+    let done = true
+    let off = std.cell.Cell.new(false)
+    provide { Unpowered(chip, off) } {
+        match act {
+            .Save(n) => {
+                if way == .RemoveThenSave { let _ = remove(mut r, "remove", MEMORY) }
+                done = save_memory(mut r, phone(n))
+            }
+            .Network(n) => {
+                if way == .LoseNetwork { let _ = try r.map.erase_all() }
+                done = save_wifi(mut r, network(n))
+            }
+            .ForgetNetwork => done = forget_wifi(mut r)
+            .ForgetPhone => {
+                if way == .EraseAlone {
+                    let beep = load_memory(mut r).notes.beep
+                    let kept = load_wifi(mut r)
+                    let _ = try r.map.erase_all()
+                    if kept is .Some(credentials) { let _ = save_wifi(mut r, credentials) }
+                    done = save_memory(mut r, erased(beep))
+                } else {
+                    done = erase_phone(mut r)
+                }
+            }
+            .Start => {
+                let _ = load_memory(mut r)
+                let _ = load_wifi(mut r)
+            }
+        }
+    }
+    done
+}
+
+/// What the badge would read, on a copy: reading may repair.
+priv fn read_back(chip: flash.Memory, read_size: u32, candidates: [Kept]) -> Option<Kept> {
+    let copy = flash.Memory.new(chip.bytes().len(), read_size)
+    copy.poke(0, chip.bytes())
+    let r = records_of(copy)
+    let memory = badge.memory.Memory.default()
+    let name = ""
+    provide { flash.Flash.Memory(copy) } {
+        memory = load_memory(mut r)
+        name = name_of(load_wifi(mut r))
+    }
+    for kept in candidates {
+        let wanted = if kept.network == 0 { "-" } else { "net-${kept.network}" }
+        if memory == content(kept.phone) && name == wanted { return .Some(kept) }
+    }
+    .None
+}
+
+/// What may be read after `act`: whole, one value; cut, the old one or the new one. Forgetting the
+/// phone may also lose the network, and leave no setting.
+priv fn allowed(old: Kept, act: Act, whole: bool) -> Vec<Kept> {
+    let new = match act {
+        .Save(n) => Kept { phone: .Phone(n), ..old }
+        .Network(n) => Kept { network: n, ..old }
+        .ForgetNetwork => Kept { network: 0, ..old }
+        .ForgetPhone => Kept { phone: .Nothing { beep: content(old.phone).notes.beep }, ..old }
+        .Start => old
+    }
+    if whole { return [new] }
+    let out = [old, new]
+    if act == .ForgetPhone {
+        for phone in [old.phone, new.phone, Held.Nothing { beep: true }] {
+            out.push(Kept { phone, network: old.network })
+            out.push(Kept { phone, network: 0 })
+        }
+    }
+    out
+}
+
+priv fn act_name(act: Act) -> str {
+    match act { .Save(n) => "save-$n", .Network(n) => "network-$n", .ForgetNetwork => "forget-network", .ForgetPhone => "forget-phone", .Start => "start" }
+}
+
+/// Bytes until the cut: often in the first header, or in a record, sometimes across pages.
+priv fn drawn_cut(mut t: std.Tape, size: u64) -> Option<u64> {
+    match t.pick(5) {
+        0 => .None
+        1 => .Some(t.uint_span(0, 24))
+        2 => .Some(t.uint_span(0, 800))
+        3 => .Some(t.uint_span(0, 5_000))
+        _ => .Some(t.uint_span(0, size))
+    }
+}
+
+/// A run drawn from the tape. Whether every reading was allowed. A run ends on a phone half forgotten:
+/// what comes after it breaks the rules, as `cuts_broken_tests` shows. `beyond` goes on.
+priv fn holds_up(mut t: std.Tape, way: Way, beyond: bool, seen: view Seen) -> bool {
+    let read_size: u32 = if t.bool() { 1 } else { 4 }
+    // Six pages as on the badge, or three, that turn more often.
+    let size: u64 = if t.bool() { 24_576 } else { 12_288 }
+    let chip = flash.Memory.new(size, read_size)
+    if !run(chip, .Network(1), .Built) { return false }
+    let next: u8 = 1
+    let kept = Kept { phone: .Nothing { beep: true }, network: 1 }
+    for _ in 0..t.uint_span(0, 45) {
+        if !run(chip, .Save(next), .Built) { return false }
+        kept.phone = .Phone(next)
+        next += 1
+    }
+    for _ in 0..t.uint_span(1, 8) {
+        let act: Act = match t.pick(9) { 0 | 1 | 2 => .Save(next), 3 => .Network(next), 4 => .ForgetNetwork, 5 | 6 => .Start, _ => .ForgetPhone }
+        next += 1
+        let cut = drawn_cut(mut t, size)
+        if cut is .Some(after) { chip.cut_after(after) }
+        let done = run(chip, act, way)
+        let whole = chip.restore() || cut.is_none()
+        if t.tracing { t.show(act_name(act), if whole { "whole" } else { "cut after ${cut.unwrap_or(0)}" }) }
+        if whole && !done { return false }
+        let .Some(now) = read_back(chip, read_size, allowed(kept, act, whole)) else { return false }
+        if !whole { seen.note(act, now != kept) }
+        kept = now
+        if act == .ForgetPhone && !whole && !beyond { break }
+    }
+    true
+}
+
+/// The phone is forgotten once the pages have turned, so that the newest record may lie before the
+/// older ones, and the power goes anywhere.
+priv fn forget_cut(mut t: std.Tape, way: Way) -> bool {
+    let read_size: u32 = if t.bool() { 1 } else { 4 }
+    let size: u64 = if t.bool() { 24_576 } else { 12_288 }
+    let chip = flash.Memory.new(size, read_size)
+    if !run(chip, .Network(1), .Built) { return false }
+    let saves = t.uint_span(1, 100).to_u8()
+    for n in 1..=saves { if !run(chip, .Save(n), .Built) { return false } }
+    chip.cut_after(t.uint_span(0, size))
+    let _ = run(chip, .ForgetPhone, way)
+    let whole = chip.restore()
+    read_back(chip, read_size, allowed(Kept { phone: .Phone(saves), network: 1 }, .ForgetPhone, whole)).is_some()
+}
+
+/// A save that turns a page is cut, then the repair of the next start is cut, then all works.
+priv fn repair_cut(mut t: std.Tape, seen: view Seen) -> bool {
+    let read_size: u32 = if t.bool() { 1 } else { 4 }
+    let chip = flash.Memory.new(if t.bool() { 24_576 } else { 12_288 }, read_size)
+    if !run(chip, .Network(1), .Built) { return false }
+    let kept = Kept { phone: .Nothing { beep: true }, network: 1 }
+    let next: u8 = 1
+    // Until the page that is written is full, then a few more turns.
+    let turns = t.uint_span(0, 3)
+    loop {
+        let before = chip.bytes()
+        if !run(chip, .Save(next), .Built) { return false }
+        kept.phone = .Phone(next)
+        next += 1
+        if !cleared(before, chip.bytes()) { continue }
+        if turns == 0 {
+            chip.poke(0, before)
+            kept.phone = .Phone(next - 2)
+            next -= 1
+            break
+        }
+        turns -= 1
+    }
+    for (act, reach) in [(Act.Save(next), 6_500u64), (.Start, 5_000), (.Start, 5_000), (.Save(next + 1), 0), (.Save(next + 2), 0)] {
+        // Often while the items are copied.
+        let after = if reach == 0 { 0 } else if t.bool() { t.uint_span(0, 200) } else { t.uint_span(0, reach) }
+        if reach > 0 { chip.cut_after(after) }
+        let done = run(chip, act, .Built)
+        let whole = chip.restore() || reach == 0
+        if t.tracing { t.show(act_name(act), if whole { "whole" } else { "cut after $after" }) }
+        if whole && !done { return false }
+        let .Some(now) = read_back(chip, read_size, allowed(kept, act, whole)) else { return false }
+        if !whole { seen.note(act, now != kept) }
+        kept = now
+    }
+    true
+}
+
+/// Whether a page was erased between these two.
+priv fn cleared(before: [u8], now: [u8]) -> bool {
+    for i in 0..now.len() { if now[i] == 0xff && before[i] != 0xff { return true } }
+    false
+}
+
+test "flash rules: generated runs keep both rules" {
+    let seen = nothing_seen()
+    verify.property(.{ name: "cuts", seed: 1, trials: 250 }) { mut t => holds_up(mut t, .Built, false, seen) }
+    let rt = verify.ReachTracker.new()
+    let _ = rt.sometimes("a cut save leaves the old phone", seen.save_old.get())
+    let _ = rt.sometimes("a cut forget leaves the phone", seen.forget_old.get())
+    let _ = rt.sometimes("a cut forget leaves none", seen.forget_none.get())
+    rt.assert_all()
+}
+
+test "flash rules: a repair that is cut too keeps both rules" {
+    let seen = nothing_seen()
+    verify.property(.{ name: "repair", seed: 1, trials: 80 }) { mut t => repair_cut(mut t, seen) }
+    let rt = verify.ReachTracker.new()
+    let _ = rt.sometimes("the repair of a start is cut", seen.repair.get())
+    rt.assert_all()
+}
+
+test "flash rules: a cut forget leaves the phone or none, once the pages turned" {
+    verify.property(.{ name: "forget", seed: 1, trials: 200 }) { mut t => forget_cut(mut t, .Built) }
+}
+
+/// The runs with one wrong way.
+priv fn caught(name: str, way: Way) -> verify.BreakVerdict {
+    let seen = nothing_seen()
+    let proof = verify.check(.{ name: "cuts", seed: 1, trials: 400, shrink_replays: 0 }) { mut t => holds_up(mut t, way, false, seen) }
+    verify.breaks(name, proof, op: .Some("property"), kind: .Some(.Custom("falsified")))
+}
+
+test "flash rules: the runs catch wrong ways" {
+    verify.assert_all_break([
+        caught("a save removes the old phone first", .RemoveThenSave)
+        verify.breaks("a forget erases without removing first",
+            verify.check(.{ name: "forget", seed: 1, trials: 200, shrink_replays: 0 }) { mut t => forget_cut(mut t, .EraseAlone) },
+            op: .Some("property"), kind: .Some(.Custom("falsified")))
+        caught("a network saved on an erased flash", .LoseNetwork)
+    ])
+}
