@@ -1,5 +1,7 @@
 //! The rules that the update breaks, each by the shortest way that `ota_model_tests` finds, played on
-//! the real `Control` over a simulated flash. These tests fail until the badge changes.
+//! the real `Control` over a simulated flash. The `broken` tests fail until the badge changes; the
+//! `kept` ones hold since it did. The selection and its mark are one write, so no power cut falls
+//! between them: a cut after that write is the restart of `Install(.No)`.
 namespace net.ota
 
 /// The real badge after `path`, from the `otadata` of an earlier update if `updated`.
@@ -16,8 +18,8 @@ priv fn played(updated: bool, arms: bool, path: [Do]) -> Bench needs { std.test.
     b
 }
 
-test "ota broken d: a power cut between the selection and its mark skips the self-test" {
-    let b = played(true, true, [.Boot, .Install(.CutBetween), .Boot])
+test "ota kept d: a power cut between the selection and its mark skips the self-test" {
+    let b = played(true, true, [.Boot, .Install(.No), .Boot])
     let assert .Some(run) = b.at.on
     assert run.slot == 1
     assert run.report == .Trial
@@ -29,9 +31,32 @@ test "ota broken d: a power cut inside the first selection skips the self-test" 
     assert run.slot == 0 || run.report == .Trial
 }
 
-test "ota broken a: the only image that ever passed is then overwritten" {
-    let b = played(true, true, [.Boot, .Install(.CutBetween), .Boot, .Publish, .BadInstall])
+test "ota kept a: the only image that ever passed is then overwritten" {
+    let b = played(true, true, [.Boot, .Install(.No), .Boot, .Publish, .BadInstall])
     assert b.at.zero.whole && b.at.zero.proven
+}
+
+/// The write of the verdict is lost, and its retry goes to the entry of the other slot, which the next
+/// install writes over, then finds already selected.
+priv const MARK_OF_THE_OTHER_CUT: [Do; 8] = [
+    .Boot, .Install(.No), .Boot, .Publish,
+    .Judge { lack: .Nothing, late: false, pen: .Lose }, .Judge { lack: .Nothing, late: false, pen: .Whole },
+    .Install(.CutSelect), .Boot,
+]
+
+test "ota broken d: a verdict on the entry of the other slot, then a cut, skips the self-test" {
+    let b = played(true, true, MARK_OF_THE_OTHER_CUT)
+    let assert .Some(run) = b.at.on
+    assert run.report == .Trial || image_at(b.at, run.slot).proven
+}
+
+test "ota broken a: after that cut, the images that passed are both overwritten" {
+    let path: Vec<Do> = []
+    for a in MARK_OF_THE_OTHER_CUT { path.push(a) }
+    path.push(.Publish)
+    path.push(.BadInstall)
+    let b = played(true, true, path.view_of())
+    assert (b.at.zero.whole && b.at.zero.proven) || (b.at.one.whole && b.at.one.proven)
 }
 
 test "ota broken f: a power cut in the refusal offers the release again" {

@@ -64,11 +64,12 @@ priv enum Stop {
     No
     CutHead
     CutBody
-    /// The selection of the slot: after its erase, inside its write, or refused.
+    /// The write of the selection and its mark: after its erase, inside it, or refused.
     CutSelect
     TearSelect
     FaultSelect
-    /// Between the selection and the mark `New`.
+    /// Between the selection and the mark `New`, when they are two writes (`TWO_WRITES`), as the
+    /// three stops of the mark below.
     CutBetween
     CutMark
     TearMark
@@ -115,7 +116,7 @@ priv const VERDICT_ANYWHERE: u32 = 0x10
 /// The first selection of the second slot writes the sequence 0.
 priv const FIRST_IS_ZERO: u32 = 0x400
 /// The flaws of the badge as it is written.
-priv const BUILT: u32 = 0x41f
+priv const BUILT: u32 = 0x41e
 priv const SELECT_UNCHECKED: u32 = 0x200
 priv const INSTALL_ON_TRIAL: u32 = 0x20
 priv const VALID_EARLY: u32 = 0x40
@@ -290,11 +291,14 @@ priv fn install(o: Works, mut s: Shelf, stop: Stop, sound: bool) {
         return
     }
     if !sound && o.flaws & SELECT_UNCHECKED == 0 { return }
-    let at: u8 = if before is .Some(i) { 1 - i } else { 0 }
+    // With one write, an already selected slot gets its mark in the entry that rules.
+    let marks = o.flaws & TWO_WRITES == 0 && previous == .Some(next)
+    let at: u8 = if before is .Some(i) { if marks { i } else { 1 - i } } else { 0 }
     if stop == .FaultSelect { return }
     if stop == .CutSelect || stop == .TearSelect {
         if stop == .TearSelect {
             select(o, mut s, next)
+            if o.flaws & TWO_WRITES == 0 { put_mark(mut s, at, .Fresh) }
             tear(mut s, at)
         } else {
             write_entry(mut s, at, .Blank)
@@ -490,7 +494,9 @@ priv fn can(o: Works, s: Shelf, a: Do) -> bool {
             let selects = slot_of(s, ruling(o, s)) != .Some(1 - run.slot)
             let second = stop is .CutBetween | .CutMark | .TearMark | .FaultMark | .LoseMark
             if !readable(o, s) { return offered && stop == .No }
-            offered && (selects || !(stop is .CutSelect | .TearSelect | .FaultSelect)) && (o.flaws & TWO_WRITES != 0 || !second)
+            // With one write, the mark of an already selected slot is a write that can stop too.
+            let writes = selects || o.flaws & TWO_WRITES == 0
+            offered && (writes || !(stop is .CutSelect | .TearSelect | .FaultSelect)) && (o.flaws & TWO_WRITES != 0 || !second)
         }
         .BadInstall => offered && !trial
         .Judge { lack, late, pen } => {

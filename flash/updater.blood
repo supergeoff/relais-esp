@@ -77,6 +77,15 @@ pub fn OtaUpdater.activate_next_partition(u: OtaUpdater)
     u.data.set_current_app_partition(next)?
 }
 
+/// As `activate_next_partition`, with `state` written in the same entry as the selection.
+pub fn OtaUpdater.activate_next_partition_as(u: OtaUpdater, state: OtaImageState)
+    needs { flash.Flash }
+    fails { flash.partitions.Error }
+{
+    let next = next_ota_part(u)?
+    u.data.set_current_app_partition_as(next, state)?
+}
+
 /// Where the next image is written, and its slot.
 pub fn OtaUpdater.next_partition(u: OtaUpdater)
     -> (flash.partitions.PartitionEntry, flash.partitions.AppPartitionSubType)

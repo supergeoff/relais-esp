@@ -43,7 +43,7 @@ test "ota rules: it keeps c while the flash can be read at the boot" {
     for updated in [false, true] { let _ = works(BUILT, law_bit_of(.C), updated, false).explore(.{ name: "ota" }) }
 }
 
-test "ota rules: without its six flaws the badge keeps every rule" {
+test "ota rules: without its five flaws the badge keeps every rule" {
     for updated in [false, true] { let _ = works(0, KEEPABLE, updated, true).explore(.{ name: "ota" }) }
 }
 
@@ -67,8 +67,8 @@ test "ota rules: g, it hangs for ever on a board without watchdog" { hangs(BUILT
 /// The rules that the badge breaks, by the shortest way to each. `ota_broken_tests` plays them.
 test "ota rules: how the badge breaks its rules" {
     for (law, blind, way) in [
-        (Law.D, false, "d: boot install-cut-between boot")
-        (Law.Proven, false, "proven: boot install-cut-between boot publish bad-install")
+        (Law.D, false, "d: boot install boot publish pass-lose pass install-cut-select boot")
+        (Law.Proven, false, "proven: boot install boot publish pass-lose pass install-cut-select boot publish bad-install")
         (Law.F, false, "f: boot install boot no-screen-late-cut boot")
         (Law.C, true, "c: boot install boot-blind publish bad-install")
         (Law.Stuck, false, "stuck: boot install-tear-select boot install")

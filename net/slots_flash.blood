@@ -35,6 +35,11 @@ pub layer FlashSlots(booted: u32): net.ota.Slots needs { flash.Flash } {
             .Undefined | .Blank => .Undefined
         }
         let u = updater(booted)?
+        // `activate_next` already wrote `New`. Writing it again would erase the entry for nothing.
+        if written == .New {
+            let now: flash.ota.OtaImageState = try { u.current_ota_state()? } catch { e => fail fault(e) }
+            if now == .New { return }
+        }
         try { u.set_current_ota_state(written)? } catch { e => fail fault(e) }
     }
     fn next() -> (flash.partitions.AppPartitionSubType, u32) fails { net.ota.SlotFault } {
@@ -51,7 +56,7 @@ pub layer FlashSlots(booted: u32): net.ota.Slots needs { flash.Flash } {
     }
     fn activate_next() fails { net.ota.SlotFault } {
         let u = updater(booted)?
-        try { u.activate_next_partition()? } catch { e => fail fault(e) }
+        try { u.activate_next_partition_as(.New)? } catch { e => fail fault(e) }
     }
     fn select(slot: flash.partitions.AppPartitionSubType) fails { net.ota.SlotFault } {
         let u = updater(booted)?
