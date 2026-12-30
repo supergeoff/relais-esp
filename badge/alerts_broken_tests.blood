@@ -1,0 +1,97 @@
+//! The rules that the badge breaks, each by the shortest way that `alerts_model_tests` finds. These
+//! tests fail until the badge changes.
+namespace badge.alerts
+
+test "alerts broken c: a request opened late takes a touch meant for the closed alert" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.phone(100, .Waiting { items: [line("a", .Question)], count: 1 })
+        b.phone(1_000, alert("a", question(0)))
+        assert b.screen() == .Alert
+        // The voice hides the alert, so that its line can be touched.
+        b.playing(1_100, true)
+        b.open_waiting(1_200, 0)
+        b.playing(2_000, false)
+        b.tick(2_000)
+        assert b.screen() == .Alert
+        let _ = drain(mut b)
+        b.phone(2_600, alert("a", question(0)))
+        assert b.screen() == .Question
+        b.pick_choice(2_601, 0)
+        assert drain(mut b) == [received("a")]
+    }
+}
+
+test "alerts broken c: the same touch allows a permission" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.phone(100, .Waiting { items: [line("p", .Permission)], count: 1 })
+        b.playing(200, true)
+        b.phone(1_000, alert("p", permission("x", false)))
+        b.open_waiting(1_200, 0)
+        b.playing(2_000, false)
+        b.tick(2_000)
+        let _ = drain(mut b)
+        b.phone(2_600, alert("p", permission("x", false)))
+        // The scene says at once that a short text is read to its end.
+        b.read_to_end(2_601)
+        b.decide(2_602, true)
+        assert drain(mut b) == [received("p")]
+    }
+}
+
+test "alerts broken e: the result of a dictated answer closes the next question" {
+    provide { badge.network.NoRadio } {
+        let b = dictating(opened(question(0)))
+        b.phone(3_100, alert("a", question(1)))
+        b.level(3_200, 0.5)
+        b.button(3_300, .Pwr)
+        b.phone(4_000, result("a", .Sent))
+        assert note(b) == ""
+        assert !(b.alerts.shown[0].answer is .Done { .. })
+    }
+}
+
+test "alerts broken e: a late result closes the next question" {
+    provide { badge.network.NoRadio } {
+        let b = opened(question(0))
+        b.pick_choice(3_000, 0)
+        b.phone(3_100, alert("a", question(1)))
+        b.pick_choice(4_000, 0)
+        b.phone(4_100, result("a", .Sent))
+        // This one is for question 0.
+        assert note(b) == ""
+        assert b.awaits_result()
+    }
+}
+
+test "alerts broken f: an asked message takes the place of a question" {
+    provide { badge.network.NoRadio } {
+        let b = alerted(question(0))
+        b.phone(1_100, .Waiting { items: [line("m", .Message)], count: 2 })
+        b.playing(1_200, true)
+        b.open_waiting(1_300, 0)
+        b.phone(1_400, alert("m", message()))
+        b.playing(2_000, false)
+        b.tick(2_000)
+        assert shown_id(b) == "a"
+    }
+}
+
+test "alerts broken h: a dictated answer in endless noise never ends" {
+    provide { badge.network.NoRadio } {
+        let b = dictating(opened(question(0)))
+        for second in 0..3_600u64 { b.level(4_000 + 1_000 * second, 0.5) }
+        assert b.screen() != .Listening
+    }
+}
+
+test "alerts broken h: a line opened without an answer is awaited for ever" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.phone(100, .Waiting { items: [line("a", .Question)], count: 1 })
+        b.open_waiting(200, 0)
+        b.tick(3_600_000)
+        assert b.alerts.requested.is_none()
+    }
+}
