@@ -35,17 +35,25 @@ test "tool: a new state shared by the tasks stops the build" {
 }
 
 test "tool: the heap of the runtime runs with the interrupts masked" {
-    let runtime = "\n@__blood_wasm_bins = private global [54 x i32] zeroinitializer\ndefine private noalias ptr @__blood_wasm_alloc(i32 %size, i32 %align) #0 {\nentry:\n}\ndefine private void @__blood_wasm_free(ptr %p) #0 {\nentry:\n}\ndefine hidden ptr @realloc(ptr %p, i32 %bytes) #0 {\nentry:\ninspect:\n  br i1 %too_big, label %oom, label %chk_fit\nsins:\n  ret ptr %p\ntn_split:\n  ret ptr %p\ntn_all:\n  ret ptr %p\next_done:\n  ret ptr %p\nin_place:\n  ret ptr %p\nmove_blk:\noom:\n  ret ptr null\n}\n"
+    let runtime = "\n@__blood_wasm_bins = private global [54 x i32] zeroinitializer\ndefine private noalias ptr @__blood_wasm_alloc(i32 %size, i32 %align) #0 {\nentry:\n}\ndefine private void @__blood_wasm_free(ptr %p) #0 {\nentry:\n}\ndefine hidden ptr @realloc(ptr %p, i32 %bytes) #0 {\nentry:\ninspect:\n  br i1 %too_big, label %oom, label %chk_fit\nsins:\n  ret ptr %p\ntn_split:\n  ret ptr %p\ntn_all:\n  ret ptr %p\next_done:\n  ret ptr %p\nin_place:\n  ret ptr %p\ntry_prev:\n  %has_p = icmp eq i32 %pused, 0\nmove_blk:\noom:\n  ret ptr null\n}\ndefine hidden ptr @calloc(i32 %count, i32 %size) #0 {\nalloc:\n  %old_top = load i32, ptr @__blood_wasm_bump, align 4\n}\n"
     let ir = lock_heap(runtime)?
     assert ir.contains("$HOLD_HEAP  %p = call ptr @__blood_wasm_alloc_bare(i32 %size, i32 %align)\n$FREE_HEAP  ret ptr %p")
     assert ir.contains("$HOLD_HEAP  call void @__blood_wasm_free_bare(ptr %p)\n$FREE_HEAP  ret void")
     assert ir.contains("inspect:\n$HOLD_HEAP")
     assert ir.contains("move_blk:\n${FREE_HEAP}too_large:\n$FREE_HEAP  br label %oom\noom:\n  ret ptr null")
+    // No block slides under the lock, and calloc clears all of its block.
+    assert ir.contains("  %has_p = icmp ult i32 %pused, 0\n") && ir.contains("  %old_top = add i32 -1, 0\n")
     assert ir.split(HOLD_HEAP).len() == 4 && ir.split(FREE_HEAP).len() == 10
     assert lock_heap("define void @f() {\n}")? == "define void @f() {\n}"
     // One more exit of realloc would leave with the interrupts masked.
     let changed: Result<str, Error> = try { lock_heap(runtime.replace("in_place:\n", "in_place:\n  ret ptr %p\nother:\n"))? }
     assert changed is .Err(_)
+}
+
+test "tool: the latch of the wasm runtime goes away with its calls" {
+    let ir = adapt_ir("declare hidden void @__blood_wasm_leave() nounwind\ndefine hidden i32 @__blood_wasm_host_enter() #0 {\nentry:\n  ret i32 0\n}\ndefine void @f() {\n  call void @__blood_wasm_enter()\n  %h = call i32 @__blood_wasm_host_enter()\n  call void @g()\n  call void @__blood_wasm_host_leave(i32 %h)\n  call void @__blood_wasm_leave()\n  ret void\n}")
+    assert !ir.contains("__blood_wasm_") && ir.contains("define void @f() {") && ir.contains("  call void @g()\n") && ir.contains("  ret void\n}")
+    assert adapt_line("  tail call void @__blood_wasm_leave()") == "  tail call void @__blood_wasm_leave()"
 }
 
 test "tool: a taken mutex stops the board instead of starting threads" {

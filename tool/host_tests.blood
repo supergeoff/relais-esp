@@ -1,6 +1,6 @@
 namespace tool
 
 test "a child blood does not inherit the mark of the version switch" {
-    let env: Vec<str> = ["PATH=/bin", "BLOOD_TOOLCHAIN_ACTIVE=1", "BLOOD_CPU=x", "BLOOD_TOOLCHAIN=0.0.27"]
-    assert std.text.join(unmarked(env), " ") == "PATH=/bin BLOOD_CPU=x BLOOD_TOOLCHAIN=0.0.27"
+    let env: Vec<str> = ["PATH=/bin", "BLOOD_TOOLCHAIN_ACTIVE=1", "BLOOD_CPU=x", "BLOOD_TOOLCHAIN=0.0.28"]
+    assert std.text.join(unmarked(env), " ") == "PATH=/bin BLOOD_CPU=x BLOOD_TOOLCHAIN=0.0.28"
 }
