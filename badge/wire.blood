@@ -165,6 +165,17 @@ pub fn encode(message: badge.messages.ToPhone) -> str {
     }
 }
 
+/// `encode` with the number of an answer, which the phone gives back with its result. The keys
+/// stay sorted: `answer` comes first, except after `allow`.
+pub fn encode_answer(message: badge.messages.ToPhone, answer: u32) -> str {
+    if message is .Decide { id, allow } {
+        return "{\"allow\":$allow,\"answer\":$answer,\"id\":${quoted(id)},\"type\":\"decide\"}"
+    }
+    let text = encode(message)
+    let fields: view str = text[1..]
+    "{\"answer\":$answer,$fields"
+}
+
 /// The nesting the original's reader refused, from this depth on.
 priv const TOO_DEEP: u64 = 128
 
@@ -404,6 +415,23 @@ priv fn outcome(name: str) -> Option<badge.messages.Outcome> {
 /// `None` for anything that is not a well-formed message for the badge.
 pub fn decode(text: str) -> Option<badge.messages.FromPhone> {
     let .Some(value) = parse(text) else { return .None }
+    from_phone(value)
+}
+
+/// `decode`, with the number of the answer that an `alert_result` concludes, when it says one.
+/// A number that is not one makes the message malformed.
+pub fn decode_answered(text: str) -> Option<(badge.messages.FromPhone, Option<u32>)> {
+    let .Some(value) = parse(text) else { return .None }
+    let .Some(message) = from_phone(value) else { return .None }
+    let answer: Option<u32> = .None
+    if message is .AlertResult(_, _) && !absent(value, "answer") {
+        let .Some(found) = number(value, "answer") else { return .None }
+        answer = .Some(found)
+    }
+    .Some((message, answer))
+}
+
+priv fn from_phone(value: std.json.Value) -> Option<badge.messages.FromPhone> {
     let .Some(kind) = string(value, "type") else { return .None }
     match kind {
         "link" => {

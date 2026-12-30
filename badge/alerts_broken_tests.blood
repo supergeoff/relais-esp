@@ -52,16 +52,39 @@ test "alerts kept e: the result of a dictated answer closes the next question" {
     }
 }
 
-test "alerts broken e: a late result closes the next question" {
+/// Carries what the badge says through the session.
+priv fn carry(mut s: badge.session.Session, mut b: badge.state.Badge) {
+    for effect in drain(mut b) {
+        if effect is .Phone(message) { s.push(message.clone()) }
+    }
+    while s.next() is .Some(_) {}
+}
+
+/// A text of the phone, as the firmware takes it.
+priv fn said(mut s: badge.session.Session, mut b: badge.state.Badge, now: u64, text: str) needs { badge.network.Radio } {
+    let .Some(incoming) = badge.session.parse(text) else { return }
+    for message in move s.accept(move incoming) { b.phone(now, move message) }
+}
+
+test "alerts kept e: a late result closes the next question" {
     provide { badge.network.NoRadio } {
+        let s = badge.session.Session.numbered("abc")
+        s.subscribed(247)
+        while s.next() is .Some(_) {}
         let b = opened(question(0))
+        said(mut s, mut b, 2_000, "{\"type\":\"hello\",\"version\":1}")
+        let _ = drain(mut b)
         b.pick_choice(3_000, 0)
+        carry(mut s, mut b)
         b.phone(3_100, alert("a", question(1)))
         b.pick_choice(4_000, 0)
-        b.phone(4_100, result("a", .Sent))
+        carry(mut s, mut b)
+        said(mut s, mut b, 4_100, "{\"answer\":1,\"id\":\"a\",\"outcome\":\"sent\",\"type\":\"alert_result\"}")
         // This one is for question 0.
         assert note(b) == ""
         assert b.awaits_result()
+        said(mut s, mut b, 4_200, "{\"answer\":2,\"id\":\"a\",\"outcome\":\"sent\",\"type\":\"alert_result\"}")
+        assert !b.awaits_result()
     }
 }
 

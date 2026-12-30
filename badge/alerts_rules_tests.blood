@@ -35,17 +35,17 @@ priv const PERMISSIONS: u8 = 28
 priv const BOTH: u8 = 5
 
 /// The rules that the badge keeps as it is written.
-priv const KEPT: u16 = ALL_RULES ^ 0x60
+priv const KEPT: u16 = ALL_RULES ^ 0x40
 
 priv fn office(flaws: u32, rules: u16, cast: u8) -> verify.Spec<Office, Desk, Act, verify.Exact<Office, Desk>> {
     verify.spec<Office, Desk, Act>(Office { flaws, rules, cast })
 }
 
-test "alerts rules: the badge as it is written keeps a, b, c, d, g, i and the note of h" {
+test "alerts rules: the badge as it is written keeps a, b, c, d, e, g, i and the note of h" {
     let _ = office(BUILT, KEPT, EVERYTHING).explore(.{ name: "alerts" })
 }
 
-test "alerts rules: without its two flaws the badge keeps every rule" {
+test "alerts rules: without its flaw the badge keeps every rule" {
     let _ = office(0, ALL_RULES, EVERYTHING).explore(.{ name: "alerts" })
 }
 
@@ -128,11 +128,13 @@ test "alerts rules: the situations that matter happen" {
                 let _ = rt.sometimes("a cut permission is read to its end", s.card is .Some(c) && c.content == .Cut && c.read)
             } else {
                 let _ = rt.sometimes("the touch guard runs on an open question", s.fresh && s.card is .Some(c) && c.opened)
-                let _ = rt.sometimes("a result is late", s.owed != 0 && s.card is .Some(c) && c.reply is .Idle && c.unanswered)
-                let _ = rt.sometimes("two results are due", s.owed & 3 == 3)
+                let due = s.last | s.owed
+                let _ = rt.sometimes("a result is late", due != 0 && s.card is .Some(c) && c.reply is .Idle && c.unanswered)
+                let _ = rt.sometimes("two results are due", due & 3 == 3)
+                let _ = rt.sometimes("an earlier result is due while an answer waits", waits && s.owed != 0)
                 let _ = rt.sometimes("the request goes while its answer waits", waits && s.card is .Some(c) && c.gone)
                 let _ = rt.sometimes("an alert waits behind an open one", s.next.is_some() && s.card is .Some(c) && c.opened)
-                let _ = rt.sometimes("a result comes after the phone was forgotten", !s.paired && s.owed != 0 && s.link)
+                let _ = rt.sometimes("a result comes after the phone was forgotten", !s.paired && (s.last | s.owed) != 0 && s.link)
                 let _ = rt.sometimes("a request waits while the badge sleeps", s.asleep && s.requested.is_some())
                 let _ = rt.sometimes("the link is gone under an open question", !s.link && s.card is .Some(c) && c.opened)
             }

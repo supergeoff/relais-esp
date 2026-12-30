@@ -174,13 +174,16 @@ pub enum Incoming {
     /// The version of its `hello`.
     Hello(u32)
     Message(badge.messages.FromPhone)
+    /// A result with the number of the answer that it concludes.
+    Numbered(u32, badge.messages.FromPhone)
 }
 
 /// Reads a whole message of the phone. It needs no session, so the JSON is parsed outside the
 /// lock that guards the one of the badge.
 pub fn parse(text: str) -> Option<Incoming> {
     if badge.wire.decode_hello(text) is .Some(version) { return .Some(.Hello(version)) }
-    let .Some(message) = badge.wire.decode(text) else { return .None }
+    let .Some((message, answer)) = badge.wire.decode_answered(text) else { return .None }
+    if answer is .Some(n) { return .Some(.Numbered(n, message)) }
     .Some(.Message(message))
 }
 
@@ -223,6 +226,10 @@ pub struct Session {
     priv number: u32
     /// The phone was forgotten on this link: it is not listened to any more.
     priv forgotten: bool
+    /// Whether the answers leave with their number.
+    priv numbering: bool
+    /// Counts the answers, sent or not: the number of the latest one.
+    priv answers: u32
 }
 
 /// `id` is drawn at random at each start of the badge.
@@ -245,7 +252,16 @@ pub fn Session.new(id: str) -> Session {
         battery: .None,
         number: 0,
         forgotten: false,
+        numbering: false,
+        answers: 0,
     }
+}
+
+/// `new`, whose answers carry a number: a result of the phone for an earlier one is dropped.
+pub fn Session.numbered(id: str) -> Session {
+    let s = Session.new(id)
+    s.numbering = true
+    s
 }
 
 /// The number of the current link, to give to `accept_from` with what `received` returned.
@@ -256,6 +272,11 @@ pub fn Session.number(s: Session) -> u32 {
 @overflow(wrap)
 priv fn Session.count_link(mut s: Session) {
     s.number += 1
+}
+
+@overflow(wrap)
+priv fn Session.count_answer(mut s: Session) {
+    s.answers += 1
 }
 
 /// Cuts `text` for this link, as the message under way.
@@ -361,11 +382,15 @@ pub fn Session.accept(mut s: Session, move incoming: Incoming) -> Vec<badge.mess
             if message is .Link(true) { s.heard_link = true }
             out.push(move message)
         }
+        .Numbered(answer, message) => if s.ready && answer == s.answers { out.push(move message) }
     }
     out
 }
 
 pub fn Session.push(mut s: Session, move message: badge.messages.ToPhone) {
+    // Before anything is dropped: the result of the previous answer is late from now on.
+    let answer = message is .Choose { .. } | .Decide { .. } | .Dictate { .. }
+    if answer { s.count_answer() }
     let about: About = match message {
         .Start(turn) => s.open_take(turn)
         .Dictate { turn, .. } => {
@@ -414,6 +439,11 @@ pub fn Session.push(mut s: Session, move message: badge.messages.ToPhone) {
             .AskMessages
         }
         _ => .Other
+    }
+    if answer && s.numbering {
+        let text = badge.wire.encode_answer(message, s.answers)
+        s.queue.push_back(.Message { about, text })
+        return
     }
     s.enqueue(about, message)
 }

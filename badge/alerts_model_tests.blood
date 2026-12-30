@@ -58,7 +58,9 @@ priv struct Desk {
     requested: Option<Name>
     left: Left
     // What follows is not in the badge: it is what the rules need to be judged.
-    /// The results that the phone may still give, one bit by content.
+    /// The results that the phone may still give for the latest answer, the bit of its content.
+    last: u8
+    /// Those for the earlier answers, one bit by content: their number is not the latest one.
     owed: u8
     /// What is under the finger changed less than the guard ago.
     fresh: bool
@@ -83,8 +85,9 @@ priv enum Act {
     Heard
     /// Nothing is heard for 20 s.
     Silence
-    /// The result for a content: a success, or a failure that gives the question back.
-    Result(Content, bool)
+    /// The result for a content: a success, or a failure that gives the question back. The last
+    /// one tells that it concludes an earlier answer than the latest.
+    Result(Content, bool, bool)
     /// The phone gives up on the dictated take.
     TakeFails
     /// The guard is over.
@@ -103,10 +106,11 @@ priv enum Act {
 
 priv const OPEN_WITHOUT_GUARD: u32 = 1
 priv const TAKE_CARRIED_OVER: u32 = 2
+/// No answer has a number: a result is taken for the name alone.
 priv const RESULT_BY_NAME: u32 = 4
 priv const ASKED_NOTE_FIRST: u32 = 8
 /// The flaws of the badge as it is written.
-priv const BUILT: u32 = 12
+priv const BUILT: u32 = 8
 priv const ALLOW_UNREAD: u32 = 0x10
 priv const ALLOW_CUT: u32 = 0x20
 priv const READ_KEPT: u32 = 0x40
@@ -303,10 +307,11 @@ priv fn press_boot(mut s: Desk) {
     }
 }
 
-priv fn take_result(o: Office, mut s: Desk, of: Content, success: bool) {
-    if !s.paired { return }
+priv fn take_result(o: Office, mut s: Desk, of: Content, success: bool, late: bool) {
+    // `Session` drops a result whose number is not the latest one.
+    if !s.paired || (late && o.flaws & RESULT_BY_NAME == 0) { return }
     let .Some(card) = s.card else { return }
-    let same = if o.flaws & RESULT_BY_NAME != 0 { name_of(card.content) == name_of(of) } else { card.content == of }
+    let same = name_of(card.content) == name_of(of)
     let expected = card.reply is .Waiting { .. } || (card.reply is .Idle && success && card.unanswered)
     if !same || !expected { return }
     if success || card.gone {
@@ -372,7 +377,7 @@ priv fn react(o: Office, s: Desk, a: Act) -> Desk {
             // The home screen has already waited longer than it stays on.
             n.asleep = n.card.is_none() && n.next.is_none() && !s.voice
         }
-        .Result(of, success) => take_result(o, mut n, of, success)
+        .Result(of, success, late) => take_result(o, mut n, of, success, late)
         .TakeFails => give(mut n, true)
         .Settle => if s.card is .Some(at) && at.since == .Fresh {
             let card = at
@@ -426,17 +431,30 @@ priv fn follow(s: Desk, a: Act, mut n: Desk) {
     n.fresh = if now.is_none() || a is .Settle { false } else { s.fresh || now != face(s) }
     let whole_page = a is .Read && visible(s) is .Some(card) && card.content == .Whole && card.opened
     n.shown = same_content(s, n) && (s.shown || whole_page)
+    n.last = s.last
     n.owed = s.owed
     match n.left {
-        .Choice | .Allow | .Deny => if s.card is .Some(card) { n.owed = n.owed | bit(card.content) }
-        .Send => if s.card is .Some(card) && card.reply is .Dictating { aim, .. } { n.owed = n.owed | bit(aim) }
+        .Choice | .Allow | .Deny => if s.card is .Some(card) {
+            n.owed = n.owed | s.last
+            n.last = bit(card.content)
+        }
+        // The dictated answer takes its number when the microphone opens, and can be concluded
+        // once sent.
+        .Dictate => {
+            n.owed = n.owed | s.last
+            n.last = 0
+        }
+        .Send => if s.card is .Some(card) && card.reply is .Dictating { aim, .. } { n.last = bit(aim) }
         _ => {}
     }
     match a {
-        .Result(of, _) => { n.owed = n.owed & (bit(of) ^ 0xff) }
-        .TakeFails => if s.card is .Some(card) && card.reply is .Waiting { aim, .. } { n.owed = n.owed & (bit(aim) ^ 0xff) }
+        .Result(of, _, late) => if late { n.owed = n.owed & (bit(of) ^ 0xff) } else { n.last = 0 }
+        .TakeFails => if s.card is .Some(card) && card.reply is .Waiting { .. } { n.last = 0 }
         // Another phone: `Session` lets nothing of the old one through.
-        .Pair => { n.owed = 0 }
+        .Pair => {
+            n.last = 0
+            n.owed = 0
+        }
         _ => {}
     }
 }
@@ -459,7 +477,7 @@ priv fn breaks_rule(rule: Rule, s: Desk, a: Act, n: Desk) -> bool {
         .E => {
             let .Some(card) = s.card else { return false }
             let of: Content = match a {
-                .Result(c, _) => c
+                .Result(c, _, _) => c
                 .TakeFails => match card.reply {
                     .Dictating { aim, .. } | .Waiting { aim, .. } => aim
                     _ => return true
@@ -521,7 +539,7 @@ priv fn can(o: Office, s: Desk, a: Act) -> bool {
         .Boot => dictating || seen.is_some()
         .Heard => dictating
         .Silence => dictating
-        .Result(content, _) => s.link && s.owed & bit(content) != 0
+        .Result(content, _, late) => s.link && (if late { s.owed } else { s.last }) & bit(content) != 0
         .TakeFails => s.link && s.card is .Some(card) && card.reply is .Waiting { dictated: true, .. }
         .Settle => s.fresh || (seen is .Some(card) && card.since == .Fresh)
         .Expire => (answering || (s.card is .Some(card) && card.reply is .Done)) && o.flaws & NO_END == 0
@@ -538,14 +556,15 @@ priv fn can(o: Office, s: Desk, a: Act) -> bool {
 
 priv fn start() -> Desk {
     Desk { link: true, paired: true, voice: false, asleep: false, card: .None, next: .None, requested: .None,
-        left: .Nothing, owed: 0, fresh: false, shown: false, broken: .None }
+        left: .Nothing, last: 0, owed: 0, fresh: false, shown: false, broken: .None }
 }
 
 impl verify.Model<Desk, Act> for Office {
     fn init(_m: Self, mut out: Vec<Desk>) { out.push(start()) }
     fn actions(m: Self, s: Desk, mut out: Vec<Act>) {
         for i in 0..5u64 {
-            for a in [Act.Arrive(CONTENTS[i]), .Result(CONTENTS[i], true), .Result(CONTENTS[i], false)] {
+            for a in [Act.Arrive(CONTENTS[i]), .Result(CONTENTS[i], true, false), .Result(CONTENTS[i], false, false),
+                .Result(CONTENTS[i], true, true), .Result(CONTENTS[i], false, true)] {
                 if can(m, s, a) { out.push(a) }
             }
         }
@@ -574,7 +593,11 @@ impl verify.Model<Desk, Act> for Office {
 priv fn act_name(a: Act) -> str {
     match a {
         .Arrive(c) => "arrive-${content_name(c)}"
-        .Result(c, ok) => if ok { "success-${content_name(c)}" } else { "failure-${content_name(c)}" }
+        .Result(c, ok, late) => {
+            let how = if ok { "success" } else { "failure" }
+            let when = if late { "late-" } else { "" }
+            "$when$how-${content_name(c)}"
+        }
         .Gone(n) => "gone-${name_text(n)}"
         .OpenLine(n) => "open-line-${name_text(n)}"
         .Tap => "tap", .Read => "read", .Choose => "choose", .Allow => "allow", .Deny => "deny", .Pwr => "pwr", .Boot => "boot"
@@ -629,10 +652,52 @@ struct Driven {
     at: Desk
     /// The mask of the rules that the real badge is judged on.
     rules: u16
+    /// The answers and their results go through it, as in the firmware.
+    session: badge.session.Session
+    // What follows is the simulated phone: the number of the latest answer and the content that
+    // it may conclude, then the number of an earlier answer for each content.
+    number: u32
+    content: Option<Content>
+    earlier: [u32; 5]
 }
 
 fn Driven.new() -> Driven {
-    Driven { badge: badge.state.Badge.new(0, badge.state.bonded_memory()), now: 0, turn: 0, aim: .Q0, at: start(), rules: 0 }
+    let session = badge.session.Session.numbered("abc")
+    session.subscribed(247)
+    while session.next() is .Some(_) {}
+    assert hear(mut session, "{\"type\":\"hello\",\"version\":1}").is_empty()
+    Driven { badge: badge.state.Badge.new(0, badge.state.bonded_memory()), now: 0, turn: 0, aim: .Q0, at: start(), rules: 0,
+        session, number: 0, content: .None, earlier: [0; 5] }
+}
+
+/// A text of the phone, as the firmware takes it.
+priv fn hear(mut session: badge.session.Session, text: str) -> Vec<badge.messages.FromPhone> {
+    let .Some(incoming) = badge.session.parse(text) else { return [] }
+    session.accept(move incoming)
+}
+
+priv fn slot(content: Content) -> u64 {
+    match content { .Q0 => 0, .Q1 => 1, .Whole => 2, .Cut => 3, .Note => 4 }
+}
+
+/// Sends an answer of the badge, and reads its number in the text that reaches the phone.
+fn Driven.carry(mut r: Driven, move message: badge.messages.ToPhone) {
+    r.session.push(move message)
+    let whole = badge.wire.Reassembly.new()
+    let number: u32 = 0
+    while r.session.next() is .Some(out) {
+        let .Message(fragment) = out else { continue }
+        let .Some(text) = whole.add(fragment.view_of()) else { continue }
+        let value: Option<std.json.Value> = try std.json.Value.parse(text)
+        let .Some(read) = value else { continue }
+        let .Some(found) = read.get_view("answer") else { continue }
+        if found.as_u64() is .Some(n) { number = n.to_u32() }
+    }
+    // Every answer that leaves has a number of its own.
+    assert number > r.number
+    if r.content is .Some(content) { r.earlier[slot(content)] = r.number }
+    r.number = number
+    r.content = .None
 }
 
 priv fn sent_id(n: Name) -> str { name_text(n) }
@@ -681,9 +746,13 @@ fn Driven.act(mut r: Driven, a: Act) needs { badge.network.Radio } {
             r.now += badge.state.SILENCE_MS
             r.badge.tick(r.now)
         }
-        .Result(content, success) => {
-            let good: badge.messages.Outcome = if name_of(content) == .A { .Sent } else { .Allowed }
-            r.badge.phone(r.now, result(sent_id(name_of(content)), if success { good } else { .Failed }))
+        .Result(content, success, late) => {
+            let good = if name_of(content) == .A { "sent" } else { "allowed" }
+            let outcome = if success { good } else { "failed" }
+            let number = if late { r.earlier[slot(content)] } else { r.number }
+            let id = sent_id(name_of(content))
+            let text = "{\"answer\":$number,\"id\":\"$id\",\"outcome\":\"$outcome\",\"type\":\"alert_result\"}"
+            for message in move hear(mut r.session, text) { r.badge.phone(r.now, move message) }
         }
         .TakeFails => r.badge.phone(r.now, .Failed(r.turn, .NotUnderstood))
         .Settle => {
@@ -721,21 +790,27 @@ fn Driven.sent(mut r: Driven) -> Left {
     let left: Left = .Nothing
     for effect in drain(mut r.badge) {
         let .Phone(message) = effect else { continue }
+        if message is .Choose { .. } | .Decide { .. } | .Dictate { .. } { r.carry(message.clone()) }
         match message {
             .Choose { question, .. } => {
                 left = .Choice
                 r.aim = if question == 0 { .Q0 } else { .Q1 }
+                r.content = .Some(r.aim)
             }
             .Decide { allow, .. } => {
                 left = if allow { .Allow } else { .Deny }
                 if r.at.card is .Some(card) { r.aim = card.content }
+                r.content = .Some(r.aim)
             }
             .Dictate { turn, question, .. } => {
                 left = .Dictate
                 r.turn = turn
                 r.aim = if question == 0 { .Q0 } else { .Q1 }
             }
-            .Send(turn) => if turn == r.turn { left = .Send }
+            .Send(turn) => if turn == r.turn {
+                left = .Send
+                r.content = .Some(r.aim)
+            }
             _ => {}
         }
     }
@@ -769,7 +844,7 @@ fn Driven.read(mut r: Driven) -> Desk {
     }
     let requested: Option<Name> = match b.alerts.requested { .Some(id) => .Some(named(id)), .None => .None }
     Desk { link: b.linked, paired: b.paired, voice: b.speaker_busy, asleep: b.asleep, card, next, requested, left,
-        owed: 0, fresh: false, shown: false, broken: .None }
+        last: 0, owed: 0, fresh: false, shown: false, broken: .None }
 }
 
 impl verify.Sut<Desk, Act> for Driven {
