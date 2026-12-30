@@ -1,0 +1,896 @@
+//! The rules of the pairing, checked on a small model where packets come in any order, and the
+//! model compared with the real `Host`, against a phone that computes its own keys.
+//!
+//! Two devices: 0 is the phone that the badge may know, 1 a stranger that may take its address.
+//! The controller is supposed to tell an encryption only when both sides have the same key.
+namespace ble
+
+@derive(Copy, Eq, Hash)
+priv enum Stage { Idle, Asked, Key, FirstConfirm, FirstRandom, SecondConfirm, LastConfirm, LastRandom, Numeric, Oob, Check, Wait, IdKey, IdAddress, Done, Failed }
+
+/// Whom a key or a link is of: an address, and the resolving key of a device, if it gave it.
+@derive(Copy, Eq, Hash)
+priv struct Name { address: u8, irk: Option<u8> }
+
+/// A stored key: how the badge holds it, and what is true of it. `coded`: its device gave the code
+/// of the screen, all of it.
+@derive(Copy, Eq, Hash)
+priv struct Slot { name: Name, auth: bool, kept: bool, who: u8, coded: bool }
+
+@derive(Copy, Eq, Hash)
+priv struct Line {
+    who: u8
+    name: Name
+    /// The address that it answers to: 2 is a private one, that the controller resolved.
+    air: u8
+    bondable: bool
+    rejected: bool
+    level: u8
+    closing: bool
+}
+
+/// The pairing request of a phone: with the code, without it, out of band, then with the code but
+/// no identity, or nothing to keep.
+@derive(Copy, Eq, Hash)
+priv enum Kind { Code, Blind, Oob, Short, Loose }
+
+@derive(Copy, Eq, Hash)
+priv enum Law { None, A, B, C, D, Cancel, Again }
+
+@derive(Copy, Eq, Hash)
+priv struct Bind {
+    line: Option<Line>
+    stage: Stage
+    by_code: bool
+    bonding: bool
+    keys: bool
+    mine: Option<Slot>
+    /// The address of the device that this pairing listens to.
+    to: u8
+    /// It failed out of place: a key press then closes the link.
+    blunt: bool
+    dead: bool
+    bonds: [Option<Slot>; 3]
+    // What follows is seen from outside, by `follow`.
+    starter: Option<u8>
+    asked_code: bool
+    /// How much of the pairing its device did, in order: 8 is all.
+    good: u8
+    /// The keys to keep changed since it began.
+    stirred: bool
+    cancelled: bool
+    told: bool
+    broken: Law
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Move {
+    Connect { who: u8, name: u8, air: u8, bondable: bool }
+    Leave
+    Pair(Kind)
+    SendKey
+    DebugKey
+    Confirm
+    Random(bool)
+    /// The rounds 1 to 18 of the code, or a wrong bit among them.
+    Rounds(bool)
+    Check(bool)
+    IdKey
+    IdAddress(u8)
+    GiveUp
+    KeyPress
+    Garbage
+    Encrypted
+    NotEncrypted
+    EncryptionOff
+    Ask
+    Cancel
+    Silence
+}
+
+priv const EARLY_BOND: u32 = 1
+priv const DEAF_CANCEL: u32 = 2
+priv const TELLS_AGAIN: u32 = 4
+/// The flaws of the pairing as it is written.
+priv const BUILT: u32 = 7
+priv const BLIND_IS_CODE: u32 = 0x10
+priv const LAST_ROUND_FREE: u32 = 0x20
+priv const CHECK_FREE: u32 = 0x40
+priv const ANY_BOND_IS_CODE: u32 = 0x80
+priv const NO_ENCRYPTION: u32 = 0x100
+priv const EARLY_CHECK: u32 = 0x200
+priv const OUTLIVES_LINK: u32 = 0x400
+
+priv const LAWS: [Law; 6] = [.A, .B, .C, .D, .Cancel, .Again]
+priv fn law_bit(law: Law) -> u8 { match law { .None => 1, .A => 2, .B => 4, .C => 8, .D => 16, .Cancel => 32, .Again => 64 } }
+priv fn law_name(law: Law) -> str { match law { .None => "none", .A => "a", .B => "b", .C => "c", .D => "d", .Cancel => "cancel", .Again => "again" } }
+
+/// Who and what is about, beside the phone 0 and its requests with and without the code.
+priv const OTHER: u8 = 1
+/// The stranger takes the address of the phone, on the air or as its identity.
+priv const IMPOSTOR: u8 = 2
+priv const KINDS: u8 = 4
+priv const PRIVATE: u8 = 8
+
+/// `known` starts with the phone 0 paired.
+@derive(Copy)
+priv struct Lab { flaws: u32, laws: u8, known: bool, cast: u8 }
+
+/// The badge heard `Paired`: whether with a code, and whether with a bond to keep.
+@derive(Copy)
+priv struct Word { auth: bool, kept: bool }
+
+priv fn same_device(a: Name, b: Name) -> bool { a.address == b.address || (a.irk.is_some() && a.irk == b.irk) }
+
+priv fn slot(s: Bind, name: Name) -> Option<Slot> {
+    for held in s.bonds { if held is .Some(k) && same_device(k.name, name) { return held } }
+    .None
+}
+
+priv fn put_slot(mut s: Bind, made: Slot) {
+    for i in 0..3u64 {
+        if s.bonds[i] is .Some(k) && !same_device(k.name, made.name) { continue }
+        s.bonds[i] = .Some(made)
+        return
+    }
+    assert false
+}
+
+/// A link that ends takes with it the keys that nobody asked to keep.
+priv fn drop_unkept(mut s: Bind, address: u8) {
+    let left: [Option<Slot>; 3] = [.None; 3]
+    let n = 0u64
+    for held in s.bonds {
+        if held is .Some(k) && (k.kept || k.name.address != address) {
+            left[n] = held
+            n += 1
+        }
+    }
+    s.bonds = left
+}
+priv fn over(stage: Stage) -> bool { stage is .Idle | .Done | .Failed }
+
+priv fn fail_pairing(mut n: Bind) {
+    n.stage = .Failed
+    n.blunt = false
+}
+
+/// A packet out of place closes the link too.
+priv fn misplaced(mut n: Bind) {
+    n.stage = .Failed
+    n.blunt = true
+    if n.line is .Some(line) { n.line = .Some(Line { closing: true, ..line }) }
+}
+
+/// `known`: the key was already stored.
+priv fn complete(o: Lab, known: bool, mut n: Bind) -> Option<Word> {
+    n.stage = .Done
+    let .Some(mine) = n.mine else { return .None }
+    if n.bonding || (o.flaws & EARLY_BOND == 0 && !known) { put_slot(mut n, mine) }
+    if n.bonding && mine.name.irk.is_some() && n.line is .Some(line) { n.line = .Some(Line { name: mine.name, air: if line.air == 2 { 2 } else { mine.name.address }, ..line }) }
+    .Some(Word { auth: mine.auth, kept: n.bonding })
+}
+
+priv fn begin(o: Lab, mut n: Bind, line: Line, kind: Kind) {
+    n.stage = .Key
+    n.by_code = kind is .Code | .Short | .Loose
+    n.bonding = line.bondable && kind != .Loose
+    n.keys = kind != .Short
+    n.mine = .None
+    n.to = line.air
+}
+
+/// What a packet of the phone does.
+priv fn packet_in(o: Lab, s: Bind, line: Line, a: Move, mut n: Bind) -> Option<Word> {
+    if s.dead || line.closing || a == .Garbage { return .None }
+    if a is .Pair(kind) && (over(s.stage) || (s.stage == .Asked && s.to == line.air)) {
+        begin(o, mut n, line, kind)
+        n.asked_code = kind == .Oob
+        return .None
+    }
+    if s.stage == .Idle || s.to != line.air {
+        n.line = .Some(Line { closing: true, ..line })
+        return .None
+    }
+    if a == .GiveUp {
+        fail_pairing(mut n)
+        return .None
+    }
+    if a == .KeyPress {
+        if s.stage == .Failed && s.blunt { misplaced(mut n) }
+        if s.stage == .Done && o.flaws & TELLS_AGAIN != 0 && s.mine is .Some(mine) { return .Some(Word { auth: mine.auth, kept: s.bonding }) }
+        return .None
+    }
+    match (s.stage, a) {
+        (.Key, .SendKey) => n.stage = if s.asked_code { .Oob } else if s.by_code { .FirstConfirm } else { .Numeric }
+        (.Key, .DebugKey) => fail_pairing(mut n)
+        (.Numeric, .Random(_)) => n.stage = .Check
+        (.FirstConfirm, .Confirm) => n.stage = .FirstRandom
+        (.FirstRandom, .Random(true)) => n.stage = .SecondConfirm
+        (.SecondConfirm, .Rounds(good)) => if good { n.stage = .LastConfirm } else { fail_pairing(mut n) }
+        (.LastConfirm, .Confirm) => n.stage = .LastRandom
+        (.LastRandom, .Random(good)) => if good || o.flaws & LAST_ROUND_FREE != 0 { n.stage = .Check } else { fail_pairing(mut n) }
+        (.FirstRandom, .Random(false)) => fail_pairing(mut n)
+        (.Check, .Check(good)) => return checked(o, s, line, good, mut n)
+        (.FirstConfirm, .Check(true)) if o.flaws & EARLY_CHECK != 0 => return checked(o, s, line, true, mut n)
+        (.IdKey, .IdKey) => {
+            n.stage = .IdAddress
+            if s.mine is .Some(mine) { n.mine = .Some(Slot { name: Name { irk: .Some(line.who), ..mine.name }, ..mine }) }
+        }
+        (.IdAddress, .IdAddress(address)) => {
+            n.to = address
+            if s.mine is .Some(mine) { n.mine = .Some(Slot { name: Name { address, ..mine.name }, ..mine }) }
+            return complete(o, false, mut n)
+        }
+        _ => misplaced(mut n)
+    }
+    .None
+}
+
+priv fn checked(o: Lab, s: Bind, line: Line, good: bool, mut n: Bind) -> Option<Word> {
+    if !good && o.flaws & CHECK_FREE == 0 {
+        fail_pairing(mut n)
+        return .None
+    }
+    let auth = s.by_code || o.flaws & BLIND_IS_CODE != 0
+    let made = Slot { name: line.name, auth, kept: s.bonding, who: line.who, coded: s.by_code && s.good == 7 && good }
+    n.mine = .Some(made)
+    n.stage = .Wait
+    if o.flaws & EARLY_BOND != 0 { put_slot(mut n, made) }
+    if o.flaws & NO_ENCRYPTION != 0 { return complete(o, false, mut n) }
+    .None
+}
+
+/// The key that the badge gives the controller for this link.
+priv fn key_for(s: Bind, line: Line) -> Option<Slot> {
+    if s.stage is .Wait && s.mine is .Some(mine) { return .Some(mine) }
+    slot(s, line.name)
+}
+
+priv fn encryption(o: Lab, s: Bind, line: Line, ok: bool, on: bool, mut n: Bind) -> Option<Word> {
+    let known = slot(s, line.name)
+    let next = line
+    if !ok && known.is_some() { next.rejected = true }
+    if s.stage == .Idle || s.to != line.air {
+        if ok { next.level = if on && known is .Some(k) { if k.auth || o.flaws & ANY_BOND_IS_CODE != 0 { 2 } else { 1 } } else { 0 } }
+        n.line = .Some(next)
+        return .None
+    }
+    if !ok || !on {
+        if ok { next.level = 0 }
+        n.line = .Some(next)
+        n.stage = .Failed
+        n.blunt = !(s.stage is .Asked | .Wait)
+        return .None
+    }
+    if !(s.stage is .Asked | .Wait) {
+        n.line = .Some(next)
+        return .None
+    }
+    if s.stage == .Asked {
+        n.mine = if line.rejected { .None } else { known }
+        n.bonding = false
+        n.keys = false
+    }
+    next.level = if n.mine is .Some(k) { if k.auth || o.flaws & ANY_BOND_IS_CODE != 0 { 2 } else { 1 } } else { 0 }
+    next.rejected = false
+    n.line = .Some(next)
+    if n.keys {
+        n.stage = .IdKey
+        return .None
+    }
+    complete(o, s.stage == .Asked, mut n)
+}
+
+priv fn react(o: Lab, s: Bind, a: Move, mut n: Bind) -> Option<Word> {
+    n = s
+    if a is .Connect { who, name, air, bondable } {
+        let seen = Name { address: name, irk: .None }
+        n.line = .Some(Line { who, name: if slot(s, seen) is .Some(k) { k.name } else { seen }, air, bondable, rejected: false, level: 0, closing: false })
+        return .None
+    }
+    let .Some(line) = s.line else { return .None }
+    match a {
+        .Leave => {
+            drop_unkept(mut n, line.name.address)
+            n.line = .None
+            n.dead = false
+            if o.flaws & OUTLIVES_LINK == 0 { n.stage = .Idle }
+            .None
+        }
+        .Encrypted => encryption(o, s, line, true, true, mut n)
+        .NotEncrypted => encryption(o, s, line, false, false, mut n)
+        .EncryptionOff => encryption(o, s, line, true, false, mut n)
+        .Ask => {
+            if !line.closing && line.level == 0 && over(s.stage) {
+                n.stage = .Asked
+                n.mine = .None
+                n.to = line.air
+            }
+            .None
+        }
+        .Cancel => {
+            if line.closing || s.to != line.air { return .None }
+            if o.flaws & DEAF_CANCEL == 0 && !over(s.stage) { fail_pairing(mut n) }
+            if s.stage == .Done && o.flaws & TELLS_AGAIN != 0 && s.mine is .Some(mine) { return .Some(Word { auth: mine.auth, kept: s.bonding }) }
+            .None
+        }
+        .Silence => {
+            if !over(s.stage) {
+                fail_pairing(mut n)
+                n.dead = true
+            }
+            .None
+        }
+        _ => packet_in(o, s, line, a, mut n)
+    }
+}
+
+/// What a finished pairing keeps is of no use: one state for all.
+priv fn tidy(mut n: Bind) {
+    if n.stage != .Failed { n.blunt = false }
+    if n.stage is .Idle | .Asked | .Failed {
+        n.by_code = false
+        n.bonding = false
+        n.keys = false
+        n.mine = .None
+        // A failed pairing answers its own device only, but takes no more part in anything.
+        if n.stage == .Idle { n.to = 0 }
+    }
+    if n.stage is .Wait | .IdKey | .IdAddress | .Done { n.by_code = false }
+    if n.stage is .IdKey | .IdAddress | .Done {
+        n.keys = false
+    }
+}
+
+// ---- What the laws say ----
+
+/// Follows what the laws need, from what is seen around `a`.
+priv fn follow(s: Bind, a: Move, word: Option<Word>, mut n: Bind) {
+    n.starter = s.starter
+    n.asked_code = s.asked_code
+    n.good = s.good
+    n.stirred = s.stirred || keeps(n.bonds) != keeps(s.bonds)
+    n.cancelled = s.cancelled
+    n.told = s.told || word.is_some()
+    let begins = (a is .Pair(_) | .Ask) && over(s.stage) && !over(n.stage)
+    if begins {
+        n.stirred = false
+        n.cancelled = false
+        n.told = false
+        if s.line is .Some(line) { n.starter = .Some(line.who) }
+    }
+    if a is .Pair(kind) && (begins || s.stage == .Asked) {
+        n.good = 1
+        n.asked_code = kind == .Oob
+    } else if !(a is .KeyPress | .Garbage | .Ask | .Cancel | .Encrypted) {
+        n.good = match (s.good, a) {
+            (1, .SendKey) => 2
+            (2, .Confirm) => 3
+            (3, .Random(true)) => 4
+            (4, .Rounds(true)) => 5
+            (5, .Confirm) => 6
+            (6, .Random(true)) => 7
+            // Without a code, one random number is all there is before the check.
+            (2, .Random(_)) if !s.by_code => 7
+            (7, .Check(true)) => 8
+            (8, .IdKey) | (8, .IdAddress(_)) => 8
+            _ => 0
+        }
+    }
+    if n.stage != .Key { n.asked_code = false }
+    if a == .Cancel && !over(s.stage) { n.cancelled = true }
+    if over(n.stage) && a != .Cancel {
+        n.good = 0
+        n.asked_code = false
+        n.cancelled = false
+        n.stirred = false
+        if n.stage != .Done { n.told = false }
+    }
+    if n.stage is .Idle | .Failed { n.starter = .None }
+}
+
+/// The keys that outlive their link.
+priv fn keeps(bonds: [Option<Slot>; 3]) -> [Option<Slot>; 3] {
+    let s = alone(false)
+    s.bonds = bonds
+    drop_unkept(mut s, 0)
+    drop_unkept(mut s, 1)
+    s.bonds
+}
+
+/// Whether the badge may hold this key as made with a code.
+priv fn honest(bonds: [Option<Slot>; 3]) -> bool {
+    for held in bonds { if held is .Some(k) && k.auth && !k.coded { return false } }
+    true
+}
+
+priv fn breaks_law(law: Law, s: Bind, a: Move, word: Option<Word>, n: Bind) -> bool {
+    match law {
+        .None => false
+        // Authenticated means a key made with the whole code, by this very device.
+        .A => {
+            let risen = n.line is .Some(now) && now.level == 2 && s.line is .Some(line) && line.level != 2
+            let true_key = s.line is .Some(line) && key_for(s, line) is .Some(k) && k.coded && k.who == line.who
+            (risen && !true_key) || !honest(n.bonds)
+                || (word is .Some(w) && w.auth && !(n.line is .Some(now) && now.level == 2))
+        }
+        // A pairing that ends without success leaves the stored keys as they were.
+        .B => {
+            if over(s.stage) || !(n.stage is .Idle | .Failed) { return false }
+            s.stirred || keeps(n.bonds) != keeps(s.bonds)
+        }
+        // Each step is reached from the one before it, by its own packet, and by nothing else.
+        .C => {
+            if s.stage == n.stage || n.stage is .Idle | .Failed { return false }
+            !match (s.stage, n.stage) {
+                (.Idle, .Asked) | (.Done, .Asked) | (.Failed, .Asked) => a == .Ask
+                (.Idle, .Key) | (.Asked, .Key) | (.Done, .Key) | (.Failed, .Key) => a is .Pair(_)
+                (.Key, .FirstConfirm) => a == .SendKey && s.by_code
+                (.Key, .Numeric) | (.Key, .Oob) => a == .SendKey && !s.by_code
+                (.FirstConfirm, .FirstRandom) | (.LastConfirm, .LastRandom) => a == .Confirm
+                (.FirstRandom, .SecondConfirm) | (.LastRandom, .Check) => a == .Random(true)
+                (.SecondConfirm, .LastConfirm) => a == .Rounds(true)
+                (.Numeric, .Check) => a is .Random(_)
+                (.Check, .Wait) => a == .Check(true) && s.good == 7
+                (.Asked, .Done) | (.Wait, .IdKey) | (.Wait, .Done) => a == .Encrypted
+                (.IdKey, .IdAddress) => a == .IdKey
+                (.IdAddress, .Done) => a is .IdAddress(_)
+                _ => false
+            }
+        }
+        // The pairing serves the device that began it.
+        .D => {
+            let other = s.starter is .Some(who) && s.line is .Some(line) && line.who != who
+            other && (word.is_some() || n.bonds != s.bonds)
+        }
+        .Cancel => word.is_some() && s.cancelled
+        .Again => word.is_some() && s.told
+    }
+}
+
+priv fn judge(laws: u8, s: Bind, a: Move, word: Option<Word>, mut n: Bind) {
+    n.broken = .None
+    for i in 0..6u64 {
+        if laws & law_bit(LAWS[i]) != 0 && breaks_law(LAWS[i], s, a, word, n) {
+            n.broken = LAWS[i]
+            return
+        }
+    }
+}
+
+priv fn may(o: Lab, s: Bind, a: Move) -> bool {
+    let .Some(line) = s.line else {
+        // The controller resolves the private address of a phone whose resolving key it has.
+        return a is .Connect { who, name, air, .. } && (who == 0 || o.cast & (if name == 0 { IMPOSTOR } else { OTHER }) != 0)
+            && (air != 2 || (o.cast & PRIVATE != 0 && slot(s, Name { address: name, irk: .None }) is .Some(k) && k.name.irk == .Some(who)))
+    }
+    if a is .Connect { .. } { return false }
+    if line.closing { return a is .Leave | .NotEncrypted || (a == .Encrypted && holds(s, line)) }
+    match a {
+        .Pair(kind) => o.cast & KINDS != 0 || kind is .Code | .Blind
+        // The phone plays the long rounds only where it knows the code.
+        .Rounds(_) => s.stage == .SecondConfirm && s.good == 4
+        .Confirm => s.stage != .SecondConfirm
+        .Encrypted => holds(s, line)
+        .EncryptionOff => line.level != 0
+        .Check(true) => s.good == 7 || s.stage != .Check
+        .IdAddress(name) => name == line.who || (o.cast & IMPOSTOR != 0 && line.who == 1)
+        .Silence => !over(s.stage)
+        .Random(true) => !(s.stage is .FirstRandom | .LastRandom) || s.good == 3 || s.good == 6
+        _ => true
+    }
+}
+
+/// Both sides have the same key.
+priv fn holds(s: Bind, line: Line) -> bool { key_for(s, line) is .Some(k) && k.who == line.who }
+
+priv fn alone(known: bool) -> Bind {
+    let bonds: [Option<Slot>; 3] = [.None; 3]
+    if known { bonds[0] = .Some(Slot { name: Name { address: 0, irk: .Some(0) }, auth: true, kept: true, who: 0, coded: true }) }
+    Bind { line: .None, stage: .Idle, by_code: false, bonding: false, keys: false, mine: .None, to: 0, blunt: false, dead: false, bonds,
+        starter: .None, asked_code: false, good: 0, stirred: false, cancelled: false, told: false, broken: .None }
+}
+
+priv fn moves() -> Vec<Move> {
+    [Move.Connect { who: 0, name: 0, air: 0, bondable: true }, .Connect { who: 0, name: 0, air: 0, bondable: false },
+        .Connect { who: 0, name: 0, air: 2, bondable: true }, .Connect { who: 1, name: 1, air: 1, bondable: true },
+        .Connect { who: 1, name: 1, air: 1, bondable: false }, .Connect { who: 1, name: 0, air: 0, bondable: true },
+        .Leave, .Pair(.Code), .Pair(.Blind), .Pair(.Oob), .Pair(.Short), .Pair(.Loose), .SendKey, .DebugKey, .Confirm, .Random(true), .Random(false), .Rounds(true), .Rounds(false),
+        .Check(true), .Check(false), .IdKey, .IdAddress(0), .IdAddress(1), .GiveUp, .KeyPress, .Garbage, .Encrypted, .NotEncrypted, .EncryptionOff, .Ask, .Cancel, .Silence]
+}
+
+impl verify.Model<Bind, Move> for Lab {
+    fn init(m: Self, mut out: Vec<Bind>) { out.push(alone(m.known)) }
+    fn actions(m: Self, s: Bind, mut out: Vec<Move>) { for a in moves() { if may(m, s, a) { out.push(a) } } }
+    fn step(m: Self, s: Bind, a: Move) -> Option<Bind> {
+        if !may(m, s, a) { return .None }
+        let n = s
+        let word = react(m, s, a, mut n)
+        tidy(mut n)
+        follow(s, a, word, mut n)
+        judge(m.laws, s, a, word, mut n)
+        .Some(n)
+    }
+    fn check(_m: Self, s: Bind, mut broken: Vec<verify.FailureId>) {
+        if s.broken != .None { broken.push(verify.FailureId.invariant("rule", .Custom(law_name(s.broken)))) }
+    }
+}
+
+priv fn move_name(a: Move) -> str {
+    match a {
+        .Connect { who, name, air, bondable } => {
+            let as_other = if who != name { "-as-$name" } else { "" }
+            let limit = if bondable { "" } else { "-unwanted" }
+            let hidden = if air == 2 { "-private" } else { "" }
+            "connect-$who$as_other$hidden$limit"
+        }
+        .Leave => "leave", .SendKey => "key", .DebugKey => "debug-key", .Confirm => "confirm", .IdKey => "id-key"
+        .Pair(kind) => match kind { .Code => "pair", .Blind => "pair-blind", .Oob => "pair-oob", .Short => "pair-short", .Loose => "pair-loose" }
+        .Random(good) => if good { "random" } else { "bad-random" }
+        .Check(good) => if good { "check" } else { "bad-check" }
+        .Rounds(good) => if good { "rounds" } else { "bad-rounds" }
+        .IdAddress(name) => "id-$name"
+        .GiveUp => "give-up", .KeyPress => "key-press", .Garbage => "garbage", .Encrypted => "encrypted", .NotEncrypted => "not-encrypted"
+        .EncryptionOff => "encryption-off", .Ask => "ask", .Cancel => "cancel", .Silence => "silence"
+    }
+}
+
+impl verify.Named<Move> for Lab {
+    fn action_name(_m: Self, a: Move) -> str { move_name(a) }
+}
+
+// ---- The real host ----
+
+/// A phone that computes its own side of the pairing.
+@derive(Copy)
+priv struct Device {
+    public: [u8; 64]
+    shared: [u8; 32]
+    board: [u8; 32]
+    x: [u8; 32]
+    /// Its requirements, as the check values take them.
+    io: [u8; 3]
+    answer: [u8; 3]
+    code: u32
+    na: [u8; 16]
+    nb: [u8; 16]
+}
+
+/// A key that a device computed.
+@derive(Copy)
+priv struct Made { ltk: [u8; 16], who: u8, coded: bool }
+
+/// The host, and the two devices that speak to it. The keys are drawn once for all the runs.
+priv struct Air {
+    lab: Lab
+    c: Central
+    board_secret: [u8; 32]
+    board_public: [u8; 64]
+    devices: [Device; 2]
+    /// The ways of the devices at the start of a run.
+    fresh: [Device; 2]
+    made: Vec<Made>
+    at: Bind
+}
+
+priv const NAMES: [[u8; 6]; 3] = [[1, 2, 3, 4, 5, 6], [9, 8, 7, 6, 5, 4], [0x21, 0x32, 0x43, 0x54, 0x65, 0x46]]
+priv const KEYS: [[u8; 16]; 2] = [[0x31; 16], [0x72; 16]]
+priv const STORED: [u8; 16] = [0x55; 16]
+
+priv fn half_of(key: [u8; 64]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = key[i] }
+    out
+}
+
+priv fn device(secret: [u8; 32], board: [u8; 64]) -> Device {
+    let public = ble.crypto.public_key(secret)
+    let shared = ble.crypto.shared_key(secret, board).unwrap_or([0; 32])
+    Device { public, shared, board: half_of(board), x: half_of(public), io: [0; 3], answer: [0; 3], code: 0, na: [0; 16], nb: [0; 16] }
+}
+
+fn Air.new(lab: Lab) -> Air {
+    let board_secret: [u8; 32] = [7; 32]
+    let board_public = ble.crypto.public_key(board_secret)
+    let devices = [device([9; 32], board_public), device([11; 32], board_public)]
+    let a = Air { lab, c: Central { host: Host.new(BOARD), address: NAMES[0] }, board_secret, board_public, devices, fresh: devices, made: [], at: alone(lab.known) }
+    a.start()
+    a
+}
+
+fn Air.start(mut a: Air) {
+    a.c = Central { host: Host.new(BOARD), address: NAMES[0] }
+    a.c.host.security = ble.smp.Manager.with_keys(a.board_secret, a.board_public)
+    a.devices = a.fresh
+    a.made.clear()
+    if a.lab.known {
+        a.c.host.add_bond(flash.bond.Bond { ltk: STORED, kind: 0, address: NAMES[0], irk: .Some(KEYS[0]) })
+        a.made.push(Made { ltk: STORED, who: 0, coded: true })
+        a.c.settle()
+    }
+    a.at = alone(a.lab.known)
+}
+
+priv fn heard_of(c: Central, code: u8) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    let got = c.answer(6, code)
+    if got.len() == 17 { for i in 0..16u64 { out[i] = got[16 - i] } }
+    out
+}
+
+fn Air.say(mut a: Air, code: u8, data: [u8]) {
+    let pdu: Vec<u8> = [code]
+    pdu.push_bytes(data)
+    a.c.send(6, pdu.view_of())
+}
+
+priv fn bit_of(code: u32, round: u32) -> u8 { 0x80 | ((code >> round) & 1).to_u8() }
+
+priv fn number(round: u32) -> [u8; 16] {
+    let out: [u8; 16] = [0x10; 16]
+    out[15] = round.to_u8()
+    out
+}
+
+priv fn round_now(stage: Stage) -> u32 { if stage is .LastConfirm | .LastRandom { 19 } else { 0 } }
+
+fn Air.confirm(mut a: Air, who: u64, round: u32) {
+    let d = a.devices[who]
+    a.say(3, ble.crypto.reversed16(ble.crypto.f4(d.x, d.board, number(round), bit_of(d.code, round))))
+}
+
+fn Air.reveal(mut a: Air, who: u64, round: u32, good: bool) {
+    let n = number(round)
+    if !good { n[0] = 0x77 }
+    a.say(4, ble.crypto.reversed16(n))
+    a.devices[who].na = n
+    a.devices[who].nb = heard_of(a.c, 4)
+}
+
+/// The check value of the device, and the key that it computed with it.
+fn Air.check(mut a: Air, who: u64, good: bool) {
+    let d = a.devices[who]
+    let r: [u8; 16] = [0; 16]
+    for i in 0..4u64 { r[15 - i] = (d.code >> (8 * i.to_u32())).to_u8() }
+    // The address that the host takes for this link: its identity, once the device gave it.
+    let air = if a.at.line is .Some(line) { line.air } else { 0 }
+    let me = ble.smp.check_address(if air == 2 { 1 } else { 0 }, NAMES[air.to_u64()])
+    let keys = ble.crypto.f5(d.shared, d.na, d.nb, me, ble.smp.check_address(1, BOARD))
+    let check = ble.crypto.f6(keys.mac, d.na, d.nb, r, d.io, me, ble.smp.check_address(1, BOARD))
+    if !good { check[3] = check[3] ^ 1 }
+    if a.at.stage == .Check { a.made.push(Made { ltk: ble.crypto.reversed16(keys.ltk), who: who.to_u8(), coded: a.at.by_code && a.at.good == 7 && good }) }
+    a.say(0x0d, ble.crypto.reversed16(check))
+}
+
+/// The controller asks for the key of the link: whether it is one of this device.
+fn Air.shares_key(mut a: Air, who: u8) -> bool {
+    a.c.commands.clear()
+    a.c.host.receive(event_packet(0x3e, [5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).view_of(), 0)
+    a.c.settle()
+    for i in 0..a.c.commands.len() {
+        let command = a.c.commands[i].clone()
+        if command[1] == 0x1a && command[2] == 0x20 {
+            for j in 0..a.made.len() {
+                let same = true
+                for k in 0..16u64 { if a.made[j].ltk[k] != command[6 + k] { same = false } }
+                if same { return a.made[j].who == who }
+            }
+        }
+    }
+    false
+}
+
+/// Plays `m` on the host, and tells what the badge hears.
+fn Air.play(mut a: Air, m: Move) -> Option<Word> fails { verify.Refused } {
+    a.c.events.clear()
+    a.c.heard.clear()
+    let who = if a.at.line is .Some(line) { line.who } else { 0 }
+    let w = who.to_u64()
+    let stage = a.at.stage
+    match m {
+        .Connect { name, air, bondable, .. } => {
+            a.c.address = NAMES[air.to_u64()]
+            let data: Vec<u8> = [0x0a, 0, 1, 0, 1, 0]
+            data.push_bytes(NAMES[name.to_u64()])
+            data.push_bytes([0, 0, 0, 0, 0, 0])
+            data.push_bytes(if air == 2 { NAMES[2] } else { [0; 6] })
+            data.push_bytes([24, 0, 0, 0, 200, 0, 0])
+            a.c.host.receive(event_packet(0x3e, data.view_of()).view_of(), 0)
+            a.c.settle()
+            a.c.host.set_bondable(bondable)
+        }
+        .Leave => a.c.disconnect()
+        .Pair(kind) => {
+            let io: u8 = if kind == .Blind { 3 } else { 4 }
+            let oob: u8 = if kind == .Oob { 1 } else { 0 }
+            let auth: u8 = if kind == .Loose { 0x2c } else { 0x2d }
+            let keys: u8 = if kind == .Short { 0x0d } else { 0x0f }
+            a.say(1, [io, oob, auth, 16, keys, 0x0f])
+            a.devices[w].io = [auth, oob, io]
+            a.devices[w].code = 0
+        }
+        .SendKey => {
+            let key: Vec<u8> = []
+            for i in 0..32u64 { key.push(a.devices[w].public[31 - i]) }
+            for i in 0..32u64 { key.push(a.devices[w].public[63 - i]) }
+            a.say(0x0c, key.view_of())
+            if a.c.passkey() is .Some(code) { a.devices[w].code = code }
+        }
+        .DebugKey => {
+            // The badge's own key, which it refuses as it does the debug one.
+            let key: Vec<u8> = []
+            for i in 0..32u64 { key.push(a.board_public[31 - i]) }
+            for i in 0..32u64 { key.push(a.board_public[63 - i]) }
+            a.say(0x0c, key.view_of())
+        }
+        .Confirm => a.confirm(w, round_now(stage))
+        .Random(good) => a.reveal(w, round_now(stage), good)
+        .Rounds(good) => for round in 1..19u32 {
+            a.confirm(w, round)
+            a.reveal(w, round, good || round != 9)
+            if !good && round == 9 { break }
+        }
+        .Check(good) => a.check(w, good)
+        .IdKey => a.say(8, KEYS[w])
+        .IdAddress(name) => {
+            let identity: Vec<u8> = [0]
+            identity.push_bytes(NAMES[name.to_u64()])
+            a.say(9, identity.view_of())
+        }
+        .GiveUp => a.say(5, [8])
+        .KeyPress => a.say(0x0e, [0])
+        .Garbage => a.say(3, [1, 2, 3])
+        .Encrypted => {
+            if !a.shares_key(who) && !(a.at.line is .Some(line) && line.closing) { fail verify.Refused {} }
+            a.c.events.clear()
+            a.c.host.receive([0x04, 0x08, 4, 0, 1, 0, 1], 0)
+            a.c.settle()
+        }
+        .NotEncrypted => {
+            a.c.host.receive([0x04, 0x08, 4, 6, 1, 0, 0], 0)
+            a.c.settle()
+        }
+        .EncryptionOff => {
+            a.c.host.receive([0x04, 0x08, 4, 0, 1, 0, 0], 0)
+            a.c.settle()
+        }
+        .Ask => {
+            let _ = a.c.host.request_security(0)
+            a.c.settle()
+        }
+        .Cancel => {
+            let _ = a.c.host.pass_key_cancel()
+            a.c.settle()
+        }
+        .Silence => {
+            a.c.host.poll(ble.smp.TIMEOUT_MS)
+            a.c.settle()
+        }
+    }
+    for i in 0..a.c.events.len() {
+        if a.c.events[i] is .Paired { authenticated, bond } { return .Some(Word { auth: authenticated, kept: bond.is_some() }) }
+    }
+    .None
+}
+
+priv fn name_of(who: ble.smp.Identity) -> Name {
+    let irk: Option<u8> = .None
+    if who.irk is .Some(k) { irk = .Some(if ble.crypto.equal(k, KEYS[0]) { 0 } else { 1 }) }
+    Name { address: address_name(who.address), irk }
+}
+
+priv fn address_name(address: [u8; 6]) -> u8 {
+    for i in 0..3u64 { if NAMES[i][0] == address[0] { return i.to_u8() } }
+    9
+}
+
+fn Air.slot_of(a: Air, bond: ble.smp.BondInfo) -> Slot {
+    let made = Slot { name: name_of(bond.identity), auth: bond.authenticated, kept: bond.bonded, who: 9, coded: false }
+    for i in 0..a.made.len() {
+        if ble.crypto.equal(a.made[i].ltk, bond.ltk) {
+            made.who = a.made[i].who
+            made.coded = a.made[i].coded
+        }
+    }
+    made
+}
+
+fn Air.read(a: Air) -> Bind {
+    let n = alone(false)
+    let seen = a.c.host.security.peek()
+    if a.c.host.link is .Some(link) {
+        let who = if a.at.line is .Some(line) { line.who } else { 9 }
+        n.line = .Some(Line { who, name: name_of(link.identity), air: if link.private.is_some() { 2 } else { address_name(link.identity.address) }, bondable: link.bondable, rejected: link.bond_rejected, level: link.level, closing: link.closing })
+    }
+    n.stage = match seen.stage {
+        0 => .Idle, 1 => .Asked, 2 => .Key, 5 => .Numeric, 6 => .Oob, 7 => .Check, 8 => .Wait, 9 => .IdKey, 10 => .IdAddress, 11 => .Done
+        3 => if seen.round == 0 { .FirstConfirm } else if seen.round == 1 { .SecondConfirm } else { .LastConfirm }
+        4 => if seen.round == 0 { .FirstRandom } else { .LastRandom }
+        _ => .Failed
+    }
+    n.by_code = seen.by_code
+    n.bonding = seen.bonding
+    n.keys = seen.keys
+    n.dead = seen.dead
+    n.blunt = seen.blunt
+    n.to = address_name(seen.to)
+    if seen.bond is .Some(bond) { n.mine = .Some(a.slot_of(bond)) }
+    for i in 0..a.c.host.security.bonds.len() {
+        assert i < 3
+        n.bonds[i] = .Some(a.slot_of(a.c.host.security.bonds[i]))
+    }
+    n
+}
+
+/// One step of the model on the host, judged as the model is.
+fn Air.turn(mut a: Air, m: Move) fails { verify.Refused } {
+    let before = a.at
+    let word = a.play(m)?
+    // Who holds the link is known to the devices alone.
+    if m is .Connect { who, .. } { a.at.line = .Some(Line { who, name: Name { address: 0, irk: .None }, air: 0, bondable: false, rejected: false, level: 0, closing: false }) }
+    let after = a.read()
+    tidy(mut after)
+    follow(before, m, word, mut after)
+    judge(a.lab.laws, before, m, word, mut after)
+    a.at = after
+}
+
+/// Where the host stands after a way, and the ways that go on from there.
+priv struct Stop { air: Air, next: Vec<(Move, u64)> }
+
+/// The host for `conform`, which plays each step from the start. The host is deterministic, so a way
+/// already played is taken up where it stopped: every step is still played once, on the real host.
+priv struct Replay {
+    live: Air
+    stops: Vec<Stop>
+    /// The stop of the current way. `None`: `live` alone holds it, after `last` from the stop `from`.
+    here: Option<u64>
+    /// `live` stands at `here`.
+    loaded: bool
+    from: u64
+    last: Move
+    at: Bind
+}
+
+fn Replay.new(lab: Lab) -> Replay {
+    let air = Air.new(lab)
+    let at = air.at
+    let first = Stop { air: air.clone(), next: [] }
+    Replay { live: move air, stops: [move first], here: .Some(0), loaded: true, from: 0, last: .Leave, at }
+}
+
+impl verify.Sut<Bind, Move> for Replay {
+    fn reset(mut sut: Self) {
+        sut.here = .Some(0)
+        sut.loaded = false
+        sut.at = sut.stops[0].air.at
+    }
+    fn apply(mut sut: Self, a: Move) fails { verify.Refused } {
+        if sut.here.is_none() {
+            let n = sut.stops.len()
+            sut.stops.push(Stop { air: sut.live.clone(), next: [] })
+            sut.stops[sut.from].next.push((sut.last, n))
+            sut.here = .Some(n)
+            sut.loaded = true
+        }
+        let i = sut.here.unwrap_or(0)
+        for k in 0..sut.stops[i].next.len() {
+            let (played, to) = sut.stops[i].next[k]
+            if played == a {
+                sut.here = .Some(to)
+                sut.loaded = false
+                sut.at = sut.stops[to].air.at
+                return
+            }
+        }
+        if !sut.loaded { sut.live = sut.stops[i].air.clone() }
+        sut.loaded = false
+        sut.live.turn(a)?
+        sut.from = i
+        sut.last = a
+        sut.here = .None
+        sut.at = sut.live.at
+    }
+    fn observe(sut: Self) -> Bind { sut.at }
+}
