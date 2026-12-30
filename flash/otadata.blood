@@ -178,7 +178,9 @@ priv fn select_app(o: Ota, app: flash.partitions.AppPartitionSubType, state: Opt
     let slot: u32 = if current_slot(o)? is .Some(ruling) { SLOT_SIZE - ruling } else { 0 }
     let (seq0, seq1) = slot_seq(o)?
     let new_seq: u32 = if seq0 == UNINITIALIZED_SEQUENCE && seq1 == UNINITIALIZED_SEQUENCE {
-        inc
+        // The CRC of sequence 0 reads as erased flash, so a torn write of it would pass for a whole
+        // entry. The stateless selection keeps it, as the recorded cases of the old firmware do.
+        if inc == 0 && state.is_some() { count } else { inc }
     } else if seq0 == UNINITIALIZED_SEQUENCE {
         seq1.wrapping_add(inc)
     } else if seq1 == UNINITIALIZED_SEQUENCE {

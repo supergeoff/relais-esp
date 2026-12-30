@@ -116,7 +116,7 @@ priv const VERDICT_ANYWHERE: u32 = 0x10
 /// The first selection of the second slot writes the sequence 0.
 priv const FIRST_IS_ZERO: u32 = 0x400
 /// The flaws of the badge as it is written.
-priv const BUILT: u32 = 0x41e
+priv const BUILT: u32 = 0x0e
 priv const SELECT_UNCHECKED: u32 = 0x200
 priv const INSTALL_ON_TRIAL: u32 = 0x20
 priv const VALID_EARLY: u32 = 0x40
@@ -347,16 +347,19 @@ priv fn turn(o: Works, mut s: Shelf, lack: Lack, late: bool, pen: Pen) {
     let valid = kept || lack == .Nothing || (o.flaws & VALID_EARLY != 0 && lack == .Time)
     if !valid && !late { return }
     let rules = ruling(o, s)
-    if o.flaws & VERDICT_ANYWHERE == 0 && slot_of(s, rules) != .Some(run.slot) {
-        select(o, mut s, run.slot)
-        rules = ruling(o, s)
-    }
     let written = pen == .Whole && rules.is_some()
-    if rules is .Some(i) {
+    if rules is .Some(i) && pen != .Fault {
+        let at = i
+        // When the ruling entry names the other slot, the running one is selected with its verdict,
+        // in one write to the other entry.
+        if o.flaws & VERDICT_ANYWHERE == 0 && slot_of(s, rules) != .Some(run.slot) {
+            select(o, mut s, run.slot)
+            at = 1 - i
+        }
         match pen {
-            .Whole => put_mark(mut s, i, if valid { .Good } else { .Refused })
-            .Cut | .Lose => write_entry(mut s, i, .Blank)
-            .Tear => tear(mut s, i)
+            .Whole => put_mark(mut s, at, if valid { .Good } else { .Refused })
+            .Cut | .Lose => write_entry(mut s, at, .Blank)
+            .Tear => tear(mut s, at)
             .Fault => {}
         }
     }
@@ -503,7 +506,7 @@ priv fn can(o: Works, s: Shelf, a: Do) -> bool {
             let writes = lack == .Nothing || run.passed || late
             trial && !run.hung && (writes || pen == .Whole) && (lack != .Nothing || !late)
                 // Nothing rules any more: nothing is written.
-                && (o.flaws & VERDICT_ANYWHERE == 0 || ruling(o, s).is_some() || pen == .Whole)
+                && (ruling(o, s).is_some() || pen == .Whole)
         }
         .Hang => trial && !run.hung
         .Wait => run.hung

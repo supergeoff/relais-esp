@@ -25,7 +25,7 @@ test "ota kept d: a power cut between the selection and its mark skips the self-
     assert run.report == .Trial
 }
 
-test "ota broken d: a power cut inside the first selection skips the self-test" {
+test "ota kept d: a power cut inside the first selection skips the self-test" {
     let b = played(false, true, [.Boot, .Install(.TearSelect), .Boot])
     let assert .Some(run) = b.at.on
     assert run.slot == 0 || run.report == .Trial
@@ -36,21 +36,21 @@ test "ota kept a: the only image that ever passed is then overwritten" {
     assert b.at.zero.whole && b.at.zero.proven
 }
 
-/// The write of the verdict is lost, and its retry goes to the entry of the other slot, which the next
-/// install writes over, then finds already selected.
+/// The write of the verdict is lost, which leaves the entry of the other slot to rule when the retry
+/// writes it, and the next install is then cut.
 priv const MARK_OF_THE_OTHER_CUT: [Do; 8] = [
     .Boot, .Install(.No), .Boot, .Publish,
     .Judge { lack: .Nothing, late: false, pen: .Lose }, .Judge { lack: .Nothing, late: false, pen: .Whole },
     .Install(.CutSelect), .Boot,
 ]
 
-test "ota broken d: a verdict on the entry of the other slot, then a cut, skips the self-test" {
+test "ota kept d: a verdict on the entry of the other slot, then a cut, skips the self-test" {
     let b = played(true, true, MARK_OF_THE_OTHER_CUT)
     let assert .Some(run) = b.at.on
     assert run.report == .Trial || image_at(b.at, run.slot).proven
 }
 
-test "ota broken a: after that cut, the images that passed are both overwritten" {
+test "ota kept a: after that cut, the images that passed are both overwritten" {
     let path: Vec<Do> = []
     for a in MARK_OF_THE_OTHER_CUT { path.push(a) }
     path.push(.Publish)
@@ -69,6 +69,17 @@ test "ota broken f: a power cut in the refusal offers the release again" {
 test "ota broken c: a flash that cannot be read at the boot lets a trial install" {
     let b = played(true, true, [.Boot, .Install(.No), .BootBlind, .Publish, .BadInstall])
     assert b.at.zero.whole
+}
+
+test "ota broken d: a flash that cannot be read at the boot runs a new image without self-test" {
+    let b = played(true, true, [.Boot, .Install(.No), .BootBlind])
+    let assert .Some(run) = b.at.on
+    assert run.report == .Trial || image_at(b.at, run.slot).proven
+}
+
+test "ota broken a: after that blind boot, the images that passed are both overwritten" {
+    let b = played(true, true, [.Boot, .Install(.No), .BootBlind, .Publish, .BadInstall])
+    assert (b.at.zero.whole && b.at.zero.proven) || (b.at.one.whole && b.at.one.proven)
 }
 
 test "ota broken g: a self-test without watchdog may hang for ever" {
