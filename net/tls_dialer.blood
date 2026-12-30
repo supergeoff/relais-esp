@@ -107,7 +107,7 @@ priv fn shake(mut w: Wire, host: str, root: net.https.Anchor, now: Option<u64>, 
         let word = net.Entropy.random_u32()
         for k in 0..4u64 { seed[i * 4 + k] = ((word >> (8 * k).to_u32()) & 0xff).to_u8() }
     }
-    let client = tls.Client.from_config(tls.ClientConfig { server_name: name, roots, sig_schemes: std.slice.to_vec(SCHEMES) })
+    let client = tls.Client.from_config(tls.ClientConfig { server_name: name, roots, sig_schemes: std.slice.to_vec(SCHEMES), groups: [.Secp256r1] })
     let result = if now is .Some(at) {
         let exchange = Exchange { heard: std.bytes.Bytes.new(), again: false }
         shaken(drive(mut w, client.handshake(seed, instant(at)), mut exchange, deadline))

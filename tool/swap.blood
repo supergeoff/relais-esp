@@ -17,7 +17,7 @@ struct Swap {
 const SWAPS: [Swap; 4] = [
     Swap {
         symbol: r"blood$std.crypto.aes_rk_to_planes$3a9fd1fe115e512ab672893f64bf0052"
-        print: "3cfd154d1fa7b2a0196ccdc78d48ac63116ca7dd0b3228f69c3a449085bf2287"
+        print: "51a5747fa6ec153d600d772824b7b7812ddefc27a1384f0506824c2c2e93afdd"
         parameters: "ptr %arg_0, i64 %arg_1, ptr %arg_2, ptr %__blame_fn, i32 %__blame_site"
         body: "  call void @chip_gcm_keys(ptr %arg_0, i32 240, ptr %arg_2, i32 3840)\n"
     },
@@ -29,13 +29,13 @@ const SWAPS: [Swap; 4] = [
     },
     Swap {
         symbol: r"blood$std.crypto.gcm_tbl_from_h$962521537b8324c72d2bc8f74210f591"
-        print: "e8ace54f45790dbf74ac87383b596b6036dfc65742de426911d8ee5532aa4ff6"
+        print: "dca31110db824dc9199b36b9dc8174bc76bfe09249844c82ab9a2b88b8ec4fcb"
         parameters: "ptr %arg_0_ptr, i64 %arg_0_len, ptr %arg_1, i64 %arg_2, ptr %__blame_fn, i32 %__blame_site"
         body: "  %h_len = trunc i64 %arg_0_len to i32\n  %table = load ptr, ptr %arg_1, align 4\n  %table_len_at = getelementptr inbounds { ptr, i64 }, ptr %arg_1, i32 0, i32 1\n  %table_len_long = load i64, ptr %table_len_at, align 8\n  %table_len = trunc i64 %table_len_long to i32\n  call void @chip_gcm_h(ptr %arg_0_ptr, i32 %h_len, ptr %table, i32 %table_len)\n"
     },
     Swap {
         symbol: r"blood$std.crypto.gcm_auth_tbl$b6ea36247f50d70f58421085eb128e9b"
-        print: "27d8fa4167948c223de28db7da58ea354db0288e6adf44c579cfe91f4e4c37fc"
+        print: "815475263d4c2edd359b0a6dbc5000b5a2b0546d0965d9fd97dc477751f7d1b7"
         parameters: "ptr %arg_0_ptr, i64 %arg_0_len, i64 %arg_1, ptr %arg_2, ptr %arg_3_ptr, i64 %arg_3_len, ptr %arg_4_ptr, i64 %arg_4_len, ptr %arg_5, ptr %__blame_fn, i32 %__blame_site"
         body: "  %table_len = trunc i64 %arg_0_len to i32\n  %aad_len = trunc i64 %arg_3_len to i32\n  %text_len = trunc i64 %arg_4_len to i32\n  call void @chip_gcm_tag(ptr %arg_0_ptr, i32 %table_len, ptr %arg_2, i32 16, ptr %arg_3_ptr, i32 %aad_len, ptr %arg_4_ptr, i32 %text_len, ptr %arg_5, i32 16)\n"
     },
@@ -44,13 +44,13 @@ const SWAPS: [Swap; 4] = [
 /// The functions of `std.crypto` that hold the keys or the tables of `SWAPS`, and the SHA-256 of their
 /// bodies: one that read them itself, or called `SWAPS` another way, would compute on another content.
 const HOLDERS: [(str, str); 8] = [
-    (r"blood$std.crypto.gcm_auth_sw$ec35fe5880ff48131cfaf24ad178b964", "274465090ed3e8e9fcada76d98ab3150e8ffcfee9f6b7477efd12fba1ee1d6e0"),
+    (r"blood$std.crypto.gcm_auth_sw$ec35fe5880ff48131cfaf24ad178b964", "2a66f4fed8ec1b9ebdc6607fbdcccb63d7b13ec73a34efb5ef57fa23045dcd22"),
     (r"blood$std.crypto.gcm_batch_ctr$6231761cb3dae9a28bbe2227686f9fd8", "0548c559ebb7c15f8be360c5b8d545a6c751a6a2282fdcc38c28dc750d61cf38"),
     (r"blood$std.crypto.gcm_hoist_fill$99f0d9ae16014eed948f98b1e2864785", "f5e0dc714a49fe03a09668f90d528d806632fe97912d7381a797b543fc96d0f1"),
-    (r"blood$std.crypto.gcm_open_precomputed$6e9f4c5817e0d7f4ac58307adefd55c6", "43c0a917cbecd38b4f5c92c8dfbe4d5c7b2ddb5fdfecb6ba3f70ea81334ee31f"),
-    (r"blood$std.crypto.gcm_precompute_h_sw$f0334f5eec1ffd0bb480ba9266a9c593", "5abd9d2c3c9e9696a1e21b50ad6dd7173522e845785ab1dc8ed8d94493b1ab55"),
-    (r"blood$std.crypto.gcm_seal_spans_hoisted$a67f614b078cd1343bc60e03c4123b01", "5cbabdb1704c5bf525b424ff8039bbab99ae0c40f9ef4a9e3f611bce0d768582"),
-    (r"blood$std.crypto.gcm_seal_spans_sw$20f5cee83ae519f41e3941ef36882e01", "7fc46cfeff2a1857a49267b866865dc43155f9a745107c13ed91850c09f21e94"),
+    (r"blood$std.crypto.gcm_open_precomputed$6e9f4c5817e0d7f4ac58307adefd55c6", "c85cfe159cdce831bfb53b4a8816f566a8238e36ceff34ca9646d94faddcd0b2"),
+    (r"blood$std.crypto.gcm_precompute_h_sw$f0334f5eec1ffd0bb480ba9266a9c593", "d41ddea3716fb7fe80023cf50da06aadb77d1ec77c4078c99f1f5fbe28342f0a"),
+    (r"blood$std.crypto.gcm_seal_spans_hoisted$a67f614b078cd1343bc60e03c4123b01", "cc5b943fdd87e94611bbe7f5b66042cb266d81f56eedd5254dae599135ee089b"),
+    (r"blood$std.crypto.gcm_seal_spans_sw$20f5cee83ae519f41e3941ef36882e01", "d965db7413c4687941e1271cf96a316ef09fefbf2bd7ba9c4b2f13e92a025a8a"),
     (r"blood$std.crypto.gcm_xor_span$1e899d223600b5aa0e10ae1e2369466a", "4013c0e305178ea00a227d0d04bba3d74e60275c564417ebcc63ec1ccbd5912b"),
 ]
 

@@ -66,7 +66,7 @@ fn bench_hex(data: [u8]) -> str {
 
 /// Sends `request` and reads until the server closes, or has answered without a body: a refused
 /// upgrade keeps the connection.
-fn exchange(port: u16, request: str, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn exchange(port: u16, request: str, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let out = std.bytes.Bytes.new()
     try {
         let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
@@ -86,7 +86,8 @@ fn exchange(port: u16, request: str, deadline: u64) -> str needs { std.sys.Net, 
             | tls.Error.Alert { .. }
             | tls.Error.Protocol { .. }
             | tls.Error.Truncated { .. }
-            | tls.Error.Io { .. } => { out.push_str(" [coupé]") }
+            | tls.Error.Io { .. }
+            | tls.Error.Disabled => { out.push_str(" [coupé]") }
     }
     out.to_str() ?? ""
 }
@@ -96,7 +97,7 @@ fn request(port: u16, line: str, headers: str, body: str) -> str {
 }
 
 /// Refused requests, then the page. Empty when all went as expected.
-fn http_rounds(port: u16, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn http_rounds(port: u16, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let own = "Origin: http://127.0.0.1:$port\r\n"
     let rebound = "GET / HTTP/1.1\r\nHost: evil.test:$port\r\nConnection: close\r\n\r\n"
     if !exchange(port, rebound, deadline).starts_with("HTTP/1.1 403") { return "Host étranger accepté" }
@@ -125,7 +126,7 @@ struct Tab {
 }
 
 /// The next message, a text as itself and an image as "image x y w h".
-fn next(mut sock: http.Socket, mut rx: std.bytes.Bytes, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn next(mut sock: http.Socket, mut rx: std.bytes.Bytes, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     try {
         loop {
             match move http.ws_decode_frame(rx.view_of(), 1_000_000) {
@@ -151,14 +152,15 @@ fn next(mut sock: http.Socket, mut rx: std.bytes.Bytes, deadline: u64) -> str ne
             | tls.Error.Alert { .. }
             | tls.Error.Protocol { .. }
             | tls.Error.Truncated { .. }
-            | tls.Error.Io { .. } => return ""
+            | tls.Error.Io { .. }
+            | tls.Error.Disabled => return ""
     }
     ""
 }
 
 /// Reads until a message holds `wanted`.
 fn wait_for(mut sock: http.Socket, mut rx: std.bytes.Bytes, wanted: str, deadline: u64) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     loop {
         let said = next(mut sock, mut rx, deadline)
         if said.is_empty() { return false }
@@ -167,7 +169,7 @@ fn wait_for(mut sock: http.Socket, mut rx: std.bytes.Bytes, wanted: str, deadlin
     false
 }
 
-fn tell(mut sock: http.Socket, opcode: u8, data: [u8], deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn tell(mut sock: http.Socket, opcode: u8, data: [u8], deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let key: [u8; 4] = [1, 2, 3, 4]
     let frame = http.ws_encode_frame(true, opcode, data, .Some(key))
     try { sock.write_all(frame.view_of(), deadline)? } catch {
@@ -176,19 +178,20 @@ fn tell(mut sock: http.Socket, opcode: u8, data: [u8], deadline: u64) -> bool ne
             | tls.Error.Alert { .. }
             | tls.Error.Protocol { .. }
             | tls.Error.Truncated { .. }
-            | tls.Error.Io { .. } => { return false }
+            | tls.Error.Io { .. }
+            | tls.Error.Disabled => { return false }
     }
     true
 }
 
-fn text_to(mut sock: http.Socket, text: str, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn text_to(mut sock: http.Socket, text: str, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let bytes = std.bytes.of_str(text)
     tell(mut sock, http.WS_OPCODE_TEXT, bytes.view_of(), deadline)
 }
 
 /// One tab: the whole image, then parts of it, while the relay never answers its dial.
 fn tab_rounds(port: u16, deadline: u64) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
     let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
     let sock: http.Socket = http.Socket.from_fd(move fd)?
@@ -253,7 +256,7 @@ fn tab_rounds(port: u16, deadline: u64) -> str
     "trame sans masque acceptée"
 }
 
-fn client(port: u16, stop: std.sync.WaitFlag) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn client(port: u16, stop: std.sync.WaitFlag) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     defer stop.notify_all()
     let deadline = http.read_deadline(std.sys.Clock.now(), TEST_MS)
     let report = http_rounds(port, deadline)
@@ -266,7 +269,8 @@ fn client(port: u16, stop: std.sync.WaitFlag) -> str needs { std.sys.Net, std.sy
             | tls.Error.Alert { .. }
             | tls.Error.Protocol { .. }
             | tls.Error.Truncated { .. }
-            | tls.Error.Io { .. } => { report = "erreur TLS" }
+            | tls.Error.Io { .. }
+            | tls.Error.Disabled => { report = "erreur TLS" }
     }
     report
 }
@@ -281,6 +285,7 @@ test "the server serves its page and its tabs, and nobody else" {
         std.sys.Clock.Live,
         std.sys.Random.Live,
         std.sys.TlsRoots.Empty,
+        tls.Unaudited,
         http.LiteralLookup,
         std.tasks.Tasks = std.tasks.PoolTasks,
         sim.glass.LiveGlass(data),

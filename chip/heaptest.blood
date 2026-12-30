@@ -47,7 +47,7 @@ const TABLE: u32 = 1
 const HELD: u64 = 24
 
 // Tas de Blood : début, forme des en-têtes, et une demande qui ne tient qu'à la fin.
-const HEAP: u32 = 0x3d8a0000
+const HEAP: u32 = 0x3d8a0008
 const USED: u32 = 1
 const BEFORE_USED: u32 = 2
 
@@ -283,7 +283,7 @@ fn occupied(end: u32) -> u32 needs { chip.Chip } {
         let linked = if tag & BEFORE_USED != 0 { before == USED } else { before == 0 }
         // Deux blocs libres voisins auraient dû fusionner, et un bloc libre finit par sa taille.
         let closed = used == USED || (before == USED && chip.Chip.read(at + bytes - 4) == bytes)
-        if bytes < 32 || at + bytes > end || !linked || !closed { break 0 }
+        if bytes < 16 || at + bytes > end || !linked || !closed { break 0 }
         continue(at + bytes, sum + if used == USED { bytes } else { 0 }, used)
     }
 }
@@ -291,7 +291,7 @@ fn occupied(end: u32) -> u32 needs { chip.Chip } {
 /// `probe` octets d'un seul tenant, plus que tout bloc libre : le bloc est au bout du tas.
 fn census(probe: u32) -> u32 needs { chip.Chip, Heap } {
     let last = Heap.take(probe)
-    let sum = if last == 0 { 0 } else { occupied(last - 16) }
+    let sum = if last == 0 { 0 } else { occupied(last - 8) }
     Heap.give(last)
     sum
 }

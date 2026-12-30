@@ -7,13 +7,13 @@ const XTENSA_TRIPLE: str = "target triple = \"xtensa-esp-unknown-elf\""
 /// thread locals: each task has its own in PSRAM, behind these pointers of chip/boot.blood.
 const WORK_LISTS: [(str, str); 2] = [("@__blood_dead_inline", "@chip_dead_list"), ("@__blood_clone_inline", "@chip_clone_list")]
 
-/// The runtime state that all the tasks share, thread locals aside. The first five are the heap, which
+/// The runtime state that all the tasks share, thread locals aside. The first six are the heap, which
 /// `lock_heap` guards. The root holds the counter of `std.sync.next_unique_id`, read by atomics, and
 /// the thread pool, which has no thread here. The others are never written after the start, or only by
-/// the trap that stops the chip.
-const SHARED_STATE: [str; 12] = [
-    "@__blood_wasm_start", "@__blood_wasm_bump", "@__blood_wasm_top_free", "@__blood_wasm_bmap", "@__blood_wasm_bins",
-    "@__blood_rt_root", "@__blood_last_trap", "@__blood_buf_empty", "@__blood_argc", "@__blood_argv", "@__blood_environ",
+/// the trap that stops the chip, as is the latch once `adapt_ir` has removed its four functions.
+const SHARED_STATE: [str; 14] = [
+    "@__blood_wasm_start", "@__blood_wasm_bump", "@__blood_wasm_top_free", "@__blood_wasm_bins", "@__blood_wasm_sl_bmap",
+    "@__blood_wasm_fl_bmap", "@__blood_wasm_latch", "@__blood_rt_root", "@__blood_last_trap", "@__blood_buf_empty", "@__blood_argc", "@__blood_argv", "@__blood_environ",
     "@__blood_test_skip_hook",
 ]
 
@@ -66,6 +66,12 @@ const FREE_HEAP: str = "  call void asm sideeffect \"wsr.ps $0\\0Arsync\", \"r,~
 /// The wasm runtime has one thread and no lock in its allocator. Each walk of the free lists runs with
 /// the interrupts masked, so that tasks can allocate while they preempt each other. The copy of a
 /// block that moves and the clearing of a new one stay outside.
+///
+/// Two shortcuts of the runtime do not hold here. `calloc` leaves the memory above the top of the heap
+/// as it is, since wasm gives it zeroed: PSRAM keeps what it held before a restart, and another task may
+/// have used that memory since the top was read, so the whole block is cleared. `realloc` slides a block
+/// into the free one before it, a copy that would mask the interrupts for as long as the block is large:
+/// it always sees a used block there, and moves through the two functions above.
 fn lock_heap(text: str) -> str fails { Error } {
     if !text.contains("\n@__blood_wasm_bins = ") { return text.clone() }
     let alloc = "define private noalias ptr @__blood_wasm_alloc(i32 %size, i32 %align) #0 {\n"
@@ -84,7 +90,9 @@ fn lock_heap(text: str) -> str fails { Error } {
     body = replace_only(body, "\noom:\n", "\ntoo_large:\n$FREE_HEAP  br label %oom\noom:\n")?
     body = body.replace("\n  ret ptr %p\n", "\n$FREE_HEAP  ret ptr %p\n")
     if body.split(FREE_HEAP).len() != 8 { fail unknown_heap("les sorties de realloc") }
-    "${out[..start]}$body${out[end..]}"
+    body = replace_only(body, "\n  %has_p = icmp eq i32 %pused, 0\n", "\n  %has_p = icmp ult i32 %pused, 0\n")?
+    out = "${out[..start]}$body${out[end..]}"
+    replace_only(out, "\n  %old_top = load i32, ptr @__blood_wasm_bump, align 4\n", "\n  %old_top = add i32 -1, 0\n")?
 }
 
 fn unknown_heap(what: str) -> Error {
@@ -126,6 +134,10 @@ fn adapt_ir(text: str) -> str {
         }
         if line.starts_with("declare") && line.contains("@llvm.threadlocal.address") { continue }
         // These three would call themselves: the ROM ones are used instead.
+        if latch_function(line) {
+            skipping = line.starts_with("define ")
+            continue
+        }
         if line.starts_with("define ") {
             let rom = rom_memory_function(line)
             if !rom.is_empty() {
@@ -141,6 +153,18 @@ fn adapt_ir(text: str) -> str {
     out.to_str() ?? ""
 }
 
+/// The latch of the wasm runtime refuses to enter an instance that trapped: here a trap stops the chip.
+/// One word counts the calls of the only thread, so two tasks that preempt each other would trip it.
+/// Its functions go away with their calls: a call written another way finds no function, and stops the build.
+const LATCH: [str; 4] = ["void @__blood_wasm_enter(", "void @__blood_wasm_leave(", "i32 @__blood_wasm_host_enter(", "void @__blood_wasm_host_leave("]
+
+/// Whether `line` declares or starts one of the functions of the latch.
+fn latch_function(line: str) -> bool {
+    if !line.starts_with("define ") && !line.starts_with("declare ") { return false }
+    for name in LATCH { if line.contains(name) { return true } }
+    false
+}
+
 /// The declaration that replaces a definition of memcpy, memmove or memset, or nothing.
 fn rom_memory_function(line: str) -> str {
     if line.contains("@memcpy(") { return "declare ptr @memcpy(ptr, ptr, i32)" }
@@ -152,6 +176,10 @@ fn rom_memory_function(line: str) -> str {
 fn adapt_line(line: str) -> str {
     if line.starts_with("target datalayout") { return XTENSA_LAYOUT.clone() }
     if line.starts_with("target triple") { return XTENSA_TRIPLE.clone() }
+    if line.starts_with("  call void @__blood_wasm_") {
+        for name in LATCH { if line[7..].starts_with(name) { return "" } }
+    }
+    if line.ends_with(" = call i32 @__blood_wasm_host_enter()") { return "" }
     if line.contains("_inline") {
         for (list, pointer) in WORK_LISTS {
             if line.starts_with("$list =") { return "$pointer = external global ptr" }

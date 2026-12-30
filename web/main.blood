@@ -16,6 +16,7 @@ pub fn main() -> u8 {
         std.sys.Random.Live,
         // The relay is reached in clear, on this machine.
         std.sys.TlsRoots.Empty,
+        tls.Unaudited,
         http.LiteralLookup,
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {
