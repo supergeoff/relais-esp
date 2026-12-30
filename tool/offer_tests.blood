@@ -27,7 +27,7 @@ test "tool: another order of the suites or the groups of tls stops the build" {
     for kind in ["hidden", "available_externally hidden"] {
         assert !offer_refusal("$SUITES_TABLE = $kind $SUITES_DATA\n$GROUPS_TABLE = $kind $GROUPS_DATA\n")
         assert offer_refusal("$SUITES_TABLE = $kind constant [3 x i8] c\"\\01\\00\\02\", align 1\n")
-        assert offer_refusal("$GROUPS_TABLE = $kind constant [2 x i8] c\"\\01\\00\", align 1\n")
+        assert offer_refusal("$GROUPS_TABLE = $kind constant [3 x i8] c\"\\01\\00\\02\", align 1\n")
     }
 }
 
@@ -45,13 +45,9 @@ test "tool: an image with the TLS client must have the functions of the offer" {
     check_offers([("a.ll", "define void @f() {\n}\n")], [false; 8])?
 }
 
-test "tool: the loops of the offer stop after one suite and one group, P-256" {
+test "tool: the loops of the offer stop after one suite" {
     let once = "  store i64 1, ptr %slot_"
-    assert narrowed(OFFERS[0], "  store i64 3, ptr %slot_11, align 8") == "${once}11, align 8"
+    assert narrowed(OFFERS[0], "  store i64 3, ptr %slot_9, align 8") == "${once}9, align 8"
     assert narrowed(OFFERS[1], "  store i64 3, ptr %slot_3, align 8") == "${once}3, align 8"
-    assert narrowed(OFFERS[2], "  store i64 2, ptr %slot_15, align 8") == "${once}15, align 8"
-    assert narrowed(OFFERS[3], "  store i64 2, ptr %slot_3, align 8") == "${once}3, align 8"
-    for i in 2..5u64 { assert narrowed(OFFERS[i], "  %g = getelementptr [2 x i8], ptr $GROUPS_TABLE, i32 0") == "  %g = getelementptr [2 x i8], ptr $BADGE_GROUPS, i32 0" }
-    // `Group` numbers X25519 0 and P-256 1.
-    assert BADGE_GROUPS_DATA.contains("[2 x i8] c\"\\01\\00\"")
+    for i in 2..OFFERS.len { assert narrowed(OFFERS[i], "  store i64 3, ptr %slot_3, align 8") == "  store i64 3, ptr %slot_3, align 8" }
 }

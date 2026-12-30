@@ -2,14 +2,14 @@ namespace sim
 
 /// Serves the page on `port`, and gives the reason when it does not start or stops on its own.
 fn launch(port: u16) -> Option<str>
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, tls.Tls } {
     start(port) catch {
         std.sys.IoError { path, kind } => .Some("Le badge simulé n'a pas démarré : $path : ${std.sys.IoKind.message(kind)}")
     }
 }
 
 priv fn start(port: u16) -> Option<str>
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, tls.Tls }
     fails { std.sys.IoError } {
     let files = sim.server.assets(".")?
     let letters = std.sys.Fs.read("scene/lettres.bin")?

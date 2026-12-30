@@ -181,7 +181,7 @@ pub fn Hub.speaker(mut h: Hub, speaker: bool) {
 
 /// The fictitious phone, or else the relay of the Mac.
 pub fn Hub.choose_phone(mut h: Hub, relay: bool)
-    needs { sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     if relay == h.relayed { return }
     h.close_mic(h.off_note())
     h.stop_link()
@@ -204,7 +204,7 @@ pub fn Hub.choose_phone(mut h: Hub, relay: bool)
 }
 
 fn Hub.stop_link(mut h: Hub)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     while !h.links.is_empty() {
         let link = h.links.pop_linear() ?? break
         h.generation += 1
@@ -214,7 +214,7 @@ fn Hub.stop_link(mut h: Hub)
 
 /// Stops the link and drops the badge, when its page leaves.
 pub fn Hub.shut_down(move h: Hub)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let hub = h
     hub.stop_link()
     let Hub {
@@ -227,7 +227,7 @@ pub fn Hub.shut_down(move h: Hub)
 
 /// "Reprendre ici", after the relay refused the page or took another.
 pub fn Hub.resume(mut h: Hub)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     for link in mut h.links { link.start(mut h.runtime) }
 }
 
@@ -241,7 +241,7 @@ pub fn Hub.take_dial(mut h: Hub) -> Option<Dial> {
 
 /// A dial ended. A socket for a link that is gone is dropped.
 pub fn Hub.dialed(mut h: Hub, generation: u64, move conn: Option<http.WsConn>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } {
     if generation == h.generation && !h.links.is_empty() {
         h.links[0].dialed(mut h.runtime, conn, h.now_ms)
         return
@@ -287,7 +287,7 @@ pub fn Hub.mic_failed(mut h: Hub, why: str, relay: bool) {
 
 /// A block of the microphone, of the take `turn` or of none.
 pub fn Hub.voice(mut h: Hub, turn: u32, samples: [f32])
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     if h.listening() && !samples.is_empty() { h.runtime.level(level(samples)) }
     if turn == NO_TURN { return }
     for link in mut h.links { link.voice(mut h.runtime, turn, samples, h.now_ms) }
@@ -309,7 +309,7 @@ pub fn Hub.voice_done(mut h: Hub, turn: u32) {
 
 /// A hidden page captures late: with the relay, the take is dropped at once rather than sent late.
 pub fn Hub.hidden(mut h: Hub, hidden: bool)
-    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     if hidden {
         if !h.relayed || !h.listening() { return }
         h.runtime.press(true)
@@ -327,14 +327,14 @@ pub fn Hub.hidden(mut h: Hub, hidden: bool)
 
 /// One turn of the badge and of its relay: draws, then sends what it says.
 fn Hub.turn_loop(mut h: Hub)
-    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     if h.runtime.frame(h.now_ms) { h.image_version += 1 }
     for link in mut h.links { link.turn(mut h.runtime, h.now_ms) }
 }
 
 /// One turn of the page's loop, at `now_ms`.
 pub fn Hub.tick(mut h: Hub, now_ms: u64)
-    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     h.now_ms = std.num.max(now_ms, h.now_ms)
     h.turn_loop()
     if h.runtime.take_beep() { h.tell("{\"beep\":true}") }

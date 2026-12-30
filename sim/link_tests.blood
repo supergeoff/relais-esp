@@ -6,7 +6,7 @@ const LINKED: str = "{\"type\":\"link\",\"on\":true}"
 
 /// Answers the upgrade of a client, telling whether the page's `Origin` came.
 fn upgrade(mut sock: http.Socket, deadline: u64) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
     let key: str = ""
     let origin = false
@@ -27,7 +27,7 @@ fn upgrade(mut sock: http.Socket, deadline: u64) -> bool
 /// Reads frames until one holds `wanted`, or is binary when `wanted` is empty. Returns what came,
 /// a text as itself and a binary frame as its length.
 fn read_until(mut sock: http.Socket, mut rx: std.bytes.Bytes, wanted: str, deadline: u64) -> Vec<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let seen: Vec<str> = []
     try {
         loop {
@@ -61,24 +61,26 @@ fn read_until(mut sock: http.Socket, mut rx: std.bytes.Bytes, wanted: str, deadl
             | tls.Error.Alert { .. }
             | tls.Error.Protocol { .. }
             | tls.Error.Truncated { .. }
-            | tls.Error.Io { .. } => { seen.push("erreur TLS") }
+            | tls.Error.Io { .. }
+            | tls.Error.Disabled => { seen.push("erreur TLS") }
     }
     seen
 }
 
-fn write(mut sock: http.Socket, data: [u8], deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn write(mut sock: http.Socket, data: [u8], deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     try { sock.write_all(data, deadline)? } catch {
         std.sys.IoError { .. } => { return false }
         tls.Error.Cert { .. }
             | tls.Error.Alert { .. }
             | tls.Error.Protocol { .. }
             | tls.Error.Truncated { .. }
-            | tls.Error.Io { .. } => { return false }
+            | tls.Error.Io { .. }
+            | tls.Error.Disabled => { return false }
     }
     true
 }
 
-fn say(mut sock: http.Socket, text: str, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn say(mut sock: http.Socket, text: str, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let bytes = std.bytes.of_str(text)
     let frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, bytes.view_of(), .None)
     write(mut sock, frame.view_of(), deadline)
@@ -94,7 +96,7 @@ fn any(seen: Vec<str>, word: str) -> bool {
 /// Five connections: cut, message too long, invalid frame, text that is not UTF-8, then replaced.
 /// Empty when all went as expected.
 fn relay_rounds(listener: std.os.Fd, deadline: u64) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
     for round in 0..5 {
         let fd: std.os.Fd = std.sys.Net.accept(listener)?
@@ -142,7 +144,7 @@ fn relay_rounds(listener: std.os.Fd, deadline: u64) -> str
     ""
 }
 
-fn relay_server(listener: std.os.Fd, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn relay_server(listener: std.os.Fd, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let report: str = ""
     try { report = relay_rounds(listener, deadline)? } catch {
         std.sys.IoError { .. } => { report = "erreur réseau du serveur" }
@@ -152,7 +154,8 @@ fn relay_server(listener: std.os.Fd, deadline: u64) -> str needs { std.sys.Net, 
             | tls.Error.Alert { .. }
             | tls.Error.Protocol { .. }
             | tls.Error.Truncated { .. }
-            | tls.Error.Io { .. } => { report = "erreur TLS" }
+            | tls.Error.Io { .. }
+            | tls.Error.Disabled => { report = "erreur TLS" }
     }
     report
 }
@@ -165,6 +168,7 @@ test "the_link_connects_returns_after_a_cut_and_drops_what_it_cannot_read" {
         std.sys.Clock.Live,
         std.sys.Random.Live,
         std.sys.TlsRoots.Empty,
+        tls.Unaudited,
         http.LiteralLookup,
         std.tasks.Tasks = std.tasks.PoolTasks,
         sim.glass.LiveGlass(data),
@@ -240,6 +244,7 @@ test "a_relay_that_is_not_there_is_tried_again" {
         std.sys.Clock.Live,
         std.sys.Random.Live,
         std.sys.TlsRoots.Empty,
+        tls.Unaudited,
         http.LiteralLookup,
         sim.glass.LiveGlass(data),
         sim.glass.GlassSurface,
@@ -258,7 +263,7 @@ test "a_relay_that_is_not_there_is_tried_again" {
 }
 
 /// Takes one connection and never answers its close.
-fn silent_server(listener: std.os.Fd, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn silent_server(listener: std.os.Fd, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     try {
         let fd: std.os.Fd = std.sys.Net.accept(listener)?
         let sock: http.Socket = http.Socket.from_fd(move fd)?
@@ -274,7 +279,8 @@ fn silent_server(listener: std.os.Fd, deadline: u64) -> str needs { std.sys.Net,
             | tls.Error.Alert { .. }
             | tls.Error.Protocol { .. }
             | tls.Error.Truncated { .. }
-            | tls.Error.Io { .. } => { return "erreur TLS" }
+            | tls.Error.Io { .. }
+            | tls.Error.Disabled => { return "erreur TLS" }
     }
     ""
 }
@@ -287,6 +293,7 @@ test "a_silent_relay_does_not_hold_the_stop" {
         std.sys.Clock.Live,
         std.sys.Random.Live,
         std.sys.TlsRoots.Empty,
+        tls.Unaudited,
         http.LiteralLookup,
         std.tasks.Tasks = std.tasks.PoolTasks,
         sim.glass.LiveGlass(data),
@@ -334,6 +341,7 @@ test "a_deferred_dial_is_handed_out_once_and_its_socket_taken_back" {
         std.sys.Clock.Live,
         std.sys.Random.Live,
         std.sys.TlsRoots.Empty,
+        tls.Unaudited,
         http.LiteralLookup,
         sim.glass.LiveGlass(data),
         sim.glass.GlassSurface,

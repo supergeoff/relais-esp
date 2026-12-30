@@ -6,6 +6,6 @@ Package {
         Dep { name: "badge" }
         Dep { name: "scene", allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
-    test_deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
 }

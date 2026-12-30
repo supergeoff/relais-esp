@@ -79,7 +79,7 @@ fn hidden_is(id: str, hidden: bool) -> str {
 
 /// The page is as `script` says, now or soon.
 fn Walk.expect(mut w: Walk, mut b: bench.chromium.Browser, name: str, script: str)
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { bench.chromium.Lost } {
     let ok = b.until(script)?
     w.check(name, ok)
@@ -91,13 +91,13 @@ fn pause(ms: u64) needs { std.sys.Clock } {
 
 /// Slides the finger on the screen, in its pixels whatever its size on the page.
 fn drag(mut b: bench.chromium.Browser, from: (f64, f64), to: (f64, f64))
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { bench.chromium.Lost } {
     drag_with(mut b, from, to, "left")?
 }
 
 fn drag_with(mut b: bench.chromium.Browser, from: (f64, f64), to: (f64, f64), button: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { bench.chromium.Lost } {
     let r = b.eval("(() => { const r = document.getElementById('disc').getBoundingClientRect(); return [r.x, r.y, r.width / 466]; })()")?
     let left = bench.case.member_at(r, 0).as_f64() ?? 0.0
@@ -115,7 +115,7 @@ fn drag_with(mut b: bench.chromium.Browser, from: (f64, f64), to: (f64, f64), bu
 }
 
 fn talk(mut b: bench.chromium.Browser, ms: u64) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { bench.chromium.Lost } {
     b.click("#pwr")?
     b.click("#pwr")?
@@ -126,7 +126,7 @@ fn talk(mut b: bench.chromium.Browser, ms: u64) -> bool
 
 /// A question, its answer, an alert, a permission and the settings.
 fn Walk.badge(mut w: Walk, mut b: bench.chromium.Browser)
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { bench.chromium.Lost } {
     w.expect(mut b, "accueil", screen_is("Accueil"))?
     w.expect(mut b, "titre", "document.title === 'Simulateur du badge' && document.documentElement.lang === 'fr'")?
@@ -170,7 +170,7 @@ fn Walk.badge(mut w: Walk, mut b: bench.chromium.Browser)
 
 /// The size of the disc, the theme, and what the browser keeps.
 fn Walk.shell(mut w: Walk, mut b: bench.chromium.Browser)
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { bench.chromium.Lost } {
     let sizes: Vec<(u64, u64, bool)> = [(1041, 466, false), (1040, 378, false), (861, 378, false), (860, 378, true), (521, 378, true), (520, 291, true)]
     for size in sizes {
@@ -214,7 +214,7 @@ fn Walk.shell(mut w: Walk, mut b: bench.chromium.Browser)
 
 /// The policy of the page, and what it stops.
 fn Walk.policy(mut w: Walk, mut b: bench.chromium.Browser)
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { bench.chromium.Lost } {
     let served = b.eval("fetch(location.href).then((r) => r.headers.get('content-security-policy'))")?.as_str() ?? ""
     let given = served.split("; ")
@@ -236,7 +236,7 @@ fn Walk.policy(mut w: Walk, mut b: bench.chromium.Browser)
 
 /// A key held on the button `selector`, whose click posts to `path`: one press.
 fn Walk.held(mut w: Walk, mut b: bench.chromium.Browser, selector: str, path: str)
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { bench.chromium.Lost } {
     let _ = b.eval("window.posts = []; document.querySelector('$selector').focus()")?
     b.key("Enter", "\r", 13, 3)?
@@ -246,7 +246,7 @@ fn Walk.held(mut w: Walk, mut b: bench.chromium.Browser, selector: str, path: st
 
 /// Space where it belongs to the element that has the focus. `made` gives that element.
 fn Walk.other_space(mut w: Walk, mut b: bench.chromium.Browser, name: str, made: str)
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { bench.chromium.Lost } {
     let _ = b.eval("window.posts = []; ($made).focus()")?
     b.key("Space", " ", 32, 0)?
@@ -256,7 +256,7 @@ fn Walk.other_space(mut w: Walk, mut b: bench.chromium.Browser, name: str, made:
 
 /// The pointer, the keyboard, and the values that a reload keeps.
 fn Walk.hands(mut w: Walk, mut b: bench.chromium.Browser)
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { bench.chromium.Lost } {
     w.expect(mut b, "badge neuf", screen_is("Accueil"))?
     let _ = b.eval("document.addEventListener('contextmenu', (e) => { window.menu = e.defaultPrevented; })")?
@@ -319,7 +319,7 @@ struct Relay {
 
 /// The next connection of the server.
 fn accept(listener: std.os.Fd) -> Relay
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { std.sys.IoError, bench.chromium.Lost } {
     let fd: std.os.Fd = std.sys.Net.accept(listener)?
     let sock: http.Socket = http.Socket.from_fd(move fd)?
@@ -333,7 +333,7 @@ fn accept(listener: std.os.Fd) -> Relay
 
 /// Answers the upgrade of the server, and gives the `Origin` it named.
 fn upgrade(mut sock: http.Socket) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
     let deadline = http.read_deadline(std.sys.Clock.now(), RELAY_MS)
     let key: str = ""
@@ -350,7 +350,7 @@ fn upgrade(mut sock: http.Socket) -> str
 }
 
 fn Relay.send(mut r: Relay, opcode: u8, data: [u8])
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { std.sys.IoError, tls.Error } {
     let frame = http.ws_encode_frame(true, opcode, data, .None)
     r.sock.write_all(frame.view_of(), http.read_deadline(std.sys.Clock.now(), RELAY_MS))?
@@ -358,7 +358,7 @@ fn Relay.send(mut r: Relay, opcode: u8, data: [u8])
 
 /// Closes the socket with `code`, as the relay refuses a page.
 fn Relay.refuse(mut r: Relay, code: u16)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { std.sys.IoError, tls.Error } {
     let data = std.bytes.Bytes.new()
     data.push_u16_be(code)
@@ -367,7 +367,7 @@ fn Relay.refuse(mut r: Relay, code: u16)
 
 /// What the badge said until the message `last`, included: its type, or "voix TOUR" for a block. Empty when `last` never comes.
 fn Relay.hear(mut r: Relay, last: str) -> Vec<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { std.sys.IoError, tls.Error } {
     let deadline = http.read_deadline(std.sys.Clock.now(), RELAY_MS)
     let heard: Vec<str> = []
@@ -398,7 +398,7 @@ fn Relay.hear(mut r: Relay, last: str) -> Vec<str>
 
 /// Whether the badge closes the socket.
 fn Relay.ended(mut r: Relay) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let deadline = http.read_deadline(std.sys.Clock.now(), RELAY_MS)
     loop {
         let chunk = std.bytes.Bytes.new()
@@ -424,7 +424,7 @@ fn is_take(heard: Vec<str>, blocks: u64) -> bool {
 /// The microphone, the relay from its absence to its refusals, then the server that stops while
 /// both are open.
 fn Walk.relay(mut w: Walk, mut b: bench.chromium.Browser, port: u16, stop: std.sync.WaitFlag)
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { bench.chromium.Lost, std.sys.IoError, tls.Error } {
     b.click("#mic")?
     w.expect(mut b, "micro activé", text_is("mic-note", "Micro activé."))?
@@ -491,7 +491,7 @@ fn Walk.relay(mut w: Walk, mut b: bench.chromium.Browser, port: u16, stop: std.s
 
 /// Everything, then the server stops under the page.
 fn Walk.all(mut w: Walk, mut b: bench.chromium.Browser, relay_port: u16, stop: std.sync.WaitFlag)
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { bench.chromium.Lost, std.sys.IoError, tls.Error } {
     let watch = std.json.Value.Str(WATCH.clone()).encode()
     let _ = b.call("Page.addScriptToEvaluateOnNewDocument", "{\"source\":$watch}")?
@@ -504,7 +504,7 @@ fn Walk.all(mut w: Walk, mut b: bench.chromium.Browser, relay_port: u16, stop: s
 }
 
 fn drive(mut w: Walk, program: str, more: [str], relay_port: u16, stop: std.sync.WaitFlag)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     defer stop.notify_all()
     let why: str = ""
     try {
@@ -520,14 +520,15 @@ fn drive(mut w: Walk, program: str, more: [str], relay_port: u16, stop: std.sync
             | tls.Error.Alert { .. }
             | tls.Error.Protocol { .. }
             | tls.Error.Truncated { .. }
-            | tls.Error.Io { .. } => { why = "socket du relais coupée" }
+            | tls.Error.Io { .. }
+            | tls.Error.Disabled => { why = "socket du relais coupée" }
     }
     if !why.is_empty() { w.check("parcours interrompu : $why", false) }
 }
 
 /// The simulator started on `port`, which the server of the walk holds: it says why it stops.
 fn Walk.taken(mut w: Walk, port: u16)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, tls.Tls } {
     let why = sim.launch(port) ?? ""
     w.check("échec au démarrage", why.starts_with("Le badge simulé n'a pas démarré : "))
 }
@@ -541,14 +542,14 @@ fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
 
 /// The server, until `stop`. Tells whether it lasted until then.
 fn host(listener: std.os.Fd, relay: str, files: Vec<sim.server.Asset>, letters: Vec<u8>, stop: std.sync.WaitFlag) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, tls.Tls } {
     provide { sim.glass.LiveGlass(letters), sim.glass.GlassSurface } {
         (try sim.server.serve(listener, relay, files.clone(), stop)).is_ok()
     }
 }
 
 fn start(program: str, more: [str]) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, tls.Tls }
     fails { std.sys.IoError } {
     let files = sim.server.assets(".")?
     let letters = std.sys.Fs.read("scene/lettres.bin")?
@@ -591,6 +592,7 @@ pub fn main() -> u8 {
         std.sys.Clock.Live,
         std.sys.Random.Live,
         std.sys.TlsRoots.Empty,
+        tls.Unaudited,
         http.LiteralLookup,
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {

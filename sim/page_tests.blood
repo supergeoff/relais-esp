@@ -11,7 +11,7 @@ struct Page {
 
 /// Turns of 20 ms for `ms`, dialing as the server does.
 fn Page.run(mut p: Page, ms: u64)
-    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     for _ in 0..ms / 20 {
         p.now += 20
         p.h.tick(p.now)
@@ -20,7 +20,7 @@ fn Page.run(mut p: Page, ms: u64)
 }
 
 fn Page.until(mut p: Page, status: str)
-    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     for _ in 0..1_000 {
         if p.h.runtime.status() == status { break }
         p.run(20)
@@ -57,6 +57,7 @@ layer Testing = {
     std.sys.Clock.Live,
     std.sys.Random.Live,
     std.sys.TlsRoots.Empty,
+    tls.Unaudited,
     http.LiteralLookup,
     sim.glass.GlassSurface,
 }
@@ -67,7 +68,7 @@ fn letters() -> Vec<u8> needs { std.sys.Fs } {
 
 /// The page `id`, past its first turns.
 fn open_page(id: u64, reachable: bool) -> Page
-    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     sim.glass.Glass.choose(id)
     let p = Page { h: Hub.new(id, reachable, "system", 0, ABSENT) }
     p.run(100)
@@ -75,7 +76,7 @@ fn open_page(id: u64, reachable: bool) -> Page
 }
 
 fn close_page(move p: Page)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let Page { h, now: _ } = move p
     h.shut_down()
 }

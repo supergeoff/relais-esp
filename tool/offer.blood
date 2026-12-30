@@ -10,26 +10,24 @@ struct Offer {
     changes: [(str, str); 2]
 }
 
-/// `[0, 1, 2]`, the three suites, and `[0, 1]`, X25519 then P-256: `SUITES` and `GROUPS` of `tls`.
+/// `[0, 1, 2]`, the three suites, and `[0, 1, 2]`, X25519, P-256 then P-384: `SUITES` and `GROUPS` of `tls`.
 const SUITES_TABLE: str = "@qconst_val_20ff36829b5e45a8a57e05a3146b1db5"
 const GROUPS_TABLE: str = "@qconst_val_b0d8f4b64ce42e5319c086ef844e6fab"
 /// What they hold. Their names say nothing of it: another order in `tls` keeps them.
 const SUITES_DATA: str = "constant [3 x i8] c\"\\00\\01\\02\", align 1"
-const GROUPS_DATA: str = "constant [2 x i8] c\"\\00\\01\", align 1"
-/// The groups of the badge: P-256 comes first, and the loops stop after it.
-const BADGE_GROUPS: str = "@tool_tls_groups"
-const BADGE_GROUPS_DATA: str = "@tool_tls_groups = private constant [2 x i8] c\"\\01\\00\", align 1\n"
+const GROUPS_DATA: str = "constant [3 x i8] c\"\\00\\01\\02\", align 1"
 const SAME: (str, str) = ("", "")
 
-/// The original offers TLS_AES_128_GCM_SHA256 and P-256 alone. `tls` offers three suites and two groups,
-/// constants that no setting changes. In the image these functions stop after the first suite and the
-/// first group, which becomes P-256. The two `from_code` read the answer of the server with the same
-/// lists: a suite or a group that was not offered ends the handshake with `illegal_parameter`.
+/// The original offers TLS_AES_128_GCM_SHA256 and P-256 alone. The group is set by `ClientConfig.groups`
+/// (net/tls_dialer.blood); the functions that read it are only checked. `tls` offers three suites,
+/// a constant that no setting changes. In the image these loops stop after the first suite. `from_code`
+/// reads the answer of the server with the same list: a suite that was not offered ends the handshake
+/// with `illegal_parameter`.
 const OFFERS: [Offer; 8] = [
     Offer {
         symbol: r"blood$tls_tls.client_hello$2a3226544db0e983877799735cd8dc88"
-        print: "5409332e689c22d0ee8dae6ee36c226fc5598249fcb924d226fd3894c8d13aee"
-        changes: [("store i64 3, ptr %slot_11,", "store i64 1, ptr %slot_11,"), SAME]
+        print: "c0c36af2c1c878842c1349388ec7ef646b8494c9523b1ba10d2996d6555ff5d8"
+        changes: [("store i64 3, ptr %slot_9,", "store i64 1, ptr %slot_9,"), SAME]
     },
     Offer {
         symbol: r"blood$tls_tls.CipherSuite.from_code$696634c1ec0fe962ff803ee154657687"
@@ -38,23 +36,23 @@ const OFFERS: [Offer; 8] = [
     },
     Offer {
         symbol: r"blood$tls_tls.hs_push_extensions$1f228fe52a5f1fff91e98d3493b4ad81"
-        print: "34cb397cd19a0263cf36701ce82eae8942d26985542598debb6c61a32786355c"
-        changes: [("store i64 2, ptr %slot_15,", "store i64 1, ptr %slot_15,"), (GROUPS_TABLE, BADGE_GROUPS)]
+        print: "77abc07efa966a5175271d5736014c47e61f283b48deb8a252ac1c9f00ca1451"
+        changes: [SAME, SAME]
     },
     Offer {
         symbol: r"blood$tls_tls.Group.from_code$2b2567e069ad9dcc1c2466d66527320e"
-        print: "26d8f052320792151adc5ff4f8bfd9061d4d6e08b69c5f2a95fe9f13465b9089"
-        changes: [("store i64 2, ptr %slot_3,", "store i64 1, ptr %slot_3,"), (GROUPS_TABLE, BADGE_GROUPS)]
+        print: "db2595942c035cac7dcb074165938b992678d6ef3aef95cff1bbe23dfc388d48"
+        changes: [SAME, SAME]
     },
     Offer {
         symbol: r"blood$tls_tls.hs_start$33e6dc208c621da9cb99ee78491588eb"
-        print: "03e66d72488404b7605d49e3fbbb253ac5d88999cd437c8ba2d34e9cc02a122e"
-        changes: [(GROUPS_TABLE, BADGE_GROUPS), SAME]
+        print: "9ec68ed52f4059a6f1733954c2db7e9395121ffd2a7d22aeb4b367aeba7ae8be"
+        changes: [SAME, SAME]
     },
-    // Bounds the length of the hello by the number of groups: one too many is only a larger bound.
+    // Bounds the length of the hello by the groups of `ClientConfig`.
     Offer {
         symbol: r"blood$tls_tls.hs_cfg_valid$b8101299cb5b249003873fef330e1127"
-        print: "6eb6fb246128080be33a066fe2ae7384dde732ab70a93c867b4cf9f79fcdbb10"
+        print: "c95b7dd21feea986c4e9205149bdfcfacad3efd6a8d0b366a82140f4c385f226"
         changes: [SAME, SAME]
     },
     // The numbers of the lists, as they are written on the wire.
@@ -98,7 +96,6 @@ fn narrow_offer(text: str, mut done: [bool; 8]) -> str fails { Error } {
     let written = std.bytes.Bytes.new()
     let name = ""
     let current: Option<u64> = .None
-    let reads = false
     for line in text.split("\n") {
         if line.starts_with("define ") {
             name = function_name(line)
@@ -125,9 +122,7 @@ fn narrow_offer(text: str, mut done: [bool; 8]) -> str fails { Error } {
         }
         read.push_str(stable(line))
         read.push_byte('\n')
-        let changed = narrowed(OFFERS[i], line)
-        reads = reads || changed.contains(BADGE_GROUPS)
-        written.push_str(changed)
+        written.push_str(narrowed(OFFERS[i], line))
         written.push_byte('\n')
         if line == "}" {
             if sha256_hex(read.view_of()) != OFFERS[i].print { fail unknown_offer(name) }
@@ -137,7 +132,6 @@ fn narrow_offer(text: str, mut done: [bool; 8]) -> str fails { Error } {
         }
     }
     if current.is_some() { fail unknown_offer(name) }
-    if reads { out.push_str(BADGE_GROUPS_DATA) }
     out.to_str() ?? ""
 }
 

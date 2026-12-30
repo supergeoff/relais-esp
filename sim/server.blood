@@ -233,7 +233,7 @@ pub fn field(body: str, name: str) -> u64 {
 
 /// Does what the element that posts to `path` asks. Tells whether it is known.
 pub fn act(mut hub: sim.page.Hub, path: str, body: str) -> bool
-    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     match path {
         "/press/pwr" => hub.press(false)
         "/press/boot" => hub.press(true)
@@ -260,7 +260,7 @@ pub fn act(mut hub: sim.page.Hub, path: str, body: str) -> bool
 
 /// A message of the script of a tab, in JSON.
 fn told(mut hub: sim.page.Hub, text: str)
-    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
     let .Some(said) = parsed else { return }
     let relay = flag_of(said, "relay")
@@ -294,7 +294,7 @@ fn place(said: std.json.Value, name: str) -> f32 {
 
 /// A block of the microphone: its turn on 4 bytes, then 32-bit samples, all little-endian.
 fn heard(mut hub: sim.page.Hub, data: [u8])
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     if data.len() < 4 || data.len() % 4 != 0 { return }
     let samples: Vec<f32> = Vec.with_capacity(data.len() / 4 - 1)
     for i in 1..data.len() / 4 {
@@ -307,7 +307,7 @@ fn heard(mut hub: sim.page.Hub, data: [u8])
 
 /// Takes what the tab sent. A frame that a browser would not send ends the tab.
 fn Client.read(mut c: Client, t: http.SocketTransport)
-    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     for _ in 0..64 {
         match t.read(c.fd, mut c.rx) {
             .Moved { n } => { if n == 0 { break } }
@@ -448,7 +448,7 @@ struct Dialed {
 
 /// Dials the relay away from the loop, which a silent relay would otherwise freeze.
 fn dialer(wanted: std.sync.Channel<sim.page.Dial>, done: std.sync.Channel<Dialed>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     loop {
         let dial = wanted.recv() catch { std.sync.ChannelClosed { .. } => break }
         let dialed = Dialed { page: dial.page, generation: dial.generation, conn: sim.link.connect(dial.url) }
@@ -462,14 +462,14 @@ fn dialer(wanted: std.sync.Channel<sim.page.Dial>, done: std.sync.Channel<Dialed
     }
 }
 
-fn drop_dial(move dialed: Dialed) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn drop_dial(move dialed: Dialed) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let Dialed { page: _, generation: _, conn } = move dialed
     if move conn is .Some(late) { late.abort() }
 }
 
 /// Serves the page on `listener` until `stop` is set. `url` is `sim.bridge.URL` but for tests.
 pub fn serve(listener: std.os.Fd, url: str, move files: Vec<Asset>, stop: std.sync.WaitFlag)
-    needs { badge.app.Surface, sim.glass.Glass, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { badge.app.Surface, sim.glass.Glass, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
     fails { std.sys.IoError } {
     let wanted: std.sync.Channel<sim.page.Dial> = std.sync.Channel.new(MAX_DIALS)
     defer wanted.release()
@@ -486,7 +486,7 @@ pub fn serve(listener: std.os.Fd, url: str, move files: Vec<Asset>, stop: std.sy
 }
 
 fn run(listener: std.os.Fd, url: str, move files: Vec<Asset>, stop: std.sync.WaitFlag, wanted: std.sync.Channel<sim.page.Dial>, done: std.sync.Channel<Dialed>)
-    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
     fails { std.sys.IoError } {
     let port = std.sys.Net.local_port(listener)?
     std.sys.Net.set_nonblocking(listener, true)?
@@ -561,7 +561,7 @@ fn holds(clients: Vec<Client>, tab: u64) -> bool {
 
 /// Hands the outcome of a dial to its page, or drops it with a page that left.
 fn give(mut clients: Vec<Client>, move dialed: Dialed)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } {
     let Dialed { page, generation, conn } = move dialed
     for i in 0..clients.len() {
         if clients[i].hub.id == page {
@@ -574,7 +574,7 @@ fn give(mut clients: Vec<Client>, move dialed: Dialed)
 
 /// The clients whose socket still holds. The badge of the others goes with them.
 fn keep_open(move clients: Vec<Client>, t: http.SocketTransport) -> Vec<Client>
-    needs { sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let all = clients
     let gone = false
     for i in 0..all.len() {
@@ -587,7 +587,7 @@ fn keep_open(move clients: Vec<Client>, t: http.SocketTransport) -> Vec<Client>
 }
 
 fn Client.leave(move c: Client, t: http.SocketTransport)
-    needs { sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let Client { hub, fd, rx: _, tx: _, sent_bytes: _, shown: _, version: _, elements: _, gone: _ } = move c
     t.close(fd)
     sim.glass.Glass.forget(hub.id)

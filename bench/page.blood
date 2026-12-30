@@ -18,6 +18,7 @@ pub fn run(c: bench.case.Case) -> Option<str> needs { std.sys.Fs } {
         std.sim.SimClock,
         std.sim.SimRandom,
         std.sys.TlsRoots.Empty,
+        tls.Unaudited,
         http.LiteralLookup,
     } { walk(c) }
 }
@@ -38,7 +39,7 @@ fn level(c: bench.case.Case) -> Option<str> {
 }
 
 fn walk(c: bench.case.Case) -> Option<str>
-    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let reachable = !(bench.case.member(c.input, "reachable") == std.json.Value.Bool(false))
     let hub = sim.page.Hub.new(0, reachable, "system", 0, sim.bridge.URL)
     let last = std.json.Value.Null
@@ -91,7 +92,7 @@ fn hear(mut hub: sim.page.Hub, page: std.json.Value, mut told: Vec<std.json.Valu
 }
 
 fn act(mut hub: sim.page.Hub, action: std.json.Value) -> bool
-    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { badge.app.Surface, sim.glass.Glass, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     if action.as_str() == .Some("lost") {
         hub.mic_lost()
         return true
