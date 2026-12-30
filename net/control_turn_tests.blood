@@ -1,0 +1,23 @@
+namespace net.control
+
+priv layer Checks(screen: bool, touch: bool): Device {
+    fn screen_ready() -> bool { screen }
+    fn touch_ready() -> bool { touch }
+    fn sleep_ms(ms: u32) {}
+}
+
+/// What the self-test finds when it looks.
+@derive(Copy)
+pub struct Findings { pub screen: bool, pub touch: bool, pub time: bool }
+
+/// One turn of the control task while nothing else runs, for the tests of the update.
+fn Control.self_test_turn(mut c: Control, found: Findings)
+    needs { net.ota.Slots, net.ota.Board, net.Clock, net.Log }
+{
+    let mailbox: std.sync.Mutex<Mailbox> = std.sync.Mutex.new(Mailbox { quiet: true })
+    c.phase = if found.time { .Ready } else { .Unconfigured }
+    provide { Checks(found.screen, found.touch) } { let _ = after_dispatch(mut c, mailbox) }
+    let _ = mailbox.into_inner()
+}
+
+fn Control.has_passed(c: Control) -> bool { c.passed }

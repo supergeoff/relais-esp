@@ -25,6 +25,8 @@ pub fn run(subject: str, c: bench.case.Case) -> Option<str> {
                 let kind: std.json.Value = match parsed {
                     .Some(.Hello(v)) => bench.badge_leaves.one("hello", bench.badge_leaves.num(v.to_u64()))
                     .Some(.Message(m)) => bench.badge_leaves.one("message", bench.badge_text.from_phone(m))
+                    // No recorded phone numbers its results.
+                    .Some(.Numbered(_, m)) => bench.badge_leaves.one("message", bench.badge_text.from_phone(m))
                     .None => .Null
                 }
                 let from = bench.case.member(action, "from").as_u64()

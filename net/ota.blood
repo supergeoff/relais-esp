@@ -584,8 +584,8 @@ priv fn write_error(e: badge.ota_logic.WriteError) -> str {
     }
 }
 
-/// Selects the inactive slot for the next boot, then marks it `New`, so that the bootloader sends
-/// the image to its self-test. When the mark fails, `previous` is selected again.
+/// Selects the inactive slot for the next boot, marked `New`, so that the bootloader sends the image
+/// to its self-test. When the mark fails, `previous` is selected again.
 priv fn select_slot(previous: Option<flash.partitions.AppPartitionSubType>)
     needs { Slots, net.Log }
     fails { badge.ota_logic.UpdateFailure }
@@ -596,8 +596,8 @@ priv fn select_slot(previous: Option<flash.partitions.AppPartitionSubType>)
             fail badge.ota_logic.UpdateFailure.Flash
         }
     }
-    // A reset between the two writes boots the new image without its self-test, so the mark
-    // follows at once.
+    // The flash writes the mark with the selection, so that no reset falls between them, and this
+    // call then writes nothing.
     try { Slots.set_state(.New)? } catch {
         net.ota.SlotFault { name } => {
             net.Log.error("OTA: image state not written: $name")

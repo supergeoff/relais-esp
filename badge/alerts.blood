@@ -106,10 +106,11 @@ fn Held.new(move alert: badge.messages.Alert) -> Held {
 }
 
 /// The same request with another content: whatever was under the finger has changed.
-fn Held.replace(mut h: Held, move new: Held) {
+/// `true` when the content did change.
+fn Held.replace(mut h: Held, move new: Held) -> bool {
     if h.alert.ask == new.alert.ask && h.drawable == new.drawable {
         h.alert = new.alert
-        return
+        return false
     }
     h.alert = new.alert
     h.drawable = new.drawable
@@ -118,8 +119,9 @@ fn Held.replace(mut h: Held, move new: Held) {
     h.unanswered = false
     h.gone = false
     h.note = ""
-    // A take under way goes on.
+    // A take under way is left to the badge, which drops it.
     if !(h.answer is .Dictating { .. }) { h.answer = .Idle }
+    true
 }
 
 fn Held.blocks(h: Held) -> bool {
@@ -223,8 +225,13 @@ priv fn badge.state.Badge.alert_arrives(mut b: badge.state.Badge, now_ms: u64, m
 /// One shown and one waiting. An open one is replaced by nothing but what was asked for.
 priv fn badge.state.Badge.hold_alert(mut b: badge.state.Badge, move new: Held, asked: bool) {
     if b.alerts.shown.len() > 0 && b.alerts.shown[0].alert.id == new.alert.id {
-        b.alerts.shown[0].opened = b.alerts.shown[0].opened || new.opened
-        b.alerts.shown[0].replace(new)
+        // Opening it puts its buttons under the finger: the guard starts again.
+        if new.opened && !b.alerts.shown[0].opened {
+            b.alerts.shown[0].opened = true
+            b.alerts.shown[0].since = .None
+        }
+        // What was being said was for the previous content.
+        if b.alerts.shown[0].replace(new) && b.cancel_dictation("") { b.chime(.Cancelled) }
         return
     }
     if b.alerts.next.len() > 0 && b.alerts.next[0].alert.id == new.alert.id { b.alerts.next.clear() }

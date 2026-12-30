@@ -1,0 +1,151 @@
+namespace net.ota
+
+/// A verdict in a line: the size of the proof, or the rule and the shortest way to break it.
+priv fn told(proof: verify.Proof<Do>) -> str {
+    match proof {
+        .Proved { stats: .Graph { states, edges, depth, .. } } => "proved: $states states, $edges edges, depth $depth"
+        .Violated { id, witness, .. } => {
+            let out = "${id.text()}:"
+            match witness {
+                .Trace { steps, .. } => for a in steps { out.push(" ${do_name(a)}") }
+                .Edge { steps, .. } => for a in steps { out.push(" ${do_name(a)}") }
+                .Lasso { stem, cycle, .. } => {
+                    for a in stem { out.push(" ${do_name(a)}") }
+                    out.push(" then for ever")
+                    for a in cycle { out.push(" ${do_name(a)}") }
+                }
+                _ => {}
+            }
+            out
+        }
+        .Bounded { states, .. } => "bounded: $states states"
+        .Unknown { detail, .. } => "unknown: $detail"
+        _ => "other"
+    }
+}
+
+/// Every law but `Lost`: a power cut before the verdict is written always loses the trial, since
+/// the bootloader drops a pending image that restarts.
+priv const KEEPABLE: u16 = 1024 | 512 | 256 | 64 | 32 | 16 | 8 | 4 | 2
+
+/// `blind` adds the flash that refuses its reads for the whole of a boot, a rare fault.
+priv fn works(flaws: u32, laws: u16, updated: bool, blind: bool) -> verify.Spec<Works, Shelf, Do, verify.Exact<Works, Shelf>> {
+    verify.spec<Works, Shelf, Do>(Works { flaws, laws, updated, arms: true, blind })
+}
+
+test "ota rules: the badge as it is written keeps a, b and e, whatever fails" {
+    for updated in [false, true] {
+        let _ = works(BUILT, law_bit_of(.A) | law_bit_of(.B) | law_bit_of(.E), updated, true).explore(.{ name: "ota" })
+    }
+}
+
+test "ota rules: it keeps c, d and proven while the flash can be read at the boot" {
+    let laws = law_bit_of(.C) | law_bit_of(.D) | law_bit_of(.Proven)
+    for updated in [false, true] { let _ = works(BUILT, laws, updated, false).explore(.{ name: "ota" }) }
+}
+
+test "ota rules: without its three flaws the badge keeps every rule" {
+    for updated in [false, true] { let _ = works(0, KEEPABLE, updated, true).explore(.{ name: "ota" }) }
+}
+
+/// Whether a self-test that hangs always comes to `end`, once the watchdog bites and the board starts.
+priv fn hangs(flaws: u32, arms: bool, end: Fate) -> verify.Proof<Do> {
+    let sp = verify.spec<Works, Shelf, Do>(Works { flaws, laws: 0, updated: true, arms, blind: true })
+    let found = sp.try_explore(.{ name: "ota" })
+    let props: Vec<verify.Property<Fate>> = [.LeadsTo { trigger: .Hung, response: end }]
+    sp.try_liveness_of(found.space, props, [.Weak { law: Turn.Bite }, .Weak { law: Turn.Start }], .{ name: "ota" })
+}
+
+test "ota rules: g, a self-test that hangs ends by a restart" { hangs(BUILT, true, .Restarted).assert_proved() }
+
+test "ota rules: g, it comes back to an image that passed once d is kept" {
+    hangs(0, true, .Back).assert_proved()
+    hangs(BUILT, true, .Back).assert_violated()
+}
+
+test "ota rules: g, it hangs for ever on a board without watchdog" { hangs(BUILT, false, .Restarted).assert_violated() }
+
+/// The rules that the badge breaks, by the shortest way to each. `ota_broken_tests` plays them.
+test "ota rules: how the badge breaks its rules" {
+    for (law, blind, way) in [
+        (Law.D, true, "d: boot install boot-blind")
+        (Law.Proven, true, "proven: boot install boot-blind publish bad-install")
+        (Law.F, false, "f: boot install boot no-screen-late-cut boot")
+        (Law.C, true, "c: boot install boot-blind publish bad-install")
+        (Law.Stuck, false, "stuck: boot install-tear-select boot install")
+        (Law.Unfair, false, "unfair: boot install boot reset boot publish install-cut-body boot")
+        (Law.Lost, false, "lost: boot install boot pass-cut")
+    ] {
+        let found = told(works(BUILT, law_bit_of(law), true, blind).try_explore(.{ name: "ota" }).verdict)
+        assert found == "ota rule custom:$way"
+    }
+}
+
+/// Every step of the model, played on the real badge from its start, ends in the same state.
+priv fn conforms(cast: Cast, updated: bool) needs { std.test.Asserts } {
+    let works = Works { flaws: BUILT, laws: 0, updated, arms: true, blind: true, cast }
+    let sp = verify.spec<Works, Shelf, Do>(works)
+    let space = sp.explore(.{ name: "ota" })
+    let real = Bench.new(works)
+    sp.conform(space, mut real, .{ name: "ota" })
+}
+
+test "ota rules: the model is the real badge, with a first install cut anywhere" { conforms(.Installs, false) }
+test "ota rules: the model is the real badge, with an install cut anywhere" { conforms(.Installs, true) }
+test "ota rules: the model is the real badge, with a first verdict cut anywhere" { conforms(.Verdicts, false) }
+test "ota rules: the model is the real badge, with a verdict cut anywhere" { conforms(.Verdicts, true) }
+test "ota rules: the model is the real badge, with one release after another" {
+    conforms(.Releases, false)
+    conforms(.Releases, true)
+}
+
+test "ota rules: the real badge is not the badge without flaws" {
+    let sound = Works { flaws: 0, laws: 0, updated: true, arms: true, blind: true, cast: .Verdicts }
+    let sp = verify.spec<Works, Shelf, Do>(sound)
+    let space = sp.explore(.{ name: "ota" })
+    let real = Bench.new(sound)
+    assert sp.try_conform(space, mut real, .{ name: "ota" }) is .Violated { .. }
+}
+
+/// The badge without flaws but one, judged by one rule.
+priv fn caught(name: str, flaw: u32, law: Law) -> verify.BreakVerdict {
+    let proof = works(flaw, law_bit_of(law), true, true).try_explore(.{ name: "ota" }).verdict
+    verify.breaks(name, proof, op: .Some("rule"), kind: .Some(.Custom(law_name(law))))
+}
+
+test "ota rules: each rule catches its mutants" {
+    verify.assert_all_break([
+        caught("the running slot erased", OVER_ITSELF, .A)
+        caught("an image selected without its checks", SELECT_UNCHECKED, .B)
+        caught("an install during the self-test", INSTALL_ON_TRIAL, .C)
+        caught("a boot that cannot read is normal", BLIND_IS_NORMAL, .C)
+        caught("valid without the time", VALID_EARLY, .D)
+        caught("a slot selected, then marked", TWO_WRITES, .D)
+        caught("a verdict on the entry of the other slot", VERDICT_ANYWHERE, .D)
+        // Only a first update writes that sequence.
+        verify.breaks("the sequence 0", works(FIRST_IS_ZERO, law_bit_of(.D), false, true).try_explore(.{ name: "ota" }).verdict,
+            op: .Some("rule"), kind: .Some(.Custom("d")))
+        caught("a retry that judges again", RETRY_JUDGES_AGAIN, .E)
+        caught("a refusal known by the flash only", REFUSAL_IN_FLASH_ONLY, .F)
+        caught("a slot selected, then marked, loses the good image", TWO_WRITES, .Proven)
+        caught("a torn entry refuses both", TORN_REFUSES_BOTH, .Stuck)
+        verify.breaks("no watchdog", hangs(0, false, .Back), kind: .Some(.Liveness))
+    ])
+}
+
+test "ota rules: the situations that matter happen" {
+    let rt = verify.ReachTracker.new()
+    let space = works(BUILT, 0, true, true).explore(.{ name: "ota" })
+    for i in 0..space.states_len() {
+        let .Some(s) = space.get_cloned(i) else { continue }
+        let _ = rt.sometimes("an entry is torn", s.first is .Torn || s.second is .Torn)
+        let _ = rt.sometimes("both slots hold an image that passed", s.zero.proven && s.one.proven && s.zero.whole && s.one.whole)
+        let _ = rt.sometimes("the slot of the running image is the second", s.on is .Some(run) && run.slot == 1)
+        let _ = rt.sometimes("a valid verdict waits for its write", s.on is .Some(run) && run.passed)
+        let _ = rt.sometimes("the self-test hangs", s.on is .Some(run) && run.hung)
+        let _ = rt.sometimes("the badge came back and refuses the release", s.on is .Some(run) && run.report == .RolledBack && run.rejects)
+        let _ = rt.sometimes("an update succeeded", s.on is .Some(run) && run.report == .Normal && image_at(s, run.slot).head == .Latest)
+        let _ = rt.sometimes("a download is cut, and the good image runs", s.on is .Some(run) && !image_at(s, 1 - run.slot).whole && image_at(s, 1 - run.slot).head == .Latest)
+    }
+    rt.assert_all()
+}

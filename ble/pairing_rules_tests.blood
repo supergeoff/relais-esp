@@ -1,0 +1,122 @@
+namespace ble
+
+/// A verdict in a line: the size of the proof, or the rule and the shortest way to break it.
+priv fn told(proof: verify.Proof<Move>) -> str {
+    match proof {
+        .Proved { stats: .Graph { states, edges, depth, .. } } => "proved: $states states, $edges edges, depth $depth"
+        .Violated { id, witness, .. } => {
+            let out = "${id.text()}:"
+            match witness {
+                .Trace { steps, .. } => for a in steps { out.push(" ${move_name(a)}") }
+                .Edge { steps, .. } => for a in steps { out.push(" ${move_name(a)}") }
+                _ => {}
+            }
+            out
+        }
+        .Bounded { states, .. } => "bounded: $states states"
+        .Unknown { detail, .. } => "unknown: $detail"
+        _ => "other"
+    }
+}
+
+
+/// Everything at once is too large: the kinds of requests with the phone alone, then a second device,
+/// then one that takes the address of the phone.
+priv const CASTS: [u8; 3] = [KINDS | PRIVATE, OTHER | PRIVATE, IMPOSTOR]
+/// The rules asked for, then with those beyond them.
+priv const ASKED: u8 = 2 | 4 | 8 | 16
+priv const EVERY: u8 = ASKED | 32 | 64
+
+priv fn lab(flaws: u32, laws: u8, known: bool, cast: u8) -> verify.Spec<Lab, Bind, Move, verify.Exact<Lab, Bind>> {
+    verify.spec<Lab, Bind, Move>(Lab { flaws, laws, known, cast })
+}
+
+test "pairing rules: the pairing as it is written keeps a, c and d" {
+    for cast in CASTS { let _ = lab(BUILT, 2 | 8 | 16, true, cast).explore(.{ name: "pairing" }) }
+}
+
+test "pairing rules: without its three flaws it keeps every rule" {
+    for cast in CASTS { let _ = lab(0, EVERY, true, cast).explore(.{ name: "pairing" }) }
+}
+
+test "pairing rules: a badge without a phone keeps them too" {
+    let _ = lab(BUILT, 2 | 8 | 16, false, KINDS | PRIVATE).explore(.{ name: "pairing" })
+    let _ = lab(0, EVERY, false, KINDS | PRIVATE).explore(.{ name: "pairing" })
+}
+
+/// By the shortest way to each.
+test "pairing rules: how the pairing breaks its rules" {
+    for (law, known, way) in [
+        (Law.B, false, "b: connect-0 pair-blind key random check leave")
+        (Law.Cancel, true, "cancel: connect-0 ask cancel encrypted")
+        (Law.Again, true, "again: connect-0 ask encrypted key-press")
+    ] {
+        let found = told(lab(BUILT, law_bit(law), known, 0).try_explore(.{ name: "pairing" }).verdict)
+        assert found == "pairing rule custom:$way"
+    }
+}
+
+/// Every step of the model, played on the real host, ends in the same state.
+test "pairing rules: the model is the real host, with the phone alone" {
+    let sp = lab(BUILT, 0, false, KINDS | PRIVATE)
+    let space = sp.explore(.{ name: "pairing" })
+    let real = Replay.new(Lab { flaws: BUILT, laws: 0, known: false, cast: KINDS | PRIVATE })
+    sp.conform(space, mut real, .{ name: "pairing" })
+}
+
+test "pairing rules: the real host is not the one without flaws" {
+    let sp = lab(0, 0, true, 0)
+    let space = sp.explore(.{ name: "pairing" })
+    let real = Replay.new(Lab { flaws: 0, laws: 0, known: true, cast: 0 })
+    assert sp.try_conform(space, mut real, .{ name: "pairing" }) is .Violated { .. }
+}
+
+/// The pairing without flaws but one, judged by one rule.
+priv fn caught(name: str, flaw: u32, law: Law, cast: u8) -> verify.BreakVerdict {
+    let proof = lab(flaw, law_bit(law), true, cast).try_explore(.{ name: "pairing" }).verdict
+    verify.breaks(name, proof, op: .Some("rule"), kind: .Some(.Custom(law_name(law))))
+}
+
+test "pairing rules: each rule catches its mutants" {
+    verify.assert_all_break([
+        caught("a pairing without the code counts as one with it", BLIND_IS_CODE, .A, 0)
+        caught("the check value is not checked", CHECK_FREE, .A, 0)
+        caught("any stored key counts as made with the code", ANY_BOND_IS_CODE, .A, 0)
+        caught("the key is stored before the encryption", EARLY_BOND, .B, 0)
+        caught("the encryption is not waited for", NO_ENCRYPTION, .C, 0)
+        caught("the last round is not checked", LAST_ROUND_FREE, .C, 0)
+        caught("the check is taken before the rounds", EARLY_CHECK, .C, 0)
+        caught("a pairing outlives its link", OUTLIVES_LINK, .D, IMPOSTOR)
+        caught("a refused code goes on", DEAF_CANCEL, .Cancel, 0)
+        caught("a key press tells the end again", TELLS_AGAIN, .Again, 0)
+    ])
+}
+
+test "pairing rules: the situations that matter happen" {
+    let rt = verify.ReachTracker.new()
+    for cast in CASTS {
+        let space = lab(BUILT, 0, true, cast).explore(.{ name: "pairing" })
+        for i in 0..space.states_len() {
+            let .Some(s) = space.get_cloned(i) else { continue }
+            let .Some(line) = s.line else { continue }
+            let _ = rt.sometimes("a new phone is authenticated", line.level == 2 && s.stage == .Done && s.bonding)
+            let _ = rt.sometimes("a known phone is authenticated again", line.level == 2 && s.stage == .Done && !s.bonding)
+            let _ = rt.sometimes("a phone is encrypted without the code", line.level == 1)
+            let _ = rt.sometimes("the last round of the code", s.stage == .LastRandom && s.good == 6)
+            let _ = rt.sometimes("a silent pairing is given up", s.dead)
+            let _ = rt.sometimes("a stored key failed", line.rejected)
+            if cast & OTHER != 0 { let _ = rt.sometimes("both devices are paired", slot_of(s, 0) == .Some(0) && slot_of(s, 1) == .Some(1)) }
+            if cast & PRIVATE != 0 { let _ = rt.sometimes("a known phone on its private address", line.air == 2 && line.level == 2) }
+            if cast & IMPOSTOR != 0 {
+                let _ = rt.sometimes("a stranger under the address of the phone", line.who == 1 && line.name.address == 0 && line.name.irk == .Some(0))
+                let _ = rt.sometimes("the key of the phone is replaced by a stranger's", slot_of(s, 0) == .Some(1))
+            }
+        }
+    }
+    rt.assert_all()
+}
+
+/// Whose key the badge holds under this address.
+priv fn slot_of(s: Bind, address: u8) -> Option<u8> {
+    if slot(s, Name { address, irk: .None }) is .Some(k) { .Some(k.who) } else { .None }
+}

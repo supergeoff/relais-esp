@@ -137,6 +137,23 @@ pub fn Ota.set_current_app_partition(o: Ota, app: flash.partitions.AppPartitionS
     needs { flash.Flash }
     fails { flash.partitions.Error }
 {
+    select_app(o, app, .None)?
+}
+
+/// Selects `app` and gives its entry `state` in the same write, so that a power cut never leaves
+/// the selection without its state. When `app` is already selected, only the state is written.
+pub fn Ota.set_current_app_partition_as(o: Ota, app: flash.partitions.AppPartitionSubType, state: OtaImageState)
+    needs { flash.Flash }
+    fails { flash.partitions.Error }
+{
+    select_app(o, app, .Some(state))?
+}
+
+/// Without `state`, the entry keeps the state it had.
+priv fn select_app(o: Ota, app: flash.partitions.AppPartitionSubType, state: Option<OtaImageState>)
+    needs { flash.Flash }
+    fails { flash.partitions.Error }
+{
     let index: u32 = 0
     match app {
         .Factory => {
@@ -151,14 +168,19 @@ pub fn Ota.set_current_app_partition(o: Ota, app: flash.partitions.AppPartitionS
     let count = o.ota_partition_count
     if index >= count { fail flash.partitions.Error.InvalidArgument }
     let current = o.current_app_partition()?
-    if current == app { return }
+    if current == app {
+        if state is .Some(wanted) { o.set_current_ota_state(wanted)? }
+        return
+    }
     // The increment of the sequence that reaches `app`, the slot being sequence modulo the count.
     let inc: u32 = if current is .Ota(n) { (index + count - n.to_u32()) % count } else { (index + 1 + count) % count }
     // The entry that does not rule; the first when both are blank.
     let slot: u32 = if current_slot(o)? is .Some(ruling) { SLOT_SIZE - ruling } else { 0 }
     let (seq0, seq1) = slot_seq(o)?
     let new_seq: u32 = if seq0 == UNINITIALIZED_SEQUENCE && seq1 == UNINITIALIZED_SEQUENCE {
-        inc
+        // The CRC of sequence 0 reads as erased flash, so a torn write of it would pass for a whole
+        // entry. The stateless selection keeps it, as the recorded cases of the old firmware do.
+        if inc == 0 && state.is_some() { count } else { inc }
     } else if seq0 == UNINITIALIZED_SEQUENCE {
         seq1.wrapping_add(inc)
     } else if seq1 == UNINITIALIZED_SEQUENCE {
@@ -168,6 +190,7 @@ pub fn Ota.set_current_app_partition(o: Ota, app: flash.partitions.AppPartitionS
     }
     let buffer = read_entry(o, slot)?
     put32(mut buffer, 0, new_seq)
+    if state is .Some(wanted) { put32(mut buffer, 24, state_value(wanted)) }
     let check = crc32(buffer[0..4])
     put32(mut buffer, 28, check)
     write_slot(o, slot, buffer)?

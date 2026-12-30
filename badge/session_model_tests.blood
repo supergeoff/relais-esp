@@ -1,0 +1,672 @@
+//! The rules of the Bluetooth conversation, checked on a small model with the link lost at every
+//! step, and the model compared with the real `Session`, whose bytes a small phone reads.
+//!
+//! `flaws` says how the modelled session differs from the rules: `BUILT` is the session as it is
+//! written, 0 keeps every rule, and any other flaw is a mutant that a rule must catch.
+namespace badge.session
+
+/// What waits or leaves. Two takes, 0 and 1, of two voice blocks at most.
+@derive(Copy, Eq, Hash)
+priv enum Word { Blank, Hello, Start(u8), Dictate(u8), Voice(u8, u8), Send(u8), Discard(u8), Choice, Note, Forget }
+
+priv const ROOM: u64 = 14
+
+/// What the badge did with a take.
+@derive(Copy, Eq, Hash)
+priv enum Stage { Unborn, Open, Sent, Dropped }
+
+@derive(Copy, Eq, Hash)
+priv struct Take {
+    stage: Stage
+    given: u8
+    /// The badge was told that it is lost, by its number or by the end of a link that it knew.
+    named: bool
+    known: bool
+    /// The phone has it whole.
+    there: bool
+    /// It belongs to a phone that was forgotten.
+    old: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Says { Hello, OtherHello, Linked }
+
+/// A message of the phone that the badge has not looked at yet.
+@derive(Copy, Eq, Hash)
+priv struct Letter { says: Says, stale: bool }
+
+@derive(Copy, Eq, Hash)
+priv struct Ear { turn: u8, blocks: u8 }
+
+@derive(Copy, Eq, Hash)
+priv enum Rule { None, A, B, C, D, E, F, Named, Nested }
+
+@derive(Copy, Eq, Hash)
+priv struct Talk {
+    queue: [Word; 14]
+    /// The message partly out, or what the stack refused.
+    under: Word
+    link: bool
+    ready: bool
+    /// The badge knows this link.
+    heard: bool
+    forgotten: bool
+    open: Option<u8>
+    letter: Option<Letter>
+    /// The first half of a hello of the phone is in.
+    half: bool
+    // What follows is seen from outside, by `follow`.
+    zero: Take
+    one: Take
+    /// The take that the phone receives on this link.
+    ear: Option<Ear>
+    /// The last take begun on this link, whether its end left, and whether that was a `Send`.
+    begun: Option<u8>
+    ended: bool
+    sent: bool
+    /// The waiting decision was asked on an earlier link.
+    late: bool
+    broken: Rule
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Deed {
+    Start(u8)
+    Dictate(u8)
+    Voice(u8)
+    Send(u8)
+    Drop(u8)
+    Choose
+    Note
+    Forget
+    Subscribe
+    Close
+    /// A block leaves, or the first fragment of a message. Nothing does before the hello of the phone.
+    Begin
+    /// The rest leaves.
+    Finish
+    /// The stack has no room.
+    Refuse
+    Say(Says)
+    Half
+    Rest
+    Hear
+}
+
+priv const ONE_LOSS: u32 = 1
+/// A forget with no link is still held against the next one, whose end empties the queue.
+priv const FORGOTTEN_OFFLINE: u32 = 2
+/// The discard of a take goes last, even after the start of the next one.
+priv const DISCARD_LAST: u32 = 4
+/// The flaws of the session as it is written.
+priv const BUILT: u32 = 5
+priv const NO_GATE: u32 = 0x10
+priv const ANY_HELLO: u32 = 0x20
+priv const DEAF_TO_HELLO: u32 = 0x40
+priv const LATE_VOICE: u32 = 0x80
+priv const LOSS_KEEPS_VOICE: u32 = 0x100
+priv const CHOICE_WAITS: u32 = 0x200
+priv const CHOICE_AGAIN: u32 = 0x400
+priv const OLD_LETTER: u32 = 0x800
+priv const OLD_HALF: u32 = 0x1000
+priv const MUTE_LOSS: u32 = 0x2000
+priv const FORGET_KEEPS: u32 = 0x4000
+priv const FORGET_KEEPS_LATER: u32 = 0x8000
+
+priv const RULES: [Rule; 8] = [.A, .B, .C, .D, .E, .F, .Named, .Nested]
+
+priv fn rule_bit(rule: Rule) -> u16 {
+    match rule { .None => 1, .A => 2, .B => 4, .C => 8, .D => 16, .E => 32, .F => 64, .Named => 128, .Nested => 256 }
+}
+
+priv fn rule_name(rule: Rule) -> str {
+    match rule { .None => "none", .A => "a", .B => "b", .C => "c", .D => "d", .E => "e", .F => "f", .Named => "named", .Nested => "nested" }
+}
+
+/// `cast` is the mask of what may happen.
+@derive(Copy)
+priv struct Air { flaws: u32, rules: u16, cast: u8 }
+priv const TWO_TAKES: u8 = 1
+priv const DICTATED: u8 = 2
+priv const CHOICES: u8 = 4
+priv const NOTES: u8 = 8
+priv const FORGETS: u8 = 16
+priv const LETTERS: u8 = 32
+priv const REFUSALS: u8 = 64
+
+/// What one step gives beside the state: a word that the phone has whole, and the lost takes.
+@derive(Copy)
+priv struct Seen { left: Word, named: u8 }
+
+priv fn take_at(s: Talk, t: u8) -> Take { if t == 0 { s.zero } else { s.one } }
+priv fn put_take(mut s: Talk, t: u8, take: Take) { if t == 0 { s.zero = take } else { s.one = take } }
+
+priv fn turn_of(w: Word) -> Option<u8> {
+    match w { .Start(t) | .Dictate(t) | .Send(t) | .Discard(t) => .Some(t), .Voice(t, _) => .Some(t), _ => .None }
+}
+
+priv fn bit(t: u8) -> u8 { t + 1 }
+
+priv fn queued(s: Talk, w: Word) -> bool {
+    for i in 0..ROOM { if s.queue[i] == w { return true } }
+    false
+}
+
+priv fn append(mut s: Talk, w: Word) {
+    for i in 0..ROOM {
+        if s.queue[i] == .Blank {
+            s.queue[i] = w
+            return
+        }
+    }
+}
+
+/// Keeps the words that `keep` wants.
+priv fn sift(mut s: Talk, keep: Word -> bool) {
+    let old = s.queue
+    s.queue = [Word.Blank; 14]
+    for i in 0..ROOM { if old[i] != .Blank && keep(old[i]) { append(mut s, old[i]) } }
+}
+
+priv fn lead(mut s: Talk, w: Word) {
+    let old = s.queue
+    s.queue = [Word.Blank; 14]
+    append(mut s, w)
+    for i in 0..ROOM { if old[i] != .Blank { append(mut s, old[i]) } }
+}
+
+// ---- What the session does ----
+
+priv fn close(o: Air, mut s: Talk) -> u8 {
+    let named: u8 = 0
+    let first: u8 = 0
+    if s.begun is .Some(t) {
+        let cut = s.under is .Send(_) | .Discard(_)
+        if !s.ended || cut || (s.sent && !s.heard) {
+            first = bit(t)
+            if s.open == .Some(t) && o.flaws & LOSS_KEEPS_VOICE == 0 { s.open = .None }
+            sift(mut s, { w => turn_of(w) != .Some(t) })
+            lead(mut s, .Discard(t))
+        }
+    }
+    if o.flaws & CHOICE_WAITS == 0 { sift(mut s, { w => w != .Choice }) }
+    if o.flaws & CHOICE_AGAIN != 0 && s.under == .Choice { lead(mut s, .Choice) }
+    for t in 0..2u8 {
+        if queued(s, .Dictate(t)) {
+            if s.open == .Some(t) { s.open = .None }
+            sift(mut s, { w => turn_of(w) != .Some(t) })
+            named = if o.flaws & ONE_LOSS != 0 { bit(t) } else { named | bit(t) }
+        }
+    }
+    if s.forgotten && o.flaws & FORGET_KEEPS_LATER == 0 {
+        s.queue = [Word.Blank; 14]
+    }
+    s.forgotten = false
+    s.link = false
+    s.ready = false
+    s.heard = false
+    s.under = .Blank
+    if o.flaws & OLD_HALF == 0 { s.half = false }
+    if o.flaws & MUTE_LOSS != 0 { return 0 }
+    if o.flaws & ONE_LOSS != 0 { if named != 0 { named } else { first } } else { named | first }
+}
+
+priv fn look(o: Air, mut s: Talk) {
+    let .Some(letter) = s.letter else { return }
+    s.letter = .None
+    if (letter.stale && o.flaws & OLD_LETTER == 0) || s.forgotten { return }
+    match letter.says {
+        .Hello => if s.link { s.ready = true }
+        .OtherHello => if s.link && o.flaws & ANY_HELLO != 0 { s.ready = true }
+        .Linked => if s.ready || o.flaws & DEAF_TO_HELLO != 0 { s.heard = true }
+    }
+}
+
+/// Whether a note already waits since the last take.
+priv fn noted(s: Talk) -> bool {
+    let waits = false
+    for i in 0..ROOM {
+        if s.queue[i] == .Note { waits = true }
+        if s.queue[i] is .Start(_) | .Dictate(_) { waits = false }
+    }
+    waits
+}
+
+priv fn react(o: Air, s: Talk, a: Deed, mut n: Talk) -> Seen {
+    let left: Word = .Blank
+    let named: u8 = 0
+    n = s
+    match a {
+        .Start(t) => {
+            append(mut n, .Start(t))
+            n.open = .Some(t)
+        }
+        .Dictate(t) => if s.ready {
+            append(mut n, .Dictate(t))
+            n.open = .Some(t)
+        }
+        .Voice(t) => if s.open == .Some(t) || o.flaws & LATE_VOICE != 0 { append(mut n, .Voice(t, take_at(s, t).given)) }
+        .Send(t) => if s.open == .Some(t) {
+            n.open = .None
+            append(mut n, .Send(t))
+        }
+        .Drop(t) => {
+            if s.open == .Some(t) { n.open = .None }
+            if !queued(s, .Discard(t)) {
+                let tell = s.begun == .Some(t) && !queued(s, .Start(t)) && !queued(s, .Dictate(t))
+                let first = tell && o.flaws & DISCARD_LAST == 0
+                sift(mut n, { w => turn_of(w) != .Some(t) })
+                if first { lead(mut n, .Discard(t)) } else if tell { append(mut n, .Discard(t)) }
+            }
+        }
+        .Choose => if s.ready || o.flaws & CHOICE_WAITS != 0 { append(mut n, .Choice) }
+        .Note => if !noted(s) { append(mut n, .Note) }
+        .Forget => {
+            if o.flaws & FORGET_KEEPS == 0 { n.queue = [Word.Blank; 14] }
+            n.open = .None
+            n.forgotten = s.link || o.flaws & FORGOTTEN_OFFLINE != 0
+            if s.ready { append(mut n, .Forget) }
+        }
+        .Subscribe => {
+            n.link = true
+            n.ready = false
+            n.heard = false
+            n.forgotten = false
+            n.under = .Hello
+        }
+        .Close => named = close(o, mut n)
+        .Begin | .Refuse => {
+            if s.under == .Blank && (s.ready || o.flaws & NO_GATE != 0) {
+                let first = s.queue[0]
+                for i in 1..ROOM { n.queue[i - 1] = s.queue[i] }
+                n.queue[ROOM - 1] = .Blank
+                if a == .Begin && first is .Voice(_, _) { left = first } else { n.under = first }
+            }
+        }
+        .Finish => {
+            left = s.under
+            n.under = .Blank
+        }
+        .Say(says) => {
+            n.letter = .Some(Letter { says, stale: false })
+            n.half = false
+        }
+        .Half => n.half = true
+        .Rest => if s.half {
+            n.half = false
+            n.letter = .Some(Letter { says: .Hello, stale: false })
+        }
+        .Hear => look(o, mut n)
+    }
+    if a is .Subscribe | .Close && n.letter is .Some(letter) { n.letter = .Some(Letter { stale: true, ..letter }) }
+    Seen { left, named }
+}
+
+// ---- What the rules say ----
+
+/// Follows what the rules need, from what is seen of the session around `a`.
+priv fn follow(s: Talk, a: Deed, seen: Seen, mut n: Talk) {
+    n.zero = s.zero
+    n.one = s.one
+    n.ear = s.ear
+    n.begun = s.begun
+    n.ended = s.ended
+    n.sent = s.sent
+    n.late = s.late
+    let fresh = Take { stage: .Open, given: 0, named: false, known: false, there: false, old: false }
+    match a {
+        // Another exchange ends the wait for the previous one; a dictated answer comes over it.
+        .Start(t) => {
+            if t == 1 && s.zero.stage == .Sent { n.zero.stage = .Dropped }
+            put_take(mut n, t, fresh)
+        }
+        .Dictate(t) => put_take(mut n, t, fresh)
+        .Voice(t) => if n.queue != s.queue { put_take(mut n, t, Take { given: take_at(s, t).given + 1, ..take_at(s, t) }) }
+        .Send(t) => put_take(mut n, t, Take { stage: .Sent, ..take_at(s, t) })
+        .Drop(t) => put_take(mut n, t, Take { stage: .Dropped, ..take_at(s, t) })
+        .Choose => n.late = false
+        .Begin | .Refuse => if s.under == .Blank && n.queue != s.queue {
+            match s.queue[0] {
+                .Start(t) | .Dictate(t) => {
+                    n.begun = .Some(t)
+                    n.ended = false
+                    n.sent = false
+                }
+                .Send(t) => if s.begun == .Some(t) {
+                    n.ended = true
+                    n.sent = true
+                }
+                .Discard(t) => if s.begun == .Some(t) { n.ended = true }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    match seen.left {
+        .Start(t) | .Dictate(t) => n.ear = .Some(Ear { turn: t, blocks: 0 })
+        .Voice(_, _) => if s.ear is .Some(ear) { n.ear = .Some(Ear { turn: ear.turn, blocks: ear.blocks + 1 }) }
+        .Send(t) | .Discard(t) => {
+            if seen.left == .Send(t) { put_take(mut n, t, Take { there: true, ..take_at(n, t) }) }
+            if s.ear is .Some(ear) && ear.turn == t { n.ear = .None }
+        }
+        _ => {}
+    }
+    if a == .Forget { n.begun = .None }
+    if a == .Close {
+        n.ear = .None
+        n.begun = .None
+        n.late = queued(n, .Choice)
+    }
+    for t in 0..2u8 {
+        let take = take_at(n, t)
+        if a == .Forget { take.old = take.stage != .Unborn }
+        if seen.named & bit(t) != 0 { take.named = true }
+        if a == .Close && s.heard { take.known = true }
+        put_take(mut n, t, take)
+    }
+    if n.begun.is_none() {
+        n.ended = false
+        n.sent = false
+    }
+}
+
+/// A take that the badge still counts on, and that neither the phone nor the queue has any more.
+priv fn astray(s: Talk, t: u8, n: Talk) -> bool {
+    let take = take_at(s, t)
+    if take.stage is .Unborn | .Dropped || take.old || take.named || take.known { return false }
+    if queued(n, .Start(t)) || queued(n, .Dictate(t)) { return false }
+    // With the phone whole, and the badge will learn how it ends.
+    !(take.there && s.heard)
+}
+
+priv fn breaks_rule(rule: Rule, s: Talk, a: Deed, seen: Seen, n: Talk) -> bool {
+    let leaves: Word = if seen.left != .Blank { seen.left } else if a is .Begin | .Refuse { n.under } else { .Blank }
+    match rule {
+        .None => false
+        // Only the hello leaves before the hello of this link, and nothing else opens the link.
+        .A => {
+            let opened = n.ready && !s.ready
+            let hello = a == .Hear && s.letter is .Some(l) && l.says == .Hello
+            (!s.ready && leaves != .Blank && leaves != .Hello) || (opened && !(hello && s.link))
+                || (n.heard && !s.heard && !s.ready)
+        }
+        // The phone gets each block of the take it hears, in order, then its end.
+        .B => match seen.left {
+            .Voice(t, k) => s.ear != .Some(Ear { turn: t, blocks: k })
+            .Send(t) => s.ear != .Some(Ear { turn: t, blocks: take_at(s, t).given })
+            _ => false
+        }
+        // Beyond the rules asked for: a take starts before the phone knows that the previous one ended.
+        .Nested => seen.left is .Start(_) | .Dictate(_) && s.ear.is_some()
+        .C => leaves == .Choice && s.late
+        // A letter or a half letter of an earlier link changes nothing.
+        .D => {
+            let old = s.letter is .Some(l) && l.stale
+            (a == .Hear && old && Talk { letter: .None, broken: .None, ..s } != Talk { letter: .None, broken: .None, ..n })
+                || (a is .Close && n.half)
+        }
+        .E | .Named => {
+            if a != .Close { return false }
+            for t in 0..2u8 {
+                let told = take_at(n, t).named || (rule == .E && s.heard)
+                if astray(s, t, n) && !told { return true }
+            }
+            false
+        }
+        // Nothing asked before the end of the forgotten phone's link waits for the next.
+        .F => {
+            if a == .Forget {
+                for i in 0..ROOM { if n.queue[i] != .Blank && n.queue[i] != .Forget { return true } }
+            }
+            if a == .Close && s.forgotten && s.link { return n.queue[0] != .Blank }
+            turn_of(seen.left) is .Some(t) && take_at(s, t).old && !s.forgotten
+        }
+    }
+}
+
+priv fn judge(rules: u16, s: Talk, a: Deed, seen: Seen, mut n: Talk) {
+    n.broken = .None
+    for i in 0..8u64 {
+        if rules & rule_bit(RULES[i]) != 0 && breaks_rule(RULES[i], s, a, seen, n) {
+            n.broken = RULES[i]
+            return
+        }
+    }
+}
+
+priv fn has(o: Air, mask: u8) -> bool { o.cast & mask != 0 }
+
+priv fn may(o: Air, s: Talk, a: Deed) -> bool {
+    // One microphone, and none on the screen of the pairing, where a forget leads until the next phone.
+    let free = s.zero.stage != .Open && !(s.forgotten && s.link)
+    match a {
+        .Start(t) => if t == 0 { s.zero.stage == .Unborn && free } else { has(o, TWO_TAKES) && s.one.stage == .Unborn && s.zero.stage != .Unborn && free }
+        // The badge dictates only on a link that it knows.
+        .Dictate(t) => has(o, DICTATED) && s.heard && (if t == 0 { s.zero.stage == .Unborn && free } else { has(o, TWO_TAKES) && s.one.stage == .Unborn && s.zero.stage != .Unborn && free })
+        .Voice(t) => take_at(s, t).stage == .Open && take_at(s, t).given < 2
+        .Send(t) => take_at(s, t).stage == .Open
+        .Drop(t) => take_at(s, t).stage is .Open | .Sent
+        .Choose => has(o, CHOICES) && !queued(s, .Choice) && s.under != .Choice
+        .Note => has(o, NOTES)
+        .Forget => has(o, FORGETS) && !s.forgotten
+        .Subscribe => !s.link
+        .Close => true
+        .Begin => s.link && s.under == .Blank
+        .Finish => s.under != .Blank
+        .Refuse => has(o, REFUSALS) && s.link
+        .Say(says) => s.letter.is_none() && (has(o, LETTERS) || (says != .OtherHello && s.link))
+        .Half | .Rest => has(o, LETTERS) && s.letter.is_none()
+        // Without `LETTERS` the badge looks at once: no letter outlives its link.
+        .Hear => s.letter.is_some()
+    }
+}
+
+priv fn silence() -> Talk {
+    let none = Take { stage: .Unborn, given: 0, named: false, known: false, there: false, old: false }
+    Talk { queue: [Word.Blank; 14], under: .Blank, link: false, ready: false, heard: false, forgotten: false, open: .None,
+        letter: .None, half: false, zero: none, one: none, ear: .None, begun: .None, ended: false, sent: false, late: false, broken: .None }
+}
+
+impl verify.Model<Talk, Deed> for Air {
+    fn init(_m: Self, mut out: Vec<Talk>) { out.push(silence()) }
+    fn actions(m: Self, s: Talk, mut out: Vec<Deed>) {
+        // The badge looks at a letter before anything else when none may be late.
+        if m.cast & LETTERS == 0 && s.letter.is_some() {
+            out.push(.Hear)
+            return
+        }
+        for a in [Deed.Start(0), .Start(1), .Dictate(0), .Dictate(1), .Voice(0), .Voice(1), .Send(0), .Send(1), .Drop(0), .Drop(1),
+            .Choose, .Note, .Forget, .Subscribe, .Close, .Begin, .Finish, .Refuse, .Say(.Hello), .Say(.OtherHello), .Say(.Linked), .Half, .Rest, .Hear] {
+            if may(m, s, a) { out.push(a) }
+        }
+    }
+    fn step(m: Self, s: Talk, a: Deed) -> Option<Talk> {
+        if !may(m, s, a) { return .None }
+        let n = s
+        let seen = react(m, s, a, mut n)
+        follow(s, a, seen, mut n)
+        judge(m.rules, s, a, seen, mut n)
+        .Some(n)
+    }
+    fn check(_m: Self, s: Talk, mut broken: Vec<verify.FailureId>) {
+        if s.broken != .None { broken.push(verify.FailureId.invariant("rule", .Custom(rule_name(s.broken)))) }
+    }
+}
+
+priv fn deed_name(a: Deed) -> str {
+    match a {
+        .Start(t) => "start-$t", .Dictate(t) => "dictate-$t", .Voice(t) => "voice-$t", .Send(t) => "send-$t", .Drop(t) => "drop-$t"
+        .Choose => "choose", .Note => "note", .Forget => "forget", .Subscribe => "subscribe", .Close => "close"
+        .Begin => "begin", .Finish => "finish", .Refuse => "refuse", .Half => "half", .Rest => "rest", .Hear => "hear"
+        .Say(says) => match says { .Hello => "say-hello", .OtherHello => "say-other-hello", .Linked => "say-linked" }
+    }
+}
+
+impl verify.Named<Deed> for Air {
+    fn action_name(_m: Self, a: Deed) -> str { deed_name(a) }
+}
+
+// ---- The real session ----
+
+/// The real session, and a phone that reads what leaves.
+struct Wire {
+    session: Session
+    /// What the phone has of the message that arrives.
+    phone: badge.wire.Reassembly
+    greeting: bool
+    letter: Option<(Says, u32)>
+    at: Talk
+    air: Air
+}
+
+priv const NARROW: u64 = 12
+
+fn Wire.new(air: Air) -> Wire {
+    Wire { session: Session.new("abc"), phone: badge.wire.Reassembly.new(), greeting: false, letter: .None, at: silence(), air }
+}
+
+priv fn message_of(w: Word) -> badge.messages.ToPhone {
+    match w {
+        .Start(t) => .Start(t.to_u32() + 1)
+        .Dictate(t) => dictate(t.to_u32() + 1)
+        .Send(t) => .Send(t.to_u32() + 1)
+        .Discard(t) => .Discard(t.to_u32() + 1)
+        .Choice => decision(0)
+        .Forget => .ForgetPhone
+        _ => .NewConversation
+    }
+}
+
+/// The word that a whole text says.
+priv fn word_of(text: str) -> Word {
+    if text == badge.wire.encode_hello("abc") { return .Hello }
+    for w in [Word.Start(0), .Start(1), .Dictate(0), .Dictate(1), .Send(0), .Send(1), .Discard(0), .Discard(1), .Choice, .Note, .Forget] {
+        if text == badge.wire.encode(message_of(w)) { return w }
+    }
+    .Blank
+}
+
+priv fn word_about(about: About) -> Word {
+    match about {
+        .Start(t) => .Start((t - 1).to_u8()), .Dictate(t) => .Dictate((t - 1).to_u8()), .Send(t) => .Send((t - 1).to_u8())
+        .Discard(t) => .Discard((t - 1).to_u8()), .Decision => .Choice, .NewConversation => .Note, .Other => .Forget, _ => .Blank
+    }
+}
+
+/// The turn and the number are read in the bytes of the frame, and the data tells the same number.
+priv fn word_of_frame(frame: [u8; 169]) -> Word {
+    if frame[10] != frame[4] { return .Blank }
+    .Voice(frame[0] - 1, frame[4])
+}
+
+/// The phone takes one notification; the word that it completes.
+fn Wire.arrive(mut w: Wire, out: Out) -> Word {
+    match out {
+        .Voice(frame) => word_of_frame(frame)
+        .Message(fragment) => {
+            let whole = w.phone.add(fragment.view_of())
+            if whole is .Some(text) { word_of(text) } else { .Blank }
+        }
+    }
+}
+
+fn Wire.hear(mut w: Wire) {
+    let .Some(letter) = w.letter else { return }
+    w.letter = .None
+    let text: str = match letter.0 {
+        .Hello => PHONE_HELLO.clone()
+        .OtherHello => "{\"type\":\"hello\",\"version\":2}"
+        .Linked => PHONE_LINKED.clone()
+    }
+    if parse(text) is .Some(incoming) { let _ = w.session.accept_from(letter.1, move incoming) }
+}
+
+/// A fragment of the phone. True when it completes a text.
+fn Wire.fragment(mut w: Wire, second: bool) -> bool {
+    let cut = badge.wire.fragments(PHONE_HELLO, 23)
+    w.session.received(cut[if second { 1 } else { 0 }].view_of()).is_some()
+}
+
+fn Wire.play(mut w: Wire, a: Deed) -> Seen {
+    let left: Word = .Blank
+    let named: u8 = 0
+    match a {
+        .Start(t) => w.session.push(message_of(.Start(t)))
+        .Dictate(t) => w.session.push(message_of(.Dictate(t)))
+        .Voice(t) => { let _ = w.session.voice(t.to_u32() + 1, block(take_at(w.at, t).given)) }
+        .Send(t) => w.session.push(message_of(.Send(t)))
+        .Drop(t) => w.session.push(message_of(.Discard(t)))
+        .Choose => w.session.push(message_of(.Choice))
+        .Note => w.session.push(message_of(.Note))
+        .Forget => w.session.push(message_of(.Forget))
+        .Subscribe => {
+            w.session.subscribed(NARROW)
+            w.greeting = true
+        }
+        .Close => {
+            if w.session.closed() is .Some(turn) { named = bit((turn - 1).to_u8()) }
+            w.greeting = false
+            w.phone = badge.wire.Reassembly.new()
+        }
+        .Begin => if w.session.next() is .Some(out) { left = w.arrive(out) }
+        .Finish => while w.at.under != .Blank && left == .Blank {
+            let .Some(out) = w.session.next() else { break }
+            left = w.arrive(out)
+            if left == .Hello { w.greeting = false }
+        }
+        .Refuse => if w.session.next() is .Some(out) { w.session.unsent(move out) }
+        .Say(says) => {
+            // It arrives whole, and its number is read at once.
+            w.letter = .Some((says, w.session.number()))
+            let _ = w.session.received([0xc0, 0x20])
+        }
+        .Half => { let _ = w.fragment(false) }
+        .Rest => {
+            let number = w.session.number()
+            if w.fragment(true) { w.letter = .Some((.Hello, number)) }
+        }
+        .Hear => w.hear()
+    }
+    Seen { left, named }
+}
+
+fn Wire.read(w: Wire) -> Talk {
+    let n = silence()
+    let s: view Session = w.session
+    for rank in 0..std.num.min(s.queue.len, ROOM) {
+        n.queue[rank] = match s.queue.slots[s.queue.slot(rank)] {
+            .Message { about, .. } => word_about(about)
+            .Voice { turn, seq, .. } => .Voice((turn - 1).to_u8(), seq.to_u8())
+            .Free => .Blank
+        }
+    }
+    if s.refused is .Some(.Voice(frame)) {
+        n.under = word_of_frame(frame)
+    } else if s.refused.is_some() || !s.fragments.is_empty() {
+        n.under = if w.greeting { .Hello } else { word_about(s.under) }
+    }
+    n.link = s.mtu.is_some()
+    n.ready = s.ready
+    n.heard = s.heard_link && n.link
+    n.forgotten = s.forgotten
+    if s.open is .Some(turn) { n.open = .Some((turn - 1).to_u8()) }
+    if w.letter is .Some(letter) { n.letter = .Some(Letter { says: letter.0, stale: letter.1 != s.number() }) }
+    n.half = s.reassembly.capacity() > 0
+    n
+}
+
+impl verify.Sut<Talk, Deed> for Wire {
+    fn reset(mut sut: Self) {
+        let air = sut.air
+        sut = Wire.new(air)
+    }
+    fn apply(mut sut: Self, a: Deed) fails { verify.Refused } {
+        let before = sut.at
+        let seen = sut.play(a)
+        let after = sut.read()
+        follow(before, a, seen, mut after)
+        judge(sut.air.rules, before, a, seen, mut after)
+        sut.at = after
+    }
+    fn observe(sut: Self) -> Talk { sut.at }
+}

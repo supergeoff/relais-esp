@@ -1,0 +1,97 @@
+//! The number of an answer, which the phone gives back with its result. The app `relais` checks
+//! the same texts.
+namespace badge.answer_number
+
+priv const HELLO: str = "{\"type\":\"hello\",\"version\":1}"
+priv const CHOOSE: str = "{\"answer\":1,\"choice\":1,\"id\":\"a\",\"question\":0,\"type\":\"choose\"}"
+priv const DECIDE: str = "{\"allow\":true,\"answer\":2,\"id\":\"p\",\"type\":\"decide\"}"
+priv const DICTATE: str = "{\"answer\":3,\"id\":\"a\",\"question\":0,\"turn\":7,\"type\":\"dictate\"}"
+priv const SENT_1: str = "{\"type\":\"alert_result\",\"id\":\"a\",\"outcome\":\"sent\",\"answer\":1}"
+priv const ALLOWED_2: str = "{\"type\":\"alert_result\",\"id\":\"p\",\"outcome\":\"allowed\",\"answer\":2}"
+priv const SENT_3: str = "{\"type\":\"alert_result\",\"id\":\"a\",\"outcome\":\"sent\",\"answer\":3}"
+priv const UNNUMBERED: str = "{\"id\":\"a\",\"outcome\":\"sent\",\"type\":\"alert_result\"}"
+
+priv fn choose() -> badge.messages.ToPhone { .Choose { id: "a", question: 0, choice: 1 } }
+
+priv fn drain(mut s: badge.session.Session) -> Vec<str> {
+    let whole = badge.wire.Reassembly.new()
+    let sent: Vec<str> = []
+    while s.next() is .Some(out) {
+        let .Message(fragment) = out else { continue }
+        if whole.add(fragment.view_of()) is .Some(text) { sent.push(text) }
+    }
+    sent
+}
+
+priv fn hear(mut s: badge.session.Session, text: str) -> Vec<badge.messages.FromPhone> {
+    let .Some(incoming) = badge.session.parse(text) else { return [] }
+    s.accept(move incoming)
+}
+
+priv fn link(mut s: badge.session.Session) {
+    s.subscribed(247)
+    let _ = drain(mut s)
+    assert hear(mut s, HELLO).is_empty()
+}
+
+priv fn linked() -> badge.session.Session {
+    let s = badge.session.Session.numbered("abc")
+    link(mut s)
+    s
+}
+
+test "answer number: each answer leaves with the next number, and its result is taken" {
+    let s = linked()
+    s.push(choose())
+    assert drain(mut s) == [CHOOSE.clone()]
+    assert hear(mut s, SENT_1) == [.AlertResult("a", .Sent)]
+    s.push(.Decide { id: "p", allow: true })
+    assert drain(mut s) == [DECIDE.clone()]
+    assert hear(mut s, ALLOWED_2) == [.AlertResult("p", .Allowed)]
+    s.push(.Dictate { turn: 7, id: "a", question: 0 })
+    assert drain(mut s) == [DICTATE.clone()]
+    assert hear(mut s, SENT_3) == [.AlertResult("a", .Sent)]
+}
+
+test "answer number: the result of an earlier answer is dropped" {
+    let s = linked()
+    s.push(choose())
+    s.push(choose())
+    assert hear(mut s, SENT_1).is_empty()
+    assert hear(mut s, ALLOWED_2) == [.AlertResult("p", .Allowed)]
+}
+
+test "answer number: a result without a number is taken, as from an earlier app" {
+    let s = linked()
+    s.push(choose())
+    s.push(choose())
+    assert hear(mut s, UNNUMBERED) == [.AlertResult("a", .Sent)]
+}
+
+test "answer number: an answer lost without a link still makes the previous result late" {
+    let s = linked()
+    s.push(choose())
+    let _ = drain(mut s)
+    let _ = s.closed()
+    s.push(choose())
+    link(mut s)
+    assert drain(mut s).is_empty()
+    assert hear(mut s, SENT_1).is_empty()
+}
+
+test "answer number: a number that is not one makes the result malformed" {
+    for number in ["\"1\"", "-1", "1.5", "4294967296", "true"] {
+        let text = "{\"answer\":$number,\"id\":\"a\",\"outcome\":\"sent\",\"type\":\"alert_result\"}"
+        assert badge.session.parse(text).is_none()
+    }
+    assert badge.session.parse(SENT_1) == .Some(.Numbered(1, .AlertResult("a", .Sent)))
+    assert badge.session.parse(UNNUMBERED) == .Some(.Message(.AlertResult("a", .Sent)))
+    assert badge.wire.decode(SENT_1) == .Some(.AlertResult("a", .Sent))
+}
+
+test "answer number: a session that does not number sends the texts of version 1" {
+    let s = badge.session.Session.new("abc")
+    link(mut s)
+    s.push(choose())
+    assert drain(mut s) == [badge.wire.encode(choose())]
+}

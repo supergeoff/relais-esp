@@ -1,0 +1,54 @@
+namespace ble.smp
+
+/// What the tests of the model read of the pairing. `stage` ranks the states.
+pub struct Peek {
+    pub stage: u8
+    pub round: u64
+    pub by_code: bool
+    pub bonding: bool
+    pub keys: bool
+    pub bond: Option<BondInfo>
+    pub dead: bool
+    pub to: [u8; 6]
+    /// Failed out of place.
+    pub blunt: bool
+}
+
+fn Manager.peek(m: Manager) -> Peek {
+    let out = Peek { stage: 0, round: 0, by_code: false, bonding: false, keys: false, bond: .None, dead: m.dead, to: [1, 0, 0, 0, 0, 0], blunt: false }
+    let .Some(p) = m.pairing else { return out }
+    out.by_code = p.passkey_method
+    out.bonding = p.bonding
+    out.keys = p.initiator_keys != 0
+    out.bond = p.bond
+    for i in 0..6u64 { out.to[i] = p.remote[6 - i] }
+    match p.state {
+        .Request => out.stage = 1
+        .PublicKey => out.stage = 2
+        .Confirm(round) => {
+            out.stage = 3
+            out.round = round
+        }
+        .Random(round) => {
+            out.stage = 4
+            out.round = round
+        }
+        .NumericRandom => out.stage = 5
+        .OutOfBand => out.stage = 6
+        .DhKey => out.stage = 7
+        .LinkWait => out.stage = 8
+        .IdInfo => out.stage = 9
+        .IdAddress => out.stage = 10
+        .Success => out.stage = 11
+        .Failed(why) => {
+            out.stage = 12
+            out.blunt = why is .OutOfPlace
+        }
+    }
+    out
+}
+
+/// A seeded manager whose key pair is given: drawing one takes most of the time of a run.
+fn Manager.with_keys(secret: [u8; 32], public: [u8; 64]) -> Manager {
+    Manager { rng: ble.crypto.Rng.new([5; 32]), secret, public, seeded: true }
+}

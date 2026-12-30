@@ -1,0 +1,144 @@
+//! What is proved of the alerts. The model and the rules are in `alerts_model_tests`.
+namespace badge.alerts
+
+/// A verdict in a line: the size of the proof, or the rule and the shortest way to break it.
+priv fn told(proof: verify.Proof<Act>) -> str {
+    match proof {
+        .Proved { stats: .Graph { states, edges, depth, .. } } => "proved: $states states, $edges edges, depth $depth"
+        .Violated { id, witness, .. } => {
+            let out = "${id.text()}:"
+            let steps: Vec<Act> = []
+            match witness {
+                .Trace { steps: s, .. } => for a in s { steps.push(a) }
+                .Edge { steps: s, .. } => for a in s { steps.push(a) }
+                .Lasso { stem, cycle, .. } => {
+                    for a in stem { steps.push(a) }
+                    for a in cycle { steps.push(a) }
+                }
+                _ => {}
+            }
+            for a in steps { out.push(" ${act_name(a)}") }
+            out
+        }
+        .Bounded { states, .. } => "bounded: $states states"
+        .Unknown { detail, .. } => "unknown: $detail"
+        _ => "other"
+    }
+}
+
+
+/// Everything the phone may send.
+priv const EVERYTHING: u8 = 31
+/// The questions and the message, then the permissions and the message, then one of each request.
+priv const QUESTIONS: u8 = 19
+priv const PERMISSIONS: u8 = 28
+priv const BOTH: u8 = 5
+
+/// The rules that the badge keeps as it is written.
+priv const KEPT: u16 = ALL_RULES ^ 0x40
+
+priv fn office(flaws: u32, rules: u16, cast: u8) -> verify.Spec<Office, Desk, Act, verify.Exact<Office, Desk>> {
+    verify.spec<Office, Desk, Act>(Office { flaws, rules, cast })
+}
+
+test "alerts rules: the badge as it is written keeps a, b, c, d, e, g, i and the note of h" {
+    let _ = office(BUILT, KEPT, EVERYTHING).explore(.{ name: "alerts" })
+}
+
+test "alerts rules: without its flaw the badge keeps every rule" {
+    let _ = office(0, ALL_RULES, EVERYTHING).explore(.{ name: "alerts" })
+}
+
+/// Every step of the model, played on the real badge from its start, ends in the same state.
+priv fn conforms(cast: u8) needs { std.test.Asserts } {
+    let sp = office(BUILT, KEPT, cast)
+    let space = sp.explore(.{ name: "alerts" })
+    let real = Driven.new()
+    real.rules = KEPT
+    sp.conform(space, mut real, .{ name: "alerts" })
+}
+
+test "alerts rules: the model is the real badge, with questions" { conforms(QUESTIONS) }
+test "alerts rules: the model is the real badge, with permissions" { conforms(PERMISSIONS) }
+test "alerts rules: the model is the real badge, with both" { conforms(BOTH) }
+
+test "alerts rules: the real badge is not the badge without flaws" {
+    let sp = office(0, ALL_RULES, QUESTIONS)
+    let space = sp.explore(.{ name: "alerts" })
+    let real = Driven.new()
+    assert sp.try_conform(space, mut real, .{ name: "alerts" }) is .Violated { .. }
+}
+
+priv fn leads(flaws: u32, from: Wait, to: Wait, fair: Vec<verify.Fairness<Law>>) -> verify.Proof<Act> {
+    let sp = office(flaws, 0, QUESTIONS)
+    let found = sp.try_explore(.{ name: "alerts" })
+    let props: Vec<verify.Property<Wait>> = [.LeadsTo { trigger: from, response: to }]
+    sp.try_liveness_of(found.space, props, fair, .{ name: "alerts" })
+}
+
+test "alerts rules: a wait ends when time goes on" {
+    leads(BUILT, .Answer, .NoAnswer, [.Weak { law: .Time }]).assert_proved()
+}
+
+test "alerts rules: a take ends when noise does" {
+    leads(BUILT, .Take, .NoTake, [.Weak { law: .Time }, .Weak { law: .Quiet }]).assert_proved()
+}
+
+test "alerts rules: a take in endless noise and a request without answer never end" {
+    leads(BUILT, .Take, .NoTake, [.Weak { law: .Time }]).assert_violated()
+    leads(BUILT, .Request, .NoRequest, [.Weak { law: .Time }, .Weak { law: .Quiet }]).assert_violated()
+}
+
+/// The badge without flaws but one, judged by one rule.
+priv fn caught(name: str, flaw: u32, rule: Rule, cast: u8) -> verify.BreakVerdict {
+    let proof = office(flaw, rule_bit(rule), cast).try_explore(.{ name: "alerts" }).verdict
+    verify.breaks(name, proof, op: .Some("rule"), kind: .Some(.Custom(rule_name(rule))))
+}
+
+test "alerts rules: each rule catches its mutants" {
+    verify.assert_all_break([
+        caught("allow before the end", ALLOW_UNREAD, .A, PERMISSIONS)
+        caught("allow a cut permission", ALLOW_CUT, .A, PERMISSIONS)
+        caught("the end read of another content", READ_KEPT, .A, PERMISSIONS)
+        caught("PWR allows", PWR_ALLOWS, .B, PERMISSIONS)
+        caught("no guard", NO_GUARD, .C, QUESTIONS)
+        caught("a request opened without guard", OPEN_WITHOUT_GUARD, .C, QUESTIONS)
+        caught("an answer without link", NO_LINK_CHECK, .D, QUESTIONS)
+        caught("two answers", ANSWER_TWICE, .D, QUESTIONS)
+        caught("a take carried over", TAKE_CARRIED_OVER, .E, QUESTIONS)
+        caught("a result by name", RESULT_BY_NAME, .E, QUESTIONS)
+        caught("a message first", NOTE_FIRST, .F, QUESTIONS)
+        caught("an asked message first", ASKED_NOTE_FIRST, .F, QUESTIONS)
+        caught("an open alert replaced", OPEN_REPLACED, .G, BOTH)
+        caught("a wait that ends without a word", MUTE_END, .H, QUESTIONS)
+        verify.breaks("a wait without end", leads(NO_END, .Answer, .NoAnswer, [.Weak { law: .Time }]), kind: .Some(.Liveness))
+        caught("forgetting keeps an alert", FORGET_KEEPS, .I, QUESTIONS)
+    ])
+}
+
+test "alerts rules: the situations that matter happen" {
+    let rt = verify.ReachTracker.new()
+    for cast in [QUESTIONS, PERMISSIONS] {
+        let space = office(BUILT, KEPT, cast).explore(.{ name: "alerts" })
+        for i in 0..space.states_len() {
+            let .Some(s) = space.get_cloned(i) else { continue }
+            let waits = s.card is .Some(c) && c.reply is .Waiting { .. }
+            if cast == PERMISSIONS {
+                let _ = rt.sometimes("a permission is allowed", s.left == .Allow)
+                let _ = rt.sometimes("a cut permission is read to its end", s.card is .Some(c) && c.content == .Cut && c.read)
+            } else {
+                let _ = rt.sometimes("the touch guard runs on an open question", s.fresh && s.card is .Some(c) && c.opened)
+                let due = s.last | s.owed
+                let _ = rt.sometimes("a result is late", due != 0 && s.card is .Some(c) && c.reply is .Idle && c.unanswered)
+                let _ = rt.sometimes("two results are due", due & 3 == 3)
+                let _ = rt.sometimes("an earlier result is due while an answer waits", waits && s.owed != 0)
+                let _ = rt.sometimes("the request goes while its answer waits", waits && s.card is .Some(c) && c.gone)
+                let _ = rt.sometimes("an alert waits behind an open one", s.next.is_some() && s.card is .Some(c) && c.opened)
+                let _ = rt.sometimes("a result comes after the phone was forgotten", !s.paired && (s.last | s.owed) != 0 && s.link)
+                let _ = rt.sometimes("a request waits while the badge sleeps", s.asleep && s.requested.is_some())
+                let _ = rt.sometimes("the link is gone under an open question", !s.link && s.card is .Some(c) && c.opened)
+            }
+        }
+    }
+    rt.assert_all()
+}

@@ -20,6 +20,7 @@ pub service Slots {
     /// Erases and writes inside the inactive slot.
     fn erase(from: u32, to: u32) fails { net.ota.SlotFault };
     fn write(at: u32, data: [u8]) fails { net.ota.SlotFault };
+    /// Selects the inactive slot, marked `New` in the same write when the slots are the flash.
     fn activate_next() fails { net.ota.SlotFault };
     fn select(slot: flash.partitions.AppPartitionSubType) fails { net.ota.SlotFault };
     fn read_head(slot: flash.partitions.AppPartitionSubType, len: u32) -> Vec<u8> fails { net.ota.SlotFault };

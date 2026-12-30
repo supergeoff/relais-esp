@@ -44,7 +44,7 @@ fn new_session() -> badge.session.Session needs { chip.Chip } {
     let id: str = ""
     hex8(chip.kernel.random(), mut id)
     hex8(chip.kernel.random(), mut id)
-    badge.session.Session.new(id)
+    badge.session.Session.numbered(id)
 }
 
 /// Le plus petit tas interne vu et les temps du démarrage (times.rs).

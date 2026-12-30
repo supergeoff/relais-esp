@@ -201,15 +201,12 @@ priv fn cut(updated: bool, count: u64) -> bool fails { tls.CertWriteError, tls.S
 }
 
 test "net a power cut at any step of an update leaves a whole image to boot" {
-    // Three sectors erased and written, then `otadata` twice.
+    // Three sectors erased and written, then one entry of `otadata`.
     let image: u64 = 3 * 4096 + 4096 * 2 + 812
     for updated in [false, true] {
         for step in 0..40u64 { assert !cut(updated, step * 521)? }
-        for write in 0..2u64 {
-            let start = image + write * (4096 + 32)
-            for at in [0u64, 1, 4095, 4096, 4097, 4099, 4100, 4104, 4120, 4124, 4127] { assert !cut(updated, start + at)? }
-        }
-        assert cut(updated, image + 2 * (4096 + 32))?
+        for at in [0u64, 1, 4095, 4096, 4097, 4099, 4100, 4104, 4120, 4124, 4127] { assert !cut(updated, image + at)? }
+        assert cut(updated, image + 4096 + 32)?
     }
 }
 

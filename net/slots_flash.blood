@@ -35,6 +35,24 @@ pub layer FlashSlots(booted: u32): net.ota.Slots needs { flash.Flash } {
             .Undefined | .Blank => .Undefined
         }
         let u = updater(booted)?
+        // `activate_next` already wrote `New`. Writing it again would erase the entry for nothing.
+        if written == .New {
+            let now: flash.ota.OtaImageState = try { u.current_ota_state()? } catch { e => fail fault(e) }
+            if now == .New { return }
+        }
+        // A verdict belongs to the image that runs. When the ruling entry names the other slot, the
+        // running one is selected with its verdict, in one write to the other entry.
+        if written == .Valid || written == .Invalid {
+            let table = table()?
+            if table.booted_partition(.Some(booted)) is .Some(entry) && entry.app() is .Some(running) {
+                let selected: flash.partitions.AppPartitionSubType = try { u.selected_partition()? } catch { e => fail fault(e) }
+                // `Factory` is the blank `otadata`: there is no ruling entry to leave alone.
+                if running is .Ota(_) && selected != .Factory && selected != running {
+                    try { u.ota_data().set_current_app_partition_as(running, written)? } catch { e => fail fault(e) }
+                    return
+                }
+            }
+        }
         try { u.set_current_ota_state(written)? } catch { e => fail fault(e) }
     }
     fn next() -> (flash.partitions.AppPartitionSubType, u32) fails { net.ota.SlotFault } {
@@ -51,7 +69,7 @@ pub layer FlashSlots(booted: u32): net.ota.Slots needs { flash.Flash } {
     }
     fn activate_next() fails { net.ota.SlotFault } {
         let u = updater(booted)?
-        try { u.activate_next_partition()? } catch { e => fail fault(e) }
+        try { u.activate_next_partition_as(.New)? } catch { e => fail fault(e) }
     }
     fn select(slot: flash.partitions.AppPartitionSubType) fails { net.ota.SlotFault } {
         let u = updater(booted)?

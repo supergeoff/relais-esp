@@ -1,0 +1,49 @@
+//! The rules that the session broke, each by the shortest way that `session_model_tests` found,
+//! played with the real badge. Both tests pass since the session changed.
+namespace badge.session
+
+/// A badge that forgot its phone with no link, and that another phone has just paired with.
+priv fn paired_again(mut s: Session) -> badge.state.Badge needs { badge.network.Radio } {
+    let b = bonded()
+    b.browsing = .Some(.Settings)
+    b.ask_forget(0)
+    b.answer_forget(0, true)
+    pass(mut b, mut s)
+    b.bonded(1_000)
+    b
+}
+
+test "session kept b: after a forget, a take loses its start and sends its voice" {
+    provide { badge.network.NoRadio } {
+        let s = Session.new("abc")
+        let b = paired_again(mut s)
+        b.button(2_000, .Pwr)
+        b.level(2_100, 0.5)
+        pass(mut b, mut s)
+        assert b.screen() == .Listening
+        // The link of the pairing ends before the phone listens.
+        for message in move closing(s.closed()) { b.phone(2_200, move message) }
+        pass(mut b, mut s)
+        let _ = s.voice(1, block(0))
+        b.button(2_300, .Pwr)
+        pass(mut b, mut s)
+        link(mut s)
+        let sent = drain(mut s)
+        assert sent.len() == 0 || sent[0] == text(.Start(1))
+    }
+}
+
+test "session kept e: after a forget, a take is lost and the badge is not told" {
+    provide { badge.network.NoRadio } {
+        let s = Session.new("abc")
+        let b = paired_again(mut s)
+        b.button(2_000, .Pwr)
+        b.level(2_100, 0.5)
+        b.button(2_200, .Pwr)
+        pass(mut b, mut s)
+        assert b.screen() == .Working
+        for message in move closing(s.closed()) { b.phone(2_300, move message) }
+        // Either the take still waits for the next link, or the screen tells its loss.
+        assert s.queue.len > 0 || b.screen() == .Failure(.LinkLost)
+    }
+}

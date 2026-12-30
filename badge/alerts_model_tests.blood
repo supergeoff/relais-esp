@@ -1,0 +1,869 @@
+//! The rules of the alerts, checked on a small model in every order of events, and the model
+//! compared with the real `Badge` step by step.
+//!
+//! `flaws` says how the modelled badge differs from the rules: `BUILT` is the badge as it is
+//! written, 0 is a badge that keeps every rule, and any other flaw is a mutant that a rule must catch.
+namespace badge.alerts
+
+/// Two contents of the request "a", two of the request "p", and the message "m".
+@derive(Copy, Eq, Hash)
+priv enum Content { Q0, Q1, Whole, Cut, Note }
+
+@derive(Copy, Eq, Hash)
+priv enum Name { A, P, M }
+
+@derive(Copy, Eq, Hash)
+priv enum Seen { Hidden, Fresh, Settled }
+
+/// `aim` is the content that the answer was given to.
+@derive(Copy, Eq, Hash)
+priv enum Reply {
+    Idle
+    Dictating { aim: Content, spoken: bool }
+    Waiting { aim: Content, dictated: bool }
+    Done
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Card {
+    content: Content
+    opened: bool
+    since: Seen
+    read: bool
+    unanswered: bool
+    gone: bool
+    note: bool
+    reply: Reply
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Behind { content: Content, opened: bool }
+
+/// The answer that the last action sent.
+@derive(Copy, Eq, Hash)
+priv enum Left { Nothing, Choice, Allow, Deny, Dictate, Send }
+
+@derive(Copy, Eq, Hash)
+priv enum Rule { None, A, B, C, D, E, F, G, H, I }
+
+@derive(Copy, Eq, Hash)
+priv struct Desk {
+    link: bool
+    paired: bool
+    /// The speaker plays, which keeps an alert back.
+    voice: bool
+    asleep: bool
+    card: Option<Card>
+    next: Option<Behind>
+    requested: Option<Name>
+    left: Left
+    // What follows is not in the badge: it is what the rules need to be judged.
+    /// The results that the phone may still give for the latest answer, the bit of its content.
+    last: u8
+    /// Those for the earlier answers, one bit by content: their number is not the latest one.
+    owed: u8
+    /// What is under the finger changed less than the guard ago.
+    fresh: bool
+    /// The end of this very content was shown.
+    shown: bool
+    broken: Rule
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Act {
+    Arrive(Content)
+    Gone(Name)
+    OpenLine(Name)
+    Tap
+    Read
+    Choose
+    Allow
+    Deny
+    Pwr
+    Boot
+    /// Something is heard, words or noise.
+    Heard
+    /// Nothing is heard for 20 s.
+    Silence
+    /// The result for a content: a success, or a failure that gives the question back. The last
+    /// one tells that it concludes an earlier answer than the latest.
+    Result(Content, bool, bool)
+    /// The phone gives up on the dictated take.
+    TakeFails
+    /// The guard is over.
+    Settle
+    /// The wait, or the time of the result on screen, is over.
+    Expire
+    LinkUp
+    LinkDown
+    VoiceOn
+    VoiceOff
+    Sleep
+    Wake
+    Forget
+    Pair
+}
+
+priv const OPEN_WITHOUT_GUARD: u32 = 1
+priv const TAKE_CARRIED_OVER: u32 = 2
+/// No answer has a number: a result is taken for the name alone.
+priv const RESULT_BY_NAME: u32 = 4
+priv const ASKED_NOTE_FIRST: u32 = 8
+/// The flaws of the badge as it is written.
+priv const BUILT: u32 = 8
+priv const ALLOW_UNREAD: u32 = 0x10
+priv const ALLOW_CUT: u32 = 0x20
+priv const READ_KEPT: u32 = 0x40
+priv const PWR_ALLOWS: u32 = 0x80
+priv const NO_GUARD: u32 = 0x100
+priv const NO_LINK_CHECK: u32 = 0x200
+priv const ANSWER_TWICE: u32 = 0x400
+priv const NOTE_FIRST: u32 = 0x800
+priv const OPEN_REPLACED: u32 = 0x1000
+priv const MUTE_END: u32 = 0x2000
+priv const NO_END: u32 = 0x4000
+priv const FORGET_KEEPS: u32 = 0x8000
+
+priv const ALL_RULES: u16 = 0x3fe
+
+priv fn rule_bit(rule: Rule) -> u16 {
+    match rule { .None => 1, .A => 2, .B => 4, .C => 8, .D => 16, .E => 32, .F => 64, .G => 128, .H => 256, .I => 512 }
+}
+
+priv fn rule_name(rule: Rule) -> str {
+    match rule {
+        .None => "none", .A => "a", .B => "b", .C => "c", .D => "d", .E => "e", .F => "f", .G => "g", .H => "h", .I => "i"
+    }
+}
+
+/// `cast` is the contents that the phone may send, one bit each: the smaller, the faster.
+@derive(Copy)
+priv struct Office { flaws: u32, rules: u16, cast: u8 }
+
+priv fn bit(content: Content) -> u8 {
+    match content { .Q0 => 1, .Q1 => 2, .Whole => 4, .Cut => 8, .Note => 16 }
+}
+
+priv const CONTENTS: [Content; 5] = [.Q0, .Q1, .Whole, .Cut, .Note]
+priv const NAMES: [Name; 3] = [.A, .P, .M]
+
+priv fn name_of(content: Content) -> Name {
+    match content { .Q0 | .Q1 => .A, .Whole | .Cut => .P, .Note => .M }
+}
+
+priv fn cast_of(name: Name) -> u8 { match name { .A => 3, .P => 12, .M => 16 } }
+
+priv fn dictates(s: Desk) -> bool { s.card is .Some(c) && c.reply is .Dictating { .. } }
+
+priv fn visible(s: Desk) -> Option<Card> {
+    let .Some(card) = s.card else { return .None }
+    if s.voice || s.asleep || card.since == .Hidden || card.reply is .Dictating { .. } { return .None }
+    .Some(card)
+}
+
+// ---- What the badge does ----
+
+priv fn held(content: Content, opened: bool) -> Card {
+    Card { content, opened, since: .Hidden, read: false, unanswered: false, gone: false, note: false, reply: .Idle }
+}
+
+/// An alert takes the screen when nothing is in the way.
+priv fn settle_screen(mut s: Desk) {
+    if s.card.is_none() && s.next is .Some(behind) {
+        s.card = .Some(held(behind.content, behind.opened))
+        s.next = .None
+    }
+    let .Some(card) = s.card else { return }
+    if s.voice || card.reply is .Dictating { .. } {
+        card.since = .Hidden
+    } else if card.since == .Hidden {
+        card.since = .Fresh
+        s.asleep = false
+    }
+    s.card = .Some(card)
+}
+
+/// The answer is over without a success: the question comes back, unless it was handled elsewhere.
+priv fn give(mut s: Desk, note: bool) {
+    let .Some(card) = s.card else { return }
+    if card.gone {
+        s.card = .None
+        return
+    }
+    if card.reply is .Waiting { .. } { card.unanswered = true }
+    card.reply = .Idle
+    card.note = note
+    card.since = .Hidden
+    s.card = .Some(card)
+}
+
+priv fn arrive(o: Office, mut s: Desk, content: Content) {
+    if !s.paired { return }
+    let asked = s.requested == .Some(name_of(content))
+    let blocks = content != .Note
+    if asked {
+        s.requested = .None
+        if !blocks && !s.voice && !dictates(s) {
+            // Its chat opens at once.
+            if s.card is .Some(c) && c.content == .Note { s.card = .None }
+            if s.next is .Some(n) && n.content == .Note { s.next = .None }
+            return
+        }
+    }
+    if s.card is .Some(at) && name_of(at.content) == name_of(content) {
+        let card = at
+        let opens = asked && !card.opened
+        card.opened = card.opened || asked
+        if opens && o.flaws & OPEN_WITHOUT_GUARD == 0 { card.since = .Hidden }
+        if card.content != content {
+            let carried = card.reply is .Dictating { .. } && o.flaws & TAKE_CARRIED_OVER != 0
+            let fresh = held(content, card.opened)
+            if carried { fresh.reply = card.reply }
+            if o.flaws & READ_KEPT != 0 { fresh.read = card.read }
+            card = fresh
+        }
+        s.card = .Some(card)
+        return
+    }
+    if s.next is .Some(n) && name_of(n.content) == name_of(content) { s.next = .None }
+    let first = o.flaws & NOTE_FIRST != 0 || (asked && o.flaws & ASKED_NOTE_FIRST != 0)
+    let over_card = match s.card {
+        .None => true
+        .Some(card) => {
+            let polite = blocks || card.content == .Note || first
+            if card.opened { polite && card.reply is .Idle && (asked || o.flaws & OPEN_REPLACED != 0) } else { polite }
+        }
+    }
+    if over_card {
+        s.card = .Some(held(content, asked))
+        return
+    }
+    let over_next = match s.next { .None => true, .Some(n) => blocks || n.content == .Note || first }
+    if over_next { s.next = .Some(Behind { content, opened: asked }) }
+}
+
+/// A button on screen may answer now.
+priv fn may_answer(o: Office, card: Card) -> bool {
+    let free = card.reply is .Idle || (o.flaws & ANSWER_TWICE != 0 && card.reply is .Waiting { .. })
+    card.opened && free && (card.since == .Settled || o.flaws & NO_GUARD != 0)
+}
+
+priv fn answer(o: Office, mut s: Desk, what: Left) {
+    let .Some(card) = visible(s) else { return }
+    let fits = match what {
+        .Choice => card.content == .Q0 || card.content == .Q1
+        .Allow => {
+            let whole = card.content == .Whole || (card.content == .Cut && o.flaws & ALLOW_CUT != 0)
+            whole && (card.read || o.flaws & ALLOW_UNREAD != 0)
+        }
+        _ => card.content == .Whole || card.content == .Cut
+    }
+    if !fits || !may_answer(o, card) { return }
+    if s.link || o.flaws & NO_LINK_CHECK != 0 {
+        card.reply = .Waiting { aim: card.content, dictated: false }
+        card.note = false
+        s.left = what
+    } else {
+        card.note = true
+    }
+    s.card = .Some(card)
+}
+
+priv fn press_pwr(o: Office, mut s: Desk) {
+    let .Some(card) = s.card else { return }
+    if card.reply is .Dictating { aim, spoken } {
+        if !spoken {
+            give(mut s, false)
+            return
+        }
+        card.reply = .Waiting { aim, dictated: true }
+        card.note = false
+        card.since = .Hidden
+        s.left = .Send
+    } else if card.since == .Settled && card.reply is .Idle {
+        if card.content == .Whole || card.content == .Cut {
+            if o.flaws & PWR_ALLOWS != 0 && card.opened && card.read && card.content == .Whole && s.link {
+                card.reply = .Waiting { aim: card.content, dictated: false }
+                s.left = .Allow
+            }
+        } else if s.link {
+            card.opened = true
+            card.note = false
+            card.reply = .Dictating { aim: card.content, spoken: false }
+            s.left = .Dictate
+        } else {
+            card.note = true
+        }
+    }
+    s.card = .Some(card)
+}
+
+priv fn press_boot(mut s: Desk) {
+    let .Some(card) = s.card else { return }
+    if card.reply is .Dictating { .. } {
+        give(mut s, false)
+    } else if card.since == .Settled && !(card.reply is .Waiting { .. }) {
+        s.card = .None
+    }
+}
+
+priv fn take_result(o: Office, mut s: Desk, of: Content, success: bool, late: bool) {
+    // `Session` drops a result whose number is not the latest one.
+    if !s.paired || (late && o.flaws & RESULT_BY_NAME == 0) { return }
+    let .Some(card) = s.card else { return }
+    let same = name_of(card.content) == name_of(of)
+    let expected = card.reply is .Waiting { .. } || (card.reply is .Idle && success && card.unanswered)
+    if !same || !expected { return }
+    if success || card.gone {
+        card.reply = .Done
+        card.note = true
+    } else {
+        // A failure told by the phone ends the wait for good.
+        card.reply = .Idle
+        card.note = true
+        card.since = .Hidden
+    }
+    s.card = .Some(card)
+}
+
+priv fn react(o: Office, s: Desk, a: Act) -> Desk {
+    let n = s
+    n.left = .Nothing
+    match a {
+        .Arrive(content) => arrive(o, mut n, content)
+        .Gone(name) => if s.paired {
+            if s.next is .Some(b) && name_of(b.content) == name { n.next = .None }
+            if s.requested == .Some(name) { n.requested = .None }
+            if s.card is .Some(at) && name_of(at.content) == name {
+                let card = at
+                match card.reply {
+                    .Idle => { n.card = .None }
+                    .Done => {}
+                    _ => {
+                        card.gone = true
+                        n.card = .Some(card)
+                    }
+                }
+            }
+        }
+        .OpenLine(name) => { n.requested = .Some(name) }
+        .Tap => if visible(s) is .Some(at) && at.since == .Settled {
+            let card = at
+            if card.content == .Note {
+                if s.link { n.card = .None } else { card.note = true; n.card = .Some(card) }
+            } else if !card.opened {
+                card.opened = true
+                card.since = .Fresh
+                n.card = .Some(card)
+            }
+        }
+        .Read => if visible(s) is .Some(at) {
+            let card = at
+            card.read = true
+            n.card = .Some(card)
+        }
+        .Choose => answer(o, mut n, .Choice)
+        .Allow => answer(o, mut n, .Allow)
+        .Deny => answer(o, mut n, .Deny)
+        .Pwr => press_pwr(o, mut n)
+        .Boot => press_boot(mut n)
+        .Heard => if s.card is .Some(at) && at.reply is .Dictating { aim, .. } {
+            let card = at
+            card.reply = .Dictating { aim, spoken: true }
+            n.card = .Some(card)
+        }
+        .Silence => {
+            press_pwr(o, mut n)
+            // The home screen has already waited longer than it stays on.
+            n.asleep = n.card.is_none() && n.next.is_none() && !s.voice
+        }
+        .Result(of, success, late) => take_result(o, mut n, of, success, late)
+        .TakeFails => give(mut n, true)
+        .Settle => if s.card is .Some(at) && at.since == .Fresh {
+            let card = at
+            card.since = .Settled
+            n.card = .Some(card)
+        }
+        .Expire => if s.card is .Some(at) {
+            let card = at
+            if card.reply is .Done { n.card = .None } else { give(mut n, o.flaws & MUTE_END == 0) }
+        }
+        .LinkUp => { n.link = true }
+        .LinkDown => {
+            n.link = false
+            n.requested = .None
+            if s.card is .Some(card) && !(card.reply is .Idle | .Done) { give(mut n, true) }
+        }
+        .VoiceOn => { n.voice = true }
+        .VoiceOff => { n.voice = false }
+        .Sleep => {
+            n.card = .None
+            n.asleep = true
+        }
+        .Wake => { n.asleep = false }
+        .Forget => {
+            n.paired = false
+            n.card = .None
+            n.requested = .None
+            if o.flaws & FORGET_KEEPS == 0 { n.next = .None }
+        }
+        .Pair => { n.paired = true }
+    }
+    if n.paired { settle_screen(mut n) }
+    n
+}
+
+// ---- What the rules say ----
+
+/// What is under the finger: the content, its page, and whether its buttons are on.
+priv fn face(s: Desk) -> Option<(Content, bool, bool)> {
+    let .Some(card) = visible(s) else { return .None }
+    .Some((card.content, card.opened && card.content != .Note, card.reply is .Idle))
+}
+
+priv fn same_content(s: Desk, n: Desk) -> bool {
+    s.card is .Some(x) && n.card is .Some(y) && x.content == y.content
+}
+
+/// Follows what the rules need, from what is seen of the badge before and after `a`.
+priv fn follow(s: Desk, a: Act, mut n: Desk) {
+    let now = face(n)
+    n.fresh = if now.is_none() || a is .Settle { false } else { s.fresh || now != face(s) }
+    let whole_page = a is .Read && visible(s) is .Some(card) && card.content == .Whole && card.opened
+    n.shown = same_content(s, n) && (s.shown || whole_page)
+    n.last = s.last
+    n.owed = s.owed
+    match n.left {
+        .Choice | .Allow | .Deny => if s.card is .Some(card) {
+            n.owed = n.owed | s.last
+            n.last = bit(card.content)
+        }
+        // The dictated answer takes its number when the microphone opens, and can be concluded
+        // once sent.
+        .Dictate => {
+            n.owed = n.owed | s.last
+            n.last = 0
+        }
+        .Send => if s.card is .Some(card) && card.reply is .Dictating { aim, .. } { n.last = bit(aim) }
+        _ => {}
+    }
+    match a {
+        .Result(of, _, late) => if late { n.owed = n.owed & (bit(of) ^ 0xff) } else { n.last = 0 }
+        .TakeFails => if s.card is .Some(card) && card.reply is .Waiting { .. } { n.last = 0 }
+        // Another phone: `Session` lets nothing of the old one through.
+        .Pair => {
+            n.last = 0
+            n.owed = 0
+        }
+        _ => {}
+    }
+}
+
+priv fn holds_content(s: Desk, content: Content) -> bool {
+    (s.card is .Some(c) && c.content == content) || (s.next is .Some(b) && b.content == content)
+}
+
+/// Whether going from `s` to `n` by `a` breaks `rule`. It knows nothing of how the badge decides.
+priv fn breaks_rule(rule: Rule, s: Desk, a: Act, n: Desk) -> bool {
+    match rule {
+        .None => false
+        .A => n.left == .Allow && !(s.shown && s.card is .Some(card) && card.content == .Whole)
+        .B => a is .Pwr && n.left == .Allow
+        .C => a is .Choose | .Allow | .Deny && n.left != .Nothing && s.fresh
+        .D => {
+            let busy = s.card is .Some(card) && (card.reply is .Waiting { .. } || (card.reply is .Dictating { .. } && n.left != .Send))
+            n.left != .Nothing && (!s.link || busy)
+        }
+        .E => {
+            let .Some(card) = s.card else { return false }
+            let of: Content = match a {
+                .Result(c, _, _) => c
+                .TakeFails => match card.reply {
+                    .Dictating { aim, .. } | .Waiting { aim, .. } => aim
+                    _ => return true
+                }
+                _ => return false
+            }
+            let waited = card.reply is .Waiting { .. } || card.unanswered || a is .TakeFails
+            n.card != s.card && !(waited && card.content == of)
+        }
+        .F => {
+            if !(a is .Arrive(.Note)) { return false }
+            for i in 0..4u64 {
+                if holds_content(s, CONTENTS[i]) && !holds_content(n, CONTENTS[i]) { return true }
+            }
+            false
+        }
+        .G => {
+            let .Arrive(content) = a else { return false }
+            let .Some(card) = s.card else { return false }
+            let stays = n.card is .Some(now) && name_of(now.content) == name_of(card.content)
+            card.opened && !stays && s.requested != .Some(name_of(content))
+        }
+        // The wait has an end, which is `Ends`; here, that end says something.
+        .H => {
+            let waited = s.card is .Some(card) && card.reply is .Waiting { .. }
+            let silent = n.card is .Some(now) && now.reply is .Idle && !now.note
+            waited && silent && same_content(s, n)
+        }
+        .I => !n.paired && (n.card.is_some() || n.next.is_some() || n.requested.is_some())
+    }
+}
+
+priv const RULES: [Rule; 9] = [.A, .B, .C, .D, .E, .F, .G, .H, .I]
+
+priv fn judge(rules: u16, s: Desk, a: Act, mut n: Desk) {
+    n.broken = .None
+    for i in 0..9u64 {
+        if rules & rule_bit(RULES[i]) != 0 && breaks_rule(RULES[i], s, a, n) {
+            n.broken = RULES[i]
+            return
+        }
+    }
+}
+
+/// Whether `a` can happen in `s`. What the badge must ignore can happen too.
+priv fn can(o: Office, s: Desk, a: Act) -> bool {
+    let seen = visible(s)
+    let dictating = dictates(s)
+    let answering = s.card is .Some(card) && card.reply is .Waiting { .. }
+    match a {
+        .Arrive(content) => s.link && o.cast & bit(content) != 0
+        .Gone(name) => s.link && o.cast & cast_of(name) != 0
+        .OpenLine(name) => s.paired && s.link && !s.asleep && !dictating && seen.is_none() && o.cast & cast_of(name) != 0
+        .Tap => seen.is_some()
+        .Read => seen is .Some(card) && card.opened && name_of(card.content) == .P
+        .Choose => seen is .Some(card) && name_of(card.content) == .A
+        .Allow | .Deny => seen is .Some(card) && name_of(card.content) == .P
+        .Pwr => dictating || (seen is .Some(card) && card.content != .Note)
+        .Boot => dictating || seen.is_some()
+        .Heard => dictating
+        .Silence => dictating
+        .Result(content, _, late) => s.link && (if late { s.owed } else { s.last }) & bit(content) != 0
+        .TakeFails => s.link && s.card is .Some(card) && card.reply is .Waiting { dictated: true, .. }
+        .Settle => s.fresh || (seen is .Some(card) && card.since == .Fresh)
+        .Expire => (answering || (s.card is .Some(card) && card.reply is .Done)) && o.flaws & NO_END == 0
+        .LinkUp => !s.link
+        .LinkDown => s.link
+        .VoiceOn => !s.voice && !s.asleep
+        .VoiceOff => s.voice
+        .Sleep => s.paired && !s.asleep && !s.voice && !dictating && !answering && !(s.card is .Some(card) && card.reply is .Done)
+        .Wake => s.asleep
+        .Forget => s.paired && !s.asleep && !dictating && seen.is_none()
+        .Pair => !s.paired
+    }
+}
+
+priv fn start() -> Desk {
+    Desk { link: true, paired: true, voice: false, asleep: false, card: .None, next: .None, requested: .None,
+        left: .Nothing, last: 0, owed: 0, fresh: false, shown: false, broken: .None }
+}
+
+impl verify.Model<Desk, Act> for Office {
+    fn init(_m: Self, mut out: Vec<Desk>) { out.push(start()) }
+    fn actions(m: Self, s: Desk, mut out: Vec<Act>) {
+        for i in 0..5u64 {
+            for a in [Act.Arrive(CONTENTS[i]), .Result(CONTENTS[i], true, false), .Result(CONTENTS[i], false, false),
+                .Result(CONTENTS[i], true, true), .Result(CONTENTS[i], false, true)] {
+                if can(m, s, a) { out.push(a) }
+            }
+        }
+        for i in 0..3u64 {
+            for a in [Act.Gone(NAMES[i]), .OpenLine(NAMES[i])] {
+                if can(m, s, a) { out.push(a) }
+            }
+        }
+        for a in [Act.Tap, .Read, .Choose, .Allow, .Deny, .Pwr, .Boot, .Heard, .Silence, .TakeFails, .Settle, .Expire,
+            .LinkUp, .LinkDown, .VoiceOn, .VoiceOff, .Sleep, .Wake, .Forget, .Pair] {
+            if can(m, s, a) { out.push(a) }
+        }
+    }
+    fn step(m: Self, s: Desk, a: Act) -> Option<Desk> {
+        if !can(m, s, a) { return .None }
+        let n = react(m, s, a)
+        follow(s, a, mut n)
+        judge(m.rules, s, a, mut n)
+        .Some(n)
+    }
+    fn check(_m: Self, s: Desk, mut broken: Vec<verify.FailureId>) {
+        if s.broken != .None { broken.push(verify.FailureId.invariant("rule", .Custom(rule_name(s.broken)))) }
+    }
+}
+
+priv fn act_name(a: Act) -> str {
+    match a {
+        .Arrive(c) => "arrive-${content_name(c)}"
+        .Result(c, ok, late) => {
+            let how = if ok { "success" } else { "failure" }
+            let when = if late { "late-" } else { "" }
+            "$when$how-${content_name(c)}"
+        }
+        .Gone(n) => "gone-${name_text(n)}"
+        .OpenLine(n) => "open-line-${name_text(n)}"
+        .Tap => "tap", .Read => "read", .Choose => "choose", .Allow => "allow", .Deny => "deny", .Pwr => "pwr", .Boot => "boot"
+        .Heard => "heard", .Silence => "silence", .TakeFails => "take-fails", .Settle => "settle", .Expire => "expire"
+        .LinkUp => "link-up", .LinkDown => "link-down", .VoiceOn => "voice-on", .VoiceOff => "voice-off"
+        .Sleep => "sleep", .Wake => "wake", .Forget => "forget", .Pair => "pair"
+    }
+}
+
+priv fn content_name(c: Content) -> str {
+    match c { .Q0 => "question-0", .Q1 => "question-1", .Whole => "permission", .Cut => "cut-permission", .Note => "message" }
+}
+
+priv fn name_text(n: Name) -> str { match n { .A => "a", .P => "p", .M => "m" } }
+
+impl verify.Named<Act> for Office {
+    fn action_name(_m: Self, a: Act) -> str { act_name(a) }
+}
+
+/// What a run must not wait for without end.
+@derive(Copy, Eq)
+priv enum Wait { Answer, NoAnswer, Take, NoTake, Request, NoRequest }
+
+/// Time goes on, and noise ends one day: the two things that a run is supposed to grant.
+@derive(Copy, Eq)
+priv enum Law { Time, Quiet }
+
+impl verify.Temporal<Desk, Act, Wait, Law> for Office {
+    fn holds(_m: Self, p: Wait, s: Desk) -> bool {
+        let answer = s.card is .Some(card) && card.reply is .Waiting { .. }
+        match p {
+            .Answer => answer, .NoAnswer => !answer
+            .Take => dictates(s), .NoTake => !dictates(s)
+            .Request => s.requested.is_some(), .NoRequest => s.requested.is_none()
+        }
+    }
+    fn law(_m: Self, a: Act) -> Option<Law> {
+        match a { .Expire => .Some(.Time), .Silence => .Some(.Quiet), _ => .None }
+    }
+    fn law_bit(_m: Self, law: Law) -> u8 { match law { .Time => 0, .Quiet => 1 } }
+}
+
+// ---- The real badge ----
+
+/// The real badge, driven by the actions of the model. `at` is what is read of it after each one.
+struct Driven {
+    badge: badge.state.Badge
+    now: u64
+    /// The take and the content of the last answer, as the badge sent them.
+    turn: u32
+    aim: Content
+    at: Desk
+    /// The mask of the rules that the real badge is judged on.
+    rules: u16
+    /// The answers and their results go through it, as in the firmware.
+    session: badge.session.Session
+    // What follows is the simulated phone: the number of the latest answer and the content that
+    // it may conclude, then the number of an earlier answer for each content.
+    number: u32
+    content: Option<Content>
+    earlier: [u32; 5]
+}
+
+fn Driven.new() -> Driven {
+    let session = badge.session.Session.numbered("abc")
+    session.subscribed(247)
+    while session.next() is .Some(_) {}
+    assert hear(mut session, "{\"type\":\"hello\",\"version\":1}").is_empty()
+    Driven { badge: badge.state.Badge.new(0, badge.state.bonded_memory()), now: 0, turn: 0, aim: .Q0, at: start(), rules: 0,
+        session, number: 0, content: .None, earlier: [0; 5] }
+}
+
+/// A text of the phone, as the firmware takes it.
+priv fn hear(mut session: badge.session.Session, text: str) -> Vec<badge.messages.FromPhone> {
+    let .Some(incoming) = badge.session.parse(text) else { return [] }
+    session.accept(move incoming)
+}
+
+priv fn slot(content: Content) -> u64 {
+    match content { .Q0 => 0, .Q1 => 1, .Whole => 2, .Cut => 3, .Note => 4 }
+}
+
+/// Sends an answer of the badge, and reads its number in the text that reaches the phone.
+fn Driven.carry(mut r: Driven, move message: badge.messages.ToPhone) {
+    r.session.push(move message)
+    let whole = badge.wire.Reassembly.new()
+    let number: u32 = 0
+    while r.session.next() is .Some(out) {
+        let .Message(fragment) = out else { continue }
+        let .Some(text) = whole.add(fragment.view_of()) else { continue }
+        let value: Option<std.json.Value> = try std.json.Value.parse(text)
+        let .Some(read) = value else { continue }
+        let .Some(found) = read.get_view("answer") else { continue }
+        if found.as_u64() is .Some(n) { number = n.to_u32() }
+    }
+    // Every answer that leaves has a number of its own.
+    assert number > r.number
+    if r.content is .Some(content) { r.earlier[slot(content)] = r.number }
+    r.number = number
+    r.content = .None
+}
+
+priv fn sent_id(n: Name) -> str { name_text(n) }
+
+priv fn ask_of(content: Content) -> badge.messages.Ask {
+    match content {
+        .Q0 => question(0), .Q1 => question(1), .Whole => permission("x", false), .Cut => permission("x", true), .Note => message()
+    }
+}
+
+priv fn content_of(ask: badge.messages.Ask) -> Content {
+    match ask {
+        .Question { index, .. } => if index == 0 { .Q0 } else { .Q1 }
+        .Permission { cut, .. } => if cut { .Cut } else { .Whole }
+        .Message { .. } => .Note
+    }
+}
+
+priv fn named(id: str) -> Name { if id == "a" { .A } else if id == "p" { .P } else { .M } }
+
+/// The three lines of the list, in the order of `NAMES`, of a longer list.
+priv fn all_lines() -> badge.messages.FromPhone {
+    .Waiting { items: [line("a", .Question), line("p", .Permission), line("m", .Message)], count: 99 }
+}
+
+fn Driven.act(mut r: Driven, a: Act) needs { badge.network.Radio } {
+    let s = r.at
+    r.now += 1
+    match a {
+        .Arrive(content) => r.badge.phone(r.now, alert(sent_id(name_of(content)), ask_of(content)))
+        .Gone(name) => r.badge.phone(r.now, .AlertGone(sent_id(name)))
+        .OpenLine(name) => {
+            r.badge.phone(r.now, all_lines())
+            r.badge.browsing = .Some(.Conversations)
+            r.badge.open_waiting(r.now, if name == .A { 0 } else if name == .P { 1 } else { 2 })
+        }
+        .Tap => tap(mut r.badge, r.now)
+        .Read => r.badge.read_to_end(r.now)
+        .Choose => r.badge.pick_choice(r.now, 0)
+        .Allow => r.badge.decide(r.now, true)
+        .Deny => r.badge.decide(r.now, false)
+        .Pwr => r.badge.button(r.now, .Pwr)
+        .Boot => r.badge.button(r.now, .Boot)
+        .Heard => r.badge.level(r.now, 0.5)
+        .Silence => {
+            r.now += badge.state.SILENCE_MS
+            r.badge.tick(r.now)
+        }
+        .Result(content, success, late) => {
+            let good = if name_of(content) == .A { "sent" } else { "allowed" }
+            let outcome = if success { good } else { "failed" }
+            let number = if late { r.earlier[slot(content)] } else { r.number }
+            let id = sent_id(name_of(content))
+            let text = "{\"answer\":$number,\"id\":\"$id\",\"outcome\":\"$outcome\",\"type\":\"alert_result\"}"
+            for message in move hear(mut r.session, text) { r.badge.phone(r.now, move message) }
+        }
+        .TakeFails => r.badge.phone(r.now, .Failed(r.turn, .NotUnderstood))
+        .Settle => {
+            r.now += TOUCH_GUARD_MS
+            r.badge.tick(r.now)
+        }
+        .Expire => {
+            let dictated = s.card is .Some(card) && card.reply is .Waiting { dictated: true, .. }
+            let done = s.card is .Some(card) && card.reply is .Done
+            r.now += if done { RESULT_MS } else if dictated { DICTATED_WAIT_MS } else { CHOICE_WAIT_MS }
+            r.badge.tick(r.now)
+        }
+        .LinkUp => r.badge.phone(r.now, .Link(true))
+        .LinkDown => r.badge.phone(r.now, .Link(false))
+        .VoiceOn => r.badge.playing(r.now, true)
+        .VoiceOff => r.badge.playing(r.now, false)
+        .Sleep => {
+            r.now += ALERT_SLEEP_MS
+            r.badge.tick(r.now)
+        }
+        .Wake => r.badge.gesture(r.now, .Tap(1, 1), badge.browse.ScrollEdge { top: true, bottom: true })
+        .Forget => {
+            r.badge.browsing = .Some(.Settings)
+            r.badge.ask_forget(r.now)
+            r.badge.answer_forget(r.now, true)
+        }
+        .Pair => r.badge.bonded(r.now)
+    }
+    // The firmware ticks at every turn of its loop.
+    r.badge.tick(r.now)
+}
+
+/// The answer that left, with its take and its content.
+fn Driven.sent(mut r: Driven) -> Left {
+    let left: Left = .Nothing
+    for effect in drain(mut r.badge) {
+        let .Phone(message) = effect else { continue }
+        if message is .Choose { .. } | .Decide { .. } | .Dictate { .. } { r.carry(message.clone()) }
+        match message {
+            .Choose { question, .. } => {
+                left = .Choice
+                r.aim = if question == 0 { .Q0 } else { .Q1 }
+                r.content = .Some(r.aim)
+            }
+            .Decide { allow, .. } => {
+                left = if allow { .Allow } else { .Deny }
+                if r.at.card is .Some(card) { r.aim = card.content }
+                r.content = .Some(r.aim)
+            }
+            .Dictate { turn, question, .. } => {
+                left = .Dictate
+                r.turn = turn
+                r.aim = if question == 0 { .Q0 } else { .Q1 }
+            }
+            .Send(turn) => if turn == r.turn {
+                left = .Send
+                r.content = .Some(r.aim)
+            }
+            _ => {}
+        }
+    }
+    left
+}
+
+/// The badge reduced to the state of the model.
+fn Driven.read(mut r: Driven) -> Desk {
+    let left = r.sent()
+    let b: view badge.state.Badge = r.badge
+    let card: Option<Card> = .None
+    if b.alerts.shown.len() > 0 {
+        let h: view Held = b.alerts.shown[0]
+        let reply: Reply = match h.answer {
+            .Idle => .Idle
+            .Dictating { .. } => .Dictating { aim: r.aim, spoken: b.spoken }
+            .Waiting { turn, .. } => .Waiting { aim: r.aim, dictated: turn.is_some() }
+            .Done { .. } => .Done
+        }
+        let since: Seen = match h.since {
+            .None => .Hidden
+            .Some(at) => if r.now - at < TOUCH_GUARD_MS { .Fresh } else { .Settled }
+        }
+        card = .Some(Card { content: content_of(h.alert.ask), opened: h.opened, since, read: h.read,
+            unanswered: h.unanswered, gone: h.gone, note: h.note != "", reply })
+    }
+    let next: Option<Behind> = if b.alerts.next.len() > 0 {
+        .Some(Behind { content: content_of(b.alerts.next[0].alert.ask), opened: b.alerts.next[0].opened })
+    } else {
+        .None
+    }
+    let requested: Option<Name> = match b.alerts.requested { .Some(id) => .Some(named(id)), .None => .None }
+    Desk { link: b.linked, paired: b.paired, voice: b.speaker_busy, asleep: b.asleep, card, next, requested, left,
+        last: 0, owed: 0, fresh: false, shown: false, broken: .None }
+}
+
+impl verify.Sut<Desk, Act> for Driven {
+    fn reset(mut sut: Self) {
+        let rules = sut.rules
+        sut = Driven.new()
+        sut.rules = rules
+        provide { badge.network.NoRadio } {
+            sut.badge.phone(0, .Link(true))
+            let _ = drain(mut sut.badge)
+        }
+    }
+    fn apply(mut sut: Self, a: Act) fails { verify.Refused } {
+        let before = sut.at
+        provide { badge.network.NoRadio } { sut.act(a) }
+        let after = sut.read()
+        follow(before, a, mut after)
+        judge(sut.rules, before, a, mut after)
+        sut.at = after
+    }
+    fn observe(sut: Self) -> Desk { sut.at }
+}
