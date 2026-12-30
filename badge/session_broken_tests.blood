@@ -1,5 +1,5 @@
-//! The rules that the session breaks, each by the shortest way that `session_model_tests` finds,
-//! played with the real badge. These tests fail until the session changes.
+//! The rules that the session broke, each by the shortest way that `session_model_tests` found,
+//! played with the real badge. Both tests pass since the session changed.
 namespace badge.session
 
 /// A badge that forgot its phone with no link, and that another phone has just paired with.
@@ -13,7 +13,7 @@ priv fn paired_again(mut s: Session) -> badge.state.Badge needs { badge.network.
     b
 }
 
-test "session broken b: after a forget, a take loses its start and sends its voice" {
+test "session kept b: after a forget, a take loses its start and sends its voice" {
     provide { badge.network.NoRadio } {
         let s = Session.new("abc")
         let b = paired_again(mut s)
@@ -33,7 +33,7 @@ test "session broken b: after a forget, a take loses its start and sends its voi
     }
 }
 
-test "session broken e: after a forget, a take is lost and the badge is not told" {
+test "session kept e: after a forget, a take is lost and the badge is not told" {
     provide { badge.network.NoRadio } {
         let s = Session.new("abc")
         let b = paired_again(mut s)

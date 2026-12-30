@@ -106,7 +106,7 @@ priv const TAKE_CARRIED_OVER: u32 = 2
 priv const RESULT_BY_NAME: u32 = 4
 priv const ASKED_NOTE_FIRST: u32 = 8
 /// The flaws of the badge as it is written.
-priv const BUILT: u32 = 15
+priv const BUILT: u32 = 12
 priv const ALLOW_UNREAD: u32 = 0x10
 priv const ALLOW_CUT: u32 = 0x20
 priv const READ_KEPT: u32 = 0x40

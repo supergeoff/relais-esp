@@ -35,17 +35,17 @@ priv const PERMISSIONS: u8 = 28
 priv const BOTH: u8 = 5
 
 /// The rules that the badge keeps as it is written.
-priv const KEPT: u16 = ALL_RULES ^ 0x68
+priv const KEPT: u16 = ALL_RULES ^ 0x60
 
 priv fn office(flaws: u32, rules: u16, cast: u8) -> verify.Spec<Office, Desk, Act, verify.Exact<Office, Desk>> {
     verify.spec<Office, Desk, Act>(Office { flaws, rules, cast })
 }
 
-test "alerts rules: the badge as it is written keeps a, b, d, g, i and the note of h" {
+test "alerts rules: the badge as it is written keeps a, b, c, d, g, i and the note of h" {
     let _ = office(BUILT, KEPT, EVERYTHING).explore(.{ name: "alerts" })
 }
 
-test "alerts rules: without its four flaws the badge keeps every rule" {
+test "alerts rules: without its two flaws the badge keeps every rule" {
     let _ = office(0, ALL_RULES, EVERYTHING).explore(.{ name: "alerts" })
 }
 

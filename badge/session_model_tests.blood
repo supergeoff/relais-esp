@@ -99,7 +99,7 @@ priv const FORGOTTEN_OFFLINE: u32 = 2
 /// The discard of a take goes last, even after the start of the next one.
 priv const DISCARD_LAST: u32 = 4
 /// The flaws of the session as it is written.
-priv const BUILT: u32 = 7
+priv const BUILT: u32 = 5
 priv const NO_GATE: u32 = 0x10
 priv const ANY_HELLO: u32 = 0x20
 priv const DEAF_TO_HELLO: u32 = 0x40

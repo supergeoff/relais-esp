@@ -38,19 +38,17 @@ test "session rules: the session as it is written keeps every rule while no phon
     for cast in [VOICES, ANSWERS, LATE, CUT_CHOICES] { let _ = air(BUILT, ASKED, cast).explore(.{ name: "session" }) }
 }
 
-test "session rules: when a phone is forgotten it keeps a, c, d and f" {
-    let _ = air(BUILT, 2 | 8 | 16 | 64, FORGOTTEN).explore(.{ name: "session" })
+test "session rules: when a phone is forgotten it keeps a, b, c, d, e and f" {
+    let _ = air(BUILT, ASKED, FORGOTTEN).explore(.{ name: "session" })
 }
 
-test "session rules: without its three flaws it keeps every rule" {
+test "session rules: without its two flaws it keeps every rule" {
     for cast in [VOICES, ANSWERS, LATE, CUT_CHOICES, FORGOTTEN] { let _ = air(0, EVERY, cast).explore(.{ name: "session" }) }
 }
 
 /// By the shortest way to each.
 test "session rules: how the session breaks its rules" {
     for (rule, cast, way) in [
-        (Rule.E, FORGOTTEN, "e: forget start-0 close")
-        (Rule.B, FORGOTTEN, "b: forget start-0 close voice-0 subscribe finish say-hello hear begin")
         (Rule.Named, ANSWERS, "named: subscribe say-hello hear say-linked hear dictate-0 send-0 dictate-1 close")
         (Rule.Nested, ANSWERS, "nested: start-0 send-0 subscribe finish say-hello hear begin finish say-linked hear dictate-1 drop-0 begin finish")
     ] {
@@ -73,9 +71,9 @@ test "session rules: the model is the real session, with late letters" { conform
 test "session rules: the model is the real session, with a forgotten phone" { conforms(FORGETS) }
 
 test "session rules: the real session is not the one without flaws" {
-    let sp = air(0, 0, FORGETS)
+    let sp = air(0, 0, ANSWERS)
     let space = sp.explore(.{ name: "session" })
-    let real = Wire.new(Air { flaws: 0, rules: 0, cast: FORGETS })
+    let real = Wire.new(Air { flaws: 0, rules: 0, cast: ANSWERS })
     assert sp.try_conform(space, mut real, .{ name: "session" }) is .Violated { .. }
 }
 

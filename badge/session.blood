@@ -397,7 +397,7 @@ pub fn Session.push(mut s: Session, move message: badge.messages.ToPhone) {
             s.queue.clear()
             s.open = .None
             s.started = .None
-            s.forgotten = true
+            s.forgotten = s.mtu.is_some()
             // The next phone does not know the charge.
             s.battery = .None
             if !s.ready { return }

@@ -1,8 +1,8 @@
-//! The rules that the badge breaks, each by the shortest way that `alerts_model_tests` finds. These
-//! tests fail until the badge changes.
+//! The rules that the badge breaks or broke, each by the shortest way that `alerts_model_tests`
+//! finds. The `broken` tests fail until the badge changes; the `kept` ones pass since it did.
 namespace badge.alerts
 
-test "alerts broken c: a request opened late takes a touch meant for the closed alert" {
+test "alerts kept c: a request opened late takes a touch meant for the closed alert" {
     provide { badge.network.NoRadio } {
         let b = linked()
         b.phone(100, .Waiting { items: [line("a", .Question)], count: 1 })
@@ -22,7 +22,7 @@ test "alerts broken c: a request opened late takes a touch meant for the closed 
     }
 }
 
-test "alerts broken c: the same touch allows a permission" {
+test "alerts kept c: the same touch allows a permission" {
     provide { badge.network.NoRadio } {
         let b = linked()
         b.phone(100, .Waiting { items: [line("p", .Permission)], count: 1 })
@@ -40,7 +40,7 @@ test "alerts broken c: the same touch allows a permission" {
     }
 }
 
-test "alerts broken e: the result of a dictated answer closes the next question" {
+test "alerts kept e: the result of a dictated answer closes the next question" {
     provide { badge.network.NoRadio } {
         let b = dictating(opened(question(0)))
         b.phone(3_100, alert("a", question(1)))
