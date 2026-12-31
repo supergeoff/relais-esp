@@ -308,6 +308,17 @@ priv fn find_first_page(m: Map, from: u32, state: PageState) -> Option<u32>
     .None
 }
 
+/// The open page that follows a closed one, else the first: a cut erase of the whole map leaves a
+/// second run of open pages before the data.
+priv fn first_open(m: Map) -> Option<u32> needs { flash.Flash } fails { Error } {
+    for page in 0..page_count(m) {
+        if page_state(m, page)? == PageState.Open && page_state(m, previous_page(m, page))? == PageState.Closed {
+            return .Some(page)
+        }
+    }
+    find_first_page(m, 0, .Open)?
+}
+
 /// The last page of the first run of pages in `state`.
 priv fn find_last_page(m: Map, state: PageState) -> Option<u32>
     needs { flash.Flash }
@@ -328,10 +339,12 @@ priv fn open_page(m: Map, page: u32) needs { flash.Flash } fails { Error } {
     erase(m, page * PAGE, (page + 1) * PAGE)?
 }
 
-/// Marks the start of an open page. Gives the state of the page after it.
+/// Marks the start of an open page, erased again first when an interrupted erase left data in it.
+/// Gives the state of the page after it.
 priv fn partial_close_page(m: Map, page: u32) -> PageState needs { flash.Flash } fails { Error } {
     let state = page_state(m, page)?
     if state != PageState.Open { return state }
+    if !erased(read(m, page * PAGE, PAGE)?) { open_page(m, page)? }
     write(m, page * PAGE, [0, 0, 0, 0])?
     .PartialOpen
 }
@@ -349,7 +362,7 @@ priv fn locate(m: Map, key: u8) -> Option<Found> needs { flash.Flash } fails { E
     match find_first_page(m, 0, .PartialOpen)? {
         .Some(page) => { last = page }
         .None => {
-            let .Some(open) = find_first_page(m, 0, .Open)? else { fail Error.Corrupted }
+            let .Some(open) = first_open(m)? else { fail Error.Corrupted }
             let previous = previous_page(m, open)
             if page_state(m, previous)? != PageState.Closed { return .None }
             last = previous
@@ -427,7 +440,7 @@ priv fn store_once(m: Map, key: u8, value: [u8]) needs { flash.Flash } fails { E
             let buffer = next_page(m, page)
             if page_state(m, buffer)? != PageState.Open { migrate(m, buffer, page)? }
         } else {
-            let .Some(open) = find_first_page(m, 0, .Open)? else { fail Error.Corrupted }
+            let .Some(open) = first_open(m)? else { fail Error.Corrupted }
             let _ = partial_close_page(m, open)?
         }
         continue(level + 1)

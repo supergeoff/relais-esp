@@ -8,6 +8,7 @@ pub const TIMEOUT_MS: u64 = 30_000
 
 const BONDS: u64 = 10
 const UNSPECIFIED: u8 = 0x08
+const PASSKEY_ENTRY_FAILED: u8 = 0x01
 const INVALID_PARAMETERS: u8 = 0x0a
 const DHKEY_FAILED: u8 = 0x0b
 
@@ -100,7 +101,7 @@ pub enum Event {
 }
 
 /// Why a pairing ended.
-@derive(Copy)
+@derive(Copy, Eq)
 pub enum Fail {
     Reason(u8)
     /// Out of place: the link is closed too.
@@ -111,7 +112,7 @@ pub enum Fail {
 @derive(Copy)
 pub struct Refused { pub fail: Fail }
 
-@derive(Copy)
+@derive(Copy, Eq)
 priv enum State {
     Request
     PublicKey
@@ -173,8 +174,10 @@ pub fn Manager.seed(mut m: Manager, seed: [u8; 32]) {
     m.seeded = true
 }
 
-/// Once a pairing is over, what it derived its keys from does not stay in memory.
+/// Once a pairing is over, what it derived its keys from does not stay in memory, nor does the key
+/// of a pairing that failed.
 priv fn Pairing.erase(mut p: Pairing) {
+    if p.state is .Failed(_) { p.bond = .None }
     p.shared = [0; 32]
     p.passkey = 0
     p.na = [0; 16]
@@ -291,8 +294,8 @@ priv fn Manager.dhkey_check(mut m: Manager, mut p: Pairing, peer: Peer, data: [u
     let eb = ble.crypto.f6(keys.mac, p.nb, p.na, r, p.io_local, peer.local, peer.remote)
     m.out.push(packet(0x0d, wire(eb)))
     let bond = BondInfo { ltk: wire(keys.ltk), identity: peer.identity, authenticated: p.passkey_method, bonded: p.bonding }
+    // The key waits here: it joins the bonds when the pairing succeeds.
     p.bond = .Some(bond)
-    add(mut m.bonds, bond)
     if bond.identity.irk is .Some(_) { m.events.push(.Added(bond.identity)) }
     .LinkWait
 }
@@ -328,7 +331,7 @@ priv fn Manager.command(mut m: Manager, mut p: Pairing, peer: Peer, code: u8, da
         .DhKey if code == 0x0d => m.dhkey_check(mut p, peer, data)?
         .IdInfo if code == 0x08 => {
             let irk = sixteen(data)
-            if p.bond is .Some(held) {
+            if p.bonding && p.bond is .Some(held) {
                 let bond: BondInfo = held
                 bond.identity.irk = if ble.crypto.equal(irk, [0; 16]) { .None } else { .Some(irk) }
                 p.bond = .Some(bond)
@@ -339,7 +342,7 @@ priv fn Manager.command(mut m: Manager, mut p: Pairing, peer: Peer, code: u8, da
             if data[0] > 1 { return refuse(UNSPECIFIED)? }
             // From now on the pairing is the one of this address, no longer of a private one.
             p.remote = check_address(data[0], [data[1], data[2], data[3], data[4], data[5], data[6]])
-            if p.bond is .Some(held) {
+            if p.bonding && p.bond is .Some(held) {
                 let bond: BondInfo = held
                 bond.identity.kind = data[0]
                 for i in 0..6u64 { bond.identity.address[i] = data[1 + i] }
@@ -356,8 +359,8 @@ priv fn Manager.enter(mut m: Manager, p: Pairing) {
     match p.state {
         .Failed(_) => m.events.push(.Failed)
         .Success => if p.bond is .Some(bond) {
+            add(mut m.bonds, bond)
             if p.bonding {
-                add(mut m.bonds, bond)
                 if bond.identity.irk is .Some(_) { m.events.push(.Added(bond.identity)) }
                 m.events.push(.Complete { authenticated: bond.authenticated, bond: .Some(bond) })
             } else {
@@ -428,8 +431,9 @@ priv fn Manager.step(mut m: Manager, peer: Peer, code: u8, data: [u8], now_ms: u
     } catch {
         Refused { fail: failure } => .Failed(failure)
     }
+    let changed = next != p.state
     p.state = next
-    m.enter(p)
+    if changed { m.enter(p) }
     if finished(next) { p.erase() }
     if next is .Failed(failure) {
         m.pairing = .Some(p)
@@ -465,6 +469,7 @@ pub fn Manager.encryption(mut m: Manager, peer: Peer, ok: bool, on: bool, now_ms
     if !ok || !on {
         p.state = .Failed(if waiting { .Reason(0x0f) } else { .OutOfPlace })
         m.enter(p)
+        p.erase()
         m.pairing = .Some(p)
         return if ok { .Now(0) } else { .Unchanged }
     }
@@ -491,7 +496,16 @@ pub fn Manager.request_security(mut m: Manager, peer: Peer, now_ms: u64) -> bool
     true
 }
 
-/// Refuses a code. `false` when there is no pairing to refuse, or it has failed.
+/// The key of this link: the one that its running pairing waits to keep, else the stored one.
+pub fn Manager.key_of(m: Manager, peer: Peer) -> Option<BondInfo> {
+    if m.pairing is .Some(p) && !finished(p.state) && same_remote(p.remote, peer.remote) && p.bond is .Some(held) {
+        return .Some(held)
+    }
+    find(m.bonds, peer.identity)
+}
+
+/// Refuses a code: a running pairing fails and the phone is told. `false` when there is no pairing
+/// to refuse, or it had failed.
 pub fn Manager.cancel(mut m: Manager, peer: Peer) -> bool {
     let .Some(p) = std.mem.replace(mut m.pairing, .None) else {
         m.send_failed(.OutOfPlace)
@@ -502,12 +516,18 @@ pub fn Manager.cancel(mut m: Manager, peer: Peer) -> bool {
         m.send_failed(.OutOfPlace)
         return false
     }
-    m.enter(p)
+    let running = !finished(p.state)
+    if running {
+        p.state = .Failed(.Reason(PASSKEY_ENTRY_FAILED))
+        p.erase()
+    }
+    // A success was already told.
+    if !(p.state is .Success) { m.enter(p) }
     let failure: Option<Fail> = if p.state is .Failed(f) { .Some(f) } else { .None }
     m.pairing = .Some(p)
     let .Some(f) = failure else { return true }
     m.send_failed(f)
-    false
+    running
 }
 
 /// When `expire` will have something to give up.
