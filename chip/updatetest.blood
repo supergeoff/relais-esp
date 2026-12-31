@@ -142,6 +142,7 @@ fn app(screen: bool) needs { chip.Chip, chip.Radio } {
     provide { chip.net.FlashChip, chip.net.Console } {
         let flash.store.Store { records, .. } = move store
         let c = net.control.Control.new(move records)
+        c.updater.restarted_by = chip.net.restart_cause()
         trust(mut c, der.view_of())
         provide {
             chip.wifi.StationLink, chip.wifi.StationClock, chip.wifi.StationEntropy, Measured(mailbox, low), Hosts.Local,

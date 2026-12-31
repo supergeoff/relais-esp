@@ -13,6 +13,11 @@ pub layer BoardOta(mailbox: view std.sync.Mutex<net.control.Mailbox>): net.ota.B
     fn publish(status: badge.network.UpdateStatus) { mailbox.with { mut m => m.update = status } }
 }
 
+/// Why the board started, from the reset reason that the ROM reads.
+pub fn restart_cause() -> badge.ota_logic.RestartCause needs { chip.Chip } {
+    badge.ota_logic.restart_cause(chip.Chip.read(chip.sleep.RESET_STATE) & 0x3f)
+}
+
 pub layer Console: net.Log needs { chip.Chip } {
     fn info(line: str) { say("INFO ", line) }
     fn warn(line: str) { say("WARN ", line) }

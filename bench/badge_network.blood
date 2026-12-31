@@ -769,6 +769,7 @@ priv fn plain_ota(c: bench.case.Case) -> Option<str> {
                 .Normal => "Normal"
                 .PendingVerify => "PendingVerify"
                 .RolledBack => "RolledBack"
+                .Unknown => "Unknown"
             }
             got.push("report", bench.badge_leaves.text(name))
             got.push("install_allowed", bench.badge_leaves.flag(badge.ota_logic.install_allowed(report)))

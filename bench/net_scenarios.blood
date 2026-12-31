@@ -411,6 +411,7 @@ priv fn act(mut d: Device, action: std.json.Value) -> std.json.Value
                 .Normal => "Normal"
                 .PendingVerify => "PendingVerify"
                 .RolledBack => "RolledBack"
+                .Unknown => "Unknown"
             }
             bench.badge_leaves.text(report)
         }

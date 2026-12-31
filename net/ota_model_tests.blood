@@ -31,7 +31,10 @@ priv enum Report { Normal, Trial, RolledBack }
 @derive(Copy, Eq, Hash)
 priv struct Running {
     slot: u8
+    /// `Trial` is an image under self-test.
     report: Report
+    /// The flash could not be read at the boot: the self-test runs, and nothing is marked.
+    unread: bool
     /// The badge does not offer the latest release.
     rejects: bool
     armed: bool
@@ -56,7 +59,18 @@ priv struct Shelf {
     tried: bool
     refused: bool
     broken: Law
+    /// The release that the records keep as refused; `Unreadable` stands for none.
+    bar: Head
+    /// The release that the records note as going to a trial; `Unreadable` stands for none.
+    note: Head
+    /// Why the board starts again, while it is off.
+    cause: Cause
 }
+
+/// Why the board started: a loss of power, a restart of the firmware or one of its panics, or the
+/// watchdog.
+@derive(Copy, Eq, Hash)
+priv enum Cause { Power, Software, Watchdog }
 
 /// Where a write stops. A `Cut` takes the power away, a `Fault` does not.
 @derive(Copy, Eq, Hash)
@@ -76,11 +90,20 @@ priv enum Stop {
     FaultMark
     /// Erased, then not written.
     LoseMark
+    /// The write of the note of the trial: the power goes inside it, or it is refused.
+    CutNote
+    FaultNote
 }
 
 /// How a verdict is written.
 @derive(Copy, Eq, Hash)
-priv enum Pen { Whole, Cut, Tear, Fault, Lose }
+priv enum Pen {
+    Whole, Cut, Tear, Fault, Lose
+    /// The write of the records, the refusal before the verdict or the end of the note after it:
+    /// the power goes inside it, or it is refused.
+    CutNote
+    FaultNote
+}
 
 @derive(Copy, Eq, Hash)
 priv enum Lack { Nothing, Screen, Touch, Time }
@@ -93,7 +116,11 @@ priv enum Do {
     BootCut(bool)
     /// The bootloader reads the flash, then the badge cannot.
     BootBlind
+    /// The power goes while the badge ends the note of a trial at its boot.
+    BootNoteCut
     Reset
+    /// A panic of the firmware, which restarts the board.
+    Crash
     /// A newer release comes out.
     Publish
     Install(Stop)
@@ -115,8 +142,10 @@ priv const BLIND_IS_NORMAL: u32 = 8
 priv const VERDICT_ANYWHERE: u32 = 0x10
 /// The first selection of the second slot writes the sequence 0.
 priv const FIRST_IS_ZERO: u32 = 0x400
-/// The flaws of the badge as it is written.
-priv const BUILT: u32 = 0x0e
+/// The flaws of the badge as it is written: none.
+priv const BUILT: u32 = 0
+/// A board without watchdog tests the image all the same.
+priv const UNWATCHED: u32 = 0x800
 priv const SELECT_UNCHECKED: u32 = 0x200
 priv const INSTALL_ON_TRIAL: u32 = 0x20
 priv const VALID_EARLY: u32 = 0x40
@@ -145,7 +174,7 @@ priv fn plays(cast: Cast, a: Do) -> bool {
     match cast {
         .All => true
         .Installs => match a {
-            .Install(_) | .Boot | .BadInstall | .Reset | .Publish => true
+            .Install(_) | .Boot | .BadInstall | .Reset | .Publish | .BootNoteCut => true
             .Judge { lack, pen, late } => pen == .Whole && (lack == .Nothing || (lack == .Time && late))
             _ => false
         }
@@ -157,16 +186,17 @@ priv fn plays(cast: Cast, a: Do) -> bool {
         .Releases => match a {
             .Install(stop) => stop == .No || stop == .CutBody
             .Judge { lack, pen, late } => pen == .Whole && (lack == .Nothing || (lack == .Screen && late))
-            .BootCut(_) | .BootBlind | .Hang | .Reset => false
+            .BootCut(_) | .BootBlind | .BootNoteCut | .Hang | .Reset | .Crash => false
             _ => true
         }
     }
 }
 
 /// `updated` starts from the `otadata` of an earlier update, `arms` has a watchdog, `blind` lets the
-/// flash refuse the reads of a boot.
+/// flash refuse the reads of a boot. `lossy` lets the power go before a failure that only the cause
+/// of a restart tells, or that the records do not hold yet, is written anywhere.
 @derive(Copy)
-priv struct Works { flaws: u32, laws: u16, updated: bool, arms: bool, blind: bool, cast: Cast = .All }
+priv struct Works { flaws: u32, laws: u16, updated: bool, arms: bool, blind: bool, cast: Cast = .All, lossy: bool = false }
 
 priv fn entry_at(s: Shelf, i: u8) -> Entry { if i == 0 { s.first } else { s.second } }
 priv fn image_at(s: Shelf, slot: u8) -> Image { if slot == 0 { s.zero } else { s.one } }
@@ -226,7 +256,7 @@ priv fn rewritten(s: Shelf) -> Option<u8> {
 
 // ---- What the badge does ----
 
-/// The entry that rules for the badge: `None` when none does, and `readable` tells why.
+/// The entry that rules for the badge: `None` when none does.
 priv fn ruling(o: Works, s: Shelf) -> Option<u8> {
     if !readable(o, s) { return .None }
     if entry_at(s, s.top) is .Set { .. } { .Some(s.top) } else { .None }
@@ -240,30 +270,55 @@ priv fn slot_of(s: Shelf, i: Option<u8>) -> Option<u8> {
     if i is .Some(at) && entry_at(s, at) is .Set { slot, .. } { .Some(slot) } else { .None }
 }
 
-priv fn boot(o: Works, mut s: Shelf, blind: bool) {
+/// `noted_cut` takes the power away while the note of a trial is ended.
+priv fn boot(o: Works, mut s: Shelf, blind: bool, noted_cut: bool) {
+    let cause = s.cause
+    s.cause = .Power
     let slot = chosen(s)
     let start = followed(s)
     for i in 0..2u8 {
         if entry_at(s, i) is .Set { mark: .Trial, .. } { put_mark(mut s, i, .Dropped) }
     }
     if start is .Some(i) && entry_at(s, i) is .Set { mark: .Fresh, .. } { put_mark(mut s, i, .Trial) }
-    let run = Running { slot, report: .Normal, rejects: false, armed: false, hung: false, passed: false }
-    if !blind || o.flaws & BLIND_IS_NORMAL == 0 {
+    let run = Running { slot, report: .Normal, unread: false, rejects: false, armed: false, hung: false, passed: false }
+    let rolled_back = false
+    if blind && o.flaws & BLIND_IS_NORMAL == 0 {
+        // Under self-test, and nothing is offered.
+        run.report = .Trial
+        run.unread = true
+        run.rejects = true
+        run.armed = o.arms
+    } else if !blind {
         if ruling(o, s) is .Some(i) && entry_at(s, i) is .Set { slot: selected, mark } {
             if selected == slot && mark == .Trial {
                 run.report = .Trial
                 run.armed = o.arms
             } else if selected != slot && (mark == .Refused || mark == .Dropped) {
                 run.report = .RolledBack
+                rolled_back = true
                 run.rejects = image_at(s, selected).head == .Latest
             }
         }
     }
-    if o.flaws & REFUSAL_IN_FLASH_ONLY == 0 {
-        // What a trial became is kept apart from `otadata`.
-        run.rejects = s.tried && s.refused && image_at(s, slot).head != .Latest
+    if !blind && o.flaws & REFUSAL_IN_FLASH_ONLY == 0 {
+        // The first boot that is not the trial ends the note, and refuses the release that was
+        // rolled back after a panic or the watchdog.
+        if run.report != .Trial && s.note != .Unreadable {
+            if noted_cut {
+                s.on = .None
+                return
+            }
+            if rolled_back && cause != .Power { s.bar = s.note }
+            s.note = .Unreadable
+        }
+        run.rejects = s.bar == .Latest
     }
     s.on = .Some(run)
+    // Without watchdog, the board restarts at once.
+    if run.report == .Trial && !o.arms && o.flaws & UNWATCHED == 0 {
+        s.on = .None
+        s.cause = .Software
+    }
 }
 
 /// Writes the entry that does not rule, for `slot`. It takes over the mark that was there.
@@ -276,7 +331,8 @@ priv fn select(o: Works, mut s: Shelf, slot: u8) {
 
 priv fn install(o: Works, mut s: Shelf, stop: Stop, sound: bool) {
     let .Some(run) = s.on else { return }
-    if (run.report == .Trial && o.flaws & INSTALL_ON_TRIAL == 0) || !readable(o, s) { return }
+    // The restart that ends the install, unless a cut comes first.
+    if (run.report == .Trial && (run.unread || o.flaws & INSTALL_ON_TRIAL == 0)) || !readable(o, s) { return }
     let next: u8 = if o.flaws & OVER_ITSELF != 0 { run.slot } else { 1 - run.slot }
     let before = ruling(o, s)
     let previous = slot_of(s, before)
@@ -291,10 +347,20 @@ priv fn install(o: Works, mut s: Shelf, stop: Stop, sound: bool) {
         return
     }
     if !sound && o.flaws & SELECT_UNCHECKED == 0 { return }
+    // The trial is noted before the selection; without the note, nothing is selected.
+    if stop == .FaultNote { return }
+    if stop == .CutNote {
+        s.on = .None
+        return
+    }
+    s.note = .Latest
     // With one write, an already selected slot gets its mark in the entry that rules.
     let marks = o.flaws & TWO_WRITES == 0 && previous == .Some(next)
     let at: u8 = if before is .Some(i) { if marks { i } else { 1 - i } } else { 0 }
-    if stop == .FaultSelect { return }
+    if stop == .FaultSelect {
+        s.note = .Unreadable
+        return
+    }
     if stop == .CutSelect || stop == .TearSelect {
         if stop == .TearSelect {
             select(o, mut s, next)
@@ -311,6 +377,7 @@ priv fn install(o: Works, mut s: Shelf, stop: Stop, sound: bool) {
     if o.flaws & TWO_WRITES == 0 {
         put_mark(mut s, new, .Fresh)
         s.on = .None
+        s.cause = .Software
         return
     }
     match stop {
@@ -324,6 +391,7 @@ priv fn install(o: Works, mut s: Shelf, stop: Stop, sound: bool) {
             s.on = .None
         }
         .FaultMark | .LoseMark => {
+            s.note = .Unreadable
             if stop == .LoseMark { write_entry(mut s, new, .Blank) }
             if previous is .Some(slot) {
                 select(o, mut s, slot)
@@ -336,6 +404,7 @@ priv fn install(o: Works, mut s: Shelf, stop: Stop, sound: bool) {
         _ => {
             put_mark(mut s, new, .Fresh)
             s.on = .None
+            s.cause = .Software
         }
     }
 }
@@ -346,8 +415,31 @@ priv fn turn(o: Works, mut s: Shelf, lack: Lack, late: bool, pen: Pen) {
     let kept = run.passed && o.flaws & RETRY_JUDGES_AGAIN == 0
     let valid = kept || lack == .Nothing || (o.flaws & VALID_EARLY != 0 && lack == .Time)
     if !valid && !late { return }
+    if run.unread {
+        // Nothing is marked: the checks end the watch, or the board restarts.
+        if valid {
+            run.passed = true
+            run.armed = false
+            s.on = .Some(run)
+        } else {
+            s.on = .None
+            s.cause = .Software
+        }
+        return
+    }
+    if !valid {
+        // The refusal is kept before the verdict.
+        if pen == .CutNote {
+            s.on = .None
+            return
+        }
+        if pen != .FaultNote {
+            s.bar = if s.note == .Unreadable { .Older } else { s.note }
+            s.note = .Unreadable
+        }
+    }
     let rules = ruling(o, s)
-    let written = pen == .Whole && rules.is_some()
+    let written = (pen == .Whole || pen is .CutNote | .FaultNote) && rules.is_some()
     if rules is .Some(i) && pen != .Fault {
         let at = i
         // When the ruling entry names the other slot, the running one is selected with its verdict,
@@ -361,6 +453,7 @@ priv fn turn(o: Works, mut s: Shelf, lack: Lack, late: bool, pen: Pen) {
             .Cut | .Lose => write_entry(mut s, at, .Blank)
             .Tear => tear(mut s, at)
             .Fault => {}
+            .CutNote | .FaultNote => put_mark(mut s, at, if valid { .Good } else { .Refused })
         }
     }
     run.passed = valid && !written
@@ -369,23 +462,41 @@ priv fn turn(o: Works, mut s: Shelf, lack: Lack, late: bool, pen: Pen) {
         run.armed = false
     }
     s.on = if !valid || pen == .Cut || pen == .Tear { .None } else { .Some(run) }
+    if !valid && pen != .Cut && pen != .Tear { s.cause = .Software }
+    // The end of the note, once the image is valid.
+    if written && valid {
+        if pen == .CutNote { s.on = .None }
+        else if pen != .FaultNote { s.note = .Unreadable }
+    }
 }
 
 priv fn react(o: Works, s: Shelf, a: Do) -> Shelf {
     let n = s
     match a {
-        .Boot => boot(o, mut n, false)
-        .BootBlind => boot(o, mut n, true)
+        .Boot => boot(o, mut n, false, false)
+        .BootBlind => boot(o, mut n, true, false)
+        .BootNoteCut => boot(o, mut n, false, true)
         .BootCut(torn) => if rewritten(s) is .Some(i) {
             if torn { tear(mut n, i) } else { write_entry(mut n, i, .Blank) }
+            n.cause = .Power
         }
-        .Reset | .Watchdog => { n.on = .None }
+        .Reset => { n.on = .None }
+        .Crash => {
+            n.on = .None
+            n.cause = .Software
+        }
+        .Watchdog => {
+            n.on = .None
+            n.cause = .Watchdog
+        }
         .Publish => {
             if s.zero.head == .Latest { n.zero.head = .Older }
             if s.one.head == .Latest { n.one.head = .Older }
+            if s.bar == .Latest { n.bar = .Older }
+            if s.note == .Latest { n.note = .Older }
             if s.on is .Some(run) {
                 let next = run
-                next.rejects = false
+                next.rejects = next.unread
                 n.on = .Some(next)
             }
         }
@@ -407,12 +518,13 @@ priv fn react(o: Works, s: Shelf, a: Do) -> Shelf {
 priv fn same_bytes(x: Image, y: Image) -> bool { x.head == y.head && x.whole == y.whole }
 
 /// Follows what the rules need, from what is seen of the badge before and after `a`.
-priv fn follow(s: Shelf, a: Do, mut n: Shelf) {
+priv fn follow(o: Works, s: Shelf, a: Do, mut n: Shelf) {
     n.zero.proven = s.zero.proven && (same_bytes(s.zero, n.zero) || a is .Publish)
     n.one.proven = s.one.proven && (same_bytes(s.one, n.one) || a is .Publish)
     n.tried = s.tried && !(a is .Publish)
     n.refused = s.refused && !(a is .Publish)
-    if n.on is .Some(run) && run.report == .Trial && image_at(n, run.slot).head == .Latest { n.tried = true }
+    if n.on is .Some(run) && run.report == .Trial && image_at(n, run.slot).head == .Latest
+        && (!run.unread || marked(n, run.slot, .Trial)) { n.tried = true }
     let .Some(run) = s.on else { return }
     if run.report != .Trial { return }
     let image = image_at(n, run.slot)
@@ -420,7 +532,10 @@ priv fn follow(s: Shelf, a: Do, mut n: Shelf) {
         image.proven = true
         put_image(mut n, run.slot, image)
     }
-    let over = a is .Watchdog || (a is .Judge { late: true, .. } && n.on.is_none())
+    // A release is refused once its trial ends by the watchdog, a panic or a failed self-test, not
+    // by a loss of power, even one that stops the write of the refusal.
+    let cut = a is .Judge { pen: .CutNote, .. } && !o.lossy
+    let over = a is .Watchdog || a is .Crash || (a is .Judge { late: true, .. } && n.on.is_none() && !cut)
     if over && image.head == .Latest && !image.proven { n.refused = true }
 }
 
@@ -457,7 +572,8 @@ priv fn breaks_law(law: Law, s: Shelf, a: Do, n: Shelf) -> bool {
         // Beyond the rules asked for: an image that passed is lost, a release that never ran is
         // refused, an install does nothing.
         .Lost => s.on is .Some(run) && run.report == .Trial && image_at(n, run.slot).proven && n.on.is_none() && chosen(n) != run.slot
-        .Unfair => n.on is .Some(run) && run.rejects && !n.tried
+        // A boot that could not read offers nothing, whatever the release.
+        .Unfair => n.on is .Some(run) && run.rejects && !run.unread && !n.tried
         .Stuck => a is .Install(.No) && s.on is .Some(run) && run.report != .Trial && same_flash(s, n)
     }
 }
@@ -472,27 +588,40 @@ priv fn judge_laws(laws: u16, s: Shelf, a: Do, mut n: Shelf) {
     }
 }
 
-priv const STOPS: [Stop; 11] = [.No, .CutHead, .CutBody, .CutSelect, .TearSelect, .FaultSelect, .CutBetween, .CutMark, .TearMark, .FaultMark, .LoseMark]
-priv const PENS: [Pen; 5] = [.Whole, .Cut, .Tear, .Fault, .Lose]
+priv const STOPS: [Stop; 13] = [.No, .CutHead, .CutBody, .CutSelect, .TearSelect, .FaultSelect, .CutBetween, .CutMark, .TearMark, .FaultMark, .LoseMark, .CutNote, .FaultNote]
+priv const PENS: [Pen; 7] = [.Whole, .Cut, .Tear, .Fault, .Lose, .CutNote, .FaultNote]
 priv const LACKS: [Lack; 4] = [.Nothing, .Screen, .Touch, .Time]
+
+/// Whether the boot from `s` would write the end of a note.
+priv fn ends_note(o: Works, s: Shelf) -> bool {
+    let n = s
+    boot(o, mut n, false, true)
+    n.on.is_none() && n.note != .Unreadable && o.flaws & REFUSAL_IN_FLASH_ONLY == 0 && (o.arms || o.flaws & UNWATCHED != 0)
+}
 
 priv fn can(o: Works, s: Shelf, a: Do) -> bool {
     if !plays(o.cast, a) { return false }
     let .Some(run) = s.on else {
+        // The failure of a trial that only the cause of the next boot tells: a cut there loses it.
+        // The restart that ends an install leaves its entry `Fresh`: no trial has failed then.
+        let told = !o.lossy && s.cause != .Power && s.note != .Unreadable
+            && !(s.first is .Set { mark: .Fresh, .. } || s.second is .Set { mark: .Fresh, .. })
         return match a {
             .Boot => true
-            .BootCut(_) => rewritten(s).is_some()
-            .BootBlind => o.blind
+            .BootCut(_) => rewritten(s).is_some() && !told
+            .BootBlind => o.blind && !told
+            .BootNoteCut => !told && ends_note(o, s)
             _ => false
         }
     }
     let offered = !run.rejects && !run.hung && image_at(s, run.slot).head != .Latest
     let trial = run.report == .Trial
     match a {
-        .Reset => true
+        .Reset | .Crash => true
         .Publish => s.zero.head == .Latest || s.one.head == .Latest
         // During a self-test, one install stands for them all: it must do nothing.
         .Install(stop) => {
+            // After an unread boot, the user may ask though nothing is offered.
             if trial { return stop == .No && !run.hung }
             let selects = slot_of(s, ruling(o, s)) != .Some(1 - run.slot)
             let second = stop is .CutBetween | .CutMark | .TearMark | .FaultMark | .LoseMark
@@ -501,14 +630,22 @@ priv fn can(o: Works, s: Shelf, a: Do) -> bool {
             let writes = selects || o.flaws & TWO_WRITES == 0
             offered && (writes || !(stop is .CutSelect | .TearSelect | .FaultSelect)) && (o.flaws & TWO_WRITES != 0 || !second)
         }
-        .BadInstall => offered && !trial
+        .BadInstall => if run.unread { !run.hung } else { offered && !trial }
         .Judge { lack, late, pen } => {
+            if run.unread { return pen == .Whole && !run.hung && !run.passed && (lack != .Nothing || !late) }
             let writes = lack == .Nothing || run.passed || late
+            let valid = run.passed || lack == .Nothing || (o.flaws & VALID_EARLY != 0 && lack == .Time)
+            // The records are written for a refusal, or to end the note of a valid image.
+            let records = if valid { s.note != .Unreadable && ruling(o, s).is_some() } else { late }
+            if pen is .CutNote | .FaultNote {
+                return trial && !run.hung && records && (lack != .Nothing || !late)
+            }
             trial && !run.hung && (writes || pen == .Whole) && (lack != .Nothing || !late)
                 // Nothing rules any more: nothing is written.
                 && (ruling(o, s).is_some() || pen == .Whole)
         }
-        .Hang => trial && !run.hung
+        // Once an unread boot passed its checks, nothing waits any more.
+        .Hang => trial && !run.hung && !(run.unread && run.passed)
         .Wait => run.hung
         .Watchdog => run.armed
         _ => false
@@ -519,19 +656,19 @@ priv fn begin(updated: bool) -> Shelf {
     Shelf {
         first: if updated { .Set { slot: 0, mark: .Good, zero: false } } else { .Blank }, second: .Blank, top: 0,
         zero: Image { head: .Older, whole: true, proven: true }, one: Image { head: .Unreadable, whole: false, proven: false },
-        on: .None, tried: false, refused: false, broken: .None,
+        on: .None, tried: false, refused: false, broken: .None, bar: .Unreadable, note: .Unreadable, cause: .Power,
     }
 }
 
 impl verify.Model<Shelf, Do> for Works {
     fn init(m: Self, mut out: Vec<Shelf>) { out.push(begin(m.updated)) }
     fn actions(m: Self, s: Shelf, mut out: Vec<Do>) {
-        for a in [Do.Boot, .BootCut(false), .BootCut(true), .BootBlind, .Reset, .Publish, .BadInstall, .Hang, .Wait, .Watchdog] {
+        for a in [Do.Boot, .BootCut(false), .BootCut(true), .BootBlind, .BootNoteCut, .Reset, .Crash, .Publish, .BadInstall, .Hang, .Wait, .Watchdog] {
             if can(m, s, a) { out.push(a) }
         }
-        for i in 0..11u64 { if can(m, s, .Install(STOPS[i])) { out.push(.Install(STOPS[i])) } }
+        for i in 0..13u64 { if can(m, s, .Install(STOPS[i])) { out.push(.Install(STOPS[i])) } }
         for l in 0..4u64 {
-            for p in 0..5u64 {
+            for p in 0..7u64 {
                 for late in [false, true] {
                     let a: Do = .Judge { lack: LACKS[l], late, pen: PENS[p] }
                     if can(m, s, a) { out.push(a) }
@@ -542,7 +679,7 @@ impl verify.Model<Shelf, Do> for Works {
     fn step(m: Self, s: Shelf, a: Do) -> Option<Shelf> {
         if !can(m, s, a) { return .None }
         let n = react(m, s, a)
-        follow(s, a, mut n)
+        follow(m, s, a, mut n)
         judge_laws(m.laws, s, a, mut n)
         .Some(n)
     }
@@ -554,18 +691,18 @@ impl verify.Model<Shelf, Do> for Works {
 priv fn do_name(a: Do) -> str {
     match a {
         .Boot => "boot", .BootCut(torn) => if torn { "boot-torn" } else { "boot-cut" }, .BootBlind => "boot-blind"
-        .Reset => "reset", .Publish => "publish", .BadInstall => "bad-install", .Hang => "hang", .Wait => "wait", .Watchdog => "watchdog"
+        .BootNoteCut => "boot-note-cut", .Crash => "crash", .Reset => "reset", .Publish => "publish", .BadInstall => "bad-install", .Hang => "hang", .Wait => "wait", .Watchdog => "watchdog"
         .Install(stop) => {
             let how = match stop {
                 .No => "", .CutHead => "-cut-head", .CutBody => "-cut-body", .CutSelect => "-cut-select", .TearSelect => "-tear-select"
                 .FaultSelect => "-fault-select", .CutBetween => "-cut-between", .CutMark => "-cut-mark", .TearMark => "-tear-mark"
-                .FaultMark => "-fault-mark", .LoseMark => "-lose-mark"
+                .FaultMark => "-fault-mark", .LoseMark => "-lose-mark", .CutNote => "-cut-note", .FaultNote => "-fault-note"
             }
             "install$how"
         }
         .Judge { lack, late, pen } => {
             let what = match lack { .Nothing => "pass", .Screen => "no-screen", .Touch => "no-touch", .Time => "no-time" }
-            let how = match pen { .Whole => "", .Cut => "-cut", .Tear => "-tear", .Fault => "-fault", .Lose => "-lose" }
+            let how = match pen { .Whole => "", .Cut => "-cut", .Tear => "-tear", .Fault => "-fault", .Lose => "-lose", .CutNote => "-cut-note", .FaultNote => "-fault-note" }
             let when = if late { "-late" } else { "" }
             "$what$when$how"
         }
@@ -597,10 +734,14 @@ impl verify.Temporal<Shelf, Do, Fate, Turn> for Works {
 
 // ---- The real badge ----
 
-/// What the flash does with a write to the slot (`map` false) or to `otadata` (`map` true): the
-/// operation `at` keeps `bytes` bytes, then fails, and the power goes if `dies`.
+/// The parts of the flash that a run writes.
+@derive(Copy, Eq)
+priv enum Part { Records, Map, Slot }
+
+/// What the flash does with a write to a part: the operation `at` keeps `bytes` bytes, then fails,
+/// and the power goes if `dies`.
 @derive(Copy)
-priv struct Plan { map: bool, at: u32, bytes: u32, dies: bool }
+priv struct Plan { part: Part, at: u32, bytes: u32, dies: bool }
 
 /// What the layers share with the bench.
 priv struct Wires {
@@ -614,8 +755,8 @@ priv struct Wires {
 /// The operation that the plan stops now, if this is the one.
 priv fn stopped(w: Wires, at: u32) -> Option<Plan> {
     let .Some(plan) = w.plan.get() else { return .None }
-    let map = at >= OTADATA && at < OTADATA + 0x2000
-    if map != plan.map { return .None }
+    let part: Part = if at < 0x2000 { .Records } else if at >= OTADATA && at < OTADATA + 0x2000 { .Map } else { .Slot }
+    if part != plan.part { return .None }
     if plan.at > 0 {
         w.plan.set(.Some(Plan { at: plan.at - 1, ..plan }))
         return .None
@@ -727,6 +868,8 @@ struct Bench {
     slot: u8
     hung: bool
     latest: u8
+    /// Why the board starts again.
+    cause: Cause
     at: Shelf
     works: Works
 }
@@ -737,7 +880,7 @@ fn Bench.new(works: Works) -> Bench {
     let wires = Wires { plan: std.cell.Cell.new(.None), dead: std.cell.Cell.new(false), armed: std.cell.Cell.new(false),
         restarted: std.cell.Cell.new(false), arms: std.cell.Cell.new(works.arms) }
     let fresh = std.slice.to_vec(chip.bytes().view_of()[OTADATA.to_u64()..OTADATA.to_u64() + 0x2000])
-    Bench { chip, wires, control: [], fresh, slot: 0, hung: false, latest: 1, at: begin(works.updated), works }
+    Bench { chip, wires, control: [], fresh, slot: 0, hung: false, latest: 1, cause: .Power, at: begin(works.updated), works }
 }
 
 fn Bench.off(mut b: Bench) {
@@ -747,6 +890,7 @@ fn Bench.off(mut b: Bench) {
     b.wires.plan.set(.None)
     b.wires.restarted.set(false)
     b.hung = false
+    b.cause = .Power
 }
 
 /// Every part of the flash that a run may write, back to its start: a new chip each time is slow.
@@ -759,6 +903,7 @@ fn Bench.renew(mut b: Bench) {
     b.chip.poke((FIRST + SLOT).to_u64(), Vec.filled<u8>(0x2000, 0xff))
     b.latest = 1
     b.slot = 0
+    b.cause = .Power
     b.at = begin(b.works.updated)
 }
 
@@ -816,16 +961,21 @@ fn Bench.stamp(b: Bench, i: u64, seq: u32, state: u32, cut: Option<bool>) -> boo
     true
 }
 
-fn Bench.start(mut b: Bench, blind: bool) {
+priv fn Bench.start(mut b: Bench, blind: bool, noted_cut: bool) {
     let .Some(slot) = b.bootloader(.None) else { return }
     b.slot = slot
+    if noted_cut { b.wires.plan.set(.Some(Plan { part: .Records, at: 0, bytes: 0, dies: true })) }
+    let cause = b.cause
     let mailbox: std.sync.Mutex<net.control.Mailbox> = std.sync.Mutex.new(net.control.Mailbox {})
     let log: Vec<str> = []
     provide { flash.Flash.Memory(b.chip) } {
         let assert .Some(records) = flash.records.open(0, 0x2000, mut log)
         let c = net.control.Control.new(move records)
+        c.updater.restarted_by = match cause { .Power => .Other, .Software => .Software, .Watchdog => .Watchdog }
         b.chip.set_deaf(blind)
-        provide { FlashSlots(FIRST + slot.to_u32() * SLOT), Wired(b.wires), Silent } { c.boot(mailbox) }
+        provide { Failing(b.wires) } {
+            provide { FlashSlots(FIRST + slot.to_u32() * SLOT), Wired(b.wires), Silent } { c.boot(mailbox) }
+        }
         b.chip.set_deaf(false)
         b.control.push(move c)
     }
@@ -837,16 +987,18 @@ fn Bench.install(mut b: Bench, stop: Stop, sound: bool) {
     let mark: u32 = if selects { 2 } else { 0 }
     let plan: Option<Plan> = match stop {
         .No => .None
-        .CutHead => .Some(Plan { map: false, at: 1, bytes: 0, dies: true })
-        .CutBody => .Some(Plan { map: false, at: 3, bytes: 0, dies: true })
-        .CutSelect => .Some(Plan { map: true, at: 1, bytes: 0, dies: true })
-        .TearSelect => .Some(Plan { map: true, at: 1, bytes: 4, dies: true })
-        .FaultSelect => .Some(Plan { map: true, at: 0, bytes: 0, dies: false })
-        .CutBetween => .Some(Plan { map: true, at: mark, bytes: 0, dies: true })
-        .CutMark => .Some(Plan { map: true, at: mark + 1, bytes: 0, dies: true })
-        .TearMark => .Some(Plan { map: true, at: mark + 1, bytes: 4, dies: true })
-        .FaultMark => .Some(Plan { map: true, at: mark, bytes: 0, dies: false })
-        .LoseMark => .Some(Plan { map: true, at: mark + 1, bytes: 0, dies: false })
+        .CutHead => .Some(Plan { part: .Slot, at: 1, bytes: 0, dies: true })
+        .CutBody => .Some(Plan { part: .Slot, at: 3, bytes: 0, dies: true })
+        .CutNote => .Some(Plan { part: .Records, at: 0, bytes: 0, dies: true })
+        .FaultNote => .Some(Plan { part: .Records, at: 0, bytes: 0, dies: false })
+        .CutSelect => .Some(Plan { part: .Map, at: 1, bytes: 0, dies: true })
+        .TearSelect => .Some(Plan { part: .Map, at: 1, bytes: 4, dies: true })
+        .FaultSelect => .Some(Plan { part: .Map, at: 0, bytes: 0, dies: false })
+        .CutBetween => .Some(Plan { part: .Map, at: mark, bytes: 0, dies: true })
+        .CutMark => .Some(Plan { part: .Map, at: mark + 1, bytes: 0, dies: true })
+        .TearMark => .Some(Plan { part: .Map, at: mark + 1, bytes: 4, dies: true })
+        .FaultMark => .Some(Plan { part: .Map, at: mark, bytes: 0, dies: false })
+        .LoseMark => .Some(Plan { part: .Map, at: mark + 1, bytes: 0, dies: false })
     }
     b.wires.plan.set(plan)
     let image = image_of(b.latest)
@@ -856,8 +1008,7 @@ fn Bench.install(mut b: Bench, stop: Stop, sound: bool) {
     let release = release_of(b.latest)
     provide { flash.Flash.Memory(b.chip) } { provide { Failing(b.wires) } {
         provide { FlashSlots(FIRST + b.slot.to_u32() * SLOT), Wired(b.wires), Silent, At(1_000), GitHub(image, waiting, asset) } {
-            let done: Result<Installed, badge.ota_logic.UpdateFailure> = try { b.control[0].updater.install(release, .Some(NOW))? }
-            let _ = done
+            b.control[0].update_to(release, .Some(NOW))
         }
     } }
 }
@@ -865,10 +1016,12 @@ fn Bench.install(mut b: Bench, stop: Stop, sound: bool) {
 fn Bench.turn(mut b: Bench, lack: Lack, late: bool, pen: Pen) {
     let plan: Option<Plan> = match pen {
         .Whole => .None
-        .Cut => .Some(Plan { map: true, at: 1, bytes: 0, dies: true })
-        .Tear => .Some(Plan { map: true, at: 1, bytes: 4, dies: true })
-        .Fault => .Some(Plan { map: true, at: 0, bytes: 0, dies: false })
-        .Lose => .Some(Plan { map: true, at: 1, bytes: 0, dies: false })
+        .Cut => .Some(Plan { part: .Map, at: 1, bytes: 0, dies: true })
+        .Tear => .Some(Plan { part: .Map, at: 1, bytes: 4, dies: true })
+        .Fault => .Some(Plan { part: .Map, at: 0, bytes: 0, dies: false })
+        .Lose => .Some(Plan { part: .Map, at: 1, bytes: 0, dies: false })
+        .CutNote => .Some(Plan { part: .Records, at: 0, bytes: 0, dies: true })
+        .FaultNote => .Some(Plan { part: .Records, at: 0, bytes: 0, dies: false })
     }
     b.wires.plan.set(plan)
     let now: u64 = if late { 1_000 * badge.ota_logic.VERIFY_SECS } else { 5_000 }
@@ -904,16 +1057,36 @@ fn Bench.read(b: Bench) -> Shelf {
     let on: Option<Running> = .None
     if b.control.len() > 0 {
         let u: view Updater = b.control[0].updater
-        let report: Report = match u.report { .Normal => .Normal, .PendingVerify => .Trial, .RolledBack => .RolledBack }
+        let report: Report = match u.report { .Normal => .Normal, .PendingVerify | .Unknown => .Trial, .RolledBack => .RolledBack }
         // Whether the release would be offered, as `check_update` decides it.
-        let offered = badge.rules.update_offered(release_of(b.latest).version, u.boot.version, u.boot.rejected)
-        on = .Some(Running { slot: b.slot, report, rejects: !offered, armed: b.wires.armed.get(), hung: b.hung,
-            passed: report == .Trial && b.control[0].has_passed() })
+        let offered = u.offers(badge.release.Version { major: 9, minor: b.latest.to_u16(), patch: 0 })
+        on = .Some(Running { slot: b.slot, report, unread: u.report == .Unknown, rejects: !offered,
+            armed: b.wires.armed.get(), hung: b.hung, passed: report == .Trial && b.control[0].has_passed() })
     }
+    let (bar, note) = b.releases()
     let s = Shelf { first: b.entry(0), second: b.entry(1), top: if higher { 1 } else { 0 }, zero: b.image(0), one: b.image(1), on,
-        tried: false, refused: false, broken: .None }
+        tried: false, refused: false, broken: .None, bar, note,
+        cause: if b.control.len() > 0 { .Power } else { b.cause } }
     tidy(mut s)
     s
+}
+
+/// The refused and the noted release of the records.
+fn Bench.releases(b: Bench) -> (Head, Head) {
+    let log: Vec<str> = []
+    provide { flash.Flash.Memory(b.chip) } {
+        let assert .Some(records) = flash.records.open(0, 0x2000, mut log)
+        if flash.records.load_releases(mut records) is .Held(kept) {
+            (head_of(kept.refused, b.latest), head_of(kept.trying, b.latest))
+        } else {
+            (Head.Unreadable, Head.Unreadable)
+        }
+    }
+}
+
+priv fn head_of(version: Option<badge.release.Version>, latest: u8) -> Head {
+    let .Some(found) = version else { return .Unreadable }
+    if found.major == 9 && found.minor == latest.to_u16() { .Latest } else { .Older }
 }
 
 impl verify.Sut<Shelf, Do> for Bench {
@@ -923,13 +1096,22 @@ impl verify.Sut<Shelf, Do> for Bench {
     fn apply(mut sut: Self, a: Do) fails { verify.Refused } {
         let before = sut.at
         match a {
-            .Boot => sut.start(false)
-            .BootBlind => sut.start(true)
-            .BootCut(torn) => { let _ = sut.bootloader(.Some(torn)) }
+            .Boot => sut.start(false, false)
+            .BootBlind => sut.start(true, false)
+            .BootNoteCut => sut.start(false, true)
+            .BootCut(torn) => {
+                let _ = sut.bootloader(.Some(torn))
+                sut.cause = .Power
+            }
             .Reset => sut.off()
+            .Crash => {
+                sut.off()
+                sut.cause = .Software
+            }
             .Watchdog => {
                 if !sut.wires.armed.get() { fail verify.Refused {} }
                 sut.off()
+                sut.cause = .Watchdog
             }
             .Publish => { sut.latest += 1 }
             .Install(stop) => sut.install(stop, true)
@@ -938,11 +1120,15 @@ impl verify.Sut<Shelf, Do> for Bench {
             .Hang => { sut.hung = true }
             .Wait => {}
         }
-        if sut.wires.dead.get() || sut.wires.restarted.get() { sut.off() }
+        if sut.wires.dead.get() || sut.wires.restarted.get() {
+            let cause: Cause = if sut.wires.dead.get() { .Power } else { .Software }
+            sut.off()
+            sut.cause = cause
+        }
         // A stop that nothing met was not played.
         if sut.wires.plan.get().is_some() { fail verify.Refused {} }
         let after = sut.read()
-        follow(before, a, mut after)
+        follow(sut.works, before, a, mut after)
         judge_laws(sut.works.laws, before, a, mut after)
         sut.at = after
     }
