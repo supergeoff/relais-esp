@@ -23,7 +23,8 @@ jobs:
 
       - name: Contrôler que l'étiquette porte la version du code
         if: github.ref_type == 'tag'
-        run: grep -qF "version: \"${GITHUB_REF_NAME#v}\"" board/package.blood
+        run: |
+          grep -qF "version: \"${GITHUB_REF_NAME#v}\"" board/package.blood
 
       - name: Installer Blood
         run: |
