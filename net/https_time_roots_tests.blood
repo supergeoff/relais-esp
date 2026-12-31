@@ -1,0 +1,9 @@
+//! The roots of the time request, in the order they are tried.
+namespace net.https_time
+
+test "net the time roots start with Let's Encrypt X2, then GTS R4" {
+    let roots = roots()
+    assert roots.first == 0
+    assert std.bytes.eq(roots.anchors[0].der.view_of(), net.certs.ISRG_X2)
+    assert std.bytes.eq(roots.anchors[1].der.view_of(), net.certs.GTS_R4)
+}

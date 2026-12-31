@@ -1,5 +1,5 @@
 //! Unix time from the `ts=` line of the Cloudflare trace, read over HTTPS and checked against one
-//! of two pinned roots, and the clock that keeps it for the certificate checks.
+//! of the pinned roots, and the clock that keeps it for the certificate checks.
 namespace net.https_time
 
 const HOST: str = "www.cloudflare.com"
@@ -7,13 +7,16 @@ const PATH: str = "/cdn-cgi/trace"
 /// Headers and body together.
 const RESPONSE_BYTES: u64 = 4096
 
-/// The two pinned roots; the second only runs when the first one
-/// rejects the chain.
+/// The pinned roots; the next one only runs when the previous one rejects the chain. Cloudflare
+/// changes its certificate authority on its own, hence several. The order matters: each refusal
+/// costs about 8 s on the board, out of the 30 s of the request.
 pub fn roots() -> net.https.Roots {
     net.https.Roots {
         anchors: [
-            net.https.Anchor.new("GlobalSign Root CA", net.certs.GLOBALSIGN),
+            net.https.Anchor.new("ISRG Root X2", net.certs.ISRG_X2),
             net.https.Anchor.new("GTS Root R4", net.certs.GTS_R4),
+            net.https.Anchor.new("ISRG Root X1", net.certs.ISRG_X1),
+            net.https.Anchor.new("GlobalSign Root CA", net.certs.GLOBALSIGN),
         ],
         first: 0,
     }

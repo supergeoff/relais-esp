@@ -1,6 +1,6 @@
 Package {
     name: "board_esp"
-    version: "1.3.2"
+    version: "1.3.3"
     entry: "tool.board_esp.main"
     deps: [
         Dep { name: "tool", caps: [.Fs, .Net] }

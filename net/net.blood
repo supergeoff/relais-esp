@@ -1,7 +1,7 @@
 namespace net
 
 /// Version of the badge software, as published.
-pub const VERSION: str = "1.3.2"
+pub const VERSION: str = "1.3.3"
 
 /// Where the network code reports what it does.
 pub service Log {
