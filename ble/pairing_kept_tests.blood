@@ -11,6 +11,7 @@ priv fn keys_after(known: bool, steps: [Move]) -> [Option<Slot>; 3] needs { std.
     host.at.bonds
 }
 
+@tag("verify")
 test "pairing kept b: a pairing that ends before the encryption leaves its key" {
     let connect = Move.Connect { who: 0, name: 0, air: 0, bondable: true }
     for end in [Move.Leave, .NotEncrypted, .Silence, .GiveUp] {
@@ -18,6 +19,7 @@ test "pairing kept b: a pairing that ends before the encryption leaves its key" 
     }
 }
 
+@tag("verify")
 test "pairing kept b: a pairing that fails replaces the key of the known phone" {
     let connect = Move.Connect { who: 0, name: 0, air: 0, bondable: true }
     for end in [Move.Leave, .NotEncrypted, .Silence, .GiveUp] {
@@ -35,6 +37,7 @@ priv fn told_of(mut host: Replay, steps: [Move]) -> u64 needs { std.test.Asserts
     told
 }
 
+@tag("verify")
 test "pairing kept: a refused code tells the phone, and it may pair again" {
     let host = Replay.new(Lab { flaws: BUILT, laws: 0, known: false, cast: 0 })
     let connect = Move.Connect { who: 0, name: 0, air: 0, bondable: true }
@@ -48,6 +51,7 @@ test "pairing kept: a refused code tells the phone, and it may pair again" {
     assert host.live.c.answer(6, 2).len() == 7 && host.at.stage == .Key
 }
 
+@tag("verify")
 test "pairing kept: a pairing that ended is told once" {
     let host = Replay.new(Lab { flaws: BUILT, laws: 0, known: false, cast: 0 })
     let connect = Move.Connect { who: 0, name: 0, air: 0, bondable: true }

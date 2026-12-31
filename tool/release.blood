@@ -184,9 +184,12 @@ fn release(args: Vec<str>) -> u8 needs { std.sys.Host } fails { Error, std.sys.I
 
     let cache = cache_dir()?
     check_tools(cache)?
+    let blood = std.sys.Env.var_non_empty("BLOOD") ?? "blood"
+    // The only automatic replay before production; the `verify` tests run during development.
+    let tested = passed_on(command(blood, ["test", "--skip-tag", "verify"], root))?
+    if tested != 0 { return tested }
     tell("compilation de $tag (features : $features)")?
     // The build is a child, so that its own messages and exit code are what the caller sees.
-    let blood = std.sys.Env.var_non_empty("BLOOD") ?? "blood"
     let build = command(blood, ["run", "tool.main", "--", "firmware", "--locked"], root)
     build.env = .Some(blood_env())
     if !options.features.is_empty() {

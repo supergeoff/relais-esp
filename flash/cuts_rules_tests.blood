@@ -280,6 +280,7 @@ priv fn cleared(before: [u8], now: [u8]) -> bool {
     false
 }
 
+@tag("verify")
 test "flash rules: generated runs keep both rules" {
     let seen = nothing_seen()
     verify.property(.{ name: "cuts", seed: 1, trials: 250 }) { mut t => holds_up(mut t, .Built, seen) }
@@ -290,6 +291,7 @@ test "flash rules: generated runs keep both rules" {
     rt.assert_all()
 }
 
+@tag("verify")
 test "flash rules: a repair that is cut too keeps both rules" {
     let seen = nothing_seen()
     verify.property(.{ name: "repair", seed: 1, trials: 80 }) { mut t => repair_cut(mut t, seen) }
@@ -298,6 +300,7 @@ test "flash rules: a repair that is cut too keeps both rules" {
     rt.assert_all()
 }
 
+@tag("verify")
 test "flash rules: a cut forget leaves the phone or none, once the pages turned" {
     verify.property(.{ name: "forget", seed: 1, trials: 200 }) { mut t => forget_cut(mut t, .Built) }
 }
@@ -309,6 +312,7 @@ priv fn caught(name: str, way: Way) -> verify.BreakVerdict {
     verify.breaks(name, proof, op: .Some("property"), kind: .Some(.Custom("falsified")))
 }
 
+@tag("verify")
 test "flash rules: the runs catch wrong ways" {
     verify.assert_all_break([
         caught("a save removes the old phone first", .RemoveThenSave)

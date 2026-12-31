@@ -31,15 +31,18 @@ priv fn lab(flaws: u32, laws: u8, known: bool, cast: u8) -> verify.Spec<Lab, Bin
     verify.spec<Lab, Bind, Move>(Lab { flaws, laws, known, cast })
 }
 
+@tag("verify")
 test "pairing rules: the pairing as it is written keeps every rule" {
     for cast in CASTS { let _ = lab(BUILT, EVERY, true, cast).explore(.{ name: "pairing" }) }
 }
 
+@tag("verify")
 test "pairing rules: a badge without a phone keeps them too" {
     let _ = lab(BUILT, EVERY, false, KINDS | PRIVATE).explore(.{ name: "pairing" })
 }
 
 /// By the shortest way to each.
+@tag("verify")
 test "pairing rules: how the corrected flaws broke the rules" {
     for (law, known, way) in [
         (Law.B, false, "b: connect-0 pair-blind key random check leave")
@@ -53,6 +56,7 @@ test "pairing rules: how the corrected flaws broke the rules" {
 
 /// Every step of the model, played on the real host, ends in the same state and keeps or breaks the
 /// same rules.
+@tag("verify")
 test "pairing rules: the model is the real host, with the phone alone" {
     let sp = lab(BUILT, EVERY, false, KINDS | PRIVATE)
     let space = sp.explore(.{ name: "pairing" })
@@ -61,6 +65,7 @@ test "pairing rules: the model is the real host, with the phone alone" {
 }
 
 /// A model that is wrong on purpose, by one of the corrected flaws, is told apart from the host.
+@tag("verify")
 test "pairing rules: the comparison with the real host catches a false model" {
     for flaw in [EARLY_BOND, DEAF_CANCEL, TELLS_AGAIN] {
         let sp = lab(flaw | UNCHECKED, EVERY, true, 0)
@@ -76,6 +81,7 @@ priv fn caught(name: str, flaw: u32, law: Law, cast: u8) -> verify.BreakVerdict 
     verify.breaks(name, proof, op: .Some("rule"), kind: .Some(.Custom(law_name(law))))
 }
 
+@tag("verify")
 test "pairing rules: each rule catches its mutants" {
     verify.assert_all_break([
         caught("a pairing without the code counts as one with it", BLIND_IS_CODE, .A, 0)
@@ -91,6 +97,7 @@ test "pairing rules: each rule catches its mutants" {
     ])
 }
 
+@tag("verify")
 test "pairing rules: the situations that matter happen" {
     let rt = verify.ReachTracker.new()
     for cast in CASTS {

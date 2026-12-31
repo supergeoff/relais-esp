@@ -35,6 +35,7 @@ priv fn works(flaws: u32, laws: u16, updated: bool, blind: bool, lossy: bool) ->
 }
 
 /// Every law but `f` and `lost`, whatever fails.
+@tag("verify")
 test "ota rules: the badge keeps a to e, proven and more, whatever fails" {
     for updated in [false, true] {
         let _ = works(BUILT, KEEPABLE - law_bit_of(.F), updated, true, true).explore(.{ name: "ota" })
@@ -43,6 +44,7 @@ test "ota rules: the badge keeps a to e, proven and more, whatever fails" {
 
 /// `f` assumes that the power stays from the failure of a trial to the write of its refusal: the
 /// cause of a restart, or a write that the cut stops, is all that holds it until then.
+@tag("verify")
 test "ota rules: and f, unless the power goes before the refusal is written" {
     for updated in [false, true] { let _ = works(BUILT, KEEPABLE, updated, true, false).explore(.{ name: "ota" }) }
 }
@@ -55,15 +57,19 @@ priv fn hangs(flaws: u32, arms: bool, end: Fate) -> verify.Proof<Do> {
     sp.try_liveness_of(found.space, props, [.Weak { law: Turn.Bite }, .Weak { law: Turn.Start }], .{ name: "ota" })
 }
 
+@tag("verify")
 test "ota rules: g, a self-test that hangs ends by a restart" { hangs(BUILT, true, .Restarted).assert_proved() }
 
+@tag("verify")
 test "ota rules: g, it comes back to an image that passed" { hangs(BUILT, true, .Back).assert_proved() }
 
+@tag("verify")
 test "ota rules: g, a board without watchdog restarts at once instead of hanging" {
     hangs(BUILT, false, .Restarted).assert_proved()
 }
 
 /// What is left of the rules, by the shortest way to each.
+@tag("verify")
 test "ota rules: the limits that remain" {
     for (law, way) in [
         (Law.F, "f: boot install boot no-screen-late-cut-note boot")
@@ -83,15 +89,21 @@ priv fn conforms(cast: Cast, updated: bool) needs { std.test.Asserts } {
     sp.conform(space, mut real, .{ name: "ota" })
 }
 
+@tag("verify")
 test "ota rules: the model is the real badge, with a first install cut anywhere" { conforms(.Installs, false) }
+@tag("verify")
 test "ota rules: the model is the real badge, with an install cut anywhere" { conforms(.Installs, true) }
+@tag("verify")
 test "ota rules: the model is the real badge, with a first verdict cut anywhere" { conforms(.Verdicts, false) }
+@tag("verify")
 test "ota rules: the model is the real badge, with a verdict cut anywhere" { conforms(.Verdicts, true) }
+@tag("verify")
 test "ota rules: the model is the real badge, with one release after another" {
     conforms(.Releases, false)
     conforms(.Releases, true)
 }
 
+@tag("verify")
 test "ota rules: the comparison sees a model that is not the real badge" {
     let wrong = Works { flaws: REFUSAL_IN_FLASH_ONLY, laws: 0, updated: true, arms: true, blind: true, cast: .Verdicts }
     let sp = verify.spec<Works, Shelf, Do>(wrong)
@@ -106,6 +118,7 @@ priv fn caught(name: str, flaw: u32, law: Law) -> verify.BreakVerdict {
     verify.breaks(name, proof, op: .Some("rule"), kind: .Some(.Custom(law_name(law))))
 }
 
+@tag("verify")
 test "ota rules: each rule catches its mutants" {
     verify.assert_all_break([
         caught("the running slot erased", OVER_ITSELF, .A)
@@ -126,6 +139,7 @@ test "ota rules: each rule catches its mutants" {
     ])
 }
 
+@tag("verify")
 test "ota rules: the situations that matter happen" {
     let rt = verify.ReachTracker.new()
     let space = works(BUILT, 0, true, true, true).explore(.{ name: "ota" })

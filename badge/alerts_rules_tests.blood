@@ -38,6 +38,7 @@ priv fn office(flaws: u32, rules: u16, cast: u8) -> verify.Spec<Office, Desk, Ac
     verify.spec<Office, Desk, Act>(Office { flaws, rules, cast })
 }
 
+@tag("verify")
 test "alerts rules: the badge as it is written keeps every rule" {
     let _ = office(BUILT, ALL_RULES, EVERYTHING).explore(.{ name: "alerts" })
 }
@@ -51,8 +52,11 @@ priv fn conforms(cast: u8) needs { std.test.Asserts } {
     sp.conform(space, mut real, .{ name: "alerts" })
 }
 
+@tag("verify")
 test "alerts rules: the model is the real badge, with questions" { conforms(QUESTIONS) }
+@tag("verify")
 test "alerts rules: the model is the real badge, with permissions" { conforms(PERMISSIONS) }
+@tag("verify")
 test "alerts rules: the model is the real badge, with both" { conforms(BOTH) }
 
 /// The comparison is not blind: a model that is wrong on one point differs from the badge.
@@ -64,7 +68,9 @@ priv fn differs(flaw: u32) needs { std.test.Asserts } {
     assert sp.try_conform(space, mut real, .{ name: "alerts" }) is .Violated { .. }
 }
 
+@tag("verify")
 test "alerts rules: a false model is not the real badge, an asked message first" { differs(ASKED_NOTE_FIRST) }
+@tag("verify")
 test "alerts rules: a false model is not the real badge, a request given up without a word" { differs(MUTE_REQUEST) }
 
 priv fn leads(flaws: u32, from: Wait, to: Wait, fair: Vec<verify.Fairness<Law>>) -> verify.Proof<Act> {
@@ -74,14 +80,17 @@ priv fn leads(flaws: u32, from: Wait, to: Wait, fair: Vec<verify.Fairness<Law>>)
     sp.try_liveness_of(found.space, props, fair, .{ name: "alerts" })
 }
 
+@tag("verify")
 test "alerts rules: a wait ends when time goes on" {
     leads(BUILT, .Answer, .NoAnswer, [.Weak { law: .Time }]).assert_proved()
 }
 
+@tag("verify")
 test "alerts rules: a take ends when noise does" {
     leads(BUILT, .Take, .NoTake, [.Weak { law: .Time }, .Weak { law: .Quiet }]).assert_proved()
 }
 
+@tag("verify")
 test "alerts rules: a take in endless noise and a request without answer end" {
     leads(BUILT, .Take, .NoTake, [.Weak { law: .TakeTime }]).assert_proved()
     leads(BUILT, .Request, .NoRequest, [.Weak { law: .RequestTime }]).assert_proved()
@@ -93,6 +102,7 @@ priv fn caught(name: str, flaw: u32, rule: Rule, cast: u8) -> verify.BreakVerdic
     verify.breaks(name, proof, op: .Some("rule"), kind: .Some(.Custom(rule_name(rule))))
 }
 
+@tag("verify")
 test "alerts rules: each rule catches its mutants" {
     verify.assert_all_break([
         caught("allow before the end", ALLOW_UNREAD, .A, PERMISSIONS)
@@ -117,6 +127,7 @@ test "alerts rules: each rule catches its mutants" {
     ])
 }
 
+@tag("verify")
 test "alerts rules: the situations that matter happen" {
     let rt = verify.ReachTracker.new()
     for cast in [QUESTIONS, PERMISSIONS] {

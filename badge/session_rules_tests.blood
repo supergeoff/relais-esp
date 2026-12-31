@@ -34,19 +34,23 @@ priv fn air(flaws: u32, rules: u16, cast: u8) -> verify.Spec<Air, Talk, Deed, ve
     verify.spec<Air, Talk, Deed>(Air { flaws, rules, cast })
 }
 
+@tag("verify")
 test "session rules: the session as it is written keeps every rule while no phone is forgotten" {
     for cast in [VOICES, ANSWERS, LATE, CUT_CHOICES] { let _ = air(BUILT, ASKED, cast).explore(.{ name: "session" }) }
 }
 
+@tag("verify")
 test "session rules: when a phone is forgotten it keeps a, b, c, d, e and f" {
     let _ = air(BUILT, ASKED, FORGOTTEN).explore(.{ name: "session" })
 }
 
+@tag("verify")
 test "session rules: without its two flaws it keeps every rule" {
     for cast in [VOICES, ANSWERS, LATE, CUT_CHOICES, FORGOTTEN] { let _ = air(0, EVERY, cast).explore(.{ name: "session" }) }
 }
 
 /// By the shortest way to each.
+@tag("verify")
 test "session rules: how the session breaks its rules" {
     for (rule, cast, way) in [
         (Rule.Named, ANSWERS, "named: subscribe say-hello hear say-linked hear dictate-0 send-0 dictate-1 close")
@@ -65,11 +69,16 @@ priv fn conforms(cast: u8) needs { std.test.Asserts } {
     sp.conform(space, mut real, .{ name: "session" })
 }
 
+@tag("verify")
 test "session rules: the model is the real session, with two takes and refusals" { conforms(VOICES) }
+@tag("verify")
 test "session rules: the model is the real session, with dictated answers" { conforms(DICTATED | REFUSALS) }
+@tag("verify")
 test "session rules: the model is the real session, with late letters" { conforms(LATE) }
+@tag("verify")
 test "session rules: the model is the real session, with a forgotten phone" { conforms(FORGETS) }
 
+@tag("verify")
 test "session rules: the real session is not the one without flaws" {
     let sp = air(0, 0, ANSWERS)
     let space = sp.explore(.{ name: "session" })
@@ -83,6 +92,7 @@ priv fn caught(name: str, flaw: u32, rule: Rule, cast: u8) -> verify.BreakVerdic
     verify.breaks(name, proof, op: .Some("rule"), kind: .Some(.Custom(rule_name(rule))))
 }
 
+@tag("verify")
 test "session rules: each rule catches its mutants" {
     verify.assert_all_break([
         caught("nothing waits for the hello", NO_GATE, .A, LATE)
@@ -104,6 +114,7 @@ test "session rules: each rule catches its mutants" {
     ])
 }
 
+@tag("verify")
 test "session rules: the situations that matter happen" {
     let rt = verify.ReachTracker.new()
     for cast in [VOICES, ANSWERS, LATE, FORGOTTEN] {
