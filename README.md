@@ -145,11 +145,12 @@ blood run tool.main -- release --dry-run
 blood run tool.main -- release
 ```
 
-La commande exige un arbre Git propre, un commit poussé, une étiquette libre et une confirmation. Elle pousse ensuite l'étiquette `v<version>`, et le workflow `release` de GitHub Actions joue les tests rapides, compile le firmware et publie la release avec les notes de l'étiquette. `--dry-run` s'arrête avant l'étiquette, et `blood run tool.main -- release-image` compile l'image publiée sur la machine. Elle refuse aussi une donnée personnelle dans l'historique, d'après les mots de `~/.config/board-esp/private-words`, une expression régulière étendue par ligne, gardés hors du dépôt. Le même contrôle se branche sur Git, dans `hooks/pre-push` du dossier Git de chaque machine :
+La commande exige un arbre Git propre, un commit poussé, une étiquette libre et une confirmation. Elle pousse ensuite l'étiquette `v<version>`, et le workflow `release` de GitHub Actions joue les tests rapides, compile le firmware et publie la release avec les notes de l'étiquette. `--dry-run` s'arrête avant l'étiquette, et `blood run tool.main -- release-image` compile l'image publiée sur la machine.
+
+Le contrôle des données personnelles est facultatif et se lance à la main. Il cherche dans l'historique les mots de `~/.config/board-esp/private-words`, une expression régulière étendue par ligne, gardés hors du dépôt :
 
 ```
-#!/bin/sh
-exec "<dossier-du-depot>/scripts/check-private.sh" --pre-push
+blood run tool.main -- check-private
 ```
 
 ## Pour aller plus loin
