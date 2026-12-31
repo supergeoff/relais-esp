@@ -122,7 +122,9 @@ pub fn Control.boot(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mai
     needs { flash.Flash, net.ota.Slots, net.ota.Board, net.Log }
 {
     mailbox.with { mut m => m.running = true }
-    if c.updater.read_boot() == .PendingVerify { c.verify_by = .Some(badge.ota_logic.VERIFY_SECS * 1000) }
+    let report = c.updater.read_boot()
+    if report == .PendingVerify || report == .Unknown { c.verify_by = .Some(badge.ota_logic.VERIFY_SECS * 1000) }
+    c.updater.recall(mut c.records)
     mailbox.with { mut m => {
         m.boot = .Some(c.updater.boot)
         m.awaiting_verdict = c.updater.awaiting_verdict()
@@ -395,7 +397,7 @@ priv fn command(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox
 /// written, so a failed write is retried at the next wake-up. Returns true when an automatic update
 /// check is due.
 priv fn after_dispatch(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox>) -> bool
-    needs { Device, net.ota.Slots, net.ota.Board, net.Clock, net.Log }
+    needs { Device, flash.Flash, net.ota.Slots, net.ota.Board, net.Clock, net.Log }
 {
     let step = badge.ota_logic.self_test_step(badge.ota_logic.SelfTest {
         waiting: c.verify_by.is_some(),
@@ -416,7 +418,13 @@ priv fn after_dispatch(mut c: Control, mailbox: view std.sync.Mutex<net.control.
             c.held = .Some(now + HELD_MS)
             return false
         }
-        if c.updater.confirm(valid) && valid { c.verify_by = .None }
+        let trial = c.updater.report == .PendingVerify
+        // Kept before the verdict and the restart, which a power cut may stop.
+        if !valid { c.updater.refuse_trial(mut c.records) }
+        if c.updater.confirm(valid) && valid {
+            c.verify_by = .None
+            if trial { c.updater.settle_trial(mut c.records) }
+        }
         mailbox.with { mut m => m.awaiting_verdict = c.updater.awaiting_verdict() }
     }
     step.check
@@ -452,7 +460,7 @@ priv fn check_update(mut c: Control, mailbox: view std.sync.Mutex<net.control.Ma
     let now = c.clock.now(net.Clock.now_ms())
     try {
         let release = c.updater.check(now)?
-        let offered = badge.rules.update_offered(release.version, c.updater.boot.version, c.updater.boot.rejected)
+        let offered = c.updater.offers(release.version)
         c.available = if offered { .Some(release) } else { .None }
         let version: Option<badge.release.Version> = if offered { .Some(release.version) } else { .None }
         mailbox.with { mut m => m.available = version }
@@ -477,8 +485,23 @@ priv fn install(mut c: Control, mailbox: view std.sync.Mutex<net.control.Mailbox
     // The reset of an update must not drop a record.
     write_pending(mailbox, mut c.records)
     let now = c.clock.now(net.Clock.now_ms())
-    let installed: Result<net.ota.Installed, badge.ota_logic.UpdateFailure> = try { c.updater.install(release, now)? }
-    let _ = installed
+    c.update_to(release, now)
+}
+
+/// `Updater.install`, with the trial noted in the records between the download and the selection.
+fn Control.update_to(mut c: Control, release: badge.release.Release, now: Option<u64>)
+    needs { net.https.Dialer, flash.Flash, net.ota.Slots, net.ota.Board, net.Clock, net.Log }
+{
+    let fetched: Result<Option<flash.partitions.AppPartitionSubType>, badge.ota_logic.UpdateFailure> =
+        try { c.updater.fetch(release, now)? }
+    let .Ok(previous) = fetched else { return }
+    // Without the note, a trial that hangs would be offered again.
+    if !c.updater.note_trial(mut c.records, release.version) {
+        c.updater.give_up(.Flash)
+        return
+    }
+    let switched: Result<net.ota.Installed, badge.ota_logic.UpdateFailure> = try { c.updater.switch_to(release, previous)? }
+    if switched is .Err(_) { c.updater.settle_trial(mut c.records) }
 }
 
 /// Applies an event, then the effects it produces, until an effect produces no event.

@@ -95,6 +95,8 @@ pub struct View {
     pub allowable: bool
     /// The answer is over: the label of the choice sent, or "".
     pub answered: Option<view str>
+    /// The content of a line opened in the list never came.
+    pub request_missed: bool
 }
 
 pub struct Badge {
@@ -423,8 +425,10 @@ pub fn Badge.tick(mut b: Badge, now_ms: u64) needs { badge.network.Radio } {
     if waiting && !b.linked && now_ms.saturating_sub(b.opened_ms) >= PHONE_TIMEOUT_MS {
         b.discard()
         b.fail(now_ms, .PhoneMissing)
-    } else if b.screen == .Listening && now_ms.saturating_sub(b.speech_ms) >= SILENCE_MS {
-        b.close_mic(now_ms)
+    } else if b.screen == .Listening {
+        // A dictated answer also has an end in endless noise.
+        let too_long = b.dictated_turn().is_some() && now_ms.saturating_sub(b.opened_ms) >= badge.alerts.ANSWER_TAKE_MS
+        if too_long || now_ms.saturating_sub(b.speech_ms) >= SILENCE_MS { b.close_mic(now_ms) }
     }
     b.follow_radio(now_ms)
     b.hear_speaker(now_ms)
@@ -457,6 +461,7 @@ pub fn Badge.view(b: Badge, now_ms: u64) -> View needs { badge.network.Radio } {
         can_allow: b.can_allow(),
         allowable: b.allowable(),
         answered: b.answered_with(),
+        request_missed: now_ms < b.alerts.missed_until_ms,
         main: b.screen,
         current: b.current,
         can_replay: b.can_replay,

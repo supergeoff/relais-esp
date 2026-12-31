@@ -4,6 +4,10 @@
 //! inactive OTA slot, selects that slot and restarts. At boot, `read_boot` reports what the
 //! bootloader left behind, and `confirm` writes the verdict of the self-test. While a self-test
 //! waits, the watchdog is armed, so that a firmware which stops before its verdict resets the board.
+//!
+//! A release that failed is kept in `flash.records`, not only in `otadata`: `recall` reads it at
+//! boot, `note_trial` notes a release before it is selected, and `refuse_trial` or `settle_trial`
+//! end that note.
 namespace net.ota
 
 const API_HOST: str = "api.github.com"
@@ -64,8 +68,13 @@ pub fn github_roots(first: u64) -> net.https.Roots {
 pub struct Updater {
     pub status: badge.network.UpdateStatus
     pub boot: badge.network.BootInfo
-    /// What `read_boot` found; `confirm` acts only on `PendingVerify`, and `install` refuses then.
+    /// What `read_boot` found; `confirm` acts only on `PendingVerify` and `Unknown`, and `install`
+    /// refuses both.
     pub report: badge.ota_logic.BootReport
+    /// Why the board started. The board sets it before `read_boot`.
+    pub restarted_by: badge.ota_logic.RestartCause
+    /// The self-test of an `Unknown` boot has not passed yet.
+    watching: bool
     pub api: net.https.Roots
     pub web: net.https.Roots
     pub asset: net.https.Roots
@@ -81,13 +90,21 @@ pub fn Updater.new() -> Updater {
         status: .Idle,
         boot: badge.network.BootInfo { version: current(), slot: 0, rolled_back: false, rejected: .None },
         report: .Normal,
+        restarted_by: .Other,
+        watching: false,
         api: github_roots(0),
         web: github_roots(1),
         asset: github_roots(0),
     }
 }
 
-pub fn Updater.awaiting_verdict(u: Updater) -> bool { u.report == .PendingVerify }
+pub fn Updater.awaiting_verdict(u: Updater) -> bool { u.report == .PendingVerify || u.watching }
+
+/// Whether the release `version` is proposed. Nothing is, when the boot could not tell which release
+/// was refused.
+pub fn Updater.offers(u: Updater, version: badge.release.Version) -> bool {
+    u.report != .Unknown && badge.rules.update_offered(version, u.boot.version, u.boot.rejected)
+}
 
 /// True when `version` is the release that the bootloader rolled back.
 pub fn Updater.is_rejected(u: Updater, version: badge.release.Version) -> bool {
@@ -100,21 +117,26 @@ priv fn set_status(mut u: Updater, status: badge.network.UpdateStatus) needs { B
 }
 
 /// Arms the watchdog for a self-test: with no verdict in time, the board resets and the bootloader
-/// selects the previous image, since this one is not confirmed.
+/// selects the previous image, since this one is not confirmed. A board without watchdog restarts
+/// at once, so that nothing can hang on an image that waits for its verdict.
 priv fn arm_self_test() needs { Board, net.Log } {
     if Board.arm_watchdog(badge.ota_logic.VERIFY_SECS + WATCHDOG_MARGIN_SECS) {
         net.Log.info("OTA: watchdog armed for the self-test")
     } else {
-        net.Log.warn("OTA: no watchdog for the self-test")
+        net.Log.warn("OTA: no watchdog for the self-test, restarting for the rollback")
+        Board.restart()
     }
 }
 
 /// Reads what the bootloader left at boot, and records the running version and slot. Call it once,
-/// before the self-test starts.
+/// before the self-test starts. When the flash cannot be read, the report is `Unknown`: the image
+/// is watched and tested as on a trial, but nothing is written about it.
 pub fn Updater.read_boot(mut u: Updater) -> badge.ota_logic.BootReport needs { Slots, Board, net.Log } {
+    let unread = false
     let booted: Option<flash.partitions.AppPartitionSubType> = try { Slots.booted()? } catch {
-        net.ota.SlotFault { name } => {
-            net.Log.warn("OTA: running partition unknown: $name")
+        fault => {
+            net.Log.warn("OTA: running partition unknown: ${fault.name}")
+            unread = fault.unread()
             .None
         }
     }
@@ -122,18 +144,33 @@ pub fn Updater.read_boot(mut u: Updater) -> badge.ota_logic.BootReport needs { S
     let report: badge.ota_logic.BootReport = .Normal
     try {
         Slots.open()?
-        selected = try { .Some(Slots.selected()?) } catch { net.ota.SlotFault { .. } => .None }
-        let state: badge.ota_logic.SlotState = try { Slots.state()? } catch { net.ota.SlotFault { .. } => .Blank }
+        selected = try { .Some(Slots.selected()?) } catch {
+            fault => {
+                if fault.unread() { unread = true }
+                .None
+            }
+        }
+        let state: badge.ota_logic.SlotState = try { Slots.state()? } catch {
+            fault => {
+                if fault.unread() { unread = true }
+                .Blank
+            }
+        }
         let same = selected.is_some() && selected == booted
         report = badge.ota_logic.boot_report(same, state)
     } catch {
-        net.ota.SlotFault { name } => net.Log.warn("OTA: no OTA layout ($name), the boot is read as normal")
+        fault => {
+            if fault.unread() { unread = true }
+            else { net.Log.warn("OTA: no OTA layout (${fault.name}), the boot is read as normal") }
+        }
     }
+    if unread { report = .Unknown }
     let rejected: Option<badge.release.Version> = .None
     if report == .RolledBack {
         if selected is .Some(slot) { rejected = rolled_back_version(slot) }
     }
-    if report == .PendingVerify { arm_self_test() }
+    u.watching = report == .Unknown
+    if report == .PendingVerify || report == .Unknown { arm_self_test() }
     let slot: u8 = if booted == .Some(.Ota(0)) {
         0
     } else if booted == .Some(.Ota(1)) {
@@ -146,6 +183,7 @@ pub fn Updater.read_boot(mut u: Updater) -> badge.ota_logic.BootReport needs { S
         .PendingVerify => net.Log.info("OTA: ${current().text()} waits for its self-test")
         .RolledBack => net.Log.warn("OTA: the bootloader rolled back a failed update")
         .Normal => net.Log.info("OTA: ${current().text()} booted")
+        .Unknown => net.Log.warn("OTA: flash unread at boot, no update until the next one")
     }
     u.boot = badge.network.BootInfo { version: current(), slot, rolled_back: report == .RolledBack, rejected }
     u.report = report
@@ -172,6 +210,19 @@ priv fn rolled_back_version(slot: flash.partitions.AppPartitionSubType) -> Optio
 /// Writes the verdict of the self-test into the running slot. `false` when the write failed, so
 /// that the caller retries. An invalid verdict restarts the board whatever the write did.
 pub fn Updater.confirm(mut u: Updater, valid: bool) -> bool needs { Slots, Board, net.Log, net.Clock } {
+    // Nothing is marked after a boot that could not read: a pending image stays pending, and the
+    // bootloader drops it at the next restart.
+    if u.watching {
+        if valid {
+            u.watching = false
+            Board.disarm_watchdog()
+            net.Log.warn("OTA: self-test passed, but the flash was unread at boot: nothing is marked")
+        } else {
+            net.Log.warn("OTA: self-test failed after an unread boot, restarting")
+            Board.restart()
+        }
+        return true
+    }
     if u.report != .PendingVerify {
         net.Log.warn("OTA: no self-test waits for a verdict")
         return true
@@ -194,6 +245,67 @@ pub fn Updater.confirm(mut u: Updater, valid: bool) -> bool needs { Slots, Board
         Board.restart()
     }
     written
+}
+
+/// Takes the refused release from the records, after `read_boot`, and ends the note of a trial: the
+/// release is refused when its image was rolled back after a watchdog or a restart of the firmware
+/// (a panic), not after a loss of power.
+pub fn Updater.recall(mut u: Updater, mut records: flash.records.Records) needs { flash.Flash, net.Log } {
+    if u.report == .Unknown { return }
+    match flash.records.load_releases(mut records) {
+        .Unread => {}
+        // No record yet: the refusal that an earlier firmware left in `otadata` is all there is. It
+        // is kept at once, before a download overwrites the slot that names it.
+        .Absent => if u.boot.rejected is .Some(version) {
+            if !flash.records.save_releases(mut records, flash.records.Releases { refused: .Some(version) }) {
+                net.Log.warn("OTA: refused release not kept")
+            }
+        }
+        .Held(kept) => {
+            let releases = kept
+            if u.report != .PendingVerify && kept.trying is .Some(version) {
+                if u.report == .RolledBack && u.restarted_by != .Other { releases.refused = .Some(version) }
+                releases.trying = .None
+                if !flash.records.save_releases(mut records, releases) { net.Log.warn("OTA: trial note not ended") }
+            }
+            u.boot.rejected = releases.refused
+        }
+    }
+}
+
+/// Notes that `version` is about to be selected for a trial. False when the note is not written.
+fn Updater.note_trial(mut u: Updater, mut records: flash.records.Records, version: badge.release.Version) -> bool
+    needs { flash.Flash }
+{
+    let releases: flash.records.Releases = match flash.records.load_releases(mut records) {
+        .Unread => return false
+        .Absent => flash.records.Releases { refused: u.boot.rejected }
+        .Held(kept) => kept
+    }
+    releases.trying = .Some(version)
+    flash.records.save_releases(mut records, releases)
+}
+
+/// Keeps the release on trial as refused, before its verdict is written: the one that was noted, or
+/// the running one when an earlier firmware installed it.
+fn Updater.refuse_trial(u: Updater, mut records: flash.records.Records) needs { flash.Flash, net.Log } {
+    if u.report != .PendingVerify { return }
+    let releases: flash.records.Releases = match flash.records.load_releases(mut records) {
+        .Held(kept) => kept
+        .Unread | .Absent => flash.records.Releases {}
+    }
+    releases.refused = .Some(releases.trying ?? current())
+    releases.trying = .None
+    if !flash.records.save_releases(mut records, releases) { net.Log.error("OTA: refused release not kept") }
+}
+
+/// Ends the note of a trial without refusing anything.
+fn Updater.settle_trial(u: Updater, mut records: flash.records.Records) needs { flash.Flash, net.Log } {
+    if flash.records.load_releases(mut records) is .Held(kept) && kept.trying.is_some() {
+        let releases = kept
+        releases.trying = .None
+        if !flash.records.save_releases(mut records, releases) { net.Log.warn("OTA: trial note not ended") }
+    }
 }
 
 /// The names that the log gives the failures.
@@ -226,6 +338,11 @@ pub fn Updater.check(mut u: Updater, now: Option<u64>) -> badge.release.Release
     fails { badge.ota_logic.UpdateFailure }
 {
     set_status(mut u, .Checking)
+    if u.report == .Unknown {
+        net.Log.warn("OTA: flash unread at boot, no release is offered until the next one")
+        set_status(mut u, .Failed(.NotReady))
+        fail badge.ota_logic.UpdateFailure.NotReady
+    }
     let release: badge.release.Release = try { fetch_latest(mut u, now)? } catch {
         e => {
             net.Log.warn("OTA: check failed: ${failure_name(e)}")
@@ -322,10 +439,39 @@ pub fn Updater.install(mut u: Updater, release: badge.release.Release, now: Opti
     needs { net.https.Dialer, Slots, Board, net.Clock, net.Log }
     fails { badge.ota_logic.UpdateFailure }
 {
+    let previous = u.fetch(release, now)?
+    u.switch_to(release, previous)?
+}
+
+/// Publishes why an install stopped.
+fn Updater.give_up(mut u: Updater, failure: badge.ota_logic.UpdateFailure) needs { Board, net.Log } {
+    net.Log.warn("OTA: install failed: ${failure_name(failure)}")
+    set_status(mut u, .Failed(failure))
+}
+
+/// The first half of `install`: downloads and checks the image. Gives the slot selected until now.
+/// Nothing of the flash map is written.
+fn Updater.fetch(mut u: Updater, release: badge.release.Release, now: Option<u64>)
+    -> Option<flash.partitions.AppPartitionSubType>
+    needs { net.https.Dialer, Slots, Board, net.Clock, net.Log }
+    fails { badge.ota_logic.UpdateFailure }
+{
     try { stage(mut u, release, now)? } catch {
         e => {
-            net.Log.warn("OTA: install failed: ${failure_name(e)}")
-            set_status(mut u, .Failed(e))
+            u.give_up(e)
+            fail e
+        }
+    }
+}
+
+/// The second half of `install`: selects the image that `fetch` wrote, and restarts.
+fn Updater.switch_to(mut u: Updater, release: badge.release.Release, previous: Option<flash.partitions.AppPartitionSubType>) -> Installed
+    needs { Slots, Board, net.Log }
+    fails { badge.ota_logic.UpdateFailure }
+{
+    try { select_slot(previous)? } catch {
+        e => {
+            u.give_up(e)
             fail e
         }
     }
@@ -336,9 +482,9 @@ pub fn Updater.install(mut u: Updater, release: badge.release.Release, now: Opti
     .Restarting
 }
 
-/// Downloads and checks the image, then selects the inactive slot and marks it `New`. The first
-/// write to the flash map is the selection, so every error before it leaves the map untouched.
+/// Downloads and checks the image into the inactive slot.
 priv fn stage(mut u: Updater, release: badge.release.Release, now: Option<u64>)
+    -> Option<flash.partitions.AppPartitionSubType>
     needs { net.https.Dialer, Slots, Board, net.Clock, net.Log }
     fails { badge.ota_logic.UpdateFailure }
 {
@@ -368,7 +514,7 @@ priv fn stage(mut u: Updater, release: badge.release.Release, now: Option<u64>)
     }
     net.Log.info("OTA: downloading ${release.version.text()} into ${slot_name(next.0)}")
     download_image(mut u, release, next.1, host, without_fragment(found.path.view_of()), now)?
-    select_slot(previous)?
+    previous
 }
 
 /// Refuses an install that cannot run now.
@@ -377,7 +523,8 @@ priv fn check_install(u: Updater, release: badge.release.Release, now: Option<u6
     fails { badge.ota_logic.UpdateFailure }
 {
     if !badge.ota_logic.install_allowed(u.report) {
-        net.Log.warn("OTA: the running image waits for its self-test, no install before its verdict")
+        let why = if u.report == .Unknown { "may wait for its verdict, the flash was unread" } else { "waits for its self-test" }
+        net.Log.warn("OTA: the running image $why, no install before its verdict")
         fail badge.ota_logic.UpdateFailure.NotReady
     }
     require_clock(now)?

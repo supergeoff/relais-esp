@@ -172,6 +172,7 @@ pub fn serve(block: u32) needs { chip.Chip, chip.Radio, Trial, net.ip.Hosts } {
     provide { chip.net.FlashChip, chip.net.Console } {
         let flash.store.Store { records, .. } = move store
         let c = net.control.Control.new(move records)
+        c.updater.restarted_by = chip.net.restart_cause()
         Trial.trust(mut c)
         provide {
             chip.wifi.StationLink, chip.wifi.StationClock, chip.wifi.StationEntropy, Waits(block, mailbox, heard),

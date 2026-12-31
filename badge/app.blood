@@ -710,13 +710,15 @@ fn waiting_rows(waiting: Vec<badge.messages.Waiting>) -> Vec<badge.screen.Row> {
     out
 }
 
-/// The pill over a consulted screen.
+/// The pill over a consulted screen; on the home screen, the line at the bottom.
 fn notice(screen: badge.state.Screen, view: badge.state.View, ready: bool) -> str {
     let consulted = match screen {
         .Conversations | .Messages | .Settings | .Networks | .Update => true
         _ => false
     }
-    if !consulted || view.confirm_forget { return "" }
+    if !(consulted || screen == .Home) || view.confirm_forget { return "" }
+    if view.request_missed { return "Pas de réponse" }
+    if !consulted { return "" }
     if ready { return "Réponse prête" }
     if view.muted && view.main == .Working { "Sans la voix" } else { "" }
 }

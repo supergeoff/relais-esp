@@ -1,0 +1,56 @@
+//! The rules that the pairing once broke, by the shortest ways that `pairing_model_tests` found,
+//! played with the real host.
+namespace ble
+
+/// The keys that the host holds after these steps.
+priv fn keys_after(known: bool, steps: [Move]) -> [Option<Slot>; 3] needs { std.test.Asserts } {
+    let host = Replay.new(Lab { flaws: BUILT, laws: 0, known, cast: 0 })
+    for a in steps {
+        try { verify.Sut.apply(mut host, a)? } catch { _ => assert false }
+    }
+    host.at.bonds
+}
+
+test "pairing kept b: a pairing that ends before the encryption leaves its key" {
+    let connect = Move.Connect { who: 0, name: 0, air: 0, bondable: true }
+    for end in [Move.Leave, .NotEncrypted, .Silence, .GiveUp] {
+        assert keys_after(false, [connect, .Pair(.Blind), .SendKey, .Random(true), .Check(true), end]) == alone(false).bonds
+    }
+}
+
+test "pairing kept b: a pairing that fails replaces the key of the known phone" {
+    let connect = Move.Connect { who: 0, name: 0, air: 0, bondable: true }
+    for end in [Move.Leave, .NotEncrypted, .Silence, .GiveUp] {
+        assert keys_after(true, [connect, .Pair(.Blind), .SendKey, .Random(true), .Check(true), end]) == alone(true).bonds
+    }
+}
+
+/// Plays these steps on the host, and how many times the badge heard of a pairing.
+priv fn told_of(mut host: Replay, steps: [Move]) -> u64 needs { std.test.Asserts } {
+    let told = 0u64
+    for m in steps {
+        try { verify.Sut.apply(mut host, m)? } catch { _ => assert false }
+        for i in 0..host.live.c.events.len() { if host.live.c.events[i] is .Paired { .. } { told += 1 } }
+    }
+    told
+}
+
+test "pairing kept: a refused code tells the phone, and it may pair again" {
+    let host = Replay.new(Lab { flaws: BUILT, laws: 0, known: false, cast: 0 })
+    let connect = Move.Connect { who: 0, name: 0, air: 0, bondable: true }
+    let _ = told_of(mut host, [connect, .Pair(.Code), .SendKey, .Cancel])
+    // Pairing Failed, Passkey Entry Failed.
+    assert host.live.c.answer(6, 5) == [5u8, 1]
+    let refused = 0u64
+    for i in 0..host.live.c.events.len() { if host.live.c.events[i] is .PairingFailed { refused += 1 } }
+    assert refused == 1
+    let _ = told_of(mut host, [.Pair(.Code)])
+    assert host.live.c.answer(6, 2).len() == 7 && host.at.stage == .Key
+}
+
+test "pairing kept: a pairing that ended is told once" {
+    let host = Replay.new(Lab { flaws: BUILT, laws: 0, known: false, cast: 0 })
+    let connect = Move.Connect { who: 0, name: 0, air: 0, bondable: true }
+    assert told_of(mut host, [connect, .Pair(.Code), .SendKey, .Confirm, .Random(true), .Rounds(true), .Confirm, .Random(true), .Check(true), .Encrypted, .IdKey, .IdAddress(0)]) == 1
+    assert told_of(mut host, [.KeyPress, .Cancel, .KeyPress]) == 0
+}

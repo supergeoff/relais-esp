@@ -8,6 +8,13 @@ namespace flash.records
 pub const WIFI: u8 = 1
 /// Key of what the badge keeps. The key 2 held the volume of the demo, and is ignored.
 pub const MEMORY: u8 = 3
+/// Key of the releases that the updater refused or tries.
+pub const RELEASES: u8 = 4
+priv const RELEASES_FORMAT: u8 = 1
+priv const REFUSED: u8 = 1
+priv const TRYING: u8 = 2
+/// The format, which versions are there, then three `u16` for each.
+priv const RELEASES_BYTES: u64 = 14
 /// One key byte and the largest record, rounded up to a 4-byte word.
 pub const BUFFER_BYTES: u64 = (badge.memory.MAX_BYTES + 1 + 3) / 4 * 4
 
@@ -70,12 +77,80 @@ pub fn save_memory(mut r: Records, memory: badge.memory.Memory) -> bool needs { 
     put(mut r, "save memory", MEMORY, memory.encode())
 }
 
+/// What the updater keeps of its releases.
+@derive(Copy, Eq)
+pub struct Releases {
+    /// The release that failed, which is not offered again.
+    pub refused: Option<badge.release.Version> = .None
+    /// The release selected for a trial, with no verdict yet.
+    pub trying: Option<badge.release.Version> = .None
+}
+
+/// The record of the releases. `Unread` is a failed read, which tells nothing.
+@derive(Copy)
+pub enum Ledger {
+    Unread
+    Absent
+    Held(Releases)
+}
+
+priv fn put_version(mut out: [u8; 14], at: u64, v: badge.release.Version) {
+    for (i, part) in [(0u64, v.major), (1, v.minor), (2, v.patch)] {
+        out[at + 2 * i] = (part & 255).to_u8()
+        out[at + 2 * i + 1] = (part >> 8).to_u8()
+    }
+}
+
+priv fn half(bytes: [u8], at: u64) -> u16 { bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8) }
+
+priv fn get_version(bytes: [u8], at: u64) -> badge.release.Version {
+    badge.release.Version { major: half(bytes, at), minor: half(bytes, at + 2), patch: half(bytes, at + 4) }
+}
+
+pub fn load_releases(mut r: Records) -> Ledger needs { flash.Flash } {
+    match try r.map.fetch_item(RELEASES) {
+        .Ok(found) => {
+            let .Some(record) = found else { return .Absent }
+            if record.len() != RELEASES_BYTES || record[0] != RELEASES_FORMAT {
+                unreadable(mut r, "load releases")
+                return .Absent
+            }
+            let flags = record[1]
+            .Held(Releases {
+                refused: if flags & REFUSED != 0 { .Some(get_version(record.view_of(), 2)) } else { .None },
+                trying: if flags & TRYING != 0 { .Some(get_version(record.view_of(), 8)) } else { .None },
+            })
+        }
+        .Err(e) => {
+            log_error(mut r, "load releases", e)
+            .Unread
+        }
+    }
+}
+
+/// Replaces the record of the releases. Returns `false` when the flash write failed. A power cut
+/// leaves the former record or the new one.
+pub fn save_releases(mut r: Records, releases: Releases) -> bool needs { flash.Flash } {
+    let record: [u8; 14] = [0; 14]
+    record[0] = RELEASES_FORMAT
+    if releases.refused is .Some(v) {
+        record[1] = record[1] | REFUSED
+        put_version(mut record, 2, v)
+    }
+    if releases.trying is .Some(v) {
+        record[1] = record[1] | TRYING
+        put_version(mut record, 8, v)
+    }
+    put(mut r, "save releases", RELEASES, record[0..RELEASES_BYTES])
+}
+
 /// Forgets the phone: erases the partition, so that neither the pairing nor the titles stay in the
-/// flash, then writes back the Wi-Fi network and the beep setting. A power cut leaves the former
-/// phone or none, and may lose the Wi-Fi network.
+/// flash, then writes back the Wi-Fi network, the beep setting and the releases of the updater. A
+/// power cut leaves the former phone or none, and may lose the Wi-Fi network and the releases.
 pub fn erase_phone(mut r: Records) -> bool needs { flash.Flash } {
     let wifi = load_wifi(mut r)
     let beep = load_memory(mut r).notes.beep
+    let releases = load_releases(mut r)
     // Removed first: it takes the oldest copies before the newest, so a cut never brings an older
     // one back. An erase alone could keep a page of old records after the page of the newest.
     let _ = remove(mut r, "remove memory", MEMORY)
@@ -87,7 +162,8 @@ pub fn erase_phone(mut r: Records) -> bool needs { flash.Flash } {
     let wifi_saved = if wifi is .Some(credentials) { save_wifi(mut r, credentials) } else { true }
     let memory = badge.memory.Memory.default()
     memory.notes.beep = beep
-    save_memory(mut r, memory) && wifi_saved
+    let releases_saved = if releases is .Held(kept) { save_releases(mut r, kept) } else { true }
+    save_memory(mut r, memory) && wifi_saved && releases_saved
 }
 
 priv fn unreadable(mut r: Records, operation: str) {

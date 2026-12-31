@@ -34,27 +34,20 @@ priv const QUESTIONS: u8 = 19
 priv const PERMISSIONS: u8 = 28
 priv const BOTH: u8 = 5
 
-/// The rules that the badge keeps as it is written.
-priv const KEPT: u16 = ALL_RULES ^ 0x40
-
 priv fn office(flaws: u32, rules: u16, cast: u8) -> verify.Spec<Office, Desk, Act, verify.Exact<Office, Desk>> {
     verify.spec<Office, Desk, Act>(Office { flaws, rules, cast })
 }
 
-test "alerts rules: the badge as it is written keeps a, b, c, d, e, g, i and the note of h" {
-    let _ = office(BUILT, KEPT, EVERYTHING).explore(.{ name: "alerts" })
-}
-
-test "alerts rules: without its flaw the badge keeps every rule" {
-    let _ = office(0, ALL_RULES, EVERYTHING).explore(.{ name: "alerts" })
+test "alerts rules: the badge as it is written keeps every rule" {
+    let _ = office(BUILT, ALL_RULES, EVERYTHING).explore(.{ name: "alerts" })
 }
 
 /// Every step of the model, played on the real badge from its start, ends in the same state.
 priv fn conforms(cast: u8) needs { std.test.Asserts } {
-    let sp = office(BUILT, KEPT, cast)
+    let sp = office(BUILT, ALL_RULES, cast)
     let space = sp.explore(.{ name: "alerts" })
     let real = Driven.new()
-    real.rules = KEPT
+    real.rules = ALL_RULES
     sp.conform(space, mut real, .{ name: "alerts" })
 }
 
@@ -62,12 +55,17 @@ test "alerts rules: the model is the real badge, with questions" { conforms(QUES
 test "alerts rules: the model is the real badge, with permissions" { conforms(PERMISSIONS) }
 test "alerts rules: the model is the real badge, with both" { conforms(BOTH) }
 
-test "alerts rules: the real badge is not the badge without flaws" {
-    let sp = office(0, ALL_RULES, QUESTIONS)
+/// The comparison is not blind: a model that is wrong on one point differs from the badge.
+/// No rule is judged, so that only the comparison can fail.
+priv fn differs(flaw: u32) needs { std.test.Asserts } {
+    let sp = office(flaw, 0, QUESTIONS)
     let space = sp.explore(.{ name: "alerts" })
     let real = Driven.new()
     assert sp.try_conform(space, mut real, .{ name: "alerts" }) is .Violated { .. }
 }
+
+test "alerts rules: a false model is not the real badge, an asked message first" { differs(ASKED_NOTE_FIRST) }
+test "alerts rules: a false model is not the real badge, a request given up without a word" { differs(MUTE_REQUEST) }
 
 priv fn leads(flaws: u32, from: Wait, to: Wait, fair: Vec<verify.Fairness<Law>>) -> verify.Proof<Act> {
     let sp = office(flaws, 0, QUESTIONS)
@@ -84,9 +82,9 @@ test "alerts rules: a take ends when noise does" {
     leads(BUILT, .Take, .NoTake, [.Weak { law: .Time }, .Weak { law: .Quiet }]).assert_proved()
 }
 
-test "alerts rules: a take in endless noise and a request without answer never end" {
-    leads(BUILT, .Take, .NoTake, [.Weak { law: .Time }]).assert_violated()
-    leads(BUILT, .Request, .NoRequest, [.Weak { law: .Time }, .Weak { law: .Quiet }]).assert_violated()
+test "alerts rules: a take in endless noise and a request without answer end" {
+    leads(BUILT, .Take, .NoTake, [.Weak { law: .TakeTime }]).assert_proved()
+    leads(BUILT, .Request, .NoRequest, [.Weak { law: .RequestTime }]).assert_proved()
 }
 
 /// The badge without flaws but one, judged by one rule.
@@ -112,6 +110,9 @@ test "alerts rules: each rule catches its mutants" {
         caught("an open alert replaced", OPEN_REPLACED, .G, BOTH)
         caught("a wait that ends without a word", MUTE_END, .H, QUESTIONS)
         verify.breaks("a wait without end", leads(NO_END, .Answer, .NoAnswer, [.Weak { law: .Time }]), kind: .Some(.Liveness))
+        caught("a request given up without a word", MUTE_REQUEST, .H, QUESTIONS)
+        verify.breaks("a take without limit", leads(NO_TAKE_LIMIT, .Take, .NoTake, [.Weak { law: .TakeTime }]), kind: .Some(.Liveness))
+        verify.breaks("a request without end", leads(NO_REQUEST_END, .Request, .NoRequest, [.Weak { law: .RequestTime }]), kind: .Some(.Liveness))
         caught("forgetting keeps an alert", FORGET_KEEPS, .I, QUESTIONS)
     ])
 }
@@ -119,7 +120,7 @@ test "alerts rules: each rule catches its mutants" {
 test "alerts rules: the situations that matter happen" {
     let rt = verify.ReachTracker.new()
     for cast in [QUESTIONS, PERMISSIONS] {
-        let space = office(BUILT, KEPT, cast).explore(.{ name: "alerts" })
+        let space = office(BUILT, ALL_RULES, cast).explore(.{ name: "alerts" })
         for i in 0..space.states_len() {
             let .Some(s) = space.get_cloned(i) else { continue }
             let waits = s.card is .Some(c) && c.reply is .Waiting { .. }
@@ -135,7 +136,7 @@ test "alerts rules: the situations that matter happen" {
                 let _ = rt.sometimes("the request goes while its answer waits", waits && s.card is .Some(c) && c.gone)
                 let _ = rt.sometimes("an alert waits behind an open one", s.next.is_some() && s.card is .Some(c) && c.opened)
                 let _ = rt.sometimes("a result comes after the phone was forgotten", !s.paired && (s.last | s.owed) != 0 && s.link)
-                let _ = rt.sometimes("a request waits while the badge sleeps", s.asleep && s.requested.is_some())
+                let _ = rt.sometimes("a request is given up", s.given_up)
                 let _ = rt.sometimes("the link is gone under an open question", !s.link && s.card is .Some(c) && c.opened)
             }
         }

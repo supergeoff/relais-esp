@@ -92,7 +92,7 @@ priv fn table() -> flash.partitions.PartitionTable needs { flash.Flash } fails {
 
 priv fn updater(booted: u32) -> flash.ota.OtaUpdater needs { flash.Flash } fails { net.ota.SlotFault } {
     let table = table()?
-    try { flash.ota.OtaUpdater.new(table, .Some(booted))? } catch { e => fail fault(e) }
+    try { flash.ota.OtaUpdater.new(table, .Some(booted))?.lenient() } catch { e => fail fault(e) }
 }
 
 priv fn next_entry(booted: u32) -> (flash.partitions.PartitionEntry, flash.partitions.AppPartitionSubType)

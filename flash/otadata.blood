@@ -1,6 +1,6 @@
 //! `otadata` as `esp-bootloader-esp-idf` 0.7.0 reads and writes it: two entries of 32 bytes, one
 //! per sector (sequence, 20 label bytes, state, CRC of the sequence). Its bugs are kept: one bad
-//! entry refuses both, and sequences wrap.
+//! entry refuses both, unless `Ota.lenient` asks for what the bootloader does, and sequences wrap.
 namespace flash.ota
 
 priv const SLOT_SIZE: u32 = 0x1000
@@ -67,6 +67,8 @@ priv fn put32(mut b: Vec<u8>, at: u64, value: u32) {
 pub struct Ota {
     priv flash: flash.partitions.PartitionEntry
     priv ota_partition_count: u32
+    /// A bad entry reads as blank.
+    priv lenient: bool = false
 }
 
 pub fn Ota.new(entry: flash.partitions.PartitionEntry, ota_partition_count: u32) -> Ota
@@ -79,7 +81,12 @@ pub fn Ota.new(entry: flash.partitions.PartitionEntry, ota_partition_count: u32)
     Ota { flash: entry, ota_partition_count }
 }
 
-/// The 32 bytes of the entry at `offset`, refused when its state or CRC is wrong.
+/// As the bootloader reads them: an entry whose state or CRC is wrong is ignored, so that the next
+/// selection writes over it and never over the good one.
+pub fn Ota.lenient(o: Ota) -> Ota { Ota { lenient: true, ..o } }
+
+/// The 32 bytes of the entry at `offset`, refused when its state or CRC is wrong. A lenient reader
+/// gets a blank entry instead.
 priv fn read_entry(o: Ota, offset: u32) -> Vec<u8>
     needs { flash.Flash }
     fails { flash.partitions.Error }
@@ -89,6 +96,7 @@ priv fn read_entry(o: Ota, offset: u32) -> Vec<u8>
     let state = le32(buffer, 24)
     if seq == UNINITIALIZED_SEQUENCE && state == 0xffff_ffff { return buffer }
     if state_of(state).is_none() || le32(buffer, 28) != crc32(buffer[0..4]) {
+        if o.lenient { return Vec.filled<u8>(ENTRY_BYTES.to_u64(), 0xff) }
         fail flash.partitions.Error.Invalid
     }
     buffer

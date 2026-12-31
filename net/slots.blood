@@ -7,6 +7,10 @@ pub struct SlotFault {
     pub name: str
 }
 
+/// True when the flash could not be read, so that nothing is known, unlike a layout or an entry
+/// that was read and refused.
+pub fn SlotFault.unread(f: SlotFault) -> bool { f.name == flash.partitions.Error.StorageError.name() }
+
 pub service Slots {
     /// Whether the partition table allows an update at all.
     fn open() fails { net.ota.SlotFault };

@@ -191,9 +191,8 @@ priv fn drawn_cut(mut t: std.Tape, size: u64) -> Option<u64> {
     }
 }
 
-/// A run drawn from the tape. Whether every reading was allowed. A run ends on a phone half forgotten:
-/// what comes after it breaks the rules, as `cuts_broken_tests` shows. `beyond` goes on.
-priv fn holds_up(mut t: std.Tape, way: Way, beyond: bool, seen: view Seen) -> bool {
+/// A run drawn from the tape. Whether every reading was allowed.
+priv fn holds_up(mut t: std.Tape, way: Way, seen: view Seen) -> bool {
     let read_size: u32 = if t.bool() { 1 } else { 4 }
     // Six pages as on the badge, or three, that turn more often.
     let size: u64 = if t.bool() { 24_576 } else { 12_288 }
@@ -218,7 +217,6 @@ priv fn holds_up(mut t: std.Tape, way: Way, beyond: bool, seen: view Seen) -> bo
         let .Some(now) = read_back(chip, read_size, allowed(kept, act, whole)) else { return false }
         if !whole { seen.note(act, now != kept) }
         kept = now
-        if act == .ForgetPhone && !whole && !beyond { break }
     }
     true
 }
@@ -284,7 +282,7 @@ priv fn cleared(before: [u8], now: [u8]) -> bool {
 
 test "flash rules: generated runs keep both rules" {
     let seen = nothing_seen()
-    verify.property(.{ name: "cuts", seed: 1, trials: 250 }) { mut t => holds_up(mut t, .Built, false, seen) }
+    verify.property(.{ name: "cuts", seed: 1, trials: 250 }) { mut t => holds_up(mut t, .Built, seen) }
     let rt = verify.ReachTracker.new()
     let _ = rt.sometimes("a cut save leaves the old phone", seen.save_old.get())
     let _ = rt.sometimes("a cut forget leaves the phone", seen.forget_old.get())
@@ -307,7 +305,7 @@ test "flash rules: a cut forget leaves the phone or none, once the pages turned"
 /// The runs with one wrong way.
 priv fn caught(name: str, way: Way) -> verify.BreakVerdict {
     let seen = nothing_seen()
-    let proof = verify.check(.{ name: "cuts", seed: 1, trials: 400, shrink_replays: 0 }) { mut t => holds_up(mut t, way, false, seen) }
+    let proof = verify.check(.{ name: "cuts", seed: 1, trials: 400, shrink_replays: 0 }) { mut t => holds_up(mut t, way, seen) }
     verify.breaks(name, proof, op: .Some("property"), kind: .Some(.Custom("falsified")))
 }
 

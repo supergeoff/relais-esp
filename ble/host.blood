@@ -611,7 +611,7 @@ priv fn Host.le_event(mut h: Host, sub: u8, data: [u8], now_ms: u64) {
         0x05 if n >= 2 => {
             let .Some(link) = h.link else { return }
             if get16(data, 0) != link.handle || link.closing { return }
-            let .Some(bond) = ble.smp.find(h.security.bonds, link.identity) else {
+            let .Some(bond) = h.security.key_of(h.peer(link)) else {
                 h.close(0x05)
                 return
             }

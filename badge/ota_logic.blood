@@ -59,6 +59,8 @@ pub enum BootReport {
     PendingVerify
     /// The bootloader rolled back a failed update.
     RolledBack
+    /// The flash could not be read, so the running image may be waiting for its self-test.
+    Unknown
 }
 
 /// Reports what the boot means. `selected_is_booted` tells whether the slot that the bootloader
@@ -74,9 +76,28 @@ pub fn boot_report(selected_is_booted: bool, state: SlotState) -> BootReport {
 }
 
 /// True when an update may write a new image. The bootloader refuses it while the running image
-/// waits for its self-test.
+/// waits for its self-test, or may be waiting.
 pub fn install_allowed(report: BootReport) -> bool {
-    report != .PendingVerify
+    report != .PendingVerify && report != .Unknown
+}
+
+/// Why the board started, as far as the refusal of a release cares.
+@derive(Copy, Eq)
+pub enum RestartCause {
+    /// Power, brownout, the reset pin, a wake-up from deep sleep, or anything else.
+    Other
+    /// A restart that the firmware asked for, which its panics do too.
+    Software
+    Watchdog
+}
+
+/// The cause that the reset reason of the ROM (`esp_rom_get_reset_reason`) names.
+pub fn restart_cause(code: u32) -> RestartCause {
+    match code {
+        3 | 12 => .Software
+        7 | 8 | 9 | 11 | 13 | 16 | 17 | 18 => .Watchdog
+        _ => .Other
+    }
 }
 
 /// Short French text that the update screen shows for a failure.

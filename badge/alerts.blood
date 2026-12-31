@@ -11,6 +11,10 @@ pub const CHOICE_WAIT_MS: u64 = 10_000
 pub const DICTATED_WAIT_MS: u64 = 60_000
 /// How long the result of an answered request stays.
 pub const RESULT_MS: u64 = 3_000
+/// The longest wait for the content of a line opened in the list.
+pub const REQUEST_MS: u64 = 10_000
+/// The longest dictated answer, whatever the microphone hears.
+pub const ANSWER_TAKE_MS: u64 = 120_000
 
 pub struct Alerts {
     // A list of one at most: Blood cannot change the inside of an `Option` in place.
@@ -22,6 +26,10 @@ pub struct Alerts {
     pub count: u16 = 0
     /// The line of the list whose content was asked.
     pub requested: Option<str> = .None
+    /// Since when it is asked.
+    pub requested_ms: u64 = 0
+    /// Until when the screen says that a request was given up.
+    pub missed_until_ms: u64 = 0
 }
 
 pub fn Alerts.new() -> Alerts {
@@ -213,7 +221,9 @@ priv fn badge.state.Badge.alert_arrives(mut b: badge.state.Badge, now_ms: u64, m
     if asked {
         new.rung = true
         new.opened = true
-        if new.alert.ask is .Message { .. } && !b.alert_blocked() {
+        // A question or a permission keeps the screen: the message waits behind it.
+        let held = b.alerts.shown.len() > 0 && b.alerts.shown[0].blocks()
+        if new.alert.ask is .Message { .. } && !b.alert_blocked() && !held {
             b.open_chat(new.alert)
             return
         }
@@ -223,6 +233,7 @@ priv fn badge.state.Badge.alert_arrives(mut b: badge.state.Badge, now_ms: u64, m
 }
 
 /// One shown and one waiting. An open one is replaced by nothing but what was asked for.
+/// A message, even asked for, never takes the place of a question or a permission.
 priv fn badge.state.Badge.hold_alert(mut b: badge.state.Badge, move new: Held, asked: bool) {
     if b.alerts.shown.len() > 0 && b.alerts.shown[0].alert.id == new.alert.id {
         // Opening it puts its buttons under the finger: the guard starts again.
@@ -238,14 +249,14 @@ priv fn badge.state.Badge.hold_alert(mut b: badge.state.Badge, move new: Held, a
     let replaces = if b.alerts.shown.len() == 0 {
         true
     } else if b.alerts.shown[0].opened {
-        asked && b.alerts.shown[0].answer is .Idle
+        asked && b.alerts.shown[0].answer is .Idle && new.may_replace(b.alerts.shown)
     } else {
-        asked || new.may_replace(b.alerts.shown)
+        new.may_replace(b.alerts.shown)
     }
     if replaces {
         b.alerts.shown.clear()
         b.alerts.shown.push(new)
-    } else if asked || new.may_replace(b.alerts.next) {
+    } else if new.may_replace(b.alerts.next) {
         b.alerts.next.clear()
         b.alerts.next.push(new)
     }
@@ -304,6 +315,11 @@ priv fn badge.state.Badge.alert_result(mut b: badge.state.Badge, now_ms: u64, id
 
 /// Ends the waits that are over.
 pub fn badge.state.Badge.alert_tick(mut b: badge.state.Badge, now_ms: u64) {
+    if b.alerts.requested.is_some() && now_ms.saturating_sub(b.alerts.requested_ms) >= REQUEST_MS {
+        b.alerts.requested = .None
+        // Counted from the limit: a late turn shows no stale note.
+        b.alerts.missed_until_ms = b.alerts.requested_ms.saturating_add(REQUEST_MS + badge.state.CANCELLED_NOTE_MS)
+    }
     if b.alerts.shown.len() == 0 { return }
     match b.alerts.shown[0].answer {
         .Waiting { until, .. } if now_ms >= until => {
@@ -487,7 +503,7 @@ priv fn badge.state.Badge.end_dictation(mut b: badge.state.Badge) {
     b.sent = back.sent
 }
 
-priv fn badge.state.Badge.dictated_turn(b: badge.state.Badge) -> Option<u32> {
+pub fn badge.state.Badge.dictated_turn(b: badge.state.Badge) -> Option<u32> {
     if b.alerts.shown.len() == 0 { return .None }
     match b.alerts.shown[0].answer {
         .Dictating { turn, .. } => .Some(turn)
@@ -658,6 +674,8 @@ pub fn badge.state.Badge.open_waiting(mut b: badge.state.Badge, now_ms: u64, row
     if row >= b.alerts.waiting.len() || !listing || !b.linked { return }
     let id = b.alerts.waiting[row].id.clone()
     b.alerts.requested = .Some(id.clone())
+    b.alerts.requested_ms = now_ms
+    b.alerts.missed_until_ms = 0
     b.send(.OpenAlert(id))
 }
 

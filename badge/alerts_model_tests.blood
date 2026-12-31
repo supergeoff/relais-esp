@@ -57,6 +57,8 @@ priv struct Desk {
     next: Option<Behind>
     requested: Option<Name>
     left: Left
+    /// The last action gave a request up and the screen says so.
+    given_up: bool
     // What follows is not in the badge: it is what the rules need to be judged.
     /// The results that the phone may still give for the latest answer, the bit of its content.
     last: u8
@@ -94,6 +96,10 @@ priv enum Act {
     Settle
     /// The wait, or the time of the result on screen, is over.
     Expire
+    /// A dictated take has lasted as long as it may.
+    TakeExpires
+    /// The content of an opened line has been awaited as long as it may.
+    RequestExpires
     LinkUp
     LinkDown
     VoiceOn
@@ -110,7 +116,7 @@ priv const TAKE_CARRIED_OVER: u32 = 2
 priv const RESULT_BY_NAME: u32 = 4
 priv const ASKED_NOTE_FIRST: u32 = 8
 /// The flaws of the badge as it is written.
-priv const BUILT: u32 = 8
+priv const BUILT: u32 = 0
 priv const ALLOW_UNREAD: u32 = 0x10
 priv const ALLOW_CUT: u32 = 0x20
 priv const READ_KEPT: u32 = 0x40
@@ -123,6 +129,9 @@ priv const OPEN_REPLACED: u32 = 0x1000
 priv const MUTE_END: u32 = 0x2000
 priv const NO_END: u32 = 0x4000
 priv const FORGET_KEEPS: u32 = 0x8000
+priv const NO_TAKE_LIMIT: u32 = 0x10000
+priv const NO_REQUEST_END: u32 = 0x20000
+priv const MUTE_REQUEST: u32 = 0x40000
 
 priv const ALL_RULES: u16 = 0x3fe
 
@@ -203,7 +212,8 @@ priv fn arrive(o: Office, mut s: Desk, content: Content) {
     let blocks = content != .Note
     if asked {
         s.requested = .None
-        if !blocks && !s.voice && !dictates(s) {
+        let held = s.card is .Some(c) && c.content != .Note
+        if !blocks && !s.voice && !dictates(s) && (!held || o.flaws & ASKED_NOTE_FIRST != 0) {
             // Its chat opens at once.
             if s.card is .Some(c) && c.content == .Note { s.card = .None }
             if s.next is .Some(n) && n.content == .Note { s.next = .None }
@@ -329,6 +339,7 @@ priv fn take_result(o: Office, mut s: Desk, of: Content, success: bool, late: bo
 priv fn react(o: Office, s: Desk, a: Act) -> Desk {
     let n = s
     n.left = .Nothing
+    n.given_up = false
     match a {
         .Arrive(content) => arrive(o, mut n, content)
         .Gone(name) => if s.paired {
@@ -372,10 +383,15 @@ priv fn react(o: Office, s: Desk, a: Act) -> Desk {
             card.reply = .Dictating { aim, spoken: true }
             n.card = .Some(card)
         }
-        .Silence => {
+        .Silence | .TakeExpires => {
             press_pwr(o, mut n)
             // The home screen has already waited longer than it stays on.
-            n.asleep = n.card.is_none() && n.next.is_none() && !s.voice
+            // A request still awaited is younger than the delay of sleep.
+            n.asleep = n.card.is_none() && n.next.is_none() && !s.voice && n.requested.is_none()
+        }
+        .RequestExpires => {
+            n.requested = .None
+            n.given_up = o.flaws & MUTE_REQUEST == 0
         }
         .Result(of, success, late) => take_result(o, mut n, of, success, late)
         .TakeFails => give(mut n, true)
@@ -504,7 +520,7 @@ priv fn breaks_rule(rule: Rule, s: Desk, a: Act, n: Desk) -> bool {
         .H => {
             let waited = s.card is .Some(card) && card.reply is .Waiting { .. }
             let silent = n.card is .Some(now) && now.reply is .Idle && !now.note
-            waited && silent && same_content(s, n)
+            (waited && silent && same_content(s, n)) || (a is .RequestExpires && !n.given_up)
         }
         .I => !n.paired && (n.card.is_some() || n.next.is_some() || n.requested.is_some())
     }
@@ -539,6 +555,8 @@ priv fn can(o: Office, s: Desk, a: Act) -> bool {
         .Boot => dictating || seen.is_some()
         .Heard => dictating
         .Silence => dictating
+        .TakeExpires => dictating && o.flaws & NO_TAKE_LIMIT == 0
+        .RequestExpires => s.requested.is_some() && o.flaws & NO_REQUEST_END == 0
         .Result(content, _, late) => s.link && (if late { s.owed } else { s.last }) & bit(content) != 0
         .TakeFails => s.link && s.card is .Some(card) && card.reply is .Waiting { dictated: true, .. }
         .Settle => s.fresh || (seen is .Some(card) && card.since == .Fresh)
@@ -547,7 +565,7 @@ priv fn can(o: Office, s: Desk, a: Act) -> bool {
         .LinkDown => s.link
         .VoiceOn => !s.voice && !s.asleep
         .VoiceOff => s.voice
-        .Sleep => s.paired && !s.asleep && !s.voice && !dictating && !answering && !(s.card is .Some(card) && card.reply is .Done)
+        .Sleep => s.paired && !s.asleep && !s.voice && !dictating && !answering && s.requested.is_none() && !(s.card is .Some(card) && card.reply is .Done)
         .Wake => s.asleep
         .Forget => s.paired && !s.asleep && !dictating && seen.is_none()
         .Pair => !s.paired
@@ -556,7 +574,7 @@ priv fn can(o: Office, s: Desk, a: Act) -> bool {
 
 priv fn start() -> Desk {
     Desk { link: true, paired: true, voice: false, asleep: false, card: .None, next: .None, requested: .None,
-        left: .Nothing, last: 0, owed: 0, fresh: false, shown: false, broken: .None }
+        left: .Nothing, given_up: false, last: 0, owed: 0, fresh: false, shown: false, broken: .None }
 }
 
 impl verify.Model<Desk, Act> for Office {
@@ -574,7 +592,7 @@ impl verify.Model<Desk, Act> for Office {
             }
         }
         for a in [Act.Tap, .Read, .Choose, .Allow, .Deny, .Pwr, .Boot, .Heard, .Silence, .TakeFails, .Settle, .Expire,
-            .LinkUp, .LinkDown, .VoiceOn, .VoiceOff, .Sleep, .Wake, .Forget, .Pair] {
+            .TakeExpires, .RequestExpires, .LinkUp, .LinkDown, .VoiceOn, .VoiceOff, .Sleep, .Wake, .Forget, .Pair] {
             if can(m, s, a) { out.push(a) }
         }
     }
@@ -602,6 +620,7 @@ priv fn act_name(a: Act) -> str {
         .OpenLine(n) => "open-line-${name_text(n)}"
         .Tap => "tap", .Read => "read", .Choose => "choose", .Allow => "allow", .Deny => "deny", .Pwr => "pwr", .Boot => "boot"
         .Heard => "heard", .Silence => "silence", .TakeFails => "take-fails", .Settle => "settle", .Expire => "expire"
+        .TakeExpires => "take-expires", .RequestExpires => "request-expires"
         .LinkUp => "link-up", .LinkDown => "link-down", .VoiceOn => "voice-on", .VoiceOff => "voice-off"
         .Sleep => "sleep", .Wake => "wake", .Forget => "forget", .Pair => "pair"
     }
@@ -622,8 +641,9 @@ impl verify.Named<Act> for Office {
 priv enum Wait { Answer, NoAnswer, Take, NoTake, Request, NoRequest }
 
 /// Time goes on, and noise ends one day: the two things that a run is supposed to grant.
+/// Time is told apart by deadline, so that one that keeps expiring does not stand for another.
 @derive(Copy, Eq)
-priv enum Law { Time, Quiet }
+priv enum Law { Time, Quiet, TakeTime, RequestTime }
 
 impl verify.Temporal<Desk, Act, Wait, Law> for Office {
     fn holds(_m: Self, p: Wait, s: Desk) -> bool {
@@ -635,9 +655,12 @@ impl verify.Temporal<Desk, Act, Wait, Law> for Office {
         }
     }
     fn law(_m: Self, a: Act) -> Option<Law> {
-        match a { .Expire => .Some(.Time), .Silence => .Some(.Quiet), _ => .None }
+        match a {
+            .Expire => .Some(.Time), .TakeExpires => .Some(.TakeTime), .RequestExpires => .Some(.RequestTime)
+            .Silence => .Some(.Quiet), _ => .None
+        }
     }
-    fn law_bit(_m: Self, law: Law) -> u8 { match law { .Time => 0, .Quiet => 1 } }
+    fn law_bit(_m: Self, law: Law) -> u8 { match law { .Time => 0, .Quiet => 1, .TakeTime => 2, .RequestTime => 3 } }
 }
 
 // ---- The real badge ----
@@ -659,6 +682,8 @@ struct Driven {
     number: u32
     content: Option<Content>
     earlier: [u32; 5]
+    /// The note of a given up request, as last read.
+    missed: u64
 }
 
 fn Driven.new() -> Driven {
@@ -667,7 +692,7 @@ fn Driven.new() -> Driven {
     while session.next() is .Some(_) {}
     assert hear(mut session, "{\"type\":\"hello\",\"version\":1}").is_empty()
     Driven { badge: badge.state.Badge.new(0, badge.state.bonded_memory()), now: 0, turn: 0, aim: .Q0, at: start(), rules: 0,
-        session, number: 0, content: .None, earlier: [0; 5] }
+        session, number: 0, content: .None, earlier: [0; 5], missed: 0 }
 }
 
 /// A text of the phone, as the firmware takes it.
@@ -743,7 +768,17 @@ fn Driven.act(mut r: Driven, a: Act) needs { badge.network.Radio } {
         .Boot => r.badge.button(r.now, .Boot)
         .Heard => r.badge.level(r.now, 0.5)
         .Silence => {
-            r.now += badge.state.SILENCE_MS
+            r.pass(badge.state.SILENCE_MS, .Silence)
+            r.badge.tick(r.now)
+        }
+        .TakeExpires => {
+            r.pass(ANSWER_TAKE_MS, .Take)
+            // Noise to the end.
+            r.badge.speech_ms = r.now
+            r.badge.tick(r.now)
+        }
+        .RequestExpires => {
+            r.pass(REQUEST_MS, .Request)
             r.badge.tick(r.now)
         }
         .Result(content, success, late) => {
@@ -762,7 +797,7 @@ fn Driven.act(mut r: Driven, a: Act) needs { badge.network.Radio } {
         .Expire => {
             let dictated = s.card is .Some(card) && card.reply is .Waiting { dictated: true, .. }
             let done = s.card is .Some(card) && card.reply is .Done
-            r.now += if done { RESULT_MS } else if dictated { DICTATED_WAIT_MS } else { CHOICE_WAIT_MS }
+            r.pass(if done { RESULT_MS } else if dictated { DICTATED_WAIT_MS } else { CHOICE_WAIT_MS }, .Answer)
             r.badge.tick(r.now)
         }
         .LinkUp => r.badge.phone(r.now, .Link(true))
@@ -783,6 +818,31 @@ fn Driven.act(mut r: Driven, a: Act) needs { badge.network.Radio } {
     }
     // The firmware ticks at every turn of its loop.
     r.badge.tick(r.now)
+}
+
+/// The deadline that an action of time makes expire.
+@derive(Copy, Eq)
+priv enum Due { Silence, Take, Request, Answer }
+
+/// Lets `ms` go by for one deadline only: the others of the model stay « not yet », so they
+/// are put off by as much.
+priv fn Driven.pass(mut r: Driven, ms: u64, due: Due) {
+    r.now += ms
+    if due != .Silence { r.badge.speech_ms += ms }
+    if due != .Take { r.badge.opened_ms += ms }
+    if r.badge.alerts.requested.is_some() && due != .Request {
+        r.badge.alerts.requested_ms += ms
+        // Less than the wait of a request has gone by: too little to fall asleep.
+        r.badge.active_ms += ms
+    }
+    if r.badge.alerts.shown.len() == 0 { return }
+    if r.badge.alerts.shown[0].since is .Some(at) { r.badge.alerts.shown[0].since = .Some(at + ms) }
+    if due == .Answer { return }
+    match r.badge.alerts.shown[0].answer {
+        .Waiting { turn, until } => r.badge.alerts.shown[0].answer = .Waiting { turn, until: until + ms }
+        .Done { until } => r.badge.alerts.shown[0].answer = .Done { until: until + ms }
+        _ => {}
+    }
 }
 
 /// The answer that left, with its take and its content.
@@ -820,6 +880,10 @@ fn Driven.sent(mut r: Driven) -> Left {
 /// The badge reduced to the state of the model.
 fn Driven.read(mut r: Driven) -> Desk {
     let left = r.sent()
+    let given_up = provide { badge.network.NoRadio } {
+        r.badge.alerts.missed_until_ms != r.missed && r.badge.view(r.now).request_missed
+    }
+    r.missed = r.badge.alerts.missed_until_ms
     let b: view badge.state.Badge = r.badge
     let card: Option<Card> = .None
     if b.alerts.shown.len() > 0 {
@@ -843,7 +907,7 @@ fn Driven.read(mut r: Driven) -> Desk {
         .None
     }
     let requested: Option<Name> = match b.alerts.requested { .Some(id) => .Some(named(id)), .None => .None }
-    Desk { link: b.linked, paired: b.paired, voice: b.speaker_busy, asleep: b.asleep, card, next, requested, left,
+    Desk { link: b.linked, paired: b.paired, voice: b.speaker_busy, asleep: b.asleep, card, next, requested, left, given_up,
         last: 0, owed: 0, fresh: false, shown: false, broken: .None }
 }
 

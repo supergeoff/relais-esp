@@ -1,0 +1,149 @@
+//! The rules that the update broke, each by the shortest way that `ota_model_tests` found, played on
+//! the real `Control` over a simulated flash. The `kept` tests hold since the badge changed; the one
+//! `limit` test shows what no code can close. The selection and its mark are one write, so no power
+//! cut falls between them: a cut after that write is the restart of `Install(.No)`.
+namespace net.ota
+
+/// The real badge after `path`, from the `otadata` of an earlier update if `updated`.
+priv fn played(updated: bool, arms: bool, path: [Do]) -> Bench needs { std.test.Asserts } {
+    let b = Bench.new(Works { flaws: BUILT, laws: 0, updated, arms, blind: true })
+    verify.Sut.reset(mut b)
+    for a in path {
+        let done = try {
+            verify.Sut.apply(mut b, a)?
+            true
+        } catch { verify.Refused { .. } => false }
+        assert done
+    }
+    b
+}
+
+test "ota kept d: a power cut between the selection and its mark skips the self-test" {
+    let b = played(true, true, [.Boot, .Install(.No), .Boot])
+    let assert .Some(run) = b.at.on
+    assert run.slot == 1
+    assert run.report == .Trial
+}
+
+test "ota kept d: a power cut inside the first selection skips the self-test" {
+    let b = played(false, true, [.Boot, .Install(.TearSelect), .Boot])
+    let assert .Some(run) = b.at.on
+    assert run.slot == 0 || run.report == .Trial
+}
+
+test "ota kept a: the only image that ever passed is then overwritten" {
+    let b = played(true, true, [.Boot, .Install(.No), .Boot, .Publish, .BadInstall])
+    assert b.at.zero.whole && b.at.zero.proven
+}
+
+/// The write of the verdict is lost, which leaves the entry of the other slot to rule when the retry
+/// writes it, and the next install is then cut.
+priv const MARK_OF_THE_OTHER_CUT: [Do; 8] = [
+    .Boot, .Install(.No), .Boot, .Publish,
+    .Judge { lack: .Nothing, late: false, pen: .Lose }, .Judge { lack: .Nothing, late: false, pen: .Whole },
+    .Install(.CutSelect), .Boot,
+]
+
+test "ota kept d: a verdict on the entry of the other slot, then a cut, skips the self-test" {
+    let b = played(true, true, MARK_OF_THE_OTHER_CUT)
+    let assert .Some(run) = b.at.on
+    assert run.report == .Trial || image_at(b.at, run.slot).proven
+}
+
+test "ota kept a: after that cut, the images that passed are both overwritten" {
+    let path: Vec<Do> = []
+    for a in MARK_OF_THE_OTHER_CUT { path.push(a) }
+    path.push(.Publish)
+    path.push(.BadInstall)
+    let b = played(true, true, path.view_of())
+    assert (b.at.zero.whole && b.at.zero.proven) || (b.at.one.whole && b.at.one.proven)
+}
+
+test "ota kept f: a power cut in the refusal offers the release again" {
+    let b = played(true, true, [.Boot, .Install(.No), .Boot, .Judge { lack: .Screen, late: true, pen: .Cut }, .Boot])
+    let assert .Some(run) = b.at.on
+    assert run.slot == 0
+    assert run.rejects
+}
+
+test "ota kept c: a flash that cannot be read at the boot lets a trial install" {
+    let b = played(true, true, [.Boot, .Install(.No), .BootBlind, .Publish, .BadInstall])
+    assert b.at.zero.whole
+}
+
+test "ota kept d: a flash that cannot be read at the boot runs a new image without self-test" {
+    let b = played(true, true, [.Boot, .Install(.No), .BootBlind])
+    let assert .Some(run) = b.at.on
+    assert run.report == .Trial || image_at(b.at, run.slot).proven
+}
+
+test "ota kept a: after that blind boot, the images that passed are both overwritten" {
+    let b = played(true, true, [.Boot, .Install(.No), .BootBlind, .Publish, .BadInstall])
+    assert (b.at.zero.whole && b.at.zero.proven) || (b.at.one.whole && b.at.one.proven)
+}
+
+test "ota kept g: a self-test without watchdog may hang for ever" {
+    let b = played(true, false, [.Boot, .Install(.No), .Boot])
+    // Either the watchdog runs, or the badge does not stay on an image that nothing watches.
+    assert b.at.on.is_none() || b.wires.armed.get()
+}
+
+test "ota kept: a torn entry of otadata does not stop the updates" {
+    let b = played(true, true, [.Boot, .Install(.TearSelect), .Boot, .Install(.No), .Boot])
+    let assert .Some(run) = b.at.on
+    assert run.slot == 1
+    assert run.report == .Trial
+}
+
+test "ota kept f: a newer download cut after a rollback does not refuse that release" {
+    let b = played(true, true, [.Boot, .Install(.No), .Boot, .Reset, .Boot, .Publish, .Install(.CutBody), .Boot])
+    let assert .Some(run) = b.at.on
+    assert !run.rejects
+}
+
+test "ota kept f: a failed release stays the refused one when a newer download is cut" {
+    let b = played(true, true, [.Boot, .Install(.No), .Boot, .Judge { lack: .Screen, late: true, pen: .Whole }, .Boot,
+        .Publish, .Install(.CutBody), .Boot])
+    let assert .Some(run) = b.at.on
+    assert !run.rejects
+    assert b.at.bar == .Older
+}
+
+/// An earlier firmware kept no record: what it left in `otadata` is kept at the first boot, and
+/// forgetting the phone does not erase it.
+test "ota kept f: a rollback without record is kept, even once the phone is forgotten" {
+    let b = played(true, true, [.Boot, .Install(.No), .Boot, .Crash])
+    b.chip.poke(0, Vec.filled<u8>(0x2000, 0xff))
+    let booted = try {
+        verify.Sut.apply(mut b, .Boot)?
+        true
+    } catch { verify.Refused { .. } => false }
+    assert booted
+    assert b.at.bar == .Latest
+    let log: Vec<str> = []
+    provide { flash.Flash.Memory(b.chip) } {
+        let assert .Some(records) = flash.records.open(0, 0x2000, mut log)
+        assert flash.records.erase_phone(mut records)
+    }
+    assert b.releases().0 == .Latest
+}
+
+test "ota kept f: a panic of the trial refuses the release" {
+    let b = played(true, true, [.Boot, .Install(.No), .Boot, .Crash, .Boot])
+    let assert .Some(run) = b.at.on
+    assert run.rejects
+}
+
+/// The one limit of f: until the next boot writes it, only the cause of the restart tells that the
+/// trial hung, and a loss of power erases that cause.
+test "ota limit f: a power cut right after the watchdog offers the release again" {
+    let b = Bench.new(Works { flaws: BUILT, laws: 0, updated: true, arms: true, blind: true, lossy: true })
+    verify.Sut.reset(mut b)
+    for a in [Do.Boot, .Install(.No), .Boot, .Hang, .Watchdog, .BootCut(false), .Boot] {
+        let _ = try verify.Sut.apply(mut b, a)
+    }
+    let assert .Some(run) = b.at.on
+    assert run.slot == 0
+    // It should, but nothing is left to tell that the trial hung.
+    assert !run.rejects
+}

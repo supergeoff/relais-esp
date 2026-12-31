@@ -1,5 +1,5 @@
-//! The rules that the badge breaks or broke, each by the shortest way that `alerts_model_tests`
-//! finds. The `broken` tests fail until the badge changes; the `kept` ones pass since it did.
+//! The rules that the badge broke, each by the shortest way that `alerts_model_tests` finds.
+//! Each of these tests failed until the badge changed.
 namespace badge.alerts
 
 test "alerts kept c: a request opened late takes a touch meant for the closed alert" {
@@ -88,7 +88,7 @@ test "alerts kept e: a late result closes the next question" {
     }
 }
 
-test "alerts broken f: an asked message takes the place of a question" {
+test "alerts kept f: an asked message takes the place of a question" {
     provide { badge.network.NoRadio } {
         let b = alerted(question(0))
         b.phone(1_100, .Waiting { items: [line("m", .Message)], count: 2 })
@@ -101,7 +101,7 @@ test "alerts broken f: an asked message takes the place of a question" {
     }
 }
 
-test "alerts broken h: a dictated answer in endless noise never ends" {
+test "alerts kept h: a dictated answer in endless noise never ends" {
     provide { badge.network.NoRadio } {
         let b = dictating(opened(question(0)))
         for second in 0..3_600u64 { b.level(4_000 + 1_000 * second, 0.5) }
@@ -109,7 +109,7 @@ test "alerts broken h: a dictated answer in endless noise never ends" {
     }
 }
 
-test "alerts broken h: a line opened without an answer is awaited for ever" {
+test "alerts kept h: a line opened without an answer is awaited for ever" {
     provide { badge.network.NoRadio } {
         let b = linked()
         b.phone(100, .Waiting { items: [line("a", .Question)], count: 1 })

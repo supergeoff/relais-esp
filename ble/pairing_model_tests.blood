@@ -91,8 +91,8 @@ priv enum Move {
 priv const EARLY_BOND: u32 = 1
 priv const DEAF_CANCEL: u32 = 2
 priv const TELLS_AGAIN: u32 = 4
-/// The flaws of the pairing as it is written.
-priv const BUILT: u32 = 7
+/// The flaws of the pairing as it is written: none is left of the three above.
+priv const BUILT: u32 = 0
 priv const BLIND_IS_CODE: u32 = 0x10
 priv const LAST_ROUND_FREE: u32 = 0x20
 priv const CHECK_FREE: u32 = 0x40
@@ -100,6 +100,8 @@ priv const ANY_BOND_IS_CODE: u32 = 0x80
 priv const NO_ENCRYPTION: u32 = 0x100
 priv const EARLY_CHECK: u32 = 0x200
 priv const OUTLIVES_LINK: u32 = 0x400
+/// Not a flaw: the rules are judged, and a broken one does not stop the walk.
+priv const UNCHECKED: u32 = 0x800
 
 priv const LAWS: [Law; 6] = [.A, .B, .C, .D, .Cancel, .Again]
 priv fn law_bit(law: Law) -> u8 { match law { .None => 1, .A => 2, .B => 4, .C => 8, .D => 16, .Cancel => 32, .Again => 64 } }
@@ -215,11 +217,11 @@ priv fn packet_in(o: Lab, s: Bind, line: Line, a: Move, mut n: Bind) -> Option<W
         (.FirstConfirm, .Check(true)) if o.flaws & EARLY_CHECK != 0 => return checked(o, s, line, true, mut n)
         (.IdKey, .IdKey) => {
             n.stage = .IdAddress
-            if s.mine is .Some(mine) { n.mine = .Some(Slot { name: Name { irk: .Some(line.who), ..mine.name }, ..mine }) }
+            if s.bonding && s.mine is .Some(mine) { n.mine = .Some(Slot { name: Name { irk: .Some(line.who), ..mine.name }, ..mine }) }
         }
         (.IdAddress, .IdAddress(address)) => {
             n.to = address
-            if s.mine is .Some(mine) { n.mine = .Some(Slot { name: Name { address, ..mine.name }, ..mine }) }
+            if s.bonding && s.mine is .Some(mine) { n.mine = .Some(Slot { name: Name { address, ..mine.name }, ..mine }) }
             return complete(o, false, mut n)
         }
         _ => misplaced(mut n)
@@ -243,7 +245,7 @@ priv fn checked(o: Lab, s: Bind, line: Line, good: bool, mut n: Bind) -> Option<
 
 /// The key that the badge gives the controller for this link.
 priv fn key_for(s: Bind, line: Line) -> Option<Slot> {
-    if s.stage is .Wait && s.mine is .Some(mine) { return .Some(mine) }
+    if s.stage is .Wait | .IdKey | .IdAddress && s.to == line.air && s.mine is .Some(mine) { return .Some(mine) }
     slot(s, line.name)
 }
 
@@ -512,8 +514,8 @@ impl verify.Model<Bind, Move> for Lab {
         judge(m.laws, s, a, word, mut n)
         .Some(n)
     }
-    fn check(_m: Self, s: Bind, mut broken: Vec<verify.FailureId>) {
-        if s.broken != .None { broken.push(verify.FailureId.invariant("rule", .Custom(law_name(s.broken)))) }
+    fn check(m: Self, s: Bind, mut broken: Vec<verify.FailureId>) {
+        if s.broken != .None && m.flaws & UNCHECKED == 0 { broken.push(verify.FailureId.invariant("rule", .Custom(law_name(s.broken)))) }
     }
 }
 

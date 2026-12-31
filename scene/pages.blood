@@ -359,7 +359,14 @@ fn home(c: Context, state: badge.screen.State, mut screen: Screen) {
     if !state.awaited.is_empty() {
         touchable(80.0, 150.0, 306.0, 180.0, .Report(.OpenWaiting), mut screen)
     }
-    hint(355.0, if state.cancelled { "Phrase annulée" } else { "Appuie deux fois sur PWR\npour parler" }, mut screen)
+    let advice: str = if !state.notice.is_empty() {
+        state.notice.clone()
+    } else if state.cancelled {
+        "Phrase annulée"
+    } else {
+        "Appuie deux fois sur PWR\npour parler"
+    }
+    hint(355.0, advice, mut screen)
 }
 
 fn listening(c: Context, state: badge.screen.State, mut screen: Screen) {
@@ -839,7 +846,7 @@ pub fn screen(c: Context, state: badge.screen.State) -> Screen {
         _ => {}
     }
     if screen.scroll.is_none() { scrolled(c, state, mut screen) }
-    if !state.notice.is_empty() {
+    if !state.notice.is_empty() && state.page != .Home {
         let pill = Pill { text: state.notice.clone() }
         let x = centering(SIZE.to_f32(), pill_width(c, pill))
         // Over the scrolled area.

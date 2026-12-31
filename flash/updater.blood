@@ -24,6 +24,12 @@ pub fn OtaUpdater.new(table: flash.partitions.PartitionTable, booted: Option<u32
     OtaUpdater { entries: table.entries.clone(), data: Ota.new(data, ota_count)?, ota_count, booted }
 }
 
+/// The same updater over `otadata` read as `Ota.lenient` does.
+pub fn OtaUpdater.lenient(move u: OtaUpdater) -> OtaUpdater {
+    u.data = u.data.lenient()
+    u
+}
+
 pub fn OtaUpdater.ota_data(u: OtaUpdater) -> Ota {
     u.data
 }
