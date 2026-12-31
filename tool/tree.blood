@@ -27,6 +27,8 @@ fn admitted(path: str) -> bool {
     if path.starts_with("badge/sounds/") { return path.ends_with(".pcm") }
     // Documentation: its pages and their pictures, never archived code.
     if path.starts_with("docs/") { return path.ends_with(".html") || path.ends_with(".webp") }
+    // The drawings of the screens, opened with Bleed.
+    if path == "design/board-esp.bleed" { return true }
     // The licence of the font travels with it.
     if path == "ui/stack-ui/OFL.txt" { return true }
     for name in ADMITTED { if path == name { return true } }

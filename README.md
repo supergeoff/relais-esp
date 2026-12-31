@@ -50,6 +50,10 @@ L'accueil affiche le nombre de demandes en attente, et elles sont en tête de la
 
 **Veille.** Le badge s'endort après 15 secondes sans activité, ou 2 minutes sur les pages Wi-Fi et mise à jour et tant qu'aucun téléphone n'est associé. Il ne dort pas quand il est branché en USB. PWR, BOOT et le toucher le réveillent, et deux appuis sur PWR ouvrent aussi le micro. En veille profonde, le second appui peut se perdre pendant le démarrage : il faut alors refaire le geste. Associé à un téléphone, il dort en veille légère, écran éteint et Bluetooth ouvert, avec un intervalle de liaison allongé : une alerte rallume l'écran. Après 10 minutes sans liaison, ou sans téléphone associé, il passe en veille profonde. Branché pendant qu'il se repose, il peut mettre jusqu'à une minute à répondre en USB, et un toucher le réveille aussitôt.
 
+## Maquettes
+
+Les écrans du badge et la page du simulateur sont dans `design/board-esp.bleed`, qui s'ouvre avec [Bleed](https://github.com/anomalyco/bleed). Le code fait foi : un changement d'écran se reporte dans ce fichier.
+
 ## Installer
 
 Le projet est figé sur Blood 0.0.28. Installez Blood avec l'installateur décrit dans [son dépôt](https://github.com/anomalyco/blood), puis la version du projet :
