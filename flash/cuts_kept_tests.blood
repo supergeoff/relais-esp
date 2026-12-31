@@ -1,0 +1,43 @@
+//! The rule that the records once broke, by the shortest way that `cuts_rules_tests` found, on the six
+//! pages of the badge.
+namespace flash.records
+
+test "flash kept a: after a half forgotten phone, the next one is saved and lost" {
+    for after in [20u64, 100, 400] {
+        let chip = flash.Memory.new(24_576, 1)
+        assert run(chip, .Save(10), .Built)
+        chip.cut_after(after)
+        let _ = run(chip, .ForgetPhone, .Built)
+        assert !chip.restore()
+        // The badge starts without a phone, then another one pairs. The save says that it succeeded.
+        assert run(chip, .Start, .Built)
+        assert run(chip, .Save(3), .Built)
+        assert read_back(chip, 1, [Kept { phone: .Phone(3), network: 0 }]).is_some()
+    }
+}
+
+test "flash kept a: a page closed by halves after a half forgotten phone loses no phone" {
+    let chip = flash.Memory.new(24_576, 1)
+    for phone in 1..33u8 { assert run(chip, .Save(phone), .Built) }
+    chip.cut_after(268)
+    let _ = run(chip, .ForgetPhone, .Built)
+    assert !chip.restore()
+    assert run(chip, .Start, .Built)
+    // The data now lie after pages that the forget left open. Each save is cut where it can be.
+    for phone in 34..60u8 {
+        let before = chip.bytes()
+        for after in [0u64, 1, 2, 4, 8] {
+            let cut = flash.Memory.new(24_576, 1)
+            cut.poke(0, before.view_of())
+            cut.cut_after(after)
+            let _ = run(cut, .Save(phone), .Built)
+            let _ = cut.restore()
+            assert run(cut, .Start, .Built)
+            if phone > 34 {
+                let found = read_back(cut, 1, [Kept { phone: .Phone(phone - 1), network: 0 }, Kept { phone: .Phone(phone), network: 0 }])
+                assert found.is_some()
+            }
+        }
+        assert run(chip, .Save(phone), .Built)
+    }
+}

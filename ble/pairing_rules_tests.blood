@@ -31,44 +31,43 @@ priv fn lab(flaws: u32, laws: u8, known: bool, cast: u8) -> verify.Spec<Lab, Bin
     verify.spec<Lab, Bind, Move>(Lab { flaws, laws, known, cast })
 }
 
-test "pairing rules: the pairing as it is written keeps a, c and d" {
-    for cast in CASTS { let _ = lab(BUILT, 2 | 8 | 16, true, cast).explore(.{ name: "pairing" }) }
-}
-
-test "pairing rules: without its three flaws it keeps every rule" {
-    for cast in CASTS { let _ = lab(0, EVERY, true, cast).explore(.{ name: "pairing" }) }
+test "pairing rules: the pairing as it is written keeps every rule" {
+    for cast in CASTS { let _ = lab(BUILT, EVERY, true, cast).explore(.{ name: "pairing" }) }
 }
 
 test "pairing rules: a badge without a phone keeps them too" {
-    let _ = lab(BUILT, 2 | 8 | 16, false, KINDS | PRIVATE).explore(.{ name: "pairing" })
-    let _ = lab(0, EVERY, false, KINDS | PRIVATE).explore(.{ name: "pairing" })
+    let _ = lab(BUILT, EVERY, false, KINDS | PRIVATE).explore(.{ name: "pairing" })
 }
 
 /// By the shortest way to each.
-test "pairing rules: how the pairing breaks its rules" {
+test "pairing rules: how the corrected flaws broke the rules" {
     for (law, known, way) in [
         (Law.B, false, "b: connect-0 pair-blind key random check leave")
         (Law.Cancel, true, "cancel: connect-0 ask cancel encrypted")
         (Law.Again, true, "again: connect-0 ask encrypted key-press")
     ] {
-        let found = told(lab(BUILT, law_bit(law), known, 0).try_explore(.{ name: "pairing" }).verdict)
+        let found = told(lab(EARLY_BOND | DEAF_CANCEL | TELLS_AGAIN, law_bit(law), known, 0).try_explore(.{ name: "pairing" }).verdict)
         assert found == "pairing rule custom:$way"
     }
 }
 
-/// Every step of the model, played on the real host, ends in the same state.
+/// Every step of the model, played on the real host, ends in the same state and keeps or breaks the
+/// same rules.
 test "pairing rules: the model is the real host, with the phone alone" {
-    let sp = lab(BUILT, 0, false, KINDS | PRIVATE)
+    let sp = lab(BUILT, EVERY, false, KINDS | PRIVATE)
     let space = sp.explore(.{ name: "pairing" })
-    let real = Replay.new(Lab { flaws: BUILT, laws: 0, known: false, cast: KINDS | PRIVATE })
+    let real = Replay.new(Lab { flaws: BUILT, laws: EVERY, known: false, cast: KINDS | PRIVATE })
     sp.conform(space, mut real, .{ name: "pairing" })
 }
 
-test "pairing rules: the real host is not the one without flaws" {
-    let sp = lab(0, 0, true, 0)
-    let space = sp.explore(.{ name: "pairing" })
-    let real = Replay.new(Lab { flaws: 0, laws: 0, known: true, cast: 0 })
-    assert sp.try_conform(space, mut real, .{ name: "pairing" }) is .Violated { .. }
+/// A model that is wrong on purpose, by one of the corrected flaws, is told apart from the host.
+test "pairing rules: the comparison with the real host catches a false model" {
+    for flaw in [EARLY_BOND, DEAF_CANCEL, TELLS_AGAIN] {
+        let sp = lab(flaw | UNCHECKED, EVERY, true, 0)
+        let space = sp.explore(.{ name: "pairing" })
+        let real = Replay.new(Lab { flaws: BUILT, laws: EVERY, known: true, cast: 0 })
+        assert sp.try_conform(space, mut real, .{ name: "pairing" }) is .Violated { .. }
+    }
 }
 
 /// The pairing without flaws but one, judged by one rule.
