@@ -1,10 +1,10 @@
 namespace tool
 
 test "tool: the tree admits the files of the list and refuses the others" {
-    for path in ["tool/main.blood", "README.md", "docs/archive/design/essai-nlms.html", "bench/cases/cli/pcm/open.pcm", "bench/cases/scene/MOTEUR.md", "bootloader/README.md", "certs/gts-root-r4.der", "chip/app.ld"] {
+    for path in ["tool/main.blood", "README.md", "docs/archive/design/essai-nlms.html", "badge/vectors/link-vectors.txt", "badge/vectors/README.md", "bootloader/README.md", "certs/gts-root-r4.der", "chip/app.ld"] {
         assert admitted(path)
     }
-    for path in ["Cargo.toml", "src/lib.rs", "docs/archive/design/nlms-sim.sh", "scripts/release.sh", "sim/www/autre.js", "bench/recorder/src/main.rs", "bench/cases/cli/run.sh", "bench/cases/x.rs", "badge/notes.md"] {
+    for path in ["Cargo.toml", "src/lib.rs", "docs/archive/design/nlms-sim.sh", "scripts/release.sh", "sim/www/autre.js", "badge/vectors/run.sh", "badge/vectors/x.rs", "badge/notes.md"] {
         assert !admitted(path)
     }
 }

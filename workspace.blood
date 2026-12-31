@@ -1,5 +1,5 @@
 Workspace {
-    members: [".", "aes", "badge", "scene", "flash", "net", "ble", "chip", "board", "sim", "web", "tool", "bench"]
+    members: [".", "aes", "badge", "scene", "flash", "net", "ble", "chip", "board", "sim", "web", "tool", "trials"]
     toolchain: "0.0.28"
     grants: [
         Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }

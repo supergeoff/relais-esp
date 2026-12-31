@@ -1,7 +1,7 @@
 namespace scene
 
 // The software renderer: rectangles and glyphs into RGB565, with the integer formulas of
-// Slint's renderer (bench/cases/scene/MOTEUR.md). It draws any part of the screen into a
+// Slint's renderer (docs/blood/moteur.md). It draws any part of the screen into a
 // buffer of the caller and allocates nothing.
 
 /// The side of the square screen, in pixels.

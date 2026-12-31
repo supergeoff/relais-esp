@@ -1,7 +1,7 @@
 namespace scene
 
 // The one scrolled area, as Slint 1.19.1 moves it for a mouse on the chip
-// (bench/cases/scene/MOTEUR.md, "Toucher et défilement"): presses held back, capture past 8 px,
+// (docs/blood/moteur.md, "Toucher et défilement"): presses held back, capture past 8 px,
 // then the fling of Android's OverScroller.
 
 const DELAY: u64 = 100

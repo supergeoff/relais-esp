@@ -1,0 +1,203 @@
+//! A Chromium without a window, driven by its DevTools protocol: one page, real mouse and keyboard
+//! events, and a fake microphone.
+namespace trials.chromium
+
+const START_MS: u64 = 20_000
+const ANSWER_MS: u64 = 20_000
+/// How long `until` waits for a page to be as asked.
+const UNTIL_MS: u64 = 15_000
+const LOOK_MS: u64 = 25
+
+/// The browser did not start, left, or answered with an error.
+pub struct Lost {
+    pub why: str
+}
+
+pub linear struct Browser {
+    child: std.sys.IoChild
+    conn: http.WsConn
+    calls: u64 = 0
+    /// The page that receives the commands, empty for the browser itself.
+    session: str = ""
+    /// What the page wrote as errors.
+    pub errors: Vec<str> = []
+}
+
+fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1_000_000).to_i64() })
+}
+
+/// Starts `program` with a new profile in `profile`, on an empty page.
+pub fn open(program: str, more: [str], profile: str) -> Browser
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { Lost } {
+    let command = std.sys.command(program)
+    for arg in ["--headless", "--remote-debugging-port=0", "--user-data-dir=$profile", "--no-first-run", "--window-size=1280,1100",
+        "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"] { command.args.push(arg.clone()) }
+    for arg in more { command.args.push(arg.clone()) }
+    command.args.push("about:blank")
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false }
+    let child = std.sys.spawn_io(command, options) catch { std.sys.IoError { .. } => fail Lost { why: "$program ne démarre pas" } }
+    let dialed = dial("$profile/DevToolsActivePort")
+    let .Some(conn) = move dialed else {
+        child.abort()
+        fail Lost { why: "$program n'ouvre pas son port de pilotage" }
+    }
+    let b = Browser { child, conn }
+    let attached = try attach(mut b)
+    match move attached {
+        .Ok(_) => b
+        .Err(e) => {
+            b.close()
+            fail e
+        }
+    }
+}
+
+/// The socket whose port and path the browser writes in `file` once it listens.
+fn dial(file: str) -> Option<http.WsConn>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } {
+    for _ in 0..START_MS / LOOK_MS {
+        sleep_ms(LOOK_MS)
+        let lines = (std.sys.Fs.read_text(file) ?? "").lines()
+        if lines.len() < 2 { continue }
+        let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true }
+        let opened = try http.WsConn.connect("ws://127.0.0.1:${lines[0]}${lines[1]}", [], .None, config)
+        if move opened is .Ok(conn) { return .Some(conn) }
+    }
+    .None
+}
+
+fn attach(mut b: Browser) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Lost } {
+    let made = b.call("Target.createTarget", "{\"url\":\"about:blank\"}")?
+    let target = trials.case.member(made, "targetId").encode()
+    let attached = b.call("Target.attachToTarget", "{\"targetId\":$target,\"flatten\":true}")?
+    b.session = trials.badge_leaves.str_of(attached, "sessionId")
+    for domain in ["Page", "Runtime", "Log"] { let _ = b.call("$domain.enable", "{}")? }
+}
+
+pub fn Browser.close(move b: Browser) needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Browser { child, conn, calls: _, session: _, errors: _ } = move b
+    conn.abort()
+    child.abort()
+}
+
+/// One command of the protocol, and its result. `params` is a JSON object.
+pub fn Browser.call(mut b: Browser, method: str, params: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Lost } {
+    b.calls += 1
+    let id = b.calls
+    let session: str = if b.session.is_empty() { "" } else { ",\"sessionId\":\"${b.session}\"" }
+    let deadline = http.read_deadline(std.sys.Clock.now(), ANSWER_MS)
+    try {
+        b.conn.send_text("{\"id\":$id,\"method\":\"$method\",\"params\":$params$session}", deadline)?
+        loop {
+            let event = b.conn.next_event(deadline)?
+            let .Some(came) = event else { fail Lost { why: "le navigateur est parti pendant $method" } }
+            let .Message(message) = came else { continue }
+            let .Text(text) = message else { continue }
+            let said = std.json.Value.parse(text) ?? std.json.Value.Null
+            if trials.case.member(said, "id").as_u64() == .Some(id) {
+                let error = trials.case.member(said, "error")
+                if !error.is_null() { fail Lost { why: "$method : ${error.encode()}" } }
+                return trials.case.member(said, "result")
+            }
+            b.note(said)
+        }
+    } catch {
+        http.WsConnError.Transport(_) => fail Lost { why: "$method sans réponse" }
+        http.WsConnError.Protocol(_) => fail Lost { why: "$method : trame invalide" }
+        Lost { why } => fail Lost { why }
+    }
+}
+
+/// Keeps what an event says of an error.
+fn Browser.note(mut b: Browser, said: std.json.Value) {
+    let params = trials.case.member(said, "params")
+    match trials.badge_leaves.str_of(said, "method") {
+        "Runtime.exceptionThrown" => b.errors.push(trials.case.member(params, "exceptionDetails").encode())
+        "Log.entryAdded" => {
+            let entry = trials.case.member(params, "entry")
+            if trials.badge_leaves.str_of(entry, "level") == "error" { b.errors.push(entry.encode()) }
+        }
+        _ => {}
+    }
+}
+
+/// The value of a JavaScript expression in the page, once its promise ends.
+pub fn Browser.eval(mut b: Browser, script: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Lost } {
+    let written = std.json.Value.Str(script.clone()).encode()
+    let got = b.call("Runtime.evaluate", "{\"expression\":$written,\"returnByValue\":true,\"awaitPromise\":true}")?
+    let thrown = trials.case.member(got, "exceptionDetails")
+    if !thrown.is_null() { fail Lost { why: "$script : ${thrown.encode()}" } }
+    trials.case.member(trials.case.member(got, "result"), "value")
+}
+
+/// Waits until `script` is true.
+pub fn Browser.until(mut b: Browser, script: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Lost } {
+    for _ in 0..UNTIL_MS / LOOK_MS {
+        let seen = try b.eval(script)
+        match seen {
+            .Ok(value) => { if value == std.json.Value.Bool(true) { return true } }
+            // The page was changing: the next one answers.
+            .Err(lost) => { if !lost.why.contains("navigated") && !lost.why.contains("context") { fail Lost { why: lost.why } } }
+        }
+        sleep_ms(LOOK_MS)
+    }
+    false
+}
+
+pub fn Browser.go(mut b: Browser, url: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Lost } {
+    let _ = b.call("Page.navigate", "{\"url\":\"$url\"}")?
+    if !b.until("document.readyState === 'complete' && location.href === '$url'")? { fail Lost { why: "$url ne se charge pas" } }
+}
+
+/// A mouse event at a place of the window. `kind` is "Pressed", "Moved" or "Released".
+pub fn Browser.mouse(mut b: Browser, kind: str, x: f64, y: f64, button: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Lost } {
+    let _ = b.call("Input.dispatchMouseEvent", "{\"type\":\"mouse$kind\",\"x\":$x,\"y\":$y,\"button\":\"$button\",\"clickCount\":1}")?
+}
+
+/// The middle of the element `selector`, scrolled into the window.
+fn Browser.middle(mut b: Browser, selector: str) -> (f64, f64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Lost } {
+    let at = b.eval("(() => { const e = document.querySelector('$selector'); e.scrollIntoView({ block: 'nearest' }); const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()")?
+    (trials.case.member_at(at, 0).as_f64() ?? 0.0, trials.case.member_at(at, 1).as_f64() ?? 0.0)
+}
+
+/// A click of `button` on `selector`.
+pub fn Browser.click_with(mut b: Browser, selector: str, button: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Lost } {
+    let at = b.middle(selector)?
+    b.mouse("Pressed", at.0, at.1, button)?
+    b.mouse("Released", at.0, at.1, button)?
+}
+
+pub fn Browser.click(mut b: Browser, selector: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Lost } {
+    b.click_with(selector, "left")?
+}
+
+/// Presses a key, lets it repeat, then releases it.
+pub fn Browser.key(mut b: Browser, code: str, text: str, number: u64, repeats: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Lost } {
+    let written = std.json.Value.Str(text.clone()).encode()
+    let key: str = if code == "Space" { " " } else { code.clone() }
+    let same = "\"code\":\"$code\",\"key\":\"$key\",\"windowsVirtualKeyCode\":$number"
+    for i in 0..=repeats {
+        let _ = b.call("Input.dispatchKeyEvent", "{\"type\":\"keyDown\",\"text\":$written,\"autoRepeat\":${i > 0},$same}")?
+    }
+    let _ = b.call("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",$same}")?
+}

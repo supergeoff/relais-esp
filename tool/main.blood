@@ -15,7 +15,8 @@ pub const HELP: str = """
       emulate --build                compile et assemble seulement
       update-test good|broken|full|app-good|app-broken   installe une mise à jour dans l'émulateur depuis un serveur local
       update-test refusals           refuse les serveurs qui choisissent ce que le badge n'a pas offert
-      release [options]              publie la release GitHub (release --help)
+      release [options]              pousse l'étiquette que la CI publie (release --help)
+      release-image                  compile l'image publiée dans build/release/ (la CI)
       check-private [fichier...]     refuse une donnée personnelle (--pre-push pour le hook Git)
       check-tree                     refuse un fichier hors de la liste du dépôt ou un travail inachevé
       sync-stack-ui <clone>          recopie Stack UI dans ui/stack-ui/
@@ -67,6 +68,10 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Host } fails { Error, std.sys.IoErr
             0
         }
         "release" => release(rest)?,
+        "release-image" => {
+            if !rest.is_empty() { return usage(2) }
+            release_image()?
+        }
         "check-private" => check_private(rest, "")?,
         "check-tree" => {
             if !rest.is_empty() { return usage(2) }

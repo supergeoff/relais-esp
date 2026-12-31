@@ -1,7 +1,7 @@
 namespace scene
 
 // The glyphs that Slint embedded in the original scene: `lettres.bin`, whose format is
-// bench/cases/lettres/README.md. Only the style table is parsed; glyphs are read from the
+// docs/blood/lettres.md. Only the style table is parsed; glyphs are read from the
 // bytes where they lie, so the file costs no memory beyond its place in flash.
 
 /// One size and weight of the font: its vertical metrics, in pixels.

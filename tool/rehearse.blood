@@ -145,18 +145,6 @@ fn meet(trial: Trial, lies: [Lie], mut visits: Vec<Visit>) -> u8 needs { std.sys
     play(move site, cmd, lies, mut visits)?
 }
 
-/// `build_trial` for the bench: false when it fails, once the reason is told.
-pub fn trial_built() -> bool needs { std.sys.Host } {
-    try {
-        build_trial()?
-        true
-    } catch {
-        Error { message } => failed_run(message)
-        std.sys.IoError { path, kind } => failed_run("$path : ${std.sys.IoKind.message(kind)}")
-        std.Malformed { .. } => failed_run("fichier illisible")
-    }
-}
-
 /// The connections that the badge opened before the server of `trial`, or nothing when the run failed,
 /// once the reason is told.
 pub fn visited(trial: Trial) -> Option<Vec<Visit>> needs { std.sys.Host } {

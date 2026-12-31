@@ -1,0 +1,59 @@
+name: release
+
+# Les tests se jouent pendant le développement. Ils sont rejoués une seule fois ici, au tag v*, avant la publication.
+# Lancé à la main, le workflow fait un essai : il teste et construit, sans rien publier.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: 0.0.28
+  BLOOD_SHA256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Contrôler que l'étiquette porte la version du code
+        if: github.ref_type == 'tag'
+        run: grep -qF "version: \"${GITHUB_REF_NAME#v}\"" board/package.blood
+
+      - name: Installer Blood
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          echo "${BLOOD_SHA256}  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$HOME/blood"
+          echo "$HOME/blood" >> "$GITHUB_PATH"
+
+      - name: Garder les outils figés
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/board-esp-blood-tools
+          key: outils-${{ runner.os }}-${{ hashFiles('tool/setup.blood', 'tool/pins.blood', 'tools/esp32sim/**') }}
+
+      - name: Installer les outils figés
+        run: blood run tool.main -- setup
+
+      - name: Tests rapides
+        run: blood test --skip-tag verify
+
+      - name: Compiler l'image publiée
+        run: blood run tool.main -- release-image
+
+      - name: Publier la release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # checkout ne garde pas le message de l'étiquette, qui porte les notes.
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" build/release/board-esp.bin --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"

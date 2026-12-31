@@ -150,14 +150,6 @@ struct FirmwareOptions {
     broken: bool
 }
 
-/// Whether a comma or space separated list of features names `wanted`.
-fn has_feature(list: str, wanted: str) -> bool {
-    for name in list.replace(",", " ").split(" ") {
-        if name == wanted { return true }
-    }
-    false
-}
-
 /// `None` for an unknown option or an unknown feature.
 fn firmware_options(args: Vec<str>) -> Option<FirmwareOptions> {
     let options = FirmwareOptions { sim: false, locked: false, broken: false }
@@ -297,7 +289,7 @@ fn bluetooth_module(root: str, modules: Vec<(str, str)>) -> Option<str> needs { 
 }
 
 /// Where the images go: one built for the emulator, to fail, or from the entry of a test must never
-/// pass for the published one, nor for the one that the bench replays.
+/// pass for the published one.
 fn product_dir(root: str, options: FirmwareOptions, entry: str) -> str {
     let kind = if options.sim { "$root/build/sim" } else { "$root/build" }
     if options.broken { return "$kind/ota-broken" }

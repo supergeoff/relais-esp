@@ -3,8 +3,8 @@
 namespace tool
 
 /// The admitted files that are not told by their folder or their extension.
-const ADMITTED: [str; 20] = [
-    ".gitignore", "LICENSE", "package.lock", "partitions.csv", "chip/app.ld", "scene/lettres.bin",
+const ADMITTED: [str; 21] = [
+    ".github/workflows/release.yml", ".gitignore", "LICENSE", "package.lock", "partitions.csv", "chip/app.ld", "scene/lettres.bin",
     "tools/esp32sim/amoled175c.patch", "tools/esp32sim/upstream",
     "bootloader/bootloader.bin", "bootloader/build.sh", "bootloader/sdkconfig.defaults",
     "sim/www/badge.css", "sim/www/sim.js", "sim/www/htmx.min.js", "sim/www/htmx.VERSION",
@@ -15,19 +15,14 @@ const ADMITTED: [str; 20] = [
 /// The one-line shell launchers.
 const LAUNCHERS: [str; 2] = ["scripts/check-private.sh", "scripts/web.sh"]
 
-/// What the bench reads: its cases, the images and sounds beside them, and their pages.
-const CASES: [str; 6] = [".jsonl", ".bin", ".r565", ".pcm", ".txt", ".md"]
-
 /// Spelled in two halves, so that this file does not find itself.
 const MARKERS: [(str, str); 3] = [("TO", "DO"), ("FIX", "ME"), ("short", "cut:")]
 
 fn admitted(path: str) -> bool {
-    if path.ends_with(".blood") || path == "AGENTS.md" || path == "README.md" || path == "bench/carte.md" { return true }
+    if path.ends_with(".blood") || path == "AGENTS.md" || path == "README.md" { return true }
     if path.ends_with("/README.md") || (path.starts_with("docs/") && path.ends_with(".md")) { return true }
-    if path.starts_with("bench/cases/") {
-        for end in CASES { if path.ends_with(end) { return true } }
-        return false
-    }
+    // The vectors shared with the phone.
+    if path.starts_with("badge/vectors/") { return path.ends_with(".txt") }
     if path.starts_with("certs/") { return path.ends_with(".der") }
     if path.starts_with("badge/sounds/") { return path.ends_with(".pcm") }
     // Documentation: its pages and their pictures, never archived code.
@@ -41,7 +36,7 @@ fn admitted(path: str) -> bool {
 
 /// Whether the markers are looked for in this file: the code written here, not what is copied.
 fn is_code(path: str) -> bool {
-    if path == "sim/www/htmx.min.js" || path.starts_with("bench/cases/") { return false }
+    if path == "sim/www/htmx.min.js" { return false }
     for end in [".blood", ".sh", ".js", ".css", ".ld"] { if path.ends_with(end) { return true } }
     false
 }

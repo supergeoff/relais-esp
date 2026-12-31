@@ -1,7 +1,6 @@
 namespace scene
 
-// Positions recorded from the original in bench/cases/scene/tactile.jsonl, which the scene
-// cases replay once their screens are there.
+// Positions recorded from the original (Slint 1.19.1).
 
 /// Three rows of 100 px at the top of a content taller than its area by `most`.
 fn tall(most: f32) -> Screen {

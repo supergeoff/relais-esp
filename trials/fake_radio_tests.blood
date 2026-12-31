@@ -1,0 +1,312 @@
+/// The fake radio of the tests of the whole badge.
+namespace trials.badge_network
+
+/// What the radio reads back, as a step sets it.
+@derive(Copy)
+pub struct Heard {
+    status: badge.net_state.Status
+    update: badge.network.UpdateStatus
+    available: Option<badge.release.Version>
+    saved: Option<badge.networks.Network>
+    scan: [badge.networks.Network; 8]
+    /// A scan waits to be taken, of this many networks.
+    scanned: Option<u64>
+    accept: bool
+    version: badge.release.Version
+    rolled_back: bool
+    awaiting_verdict: bool
+}
+
+/// The calls of a step: a number of 5 bits each, its kind and whether it was accepted.
+@derive(Copy)
+struct Calls {
+    packed: u64 = 0
+}
+
+/// The credentials and the security of the last `Connect`.
+@derive(Copy)
+struct Joined {
+    record: [u8; 98]
+    auth: badge.networks.Auth
+}
+
+pub struct FakeRadio {
+    heard: std.cell.Cell<Heard>
+    calls: std.cell.Cell<Calls>
+    joined: std.cell.Cell<Joined>
+}
+
+/// The radio of the recorder before any change: version 1.0.0, nothing saved, every command accepted.
+pub fn FakeRadio.new() -> FakeRadio {
+    let heard = Heard {
+        status: .Unconfigured,
+        update: .Idle,
+        available: .None,
+        saved: .None,
+        scan: [badge.networks.Network.empty(); 8],
+        scanned: .None,
+        accept: true,
+        version: badge.release.Version { major: 1, minor: 0, patch: 0 },
+        rolled_back: false,
+        awaiting_verdict: false,
+    }
+    FakeRadio {
+        heard: std.cell.Cell.new(heard),
+        calls: std.cell.Cell.new(Calls {}),
+        joined: std.cell.Cell.new(Joined { record: [0; 98], auth: .Open }),
+    }
+}
+
+priv const ON: u64 = 1
+priv const OFF: u64 = 2
+priv const CANCEL: u64 = 3
+priv const SCAN: u64 = 4
+priv const CONNECT: u64 = 5
+priv const REJOIN: u64 = 6
+priv const FORGET: u64 = 7
+priv const CHECK: u64 = 8
+priv const INSTALL: u64 = 9
+
+priv fn FakeRadio.add(r: FakeRadio, kind: u64, accepted: bool) {
+    let flag: u64 = if accepted { 16 } else { 0 }
+    r.calls.set(Calls { packed: r.calls.get().packed * 32 + (kind | flag) })
+}
+
+priv fn call_name(kind: u64) -> str {
+    match kind {
+        1 => "On"
+        2 => "Off"
+        3 => "Cancel"
+        4 => "Scan"
+        5 => "Connect"
+        6 => "Rejoin"
+        7 => "Forget"
+        8 => "CheckUpdate"
+        9 => "Install"
+        _ => "?"
+    }
+}
+
+/// The calls made since the last step, in order, as a case writes them.
+pub fn FakeRadio.taken(r: FakeRadio) -> std.json.Value {
+    let left = r.calls.replace(Calls {}).packed
+    let calls: Vec<std.json.Value> = []
+    while left > 0 {
+        let code = left % 32
+        left /= 32
+        let kind = code & 15
+        let out = std.json.object()
+        out.push("t", trials.badge_leaves.text(call_name(kind)))
+        if kind >= SCAN { out.push("accepted", trials.badge_leaves.flag(code >= 16)) }
+        if kind == CONNECT {
+            let joined = r.joined.get()
+            if badge.credentials.Credentials.decode(joined.record) is .Some(credentials) {
+                out.push("ssid", trials.badge_leaves.text(trials.case.hex(credentials.ssid())))
+                out.push("password", trials.badge_leaves.text(trials.case.hex(credentials.password())))
+            }
+            out.push("auth", trials.badge_leaves.text(auth_name(joined.auth)))
+        }
+        calls.push(out.finish())
+    }
+    calls.reverse()
+    trials.badge_leaves.list(calls)
+}
+
+pub layer TrialRadio(radio: view FakeRadio): badge.network.Radio {
+    fn on() { radio.add(ON, false) }
+    fn off() { radio.add(OFF, false) }
+    fn cancel() { radio.add(CANCEL, false) }
+    fn request(move command: badge.network.Command) -> bool {
+        let accepted = radio.heard.get().accept
+        let kind: u64 = match command {
+            .Scan => SCAN
+            .Connect(credentials, auth) => {
+                let record: [u8; 98] = [0; 98]
+                let _ = credentials.encode(mut record)
+                radio.joined.set(Joined { record, auth })
+                CONNECT
+            }
+            .Rejoin => REJOIN
+            .Forget => FORGET
+            .CheckUpdate => CHECK
+            .Install => INSTALL
+        }
+        radio.add(kind, accepted)
+        accepted
+    }
+    fn status() -> badge.net_state.Status { radio.heard.get().status }
+    fn take_scan(mut out: [badge.networks.Network; 8]) -> Option<u64> {
+        let heard = radio.heard.get()
+        let .Some(count) = heard.scanned else { return .None }
+        for i in 0..count { out[i] = heard.scan[i] }
+        let next = heard
+        next.scanned = .None
+        radio.heard.set(next)
+        .Some(count)
+    }
+    fn saved() -> Option<badge.networks.Network> { radio.heard.get().saved }
+    fn update() -> badge.network.UpdateStatus { radio.heard.get().update }
+    fn available() -> Option<badge.release.Version> { radio.heard.get().available }
+    fn boot_info() -> badge.network.BootInfo {
+        let heard = radio.heard.get()
+        badge.network.BootInfo { version: heard.version, slot: 0, rolled_back: heard.rolled_back, rejected: .None }
+    }
+    fn awaiting_verdict() -> bool { radio.heard.get().awaiting_verdict }
+}
+
+priv fn has(value: std.json.Value, key: str) -> bool {
+    value.get_view(key).is_some()
+}
+
+/// The change that a `Radio` action makes. An unreadable one leaves the radio as it is, which the
+/// comparison then shows.
+pub fn FakeRadio.change(r: FakeRadio, action: std.json.Value) {
+    let heard = r.heard.get()
+    if has(action, "status") {
+        if status_of(trials.badge_leaves.str_of(action, "status")) is .Some(status) { heard.status = status }
+    }
+    if has(action, "update") {
+        if update_of(trials.case.member(action, "update")) is .Some(update) { heard.update = update }
+    }
+    if has(action, "available") { heard.available = version_of(action, "available") }
+    if has(action, "saved") { heard.saved = network_of(trials.case.member(action, "saved")) }
+    if has(action, "scan") {
+        let listed = trials.case.member(action, "scan")
+        let count: u64 = 0
+        for i in 0..std.num.min(listed.len(), badge.networks.MAX_NETWORKS) {
+            if network_of(trials.case.member_at(listed, i)) is .Some(network) {
+                heard.scan[count] = network
+                count += 1
+            }
+        }
+        heard.scanned = .Some(count)
+    }
+    if has(action, "accept") { heard.accept = trials.badge_leaves.bool_of(action, "accept") }
+    if version_of(action, "version") is .Some(version) { heard.version = version }
+    if has(action, "rolled_back") { heard.rolled_back = trials.badge_leaves.bool_of(action, "rolled_back") }
+    if has(action, "awaiting_verdict") { heard.awaiting_verdict = trials.badge_leaves.bool_of(action, "awaiting_verdict") }
+    r.heard.set(heard)
+}
+
+priv fn version_of(value: std.json.Value, key: str) -> Option<badge.release.Version> {
+    let .Some(text) = trials.case.member(value, key).as_str() else { return .None }
+    badge.release.parse_const(text)
+}
+
+priv fn failure_name(failure: badge.net_state.Failure) -> str {
+    match failure {
+        .Radio => "Radio"
+        .Auth => "Auth"
+        .Dhcp => "Dhcp"
+        .Time => "Time"
+    }
+}
+
+priv fn failure_of(name: str) -> Option<badge.net_state.Failure> {
+    match name {
+        "Radio" => .Some(.Radio)
+        "Auth" => .Some(.Auth)
+        "Dhcp" => .Some(.Dhcp)
+        "Time" => .Some(.Time)
+        _ => .None
+    }
+}
+
+priv fn status_of(name: str) -> Option<badge.net_state.Status> {
+    match name {
+        "Unconfigured" => .Some(.Unconfigured)
+        "Connecting" => .Some(.Connecting)
+        "Fetching" => .Some(.Fetching)
+        "Ready" => .Some(.Ready)
+        _ => {
+            if !name.starts_with("Failed:") { return .None }
+            let cause: view str = name[7..]
+            let .Some(failure) = failure_of(cause) else { return .None }
+            .Some(.Failed(failure))
+        }
+    }
+}
+
+pub fn status_name(status: badge.net_state.Status) -> str {
+    match status {
+        .Unconfigured => "Unconfigured"
+        .Connecting => "Connecting"
+        .Fetching => "Fetching"
+        .Ready => "Ready"
+        .Failed(failure) => "Failed:${failure_name(failure)}"
+    }
+}
+
+priv fn update_failure_of(name: str) -> Option<badge.ota_logic.UpdateFailure> {
+    match name {
+        "NotReady" => .Some(.NotReady)
+        "Network" => .Some(.Network)
+        "Tls" => .Some(.Tls)
+        "Http" => .Some(.Http)
+        "Release" => .Some(.Release)
+        "Image" => .Some(.Image)
+        "Digest" => .Some(.Digest)
+        "Flash" => .Some(.Flash)
+        _ => .None
+    }
+}
+
+priv fn update_of(v: std.json.Value) -> Option<badge.network.UpdateStatus> {
+    match trials.badge_leaves.str_of(v, "t") {
+        "Idle" => .Some(.Idle)
+        "Checking" => .Some(.Checking)
+        "UpToDate" => .Some(.UpToDate)
+        "Verifying" => .Some(.Verifying)
+        "Restarting" => .Some(.Restarting)
+        "Available" => {
+            let .Some(version) = version_of(v, "version") else { return .None }
+            .Some(.Available(version))
+        }
+        "Rejected" => {
+            let .Some(version) = version_of(v, "version") else { return .None }
+            .Some(.Rejected(version))
+        }
+        "Downloading" => .Some(.Downloading(trials.badge_leaves.u64_of(v, "percent").to_u8()))
+        "Failed" => {
+            let .Some(failure) = update_failure_of(trials.badge_leaves.str_of(v, "failure")) else { return .None }
+            .Some(.Failed(failure))
+        }
+        _ => .None
+    }
+}
+
+priv fn auth_of(name: str) -> Option<badge.networks.Auth> {
+    match name {
+        "Open" => .Some(.Open)
+        "Wpa2" => .Some(.Wpa2)
+        "Wpa2Wpa3" => .Some(.Wpa2Wpa3)
+        "Wpa3" => .Some(.Wpa3)
+        "Unsupported" => .Some(.Unsupported)
+        _ => .None
+    }
+}
+
+priv fn auth_name(auth: badge.networks.Auth) -> str {
+    match auth {
+        .Open => "Open"
+        .Wpa2 => "Wpa2"
+        .Wpa2Wpa3 => "Wpa2Wpa3"
+        .Wpa3 => "Wpa3"
+        .Unsupported => "Unsupported"
+    }
+}
+
+priv fn network_of(v: std.json.Value) -> Option<badge.networks.Network> {
+    let .Some(auth) = auth_of(trials.badge_leaves.str_of(v, "auth")) else { return .None }
+    let rssi = trials.case.member(v, "rssi").as_i64() ?? 0
+    badge.networks.Network.new(trials.badge_leaves.bytes_of(v, "ssid").view_of(), rssi.to_i8(), auth)
+}
+
+priv fn network_json(network: Option<badge.networks.Network>) -> std.json.Value {
+    let .Some(n) = network else { return .Null }
+    let out = std.json.object()
+    out.push("ssid", trials.badge_leaves.text(trials.case.hex(n.ssid())))
+    out.push("rssi", trials.badge_leaves.int(n.rssi.to_i64()))
+    out.push("auth", trials.badge_leaves.text(auth_name(n.auth)))
+    out.finish()
+}

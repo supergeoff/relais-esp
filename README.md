@@ -12,7 +12,7 @@ Ce dépôt contient le firmware d'un badge vocal sur la carte Waveshare ESP32-S3
 | `chip/`, `board/` | Démarrage, noyau, pilotes et radio, puis les images qui les assemblent |
 | `sim/`, `web/` | Simulateur web : téléphone fictif, relais, serveur de la page, puis le programme qui le lance |
 | `tool/` | Construction du firmware, émulateur, publication, contrôles, sons |
-| `bench/` | Banc d'équivalence avec la version Rust et parcours dans Chromium |
+| `trials/` | Tests du badge entier et parcours facultatif de la page dans Chromium |
 | `ui/stack-ui/` | Copie des styles et de la police de Stack UI |
 | `bootloader/` | Chargeur de démarrage ESP-IDF et sa compilation |
 | `certs/` | Certificats racine épinglés |
@@ -80,7 +80,6 @@ blood lint
 blood test
 blood build
 blood build web.main -o build/sim-server
-blood build bench.main -o build/banc
 blood run tool.main -- firmware
 ```
 
@@ -119,17 +118,13 @@ La commande compile puis sert la page sur `http://127.0.0.1:8765/`, la seule adr
 
 La page est le simulateur du badge, avec un téléphone fictif ou le relais du Mac (dépôt `application relais`). Avec le téléphone fictif, les boutons « Alerte à simuler » font arriver sur le badge une question, une autorisation (courte, longue ou coupée), une réponse finie, trois questions à la suite, ou traitent la demande ailleurs. La liste « Panne à simuler » s'applique aussi aux réponses données à une alerte. Les réseaux sont fictifs : `demo` (ouvert), `Voisin` (protégé, mot de passe `demo1234`) et `Bureau` (non pris en charge).
 
-## Banc et parcours dans Chromium
+## Parcours facultatif dans Chromium
 
 ```
-blood run tool.main -- firmware
-blood run tool.main -- firmware --sim
-blood run tool.main -- firmware --sim --features ota-broken
-blood run bench.main
-blood run bench.walk.main -- <chemin de Chromium>
+blood run trials.walk.main -- <chemin de Chromium>
 ```
 
-Le banc rejoue les cas de `bench/cases/`, écrits depuis la version Rust, et compare tout sans tolérance. Un préfixe en choisit une partie, par exemple `blood run bench.main -- sim/`. Les cas `emulator/` rejouent les trois images que construisent les premières commandes ; ceux de `emulator/tls` construisent la leur et écoutent sur le port 443, avec la même exigence. Une image absente ou plus ancienne que les sources fait échouer le cas. Les cas des commandes demandent Linux. Le second programme parcourt la page dans un Chromium sans fenêtre, avec un relais de remplacement ; sans chemin, il cherche Chromium dans le `PATH`.
+Le programme parcourt la page dans un Chromium sans fenêtre, avec un relais de remplacement ; sans chemin, il cherche Chromium dans le `PATH`. Il se lance à la main et ne fait pas partie des tests. Les essais qui demandent la carte sont dans `docs/carte.md`.
 
 ## Flasher la carte
 
@@ -143,14 +138,14 @@ La commande flashe le firmware avec le [chargeur de démarrage](bootloader/READM
 
 ## Publier une version
 
-La version se lit dans `board/package.blood`. `net/net.blood`, que le badge compare aux versions publiées, et `START` de `sim/board.blood` portent la même : la construction refuse un écart du premier, `blood test` un écart du second. `NEXT`, à côté de `START`, est la version que le simulateur propose : la mineure suivante. Le banc relit les relevés de la 1.2.0 avec la version courante.
+La version se lit dans `board/package.blood`. `net/net.blood`, que le badge compare aux versions publiées, et `START` de `sim/board.blood` portent la même : la construction refuse un écart du premier, `blood test` un écart du second. `NEXT`, à côté de `START`, est la version que le simulateur propose : la mineure suivante.
 
 ```
 blood run tool.main -- release --dry-run
 blood run tool.main -- release
 ```
 
-La commande exige un arbre Git propre, un commit poussé, une étiquette libre et une confirmation. Elle refuse aussi une donnée personnelle dans l'historique ou dans l'image, d'après les mots de `~/.config/board-esp/private-words`, une expression régulière étendue par ligne, gardés hors du dépôt. Le même contrôle se branche sur Git, dans `hooks/pre-push` du dossier Git de chaque machine :
+La commande exige un arbre Git propre, un commit poussé, une étiquette libre et une confirmation. Elle pousse ensuite l'étiquette `v<version>`, et le workflow `release` de GitHub Actions joue les tests rapides, compile le firmware et publie la release avec les notes de l'étiquette. `--dry-run` s'arrête avant l'étiquette, et `blood run tool.main -- release-image` compile l'image publiée sur la machine. Elle refuse aussi une donnée personnelle dans l'historique, d'après les mots de `~/.config/board-esp/private-words`, une expression régulière étendue par ligne, gardés hors du dépôt. Le même contrôle se branche sur Git, dans `hooks/pre-push` du dossier Git de chaque machine :
 
 ```
 #!/bin/sh

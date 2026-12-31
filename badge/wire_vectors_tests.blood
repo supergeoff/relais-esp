@@ -1,6 +1,6 @@
 namespace badge.wire
 
-// The vectors of `bench/cases/vectors`, which the phone's Kotlin code also reads.
+// The vectors of `badge/vectors`, which the phone's Kotlin code also reads.
 
 priv const SHORT_MESSAGE: str = "7b2274797065223a227374617274222c227475726e223a337d"
 priv const SHORT_FRAGMENT1: str = "c07b2274797065223a227374617274222c227475726e223a337d"

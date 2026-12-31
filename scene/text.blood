@@ -1,6 +1,6 @@
 namespace scene
 
-// The layout of a text as Slint 1.19.1 does it (bench/cases/scene/MOTEUR.md, "Texte").
+// The layout of a text as Slint 1.19.1 does it (docs/blood/moteur.md, "Texte").
 // The bench compares it with the frames of the original.
 
 @derive(Copy, Eq)

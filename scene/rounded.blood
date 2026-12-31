@@ -1,7 +1,7 @@
 namespace scene
 
 // One line of a rounded rectangle with its border, antialiased: the code of
-// bench/cases/scene/MOTEUR.md, "Rectangles". Lengths are in 1/16 pixel.
+// docs/blood/moteur.md, "Rectangles". Lengths are in 1/16 pixel.
 
 const ONE: i32 = 16
 

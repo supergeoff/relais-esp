@@ -1,0 +1,42 @@
+namespace trials.case
+
+/// The member `key` of an object, `Null` when absent.
+pub fn member(value: std.json.Value, key: str) -> std.json.Value {
+    if value.get_view(key) is .Some(found) { return found.to_owned() }
+    std.json.Value.Null
+}
+
+/// The element `index` of an array, `Null` past its end.
+pub fn member_at(value: std.json.Value, index: u64) -> std.json.Value {
+    if value.at_view(index) is .Some(found) { return found.to_owned() }
+    std.json.Value.Null
+}
+
+/// Lowercase hexadecimal, two digits a byte.
+pub fn hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for b in bytes {
+        out.push_byte(digits.byte((b >> 4).to_u64()))
+        out.push_byte(digits.byte((b & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+fn nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    .None
+}
+
+/// `None` for an odd length or another digit than `0-9a-f`.
+pub fn unhex(text: str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 { return .None }
+    let out = Vec.with_capacity<u8>(text.len() / 2)
+    for i in 0..text.len() / 2 {
+        let .Some(high) = nibble(text.byte(2 * i)) else { return .None }
+        let .Some(low) = nibble(text.byte(2 * i + 1)) else { return .None }
+        out.push((high << 4) | low)
+    }
+    .Some(out)
+}

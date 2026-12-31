@@ -1,4 +1,0 @@
-{"covers":["HW-096"],"id":"a-0x6b","in":{"ctrl1":96,"ids":[5,null]},"out":{"calls":["107 ?0","107 8=0","107 ?2","107 2=97"],"found":true}}
-{"covers":["HW-096"],"id":"a-0x6a","in":{"ctrl1":96,"ids":[null,5]},"out":{"calls":["107 ?0","106 ?0","106 8=0","106 ?2","106 2=97"],"found":true}}
-{"covers":["HW-096"],"id":"autre-puce-a-0x6b","in":{"ctrl1":96,"ids":[124,5]},"out":{"calls":["107 ?0","106 ?0","106 8=0","106 ?2","106 2=97"],"found":true}}
-{"covers":["HW-096"],"id":"absente","in":{"ctrl1":96,"ids":[null,null]},"out":{"calls":["107 ?0","106 ?0"],"found":false}}
