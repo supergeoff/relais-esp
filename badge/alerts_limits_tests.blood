@@ -1,0 +1,61 @@
+//! The two time limits of the alerts, just before and at the limit.
+namespace badge.alerts
+
+test "alerts limits: a dictated answer in noise ends at 2 minutes, and is sent" {
+    provide { badge.network.NoRadio } {
+        let b = dictating(opened(question(0)))
+        let from = b.opened_ms
+        for second in 1..120u64 { b.level(from + 1_000 * second, 0.5) }
+        b.level(from + ANSWER_TAKE_MS - 1, 0.5)
+        assert b.screen() == .Listening
+        let _ = drain(mut b)
+        b.tick(from + ANSWER_TAKE_MS)
+        assert b.screen() != .Listening
+        assert b.awaits_result()
+        assert drain(mut b) == [sent(.Send(1)), .Chime(.Sent)]
+    }
+}
+
+test "alerts limits: an ordinary phrase in noise goes past 2 minutes" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.button(1_000, .Pwr)
+        for second in 1..130u64 { b.level(1_000 + 1_000 * second, 0.5) }
+        assert b.screen() == .Listening
+    }
+}
+
+test "alerts limits: a request is given up at 10 seconds, and the screen says so for a while" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.phone(100, .Waiting { items: [line("a", .Question)], count: 1 })
+        b.open_waiting(200, 0)
+        b.tick(200 + REQUEST_MS - 1)
+        assert b.alerts.requested.is_some()
+        assert !b.view(200 + REQUEST_MS - 1).request_missed
+        b.tick(200 + REQUEST_MS)
+        assert b.alerts.requested.is_none()
+        assert b.view(200 + REQUEST_MS).request_missed
+        assert !b.view(200 + REQUEST_MS + badge.state.CANCELLED_NOTE_MS).request_missed
+    }
+}
+
+test "alerts limits: an alert that comes at the limit is one that was not asked for" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.phone(100, .Waiting { items: [line("a", .Question)], count: 1 })
+        b.open_waiting(200, 0)
+        b.phone(200 + REQUEST_MS, alert("a", question(0)))
+        assert b.screen() == .Alert
+    }
+}
+
+test "alerts limits: an alert that comes just before the limit is opened" {
+    provide { badge.network.NoRadio } {
+        let b = linked()
+        b.phone(100, .Waiting { items: [line("a", .Question)], count: 1 })
+        b.open_waiting(200, 0)
+        b.phone(200 + REQUEST_MS - 1, alert("a", question(0)))
+        assert b.screen() == .Question
+    }
+}
