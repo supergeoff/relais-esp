@@ -1,6 +1,6 @@
 # board-esp
 
-Ce dépôt contient le firmware d'un badge vocal sur la carte Waveshare ESP32-S3-Touch-AMOLED-1.75C, écrit en [Blood](https://github.com/anomalyco/blood). On parle au badge, l'application Android RELAIS (dépôt `application relais`) mène l'appel avec Open WebUI, et le badge affiche la phrase comprise et la réponse sur sa dalle ronde de 466 pixels. L'interface est décrite avec le paquet `ui` de Blood, et les mêmes écrans tournent dans un simulateur web.
+Ce dépôt contient le firmware d'un badge vocal sur la carte Waveshare ESP32-S3-Touch-AMOLED-1.75C, écrit en [Blood](https://github.com/anomalyco/blood). On parle au badge, l'application Android relais mène l'appel avec le serveur de conversation, et le badge affiche la phrase comprise et la réponse sur sa dalle ronde de 466 pixels. L'interface est décrite avec le paquet `ui` de Blood, et les mêmes écrans tournent dans un simulateur web.
 
 ## Structure
 
@@ -32,7 +32,7 @@ Ce dépôt contient le firmware d'un badge vocal sur la carte Waveshare ESP32-S3
 | Glissement vers le bas | Ouvre les réglages |
 | Appui long sur la réponse | La fait dire, quand elle n'a été qu'écrite |
 
-**Alertes.** Le badge annonce par un bip une question du modèle, une autorisation d'outil ou une réponse finie d'Open WebUI ([spécification](docs/superpowers/specs/2026-12-27-alertes-badge-design.md)).
+**Alertes.** Le badge annonce par un bip une question du modèle, une autorisation d'outil ou une réponse finie du serveur de conversation ([spécification](docs/superpowers/specs/2026-12-27-alertes-badge-design.md)).
 
 | Geste sur une alerte | Effet |
 | --- | --- |
@@ -120,7 +120,7 @@ scripts/web.sh
 
 La commande compile puis sert la page sur `http://127.0.0.1:8765/`, la seule adresse que le relais accepte. Le badge simulé tourne dans ce serveur : les écrans, la navigation et la logique sont ceux du firmware. Le téléphone, le Wi-Fi et les mises à jour sont simulés, et le micro vient de celui du navigateur.
 
-La page est le simulateur du badge, avec un téléphone fictif ou le relais du Mac (dépôt `application relais`). Avec le téléphone fictif, les boutons « Alerte à simuler » font arriver sur le badge une question, une autorisation (courte, longue ou coupée), une réponse finie, trois questions à la suite, ou traitent la demande ailleurs. La liste « Panne à simuler » s'applique aussi aux réponses données à une alerte. Les réseaux sont fictifs : `demo` (ouvert), `Voisin` (protégé, mot de passe `demo1234`) et `Bureau` (non pris en charge).
+La page est le simulateur du badge, avec un téléphone fictif ou le relais du Mac. Avec le téléphone fictif, les boutons « Alerte à simuler » font arriver sur le badge une question, une autorisation (courte, longue ou coupée), une réponse finie, trois questions à la suite, ou traitent la demande ailleurs. La liste « Panne à simuler » s'applique aussi aux réponses données à une alerte. Les réseaux sont fictifs : `demo` (ouvert), `Voisin` (protégé, mot de passe `demo1234`) et `Bureau` (non pris en charge).
 
 ## Parcours facultatif dans Chromium
 
