@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Contrôler que l'étiquette porte la version du code
         if: github.ref_type == 'tag'
@@ -33,12 +33,6 @@ jobs:
           mkdir -p "$HOME/blood"
           tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$HOME/blood"
           echo "$HOME/blood" >> "$GITHUB_PATH"
-
-      - name: Garder les outils figés
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/board-esp-blood-tools
-          key: outils-${{ runner.os }}-${{ hashFiles('tool/setup.blood', 'tool/pins.blood', 'tools/esp32sim/**') }}
 
       - name: Installer les outils figés
         run: blood run tool.main -- setup
