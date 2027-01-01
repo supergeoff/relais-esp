@@ -1,6 +1,6 @@
 Package {
     name: "web"
-    version: "1.3.3"
+    version: "1.3.4"
     entry: "web.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [

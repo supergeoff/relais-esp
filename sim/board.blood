@@ -18,7 +18,7 @@ const RESTART_MS: u64 = 1_000
 /// A failing download stops half way.
 const FAIL_AT_MS: u64 = 5_000
 
-const START: badge.release.Version = badge.release.Version { major: 1, minor: 3, patch: 3 }
+const START: badge.release.Version = badge.release.Version { major: 1, minor: 3, patch: 4 }
 const NEXT: badge.release.Version = badge.release.Version { major: 1, minor: 4, patch: 0 }
 
 /// The fictitious networks: name, signal in dBm, security. The emulator takes channels 6, 1 and

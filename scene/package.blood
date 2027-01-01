@@ -1,6 +1,6 @@
 Package {
     name: "scene"
-    version: "1.3.3"
+    version: "1.3.4"
     deps: [
         Dep { name: "badge" }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
