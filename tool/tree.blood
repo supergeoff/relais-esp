@@ -3,7 +3,8 @@
 namespace tool
 
 /// The admitted files that are not told by their folder or their extension.
-const ADMITTED: [str; 21] = [
+const ADMITTED: [str; 23] = [
+    ".github/dependabot.yml", ".github/workflows/securite.yml",
     ".github/workflows/release.yml", ".gitignore", "LICENSE", "package.lock", "partitions.csv", "chip/app.ld", "scene/lettres.bin",
     "tools/esp32sim/amoled175c.patch", "tools/esp32sim/upstream",
     "bootloader/bootloader.bin", "bootloader/build.sh", "bootloader/sdkconfig.defaults",
