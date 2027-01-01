@@ -1,6 +1,6 @@
 Package {
     name: "tool"
-    version: "1.3.3"
+    version: "1.3.4"
     entry: "tool.main"
     deps: [
         Dep { name: "badge" }
