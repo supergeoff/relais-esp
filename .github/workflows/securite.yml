@@ -17,4 +17,4 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: supergeoff/ci@6d70531ad948413f9013e49628a1a762fc9879df # v1
+      - uses: supergeoff/ci@v1
