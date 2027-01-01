@@ -87,6 +87,9 @@ blood build web.main -o build/sim-server
 blood run tool.main -- firmware
 ```
 
+- Suite rapide : `blood test --skip-tag verify`.
+- Tests longs : tout test qui utilise le paquet `verify` porte `@tag("verify")`. Il se joue quand on touche au code qu'il protège : `blood test --tag verify --timeout 180 <fichier ou paquet>`.
+
 `blood build` produit `board_esp`, le même programme que `blood run tool.main`. La dernière commande écrit dans `build/` l'ELF, l'image d'application `board-esp.bin` et l'image complète de la flash. `blood run tool.main -- check-tree` refuse un fichier qui n'a pas sa place dans le dépôt, et un marqueur de travail inachevé ou de raccourci laissé dans le code.
 
 ## Lancer le firmware dans esp32sim

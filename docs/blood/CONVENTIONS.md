@@ -17,7 +17,7 @@ Le matériel et le système sont vus par des services Blood, déclarés dans le 
 
 ## Banc
 
-Le banc d'équivalence avec la version Rust a servi au portage. Il est retiré depuis le 31 décembre 2026 et reste dans l'historique Git. Les phrases ci-dessous qui le citent décrivent le portage, pas les tests actuels (voir `AGENTS.md`).
+Le banc d'équivalence avec la version Rust a servi au portage. Il est retiré depuis le 31 décembre 2026 et reste dans l'historique Git. Les phrases ci-dessous qui le citent décrivent le portage, pas les tests actuels (voir `README.md`).
 
 ## Code
 
