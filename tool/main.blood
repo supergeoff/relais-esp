@@ -19,7 +19,6 @@ pub const HELP: str = """
       release-image                  compile l'image publiée dans build/release/ (la CI)
       check-private [fichier...]     refuse une donnée personnelle (--pre-push pour le hook Git)
       check-tree                     refuse un fichier hors de la liste du dépôt ou un travail inachevé
-      sync-stack-ui <clone>          recopie Stack UI dans ui/stack-ui/
       chimes <dossier>               écrit les quatre sons
     """
 
@@ -77,7 +76,6 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Host } fails { Error, std.sys.IoErr
             if !rest.is_empty() { return usage(2) }
             check_tree()?
         }
-        "sync-stack-ui" => sync_stack_ui(rest)?,
         "chimes" => write_chimes(rest)?,
         "emulate" => emulate(rest)?,
         "update-test" => update_test(rest)?,

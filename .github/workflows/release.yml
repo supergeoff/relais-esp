@@ -37,11 +37,21 @@ jobs:
       - name: Installer les outils figés
         run: blood run tool.main -- setup
 
+      - name: Récupérer les paquets
+        run: blood pkg fetch
+
       - name: Tests rapides
         run: blood test --skip-tag verify
 
       - name: Compiler l'image publiée
         run: blood run tool.main -- release-image
+
+      - name: Signaler une version plus récente de Stack UI
+        continue-on-error: true
+        run: |
+          epinglee=$(sed -n 's|.*supergeoff/stack-ui", tag: "\([^"]*\)".*|\1|p' sim/package.blood)
+          derniere=$(git ls-remote --tags --refs --sort=-v:refname https://github.com/supergeoff/stack-ui 'v*' | sed -n '1s|.*refs/tags/||p')
+          [ "$epinglee" = "$derniere" ] || echo "::warning::Stack UI $derniere existe, relais-esp utilise $epinglee"
 
       - name: Publier la release
         if: github.ref_type == 'tag'

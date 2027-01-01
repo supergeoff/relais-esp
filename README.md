@@ -13,7 +13,6 @@ Ce dépôt contient le firmware d'un badge vocal sur la carte Waveshare ESP32-S3
 | `sim/`, `web/` | Simulateur web : téléphone fictif, relais, serveur de la page, puis le programme qui le lance |
 | `tool/` | Construction du firmware, émulateur, publication, contrôles, sons |
 | `trials/` | Tests du badge entier et parcours facultatif de la page dans Chromium |
-| `ui/stack-ui/` | Copie des styles et de la police de Stack UI |
 | `bootloader/` | Chargeur de démarrage ESP-IDF et sa compilation |
 | `certs/` | Certificats racine épinglés |
 | `scripts/` | Deux lanceurs : la page du simulateur et le contrôle avant envoi |
@@ -52,7 +51,7 @@ L'accueil affiche le nombre de demandes en attente, et elles sont en tête de la
 
 ## Maquettes
 
-Les écrans du badge et la page du simulateur sont dans `design/board-esp.bleed`, qui s'ouvre avec [Bleed](https://github.com/anomalyco/bleed). Le code fait foi : un changement d'écran se reporte dans ce fichier.
+Les écrans du badge et la page du simulateur sont dans `design/board-esp.bleed`, qui s'ouvre avec [Bleed](https://github.com/anomalyco/bleed). Le code fait foi : un changement d'écran se reporte dans ce fichier. Les couleurs, la feuille de style et la police viennent de [Stack UI](https://github.com/supergeoff/stack-ui), version épinglée dans `sim/package.blood` et `scene/package.blood`.
 
 ## Installer
 

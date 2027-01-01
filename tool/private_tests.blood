@@ -19,8 +19,3 @@ test "tool: a push is read line by line, deletions left out" {
     assert commits[0] == "abc123"
     assert commits[1] == "9f"
 }
-
-test "tool: only the font folder of the sheet changes" {
-    let sheet = "a\nsrc: url(\"fonts/Figtree-Variable.ttf\");\nurl(\"fonts/other\")\n"
-    assert local_font_urls(sheet) == "a\nsrc: url(\"Figtree-Variable.ttf\");\nurl(\"fonts/other\")\n"
-}

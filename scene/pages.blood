@@ -3,7 +3,7 @@ namespace scene
 // The screens of ui/badge.slint (tag pre-blood), element by element. One unit of the approved mockup is 1.6 px.
 // A screen is a column of blocks, placed by the rules of Slint's layouts, or fixed elements.
 
-// Stack UI's dark theme, checked against ui/stack-ui/tokens.json.
+// Stack UI's dark theme, checked against the `stack_ui` package.
 const BACKGROUND: u32 = 0x0b0b0bff
 /// The sleeping AMOLED screen.
 const BLACK: u32 = 0x000000ff

@@ -26,17 +26,19 @@ pub struct Asset {
     pub data: Vec<u8>
 }
 
-/// The files of the page, read from the repository at `root`.
+/// The files of the page: its own, read from the repository at `root`, and those of Stack UI.
 pub fn assets(root: str) -> Vec<Asset> needs { std.sys.Fs } fails { std.sys.IoError } {
     let files = [
         ("/sim.js", "text/javascript; charset=utf-8", "sim/www/sim.js"),
         ("/htmx.min.js", "text/javascript; charset=utf-8", "sim/www/htmx.min.js"),
         ("/badge.css", "text/css; charset=utf-8", "sim/www/badge.css"),
-        ("/stack-ui/tokens.css", "text/css; charset=utf-8", "ui/stack-ui/tokens.css"),
-        ("/stack-ui/bundle.css", "text/css; charset=utf-8", "ui/stack-ui/bundle.css"),
-        ("/stack-ui/Figtree-Variable.ttf", "font/ttf", "ui/stack-ui/Figtree-Variable.ttf"),
     ]
-    let out: Vec<Asset> = []
+    let css: str = "text/css; charset=utf-8"
+    let out: Vec<Asset> = [
+        Asset { path: "/stack-ui/tokens.css", content_type: css.clone(), data: std.bytes.of_str(stack_ui_web.tokens_css("Figtree-Variable.ttf")) },
+        Asset { path: "/stack-ui/bundle.css", content_type: css, data: std.bytes.of_str(stack_ui_web.BUNDLE_CSS) },
+        Asset { path: "/stack-ui/Figtree-Variable.ttf", content_type: "font/ttf", data: stack_ui_web.font() },
+    ]
     for file in files {
         let data = std.sys.Fs.read("$root/${file.2}")?
         out.push(Asset { path: file.0.clone(), content_type: file.1.clone(), data })
